@@ -1,0 +1,69 @@
+# ==========================================
+# Rust / Cargo / WASM / UniFFI
+# ==========================================
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+pkg/
+wasm-pack.log
+
+# ==========================================
+# Node / Vue 3 / Vite / Tauri
+# ==========================================
+node_modules/
+dist/
+dist-ssr/
+.vite/
+*.local
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.pnpm-store/
+
+# ==========================================
+# Android / Kotlin / Gradle
+# ==========================================
+.gradle/
+**/build/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.jks
+*.keystore
+# Generated UniFFI native libs (rebuilt via CI/local NDK script)
+android/app/src/main/jniLibs/
+
+# ==========================================
+# Environment, Secrets & Local Docker Data
+# ==========================================
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+pgdata/
+minio_data/
+redis_data/
+
+# ==========================================
+# OS & Editors
+# ==========================================
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json

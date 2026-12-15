@@ -1,355 +1,89 @@
-# 跨端学习资料同步与手写笔记系统 — 第一阶段技术协议规范 (`protocol.md` v1.0)
+# NaiNote 21 天版技术协议 v2.0 草案
 
-> **适用范围**：本规范为成员 A（Rust Axum 后端 + Web + Tauri 桌面端）与成员 B（Android 平板/手机端）的**唯一接口与数据契约**。  
-> **冻结节点**：Day 4（M0）冻结；后续任何字段修改必须通过 Git PR 同步通知双方并递增小版本号。
+本期接口以本文为准。[v1.0](./protocol_v1.md) 保留完整远期模型和原始 DDL。两版的同步帧、上传接口与存储语义不兼容。当前无已发布数据需要迁移。按[执行计划](./schedule_21days.md)在 D2 晚将选型结果、依赖锁文件、样本与协议一并冻结，后续破坏性变更升主版本并同步更新两端。
 
----
+## 🧭 1. 实现边界
 
-## 1. 全局基础约定
+- 同账号多设备，单实例 Axum、PostgreSQL、HTTPS/WSS，文件存储选已验证的私有 S3 兼容桶或服务端私有卷。Redis、消息队列和 LAN 服务均非启动依赖。
+- Web 与 Windows Tauri 共用 Vue 前端、PDF.js、Canvas 及持久化适配层。Android 使用 Compose、Room、Ktor 和 PdfRenderer。手机只读，平板写笔迹，电脑编辑正文。离线写入限已缓存并授权的文档。
+- D2 只选一种 `syncMode`。首选 `loro`，用 Rust、Web 与 Android 真机往返确认容器、版本、二进制及独立写入者身份。Web 编辑器绑定与 Rust/WASM 不得各维护一份可写文档。若绑定失败改显式块列表。若跨端读写仍失败则全端选 `ops`，只承诺操作重放和正文版本冲突提示。两种模式共用下述消息格式、ID、几何和权限规则，拒绝混用。
+- 资源 ID 用小写 UUIDv7，禁止据其推断跨设备先后。时间为 UTC 毫秒。JSON 使用 UTF-8、camelCase，JSON 中的 `seq` 和版本计数用十进制字符串传输。哈希为完整文件 SHA-256 小写十六进制。所有限值为本期初始配置，D2 写入样例，D18 以实测回归。
 
-| 规范项 | 统一约定 | 说明 |
-| :--- | :--- | :--- |
-| **全局 ID** | **UUIDv7**（小写带连字符 36 位字符串） | 天然按时间戳单调递增，数据库 B-Tree 索引友好 |
-| **时间戳** | UTC 毫秒整数（`i64` / `BIGINT`） | 跨端统一使用毫秒，展示层再按本地时区格式化 |
-| **文件哈希** | **SHA-256**（64 位小写 Hex） | 大文件秒传去重、内容寻址、P2P 校验唯一标识 |
-| **字符编码** | UTF-8 | JSON 字段统一使用 `camelCase`，SQL 列名使用 `snake_case` |
-| **统一错误响应** | `{"code": "QUOTA_EXCEEDED", "message": "...", "requestId": "..."}` | HTTP 状态码严格遵循 REST 语义（`400/401/403/404/409/413/429/500`） |
+## 🔐 2. 身份和权限
 
----
+所有 HTTP 路径以 `/api/v2` 开头。登录以外的业务请求带 `Authorization: Bearer <accessToken>`。课程环境只预置测试账号，服务端仅存加盐口令哈希和会话凭据摘要。登录限速，令牌、笔记正文、预签名链接不进访问日志。
 
-## 2. 坐标系、笔迹与 2D 仿射变换规范（四端像素级一致核心）
+| 路径 | 输入与响应 |
+|---|---|
+| `POST /auth/login` | `{email,password,platform,deviceName}` → `{accessToken,expiresAt,userId,deviceId,syncMode}`。会话到期重新登录，新会话不得改变待发编辑的标识 |
+| `POST /auth/logout` | 撤销当前会话并关闭相应连接，返回 `204` |
+| `GET /users/me/quota` | 返回 `{quotaBytes,usedBytes,reservedBytes}`，仅计算原始文件。笔记日志另设每文档大小上限 |
+| `GET /docs` | 返回 `{items:[{docId,title,docType,updatedAt,headSeq}]}`，本期使用平铺列表 |
+| `POST /docs` | `{docId,title,docType,blobId?,pages?}`。`FLOW` 无附件，`FIXED` 必须绑定本账号已验证的 PDF 和页面清单。相同 ID 同内容重试返回原结果 |
+| `GET /docs/{docId}` | 获取元数据、`syncMode`、`schemaVersion`、`headSeq` 及固定文档的文件摘要与页面清单 |
+| `GET /docs/{docId}/file` | 校验归属后返回文件流，或 `302` 到仅允许读取该对象的短期签名地址。不得按裸哈希签发链接 |
 
-### 2.1 归一化坐标系（Normalized Coordinates）
-所有端**严禁**持久化绝对屏幕像素（`px`/`dp`），一律按以下基准归一化至 `[0.0, 1.0] × [0.0, 1.0]`：
-1. **PDF 固定画布**：以 PDF 页面 `CropBox` 应用其原始 `rotation ∈ {0, 90, 180, 270}` 后的可视矩形为基准，**左上角为 `(0.0, 0.0)`，右下角为 `(1.0, 1.0)`**。
-2. **空白/网格固定画布与局部块（`InkBlock` / `MathBlock` / `ImageBlock`）**：记录显式宽高比 `aspectRatio = width / height`（如 A4 竖屏为 `0.7071`），同样以左上角 `(0.0, 0.0)`、右下角 `(1.0, 1.0)` 为基准。
-3. **线条基准宽度**：`widthRatio = strokePx / canvasWidthPx`（例如在 1000px 宽画布下 4px 笔宽存为 `0.004`），随画布等比缩放，保证跨端粗细一致。
+身份由会话推导。每次读写文档、附件、上传会话、加入房间、接收增量与导出均重新检查归属和有效状态。无权限资源统一 `404`，未登录 `401`，非法数据 `400`，冲突 `409`，容量不足或超限 `413`，限流 `429`。错误体为 `{code,message,requestId}`。Android 用系统密钥保护凭据，Web 访问令牌仅驻内存。缓存、待发队列按用户及文档隔离，退出时提示未发送数量，切换用户后不可展示或代发。
 
-### 2.2 2D 仿射变换矩阵顺序（严格对齐 HTML5 Canvas 与 Skia）
-所有可被套索/拖拽变换的对象（手写笔画、`TextBox`、贴图）均携带 6 元浮点数组：
-```text
-transform = [a, b, c, d, tx, ty]   // 默认单位矩阵: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
-```
-其坐标映射公式为（与 HTML5 `ctx.transform(a, b, c, d, tx, ty)` 完全一致，平移量 `tx, ty` 同样为归一化坐标）：
-```text
-x' = a * x + c * y + tx
-y' = b * x + d * y + ty
-```
-> **Android Skia Matrix 映射注意**：Android `android.graphics.Matrix` 按行主序接收 9 个元素，转换时必须映射为：`[a, c, tx, b, d, ty, 0, 0, 1]`（注意 `b` 与 `c` 的位置！）。
+## 📦 3. 文件、配额和一致性
 
-### 2.3 原始采样点二进制编码 & 确定性笔迹轮廓算法
-* **采样点二进制格式（`points_bin`）**：为减小存储与传输体积，原始采样点按小端序紧凑编码（不存 JSON 数组）：
-  * 每点 12 字节：`[x: f32 LE][y: f32 LE][pressure: f32 LE]`，`pressure ∈ [0.0, 1.0]`（鼠标或无压感设备固定填 `0.5`）。
-  * 写完落笔后 **`points_bin` 永不修改**；套索移动/缩放只更新轻量的 `transform` 矩阵。
-* **确定性轮廓生成（唯一真源在 `shared-core`）**：
-  * 全端统一调用 `shared-core` 的 `perfect-freehand` 轮廓生成函数，固定参数集：
-    * **钢笔（`pen`）**：`thinning = 0.55, smoothing = 0.5, streamline = 0.5, simulatePressure = false, taperStart = 0.0, taperEnd = 0.0`
-    * **荧光笔（`highlighter`）**：`thinning = 0.0, smoothing = 0.3, streamline = 0.6, alpha = 0.35`（半透明平头笔）
-  * 输出归一化闭合多边形点列 `Vec<(f32, f32)>`，**Android Canvas、Web/Tauri Canvas、静态 SVG、PDF 导出全部只做纯多边形填充（Fill）**。
+### 上传流程
 
----
+1. `POST /uploads` 发送 `{requestId,sha256,totalSize,mimeType,fileName}`。按 `(userId,requestId)` 幂等，参数不同返回 `409`。仅对当前用户已验证的同一文件返回 `{instantHit:true,blobId}`。否则返回 `{instantHit:false,sessionId,mode,expiresAt}`。默认配额 2 GiB，单件上限 200 MiB，先验证正数、类型与大小。
+2. `mode=stream` 时 `PUT /uploads/{sessionId}/body` 上传原始字节。服务端边写私有临时文件边限长和计算摘要，断流丢弃临时内容，重试整件。反代和应用的大小限制、缓冲与超时须配套。`mode=multipart` 仅在已有组件验证通过时启用，响应另含 `partSize,parts:[{partNumber,url}]`，分片从 1 开始，桶允许指定来源并暴露 ETag。
+3. `GET /uploads/{sessionId}` 返回 `{status,expiresAt,uploadedParts?,blobId?}`。分片模式按服务端实际分片清单续传，`POST /uploads/{sessionId}/urls` 只续签本会话缺片。`POST /uploads/{sessionId}/complete` 在分片模式提交 `{parts:[{partNumber,etag}]}`，流式模式提交 `{}`。服务端校验对象大小、文件类型和整件 SHA-256，分片 ETag 仅用于合并。无法获得可信整件摘要时由后端流式读取复核。
+4. 成功返回 `{blobId,sha256,sizeBytes}`，重复完成返回同一结果，校验中返回 `202` 供轮询。客户端再用 `POST /docs` 引用该文件。`DELETE /uploads/{sessionId}` 仅可取消未完成的待传会话。下载客户端写临时文件，校验成功后原子替换旧缓存。密码保护、损坏或超出资源限制的 PDF 显式报错。
 
-## 3. `shared-core` 数据模型与 Loro CRDT 文档 Schema
+### 最小持久化约束
 
-每个文档对应一个独立的 `LoroDoc`，按 `doc_type` 分为两种模式：
+| 记录 | 唯一性与约束 |
+|---|---|
+| `users`、`sessions` | `users.id` 主键，`0 <= used_bytes <= quota_bytes`。会话绑定用户、设备、到期和撤销状态 |
+| `upload_sessions` | `id` 主键，唯一 `(user_id,request_id)`。保存输入摘要、预留字节、临时对象键、存储上传 ID、状态、过期时间和结果。命中去重也记结果，预留为零 |
+| `blobs` | `id` 主键，唯一 `(user_id,sha256)` 和 `(user_id,id)`。保存校验后大小、私有对象键，禁止用户指定路径 |
+| `documents` | `id` 主键，保存 `user_id,doc_type,head_seq,metadata`。复合外键 `(user_id,blob_id)` 引用所属文件。`FLOW` 不可绑定 PDF，`FIXED` 必须绑定，源页不可被覆盖 |
+| `doc_updates` | 主键 `(doc_id,seq)`，唯一 `(doc_id,update_id)`。保存 `payload_hash,payload_bytes,device_id,created_at`，用户和设备取自会话 |
+| `doc_snapshots` | 可选。主键 `(doc_id,through_seq)`，保存完整状态、编码版本与摘要。保留用于去重的原始记录 |
 
-### 3.1 流式笔记文档（`doc_type = "FLOW"`）
-内部包含两个根容器：
-1. **`doc`（供 `TipTap + loro-prosemirror` 绑定的严格受限扁平 7 块树）**：
-   * 仅允许以下 7 种顶层块节点（**严禁嵌套表格/引用/多层复杂块**）：
-     1. `heading`: `{ level: 1 | 2 | 3 }` + 内联文本
-     2. `paragraph`: 内联文本（仅允许 5 种内联 Mark：`bold`, `italic`, `code`, `highlight`, `inlineMath`）
-     3. `bulletList` -> `listItem`: 最多 2 层缩进
-     4. `codeBlock`: `{ language: String }` + 纯文本
-     5. `mathBlock`: `{ blockId: UUIDv7, latex: String, overlayInkId: Option<UUIDv7> }`
-     6. `imageBlock`: `{ blockId: UUIDv7, sha256: String, aspectRatio: f32, overlayInkId: Option<UUIDv7> }`
-     7. `inkBlock`: `{ blockId: UUIDv7, aspectRatio: f32, inkLayerId: UUIDv7 }`
-2. **`ink_layers`（`LoroMap<layerId, InkLayerMap>`）**：
-   * 统一承载 `inkBlock.inkLayerId` 以及 `mathBlock`/`imageBlock` 的 `overlayInkId`，内部结构与固定画布的 `strokes` 完全一致！
+开始、结算与取消统一按用户行、会话行的顺序加锁。开始时在同一 PG 事务计算 `used + sum(待传和校验中的预留) + totalSize <= quota` 并创建预留。上传只写会话专属暂存键，完成开始时原子地从 `PENDING` 转 `VERIFYING` 并封存输入。传输与校验期间不持有数据库锁。
 
-### 3.2 固定画布 / PDF 笔记本（`doc_type = "FIXED"`）
-内部包含两个根容器：
-1. **`meta`（`LoroMap`）**：
-   * `sourcePdfSha256`: `Option<String>`（空则为纯白/网格手写本）
-   * `pageOrder`: `LoroMovableList<pageId>`（支持调序、插页、删页）
-   * `pageMetas`: `LoroMap<pageId, { widthRatio: f32, heightRatio: f32, pdfPageIndex: Option<u32>, background: "pdf" | "blank" | "grid" | "lined" }>`
-2. **`pages`（`LoroMap<pageId, PageMap>`）**：每页包含 3 个子容器：
-   * `strokes`: `LoroMap<strokeId, StrokeMap>`
-     * `points_bin: Bytes`（不可变）
-     * `transform: [f32; 6]`（LWW）
-     * `color: u32`（ARGB，如 `0xFF1E293B`，LWW）
-     * `width_ratio: f32`（相对画布宽）
-     * `brush: String`（`"pen" | "highlighter"`）
-     * `z_index: i64`（落笔时间戳）
-     * `deleted: bool`（软删除标记）
-   * `text_boxes`: `LoroMap<itemId, TextBoxMap>`
-     * `norm_x: f32`, `norm_y: f32`, `norm_w: f32`
-     * `content: String`（支持普通文本 + `$...$` / `$$...$$` KaTeX 公式）
-     * `font_size_ratio: f32`（相对画布宽，默认 `0.018`）
-     * `color: u32`, `transform: [f32; 6]`, `deleted: bool`
-   * `images`: `LoroMap<itemId, ImageItemMap>`
-     * `sha256: String`, `norm_x: f32`, `norm_y: f32`, `norm_w: f32`, `norm_h: f32`, `transform: [f32; 6]`, `deleted: bool`
+校验后在同一事务创建文件归属、仅对首次入库的文件增加 `used_bytes`、释放本次预留并转 `COMPLETED`。并发相同内容只产生一个有效对象。失败或取消转 `ABORTED`，24 小时未完成的待传会话转 `EXPIRED`，仅首次终态转换释放预留。后台巡检超时的 `VERIFYING`，按对象键复核后继续结算或回滚。清理未引用的暂存对象并中止分片，清理失败可重试。已完成但建文档失败时可凭同一请求结果重试建档，定期对账未关联文件。
 
-### 3.3 `shared-core` 跨端暴露接口（Rust / UniFFI / WASM 统一契约）
+## ✍️ 4. 文档和笔迹
 
-```rust
-// shared-core/src/api.rs — 编译目标: Axum(原生) / Tauri(原生) / Web(WASM) / Android(UniFFI)
+### 四块与页面
 
-pub struct StrokeInput {
-    pub stroke_id: String,
-    pub brush: String,          // "pen" | "highlighter"
-    pub color_argb: u32,
-    pub width_ratio: f32,
-    pub points_bin: Vec<u8>,    // 12B/point: [x:f32, y:f32, p:f32] LE
-    pub transform: Vec<f32>,    // len == 6
-}
+`FLOW` 按 `blockId` 保持稳定身份和有序列表。`heading` 用 `level` 与 `text`，`paragraph` 用 `text`，`mathBlock` 用 `latex`，`inkBlock` 用 `layerId` 与正数 `aspectRatio`。块 ID 永不复用。平板只写已创建的图层，正文修改不得重建手写层。删除带未合并笔迹的块先保留孤立层并提示恢复。禁止任意 HTML，公式离线渲染且禁用受信任命令，失败回显源码。
 
-pub struct PolygonOutline {
-    pub flat_xy: Vec<f32>,      // [x0, y0, x1, y1, ...] 已归一化、待直接填充
-}
+`FIXED` 建档时由导入端从 PDF.js 生成 `pages:[{pageId,pdfPageIndex,viewBox,rotation,aspectRatio}]`。页索引从 0 起，`viewBox=[xMin,yMin,xMax,yMax]` 记录未旋转有效可视框，保留偏移，`rotation` 只取 0、90、180、270，宽高比取旋转后的显示尺寸。各端复用同一页 ID。校验页数、尺寸与实际方向，渲染器已应用的旋转不得重复应用。几何无法对齐时仅允许阅读并明确提示。
 
-pub trait SharedCoreApi {
-    // 1. 笔迹轮廓生成（Android/Web/SVG/PDF 共用）
-    fn generate_stroke_outline(
-        points_bin: Vec<u8>,
-        width_ratio: f32,
-        brush: String,
-    ) -> PolygonOutline;
+### 笔迹与变换
 
-    // 2. 实用版套索命中判定（AABB 预过滤 + 射线法 >= 50% 点落入即整笔选中）
-    fn hit_test_lasso(
-        lasso_flat_xy: Vec<f32>,
-        strokes: Vec<StrokeInput>,
-    ) -> Vec<String>; // 返回命中的 stroke_id 列表
+- `pageId` 或 `layerId` 标识绘制目标。每笔含 `strokeId,pointsBin,widthRatio,colorArgb,brush,transform,deleted,outlineVersion`。原始点和 ID 不可变。原始点按 `[x,y,pressure]` 三个小端 f32 编码，每点 12 字节，取值均在 `[0,1]`。拒绝非有限数、空笔、错位长度与过大载荷。无压力填 `0.5`，预测点只供预览。
+- 点坐标以显示页左上为原点，向右、向下为正。输入先逆变换去掉滚动、留白、缩放及屏幕旋转。`widthRatio` 为基准笔宽除以同一坐标空间的页面宽度。设 `r=宽/高`，在 `(x,y/r)` 的等距空间生成轮廓，再将纵坐标乘 `r`，避免非方形页上圆点变椭圆。单点笔必须显示。
+- 归一化变换 `[a,b,c,d,tx,ty]` 对应 `(a*x+c*y+tx,b*x+d*y+ty)`，默认单位矩阵。先变换再映射视口。直接处理屏幕点时使用 `V M V⁻¹`，其中 `V` 含页宽高和偏移。套索按当前可见位置命中，平移一次提交，删除标记优先于后续移动。
+- 同一笔刷版本固定参数与测试点。`shared-core` 输入须包含宽高比。若共享轮廓无法构建，降级为同规格压感折线，记录实际算法。按稳定的 `strokeId` 字典序叠放，避免使用设备时钟决定层级。
 
-    // 3. Loro 文档同步与状态合并
-    fn doc_apply_update(doc_handle: u64, update_bytes: Vec<u8>) -> Result<(), String>;
-    fn doc_export_updates_from(doc_handle: u64, remote_vv: Vec<u8>) -> Vec<u8>;
-    fn doc_export_snapshot(doc_handle: u64) -> Vec<u8>;
-    fn doc_version_vector(doc_handle: u64) -> Vec<u8>;
+## 🔄 5. 同步、重连与确认
 
-    // 4. 固定画布操作（批量套索事务，单次提交支持原子撤销）
-    fn fixed_add_stroke(doc_handle: u64, page_id: String, stroke: StrokeInput) -> Vec<u8>;
-    fn fixed_batch_transform_strokes(
-        doc_handle: u64,
-        page_id: String,
-        stroke_ids: Vec<String>,
-        delta_matrix: Vec<f32>, // 6-element affine delta
-    ) -> Vec<u8>;
-    fn fixed_batch_delete_strokes(doc_handle: u64, page_id: String, stroke_ids: Vec<String>) -> Vec<u8>;
+连接 `wss://{host}/ws/v2`。浏览器握手校验 Origin 白名单，原生客户端同样必须鉴权。控制帧为 JSON `{type,payload}`。首帧 `AUTH {accessToken}`，5 秒内未验证则关闭，成功返回 `AUTH_OK {userId,deviceId,syncMode}`。每 20 秒应用层 `PING`，45 秒无响应重连。令牌到期后暂停上行并要求重新登录。限制未认证连接、消息频率、单帧与解码后大小。
 
-    // 5. 流式文档块读取与编辑（供 Android Compose LazyColumn 1:1 映射）
-    fn flow_get_blocks_json(doc_handle: u64) -> String;
-    fn flow_upsert_block_json(doc_handle: u64, block_json: String) -> Vec<u8>;
+| 消息 | 方向与含义 |
+|---|---|
+| `JOIN {docId,lastSeq,syncMode}` | 客户端上报本地已连续持久化的序号，首次为 `"0"`。无文档权限或模式不匹配时拒绝 |
+| `UPDATE` | 双向二进制帧，客户端上行 `seq=0`。服务端提交后按序发给房间所有设备，含发送者 |
+| `ACK {docId,updateId,seq}` | 只确认对应待发项已提交。可移出发送队列，不能据此跳过中间的下行更新 |
+| `READY {docId,throughSeq}` | 服务端已补发至此位置，客户端核对连续性后继续发本地积压 |
+| `ERROR {code,docId?,updateId?}` | 区分鉴权失败、缺依赖、版本冲突、格式错误和限流。保留未确认数据，禁止盲目无限重试 |
 
-    // 6. 静态 SVG 与标准 Markdown 导出
-    fn render_ink_layer_to_svg(strokes: Vec<StrokeInput>, aspect_ratio: f32) -> String;
-    fn export_flow_to_markdown_bundle(doc_handle: u64) -> String; // JSON: { markdown, assets: [{name, svg}] }
-}
-```
+`UPDATE` 帧头为 `type(1B=0x01) + docId(16B) + updateId(16B) + seq(8B 大端)`，共 41 字节，随后是载荷。首版单帧上限 1 MiB，超限明确提示并保留本地草稿。只传编辑数据，文件走 HTTPS。
 
----
+1. **本地先写**。Android 在一个 Room 事务、Web 与 Tauri 在一个 IndexedDB 事务内保存编辑和待发项。每次编辑生成一次 `updateId`，重试复用原 ID 与原字节。保留未按序回放的本地编辑，直到能从持久状态恢复。每文档按序发送。
+2. **服务端提交**。先鉴权并校验帧长度，再串行锁定文档，查重后对新请求验证依赖和内容，在同一事务递增 `head_seq`、插入增量。重复 ID 且同摘要返回原 ACK，异内容返回冲突。只在提交后广播和确认。失败不得污染内存副本。客户端对重复下行按序号去重，发现缺口从最后连续位置重新加入。
+3. **重连**。先订阅并暂存实时帧，读取当前水位 `H`，补发 `(lastSeq,H]`，发 `READY`，再按序交付 `>H` 的缓存帧。下行编辑与连续游标一起落盘。重启、丢 ACK、网络切换均走同一流程，待发编辑不能被远端状态覆盖。
+4. **模式差异**。`loro` 载荷为锁定版本的增量，先在隔离副本导入并验证依赖及允许的容器。缺依赖先补同步，禁止误确认。`ops` 载荷为 UTF-8 JSON `{kind,targetId,body,baseRevision?}`，支持 `addStroke`、`deleteStroke`、`putBlock`，按需开启 `moveStrokes`。点字节在 JSON 中用 Base64。新增块按提交顺序追加，正文按块版本条件更新，冲突保留本地副本并提示选择，不覆盖远端。删除留墓碑。
+5. **重建与导出**。本期允许从序号 0 重放全部日志，设置大小告警，超限明确拒绝并保留本地数据。启用快照后，恢复或导出固定水位 `H`，读取最近有效快照 `S ≤ H` 再应用 `(S,H]`。核验重放等价前不裁剪日志。导出前等本机待发清零，否则标注仅含已同步版本。
 
-## 4. PostgreSQL 数据库表结构（DDL）
+## 🧪 6. D2 与发布样例
 
-```sql
--- 1. 用户与存储配额表
-CREATE TABLE users (
-    id              UUID PRIMARY KEY,
-    email           VARCHAR(128) UNIQUE NOT NULL,
-    password_hash   TEXT NOT NULL,
-    nickname        VARCHAR(64) NOT NULL,
-    quota_bytes     BIGINT NOT NULL DEFAULT 2147483648, -- 默认 2GB
-    used_bytes      BIGINT NOT NULL DEFAULT 0,
-    created_at      BIGINT NOT NULL
-);
-
--- 2. 多设备绑定表
-CREATE TABLE devices (
-    id              UUID PRIMARY KEY,
-    user_id         UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    device_name     VARCHAR(64) NOT NULL,
-    platform        VARCHAR(16) NOT NULL, -- 'android_tablet' | 'android_phone' | 'desktop' | 'web'
-    refresh_token_hash TEXT NOT NULL,
-    last_seen_at    BIGINT NOT NULL,
-    created_at      BIGINT NOT NULL
-);
-CREATE INDEX idx_devices_user ON devices(user_id);
-
--- 3. 全局内容寻址对象表（SHA-256 秒传去重）
-CREATE TABLE blobs (
-    sha256          CHAR(64) PRIMARY KEY,
-    size_bytes      BIGINT NOT NULL,
-    mime_type       VARCHAR(128) NOT NULL,
-    storage_key     TEXT NOT NULL,        -- MinIO object key: blobs/{sha256[0:2]}/{sha256}
-    ref_count       INT NOT NULL DEFAULT 1,
-    created_at      BIGINT NOT NULL
-);
-
--- 4. 分片上传会话表（支持断点续传、超时配额回滚与 24h GC）
-CREATE TABLE upload_sessions (
-    id              UUID PRIMARY KEY,
-    user_id         UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    sha256          CHAR(64) NOT NULL,
-    total_size      BIGINT NOT NULL,
-    chunk_size      INT NOT NULL DEFAULT 5242880, -- 5MB
-    total_chunks    INT NOT NULL,
-    reserved_bytes  BIGINT NOT NULL,      -- 已在 Redis 预扣的字节数
-    minio_upload_id TEXT NOT NULL,
-    status          VARCHAR(16) NOT NULL, -- 'PENDING' | 'COMPLETED' | 'ABORTED' | 'EXPIRED'
-    expires_at      BIGINT NOT NULL,      -- created_at + 24h
-    created_at      BIGINT NOT NULL
-);
-CREATE INDEX idx_upload_sessions_expire ON upload_sessions(status, expires_at);
-
--- 5. 文档目录树与元数据表（先在控制面注册全局 doc_id 防 P2P 脑裂）
-CREATE TABLE documents (
-    id                  UUID PRIMARY KEY,
-    user_id             UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    parent_id           UUID REFERENCES documents(id) ON DELETE SET NULL,
-    title               VARCHAR(255) NOT NULL,
-    is_folder           BOOLEAN NOT NULL DEFAULT FALSE,
-    doc_type            VARCHAR(16),      -- 'FLOW' | 'FIXED' (文件夹为 NULL)
-    source_pdf_sha256   CHAR(64) REFERENCES blobs(sha256),
-    cloud_blob_ready    BOOLEAN NOT NULL DEFAULT TRUE, -- LAN P2P 直传后云冷备完成前为 FALSE
-    share_token         VARCHAR(64) UNIQUE,
-    share_expires_at    BIGINT,
-    deleted_at          BIGINT,           -- 非 NULL 表示在回收站中
-    updated_at          BIGINT NOT NULL,
-    created_at          BIGINT NOT NULL
-);
-CREATE INDEX idx_docs_user_parent ON documents(user_id, parent_id, deleted_at);
-
--- 6. Loro 文档压缩快照表
-CREATE TABLE doc_crdt_snapshots (
-    doc_id          UUID PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
-    snapshot_seq    BIGINT NOT NULL DEFAULT 0, -- 已合并进快照的最大 update seq
-    version_vector  BYTEA NOT NULL,
-    snapshot_bytes  BYTEA NOT NULL,
-    updated_at      BIGINT NOT NULL
-);
-
--- 7. Loro 文档增量日志表（Append-Only，超过 200 条触发后台压缩）
-CREATE TABLE doc_crdt_updates (
-    seq             BIGSERIAL PRIMARY KEY,
-    doc_id          UUID NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-    device_id       UUID NOT NULL,
-    update_bytes    BYTEA NOT NULL,
-    created_at      BIGINT NOT NULL
-);
-CREATE INDEX idx_crdt_updates_doc_seq ON doc_crdt_updates(doc_id, seq);
-
--- 8. 异步导出任务表（PDF 矢量合成 / Markdown+SVG 打包）
-CREATE TABLE export_jobs (
-    id              UUID PRIMARY KEY,
-    doc_id          UUID NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-    user_id         UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    format          VARCHAR(16) NOT NULL, -- 'pdf' | 'markdown_zip'
-    status          VARCHAR(16) NOT NULL, -- 'QUEUED' | 'PROCESSING' | 'DONE' | 'FAILED'
-    result_key      TEXT,                 -- MinIO 导出成品 Key（带 24h TTL）
-    error_message   TEXT,
-    created_at      BIGINT NOT NULL,
-    finished_at     BIGINT
-);
-```
-
----
-
-## 5. Redis Key 命名与 TTL 规范
-
-| Key 模式 | 数据类型 | TTL | 用途说明 |
-| :--- | :--- | :--- | :--- |
-| `auth:refresh:{deviceId}` | String | 30d | Refresh Token 哈希，登出或踢设备立即删除 |
-| `quota:reserved:{userId}` | String (Int) | 24h | 当前正在进行中的分片上传预扣字节数（`INCRBY`/`DECRBY` 原子防并发超配额） |
-| `presence:user:{userId}` | Hash | 60s（心跳刷新） | Field=`deviceId`，Value=JSON `{lanIps: string[], lanPort: number, platform: string, lastBeat: number}` |
-| `p2p:key:{userId}` | String | 2h | 同账号当前会话的 32 字节 `ChaCha20-Poly1305` 对称加密密钥（Base64），供局域网直连端到端加密 |
-
----
-
-## 6. RESTful API 接口契约（`/api/v1`）
-
-### 6.1 鉴权与配额
-* `POST /api/v1/auth/register` — 注册账号
-* `POST /api/v1/auth/login` — 登录，返回 `{ accessToken, refreshToken, deviceId, user }`
-* `POST /api/v1/auth/refresh` — 刷新 AccessToken
-* `GET /api/v1/users/me/quota` — 查询 `{ quotaBytes, usedBytes, reservedBytes }`
-
-### 6.2 大文件秒传与 MinIO 分片预签名直传
-* `POST /api/v1/files/init-upload`
-  * 请求：`{ sha256, fileName, totalSize, mimeType, chunkSize? }`
-  * 校验：`usedBytes + reservedBytes + totalSize <= quotaBytes`（不满足返回 `413 QUOTA_EXCEEDED`）
-  * 响应 A（**秒传命中**）：`{ instantHit: true, sha256 }`
-  * 响应 B（**需分片直传**）：`{ instantHit: false, sessionId, chunkSize, totalChunks, presignedUrls: [{ partNumber, url }] }`（URL 有效期 1 小时）
-* `POST /api/v1/files/complete-upload`
-  * 请求：`{ sessionId, parts: [{ partNumber, etag }] }`
-  * 后端通知 MinIO 合并分片 → 写 `blobs` → 扣减 `used_bytes`、释放 Redis `reservedBytes` → 若关联了 P2P 文档则将 `cloud_blob_ready` 置为 `true`
-* `GET /api/v1/files/{sha256}/download-url` — 返回带 15 分钟有效期的 MinIO 预签名下载链接 `{ url, sizeBytes, mimeType }`
-
-### 6.3 文档目录、分享与回收站
-* `GET /api/v1/docs?parentId=&includeDeleted=` — 获取目录树列表
-* `POST /api/v1/docs` — 新建文档/文件夹（**P2P 直传 PDF 前也先调此接口拿全局 `docId`**，请求 `{ title, parentId, isFolder, docType, sourcePdfSha256?, cloudBlobReady? }`）
-* `PATCH /api/v1/docs/{docId}` — 重命名、移动父目录、移入/移出回收站
-* `POST /api/v1/docs/{docId}/share` — 生成/关闭公开只读分享链接 `{ shareToken, expiresAt }`
-* `GET /api/v1/shares/{shareToken}` — 无需登录获取公开分享文档快照与附件下载链接
-
-### 6.4 异步矢量导出
-* `POST /api/v1/docs/{docId}/export` — 请求 `{ format: "pdf" | "markdown_zip" }` → 返回 `{ jobId }`
-* `GET /api/v1/exports/{jobId}` — 轮询（或走 WS 推送）获取 `{ status, downloadUrl? }`
-
----
-
-## 7. WebSocket 控制面与实时同步协议
-
-**连接地址**：`wss://{host}/ws/v1?token={accessToken}&deviceId={deviceId}`  
-**心跳机制**：客户端每 20 秒发 Ping，服务端 45 秒无响应断开并清理 `presence:user:{userId}`。
-
-### 7.1 JSON 文本帧（控制面与协调面）
-统一外层包：`{ "type": "<MSG_TYPE>", "payload": { ... } }`
-
-| `type` | 方向 | `payload` 核心字段 | 说明 |
-| :--- | :---: | :--- | :--- |
-| `PEER_REGISTER` | C → S | `{ lanIps: ["192.168.x.x"], lanPort: 48291 }` | 上报本机局域网 IP 与本地直连监听端口 |
-| `PEER_TOPOLOGY` | S → C | `{ peers: [{ deviceId, platform, lanIps, lanPort }], sessionKeyB64, keyExpiresAt }` | 下发同账号在线设备表 + 32B ChaCha20 会话密钥 |
-| `DOC_JOIN` | C → S | `{ docId, versionVectorB64 }` | 加入文档协同房间，携带本地 Loro Version Vector |
-| `DOC_LEAVE` | C → S | `{ docId }` | 离开文档协同房间 |
-| `DOC_BLOB_READY` | S → C | `{ docId, sha256 }` | 通知其他端：某份经 P2P 先发的 PDF 已完成后台云冷备 |
-| `EXPORT_DONE` | S → C | `{ jobId, docId, format, downloadUrl }` | 异步导出完成即时通知 |
-| `WEBRTC_SIGNAL` | C ↔ S | `{ targetDeviceId, signalType, data }` | 预留 P2 进阶跨网 WebRTC 信令转发 |
-
-### 7.2 二进制帧（数据面：零 Base64 膨胀）
-用于高速传输 Loro 增量与快照，固定 25 字节大端序帧头：
-```text
-+---------------+-------------------+-------------------+------------------------+
-| msgType (1B)  | docUuid (16B raw) | serverSeq (8B BE) | payloadBytes (N bytes) |
-+---------------+-------------------+-------------------+------------------------+
-```
-* `msgType = 0x01`（`LORO_UPDATE`）：客户端发送时 `serverSeq = 0`；服务端落库分配自增 `seq` 后广播给房间内其他设备。
-* `msgType = 0x02`（`LORO_SNAPSHOT`）：服务端响应 `DOC_JOIN` 时，若客户端缺失较多增量，先发快照帧再补发后续增量帧。
-* `msgType = 0x03`（`SYNC_ACK`）：服务端向发送方确认已落库并回填分配到的 `serverSeq`（`payloadBytes` 为空）。
-
----
-
-## 8. 加密 LAN P2P 直连与智能选路协议
-
-### 8.1 应用层端到端加密格式（免动态局域网 IP 证书）
-使用控制面通过 WSS 下发的 32 字节 `sessionKey` + **`ChaCha20-Poly1305`** 对所有局域网传输载荷加密：
-```text
-EncryptedFrame = [12B Random Nonce] || [Ciphertext] || [16B Poly1305 Auth Tag]
-```
-
-### 8.2 本地直连服务接口（Tauri Rust / Android Ktor 共用）
-1. **150ms 快速探测**：
-   * `GET http://{peerIp}:{peerPort}/p2p/ping?nonce={hex16}`
-   * 请求头：`X-Peer-Auth: HMAC-SHA256(sessionKey, deviceId + ":" + nonce)`
-   * 校验通过返回 `200 OK` `{ deviceId, pongNonce }`；**超时 150ms 或失败立刻判定该 IP 不可达**。
-2. **局域网大文件加密直传**：
-   * `POST http://{peerIp}:{peerPort}/p2p/blob/{sha256}`
-   * 请求体：按 256KB 分帧的 `EncryptedFrame` 流（每帧前加 4 字节大端帧长）
-   * 接收方解密写临时文件并校验 `SHA-256`，一致后立即入本地缓存通知 UI 秒开；发送方在后台异步走 `init-upload` 补传一份到 MinIO 完成云冷备。
-3. **局域网实时笔迹直连（可选低延迟加速）**：
-   * `WS ws://{peerIp}:{peerPort}/p2p/sync/{docId}?auth={hmac}`
-   * 传输加密后的 Loro 二进制增量帧；收到/发出后每 2 秒批量同步一份给云端 `SyncGW` 确保持久化不丢数据。
-
-### 8.3 智能选路状态机（`TransportChannel`）
-* **触发探测**：收到 `PEER_TOPOLOGY` 或网络变化时，并行探测同账号所有在线设备的 `lanIps`，取最快响应者标记为 **`⚡ LAN_DIRECT`**。
-* **自动回退**：任意一次直连请求超时/断连 → 立即切回 **`☁️ CLOUD_RELAY`**（走 WSS + MinIO），UI 徽章实时切换，并开启 30 秒退避后台重探。
+D2 保存一页竖版、一页带裁剪偏移的旋转页、一份含中文、公式和手写块的文档，以及点 `(0.25,0.75,0.5)` 的小端字节 `0000803e0000403f0000003f`。比较重开后的块 ID、公式源码、笔画数、点数据与渲染位置。D10 增加重复帧、丢确认、乱序补发和进程重启，D17 增加越权及并发配额用例。通过条件见[审阅与验收表](./technical_review.md)。

@@ -1,8 +1,10 @@
-# 《移动互联系统》课程大作业 — 30 天两人开发工期表
+# 《移动互联系统》课程大作业 — 30 天两人开发工期表（历史归档）
+
+> 已由 [21 天执行计划](./schedule_21days.md) 取代。以下分工、日期和验收承诺仅供对照。
 
 > **项目定位**：跨端学习资料同步与手写笔记系统（解决 PC 课件繁琐导入平板手写软件 + 跨端公式与手写混排实时同步痛点）  
 > **架构基线**：Rust Cargo Workspace (`shared-core` + Axum 后端 + Tauri 2.0 桌面端) + Vue 3 Web 端 + 原生自适应 Android 端（平板手写 + 手机阅读采集）  
-> **协作规范**：详见同目录 [protocol.md](./protocol.md)
+> **协作规范**：详见同目录 [原协议 v1.0](./protocol_v1.md)
 
 ---
 
@@ -13,7 +15,7 @@
 | **成员 A**<br>（后端 + Web + 桌面端） | • `shared-core`（Loro 文档模型、导出器、WASM 构建）<br>• Rust Axum 后端（鉴权、配额、MinIO 直传、协调信令、WSS 同步、PDF/MD 导出）<br>• Vue 3 Web 端（受限 TipTap + KaTeX + PDF.js + Canvas）<br>• Tauri 2.0 桌面端（复用 Web 界面 + Rust 收件箱监听 + 本地加密直连服务） | Rust (Axum / SQLx / Tauri / Loro)、Vue 3、TypeScript、Docker (PG / Redis / MinIO / Nginx) |
 | **成员 B**<br>（Android 全端） | • `shared-core` 的 Android `UniFFI` 绑定集成与测试<br>• 单 APK 自适应 UI（平板双栏手写工作台 + 手机单栏阅读/采集）<br>• 低延迟三层手写画布（`lowlatency` + `shared-core` 统一轮廓 + 压感防误触）<br>• 固定画布（`PdfRenderer` + 实用版套索 + 含公式 `TextBox`）<br>• 流式文档（扁平 7 块 AST + 字号缩放 + 公式/图片聚焦圈画）<br>• Room 离线缓存 + Ktor 加密 LAN P2P 直连/云端回退路由器 | Kotlin、Jetpack Compose、Material 3 Adaptive、`androidx.graphics.lowlatency`、Room、Ktor、UniFFI |
 
-> **共同职责（Day 1 ~ Day 4）**：共同定稿并冻结 [protocol.md](./protocol.md)，共同完成 **Day 2 两小时跨端技术握手验证（Spike）**。
+> **共同职责（Day 1 ~ Day 4）**：共同定稿并冻结 [原协议 v1.0](./protocol_v1.md)，共同完成 **Day 2 两小时跨端技术握手验证（Spike）**。
 
 ---
 

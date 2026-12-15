@@ -67,3 +67,6 @@ Desktop.ini
 .vscode/*
 !.vscode/settings.json
 !.vscode/extensions.json
+
+# Local CodeGraph index
+/.codegraph/

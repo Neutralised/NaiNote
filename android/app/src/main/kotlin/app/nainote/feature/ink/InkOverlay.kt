@@ -1,64 +1,100 @@
 package app.nainote.feature.ink
 
 import android.view.MotionEvent
-import androidx.compose.ui.ExperimentalComposeUiApi
-import androidx.compose.ui.input.pointer.motionEventSpy
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.viewinterop.AndroidView
 import app.nainote.feature.reader.PageZoom
 import app.nainote.feature.reader.PageSpace
 
-@OptIn(ExperimentalComposeUiApi::class)
 @Composable
-fun InkOverlay(space: PageSpace, zoom: PageZoom, strokes: MutableList<Stroke>, report: (String) -> Unit) {
-    val bridge = remember { PenBridge() }
+fun InkOverlay(router: PenRouter, space: PageSpace, zoom: PageZoom, strokes: MutableList<Stroke>, tools: InkTools, report: (String) -> Unit) {
+    val page = remember { PenPage() }
+    DisposableEffect(router, page) {
+        router.pages.add(page)
+        onDispose { router.pages.remove(page) }
+    }
     val status = rememberUpdatedState(report)
     AndroidView(
-        modifier = Modifier.fillMaxSize()
-            .onGloballyPositioned { bridge.origin = it.positionInRoot() }
-            .motionEventSpy(bridge::observe),
+        modifier = Modifier.fillMaxSize().onGloballyPositioned { page.layout = it },
         factory = { context -> InkView(context, strokes) { status.value(it) } },
         update = {
-            bridge.view = it
+            page.view = it
+            it.tools = tools
             it.setPageSpace(space)
             it.setViewport(zoom.scale, zoom.x, zoom.y)
         }
     )
 }
 
-/** AndroidView declines finger DOWN so Compose can scroll. Forward a later pen
- * in that sequence using page-local coordinates, without consuming finger input. */
-private class PenBridge {
+internal class PenPage {
     var view: InkView? = null
-    var origin = Offset.Zero
-    private var fingerFirst = false
-    private var writing = false
+    var layout: LayoutCoordinates? = null
+}
 
-    fun observe(event: MotionEvent) {
-        val target = view ?: return
+/** Intercept before Compose hit testing. Keep the stream until the last palm lifts,
+ * even when successive strokes start on different pages. */
+class PenRouter {
+    internal val pages = mutableSetOf<PenPage>()
+    private var captured = false
+    private var target: PenPage? = null
+    private var pointer = MotionEvent.INVALID_POINTER_ID
+
+    fun dispatch(event: MotionEvent, normal: (MotionEvent) -> Boolean): Boolean {
         val action = event.actionMasked
-        if (action == MotionEvent.ACTION_DOWN) {
-            fingerFirst = event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
-            writing = false
-        }
-        if (!fingerFirst) return
         val index = event.actionIndex
-        val pen = event.getToolType(index) == MotionEvent.TOOL_TYPE_STYLUS
-        if (!writing && !(action == MotionEvent.ACTION_POINTER_DOWN && pen)) return
-        val local = MotionEvent.obtain(event)
-        try {
-            local.offsetLocation(-origin.x, -origin.y)
-            writing = target.onTouchEvent(local) && action != MotionEvent.ACTION_CANCEL &&
-                action != MotionEvent.ACTION_UP && !(action == MotionEvent.ACTION_POINTER_UP && pen)
-        } finally {
-            local.recycle()
+        if (action == MotionEvent.ACTION_DOWN) reset()
+        if (target == null && (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) &&
+            event.getToolType(index) == MotionEvent.TOOL_TYPE_STYLUS) {
+            val tip = Offset(event.getX(index), event.getY(index))
+            val page = pages.firstOrNull {
+                val layout = it.layout
+                layout != null && layout.isAttached && it.view?.isAttachedToWindow == true && tip in layout.boundsInWindow()
+            }
+            if (page != null) {
+                if (!captured && action == MotionEvent.ACTION_POINTER_DOWN) {
+                    val cancel = MotionEvent.obtain(event)
+                    try {
+                        cancel.action = MotionEvent.ACTION_CANCEL
+                        normal(cancel)
+                    } finally {
+                        cancel.recycle()
+                    }
+                }
+                captured = true
+                target = page
+                pointer = event.getPointerId(index)
+            }
         }
+        if (!captured) return normal(event)
+        val layout = target?.layout
+        if (layout != null && layout.isAttached) {
+            val origin = layout.positionInWindow()
+            val local = MotionEvent.obtain(event)
+            try {
+                local.offsetLocation(-origin.x, -origin.y)
+                target?.view?.dispatchTouchEvent(local)
+            } finally {
+                local.recycle()
+            }
+        }
+        if (action == MotionEvent.ACTION_POINTER_UP && event.getPointerId(index) == pointer) target = null
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) reset()
+        return true
+    }
+
+    private fun reset() {
+        captured = false
+        target = null
+        pointer = MotionEvent.INVALID_POINTER_ID
     }
 }

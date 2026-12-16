@@ -1,6 +1,7 @@
 package app.nainote
 
 import android.os.SystemClock
+import androidx.compose.ui.semantics.SemanticsActions
 import android.view.InputDevice
 import android.view.MotionEvent
 import androidx.compose.ui.geometry.Offset
@@ -54,8 +55,8 @@ class StylusTest {
     @Test fun secondPageInkSurvivesLongNoteAndActivityRecreation() {
         val second = hasContentDescription("课件第 2 页")
         fun showPage() {
-            ui.waitUntil(10000) { ui.onAllNodes(hasScrollAction()).fetchSemanticsNodes().isNotEmpty() }
-            ui.onNode(hasScrollAction()).performScrollToNode(hasText("第 2 页   /   4"))
+            ui.waitUntil(10000) { ui.onAllNodes(hasScrollToIndexAction()).fetchSemanticsNodes().isNotEmpty() }
+            ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("第 2 页   /   4"))
             ui.waitUntil(10000) { ui.onAllNodes(second).fetchSemanticsNodes().isNotEmpty() }
             ui.onNode(second).performScrollTo()
         }
@@ -67,7 +68,7 @@ class StylusTest {
         showPage()
         write(MotionEvent.ACTION_UP, 2)
         checkCenter()
-        ui.onNode(hasScrollAction()).performScrollToNode(hasText("第 1 页批注"))
+        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("第 1 页批注"))
         ui.onNodeWithText("第 1 页批注").performClick()
         showPage()
         checkCenter()
@@ -140,11 +141,12 @@ class StylusTest {
             val start = SystemClock.uptimeMillis()
             val finger = MotionEvent.PointerProperties().apply { id = 3; toolType = MotionEvent.TOOL_TYPE_FINGER }
             val pen = MotionEvent.PointerProperties().apply { id = 7; toolType = MotionEvent.TOOL_TYPE_STYLUS }
+            var palmY = bounds.top - 40f
             var penX = bounds.center.x
             fun send(action: Int, vararg tools: MotionEvent.PointerProperties) {
                 val coords = tools.map { tool -> MotionEvent.PointerCoords().apply {
                     x = if (tool === pen) penX else bounds.center.x - 100f
-                    y = bounds.center.y
+                    y = if (tool === pen) bounds.center.y else palmY
                     pressure = .5f
                 } }.toTypedArray()
                 val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, tools.size,
@@ -156,22 +158,89 @@ class StylusTest {
             send(MotionEvent.ACTION_DOWN, finger)
             send(MotionEvent.ACTION_POINTER_DOWN or second, finger, pen)
             penX += 60f
+            palmY -= 80f
             send(MotionEvent.ACTION_MOVE, finger, pen)
             send(MotionEvent.ACTION_POINTER_UP or second, finger, pen)
             send(MotionEvent.ACTION_UP, finger)
+            palmY = bounds.center.y
             send(MotionEvent.ACTION_DOWN, pen)
             send(MotionEvent.ACTION_POINTER_DOWN or second, pen, finger)
             penX += 60f
+            palmY -= 100f
             send(MotionEvent.ACTION_MOVE, pen, finger)
             send(MotionEvent.ACTION_POINTER_UP or second, pen, finger)
             penX = bounds.right + 2f
             send(MotionEvent.ACTION_UP, pen)
         }
+        assertTrue(ui.onNode(page).fetchSemanticsNode().boundsInRoot.top == bounds.top)
         ui.onNodeWithText("本页 2 笔", substring = true).assertIsDisplayed()
         val pixels = ui.onNode(page).captureToImage().toPixelMap()
         for (x in listOf(pixels.width / 2 + 30, pixels.width - 5)) {
             val color = pixels[x, pixels.height / 2]
             assertTrue("Missing ink at $x: $color", color.blue > color.red + .3f)
         }
+    }
+
+    @Test fun toolbarStyleSurvivesZoomAndCancelledErase() {
+        ui.onNodeWithContentDescription("朱红").performScrollTo().performClick()
+        ui.onNodeWithText("压感笔").performClick()
+        ui.onNodeWithContentDescription("笔刷粗细").performSemanticsAction(SemanticsActions.SetProgress) { it(1.8f) }
+        ui.onNodeWithText("完成").performClick()
+        write(MotionEvent.ACTION_UP)
+        val page = ui.onNodeWithContentDescription("课件第 1 页")
+        fun red(): Boolean {
+            val image = page.captureToImage().toPixelMap()
+            val pixel = image[image.width / 2 + 15, image.height / 2]
+            return pixel.red > .7f && pixel.green < .32f && pixel.blue < .4f
+        }
+        assertTrue(red())
+        ui.onNodeWithContentDescription("墨黑").performScrollTo().performClick()
+        page.performTouchInput {
+            down(0, center - Offset(width * .15f, 0f))
+            down(1, center + Offset(width * .15f, 0f))
+            updatePointerBy(0, Offset(-width * .15f, 0f))
+            updatePointerBy(1, Offset(width * .15f, 0f))
+            move()
+            up(1)
+            up(0)
+        }
+        ui.onNodeWithText("整笔擦除").performScrollTo().performClick()
+        write(MotionEvent.ACTION_CANCEL)
+        assertTrue(red())
+        write(MotionEvent.ACTION_UP)
+        ui.onNodeWithText("已擦除 1 笔 · 本页 0 笔", substring = true).assertIsDisplayed()
+        assertTrue(!red())
+        ui.onNodeWithText("复位", substring = true).performClick()
+        assertTrue(!red())
+        ui.onNodeWithContentDescription("靛蓝").performScrollTo().performClick()
+        ui.onNodeWithText("压感笔").performScrollTo().assertIsSelected()
+    }
+
+    @Test fun slidersResizePreviewsAndKeepIndependentSettings() {
+        fun adjust(label: String, preview: String, value: Float) {
+            val slider = ui.onNodeWithContentDescription(label)
+            fun thickness(): Int {
+                val pixels = ui.onNodeWithContentDescription(preview).captureToImage().toPixelMap()
+                val background = pixels[0, 0]
+                return (0 until pixels.height).count { pixels[pixels.width / 2, it] != background }
+            }
+            val initial = thickness()
+            slider.performTouchInput { swipe(centerLeft + Offset(width * .25f, 0f), centerRight - Offset(8f, 0f), 400) }
+            assertTrue("$label preview did not grow", thickness() > initial)
+            slider.performSemanticsAction(SemanticsActions.SetProgress) { it(value) }
+            ui.onNodeWithText("完成").performClick()
+        }
+        ui.onNodeWithText("压感笔").performClick()
+        adjust("笔刷粗细", "原比例压感预览", 1.37f)
+        ui.onNodeWithText("整笔擦除").performClick()
+        ui.onNodeWithContentDescription("橡皮擦直径").assertDoesNotExist()
+        ui.onNodeWithText("整笔擦除").performClick()
+        adjust("橡皮擦直径", "擦除范围预览", 31.5f)
+        ui.onNodeWithContentDescription("朱红").performScrollTo().performClick()
+        ui.onNodeWithText("压感笔").performScrollTo().performClick()
+        ui.onNodeWithText("%.2f×".format(1.37f)).assertIsDisplayed()
+        ui.onNodeWithText("完成").performClick()
+        ui.onNodeWithText("整笔擦除").performClick().performClick()
+        ui.onNodeWithText("%.1f dp".format(31.5f)).assertIsDisplayed()
     }
 }

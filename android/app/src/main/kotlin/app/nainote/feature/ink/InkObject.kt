@@ -21,13 +21,6 @@ data class Freehand(val thinning: Float = 5f / 9f) {
     fun diameter(width: Float, pressure: Float) = width * (1 + thinning * (2 * pressure - 1)).coerceIn(.08f, 2f)
 }
 
-class Stroke(samples: List<InkPoint>, val objectId: String = newId(), val brush: Freehand = Freehand(),
-             val width: Float = .0045f, val color: Int = 0xFF3553CD.toInt()) {
-    init { require(width > 0 && width.isFinite()) }
-    val points = samples.toList().also { require(it.isNotEmpty()) }
-    val pointsBin get() = PointCodec.encode(points)
-}
-
 internal fun Canvas.enterPage(space: PageSpace, widthPx: Int) {
     val units = widthPx / space.displayWidth
     translate(space.originX * units, space.originY * units)

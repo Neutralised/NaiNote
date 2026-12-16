@@ -2,6 +2,8 @@ package app.nainote
 
 import android.os.Build
 import android.os.Bundle
+import android.view.MotionEvent
+import app.nainote.feature.ink.PenRouter
 import app.nainote.feature.ink.InkOverlay
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -18,15 +20,22 @@ import androidx.compose.ui.unit.dp
 import androidx.activity.viewModels
 import androidx.lifecycle.ViewModel
 import app.nainote.feature.ink.Stroke
+import app.nainote.feature.ink.InkTools
+import app.nainote.feature.ink.InkToolbar
 import app.nainote.feature.reader.Reader
 
 class PreviewInk : ViewModel() {
     val pages = mutableMapOf<String, MutableList<Stroke>>()
+    var tools by mutableStateOf(InkTools())
     var status by mutableStateOf("手写笔书写 · 手指滚动 · 笔迹仅本次预览有效")
 }
 
 class ReaderPreviewActivity : ComponentActivity() {
     private val ink by viewModels<PreviewInk>()
+
+    private val router = PenRouter()
+
+    override fun dispatchTouchEvent(event: MotionEvent) = router.dispatch(event) { super.dispatchTouchEvent(it) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -51,13 +60,14 @@ class ReaderPreviewActivity : ComponentActivity() {
                             Text("API ${Build.VERSION.SDK_INT}  ·  ${Build.SUPPORTED_ABIS.joinToString()}",
                                 style = MaterialTheme.typography.labelMedium)
                         }
+                        InkToolbar(ink.tools) { ink.tools = it }
                         Text(ink.status, Modifier.padding(start = 18.dp, bottom = 8.dp),
                             style = MaterialTheme.typography.labelMedium)
                         HorizontalDivider()
                         val document = fixture
                         if (document == null) LinearProgressIndicator(Modifier.fillMaxWidth())
                         else Reader(document.file, document.note, Modifier.fillMaxSize()) { page, ordinal, zoom ->
-                            InkOverlay(page.space, zoom, ink.pages.getOrPut(page.unitId) { mutableListOf() }) {
+                            InkOverlay(router, page.space, zoom, ink.pages.getOrPut(page.unitId) { mutableListOf() }, ink.tools) {
                                 ink.status = "第 ${ordinal} 页 · $it"
                             }
                         }

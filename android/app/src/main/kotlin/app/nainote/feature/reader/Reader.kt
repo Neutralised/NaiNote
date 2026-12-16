@@ -20,7 +20,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.unit.IntSize
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -92,9 +94,7 @@ private fun Pages(pdf: OpenPdf, note: NoteView, modifier: Modifier, overlay: @Co
                         Text("第 ${ordinal} 页   /   ${note.pages.size}", Modifier.padding(vertical = 8.dp),
                             style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.weight(1f))
-                        if (zoom.scale > 1f) TextButton(onClick = zoom::reset) {
-                            Text("${(zoom.scale * 100).toInt()}% · 复位")
-                        }
+                        ZoomReset(zoom)
                     }
                     PageImage(pdf, page, zoom, ordinal, overlay) { target ->
                         val index = note.visible.indexOfFirst {
@@ -108,8 +108,16 @@ private fun Pages(pdf: OpenPdf, note: NoteView, modifier: Modifier, overlay: @Co
     }
 }
 
+@Composable
+private fun ZoomReset(zoom: PageZoom) {
+    if (zoom.scale > 1f) TextButton(onClick = zoom::reset) {
+        Text("${(zoom.scale * 100).toInt()}% · 复位")
+    }
+}
+
 private data class Detail(val window: PdfWindow, val image: ImageBitmap)
 
+@OptIn(FlowPreview::class)
 @Composable
 private fun PageImage(pdf: OpenPdf, page: Page, zoom: PageZoom, ordinal: Int,
                       overlay: @Composable (Page, Int, PageZoom) -> Unit,
@@ -145,22 +153,22 @@ private fun PageImage(pdf: OpenPdf, page: Page, zoom: PageZoom, ordinal: Int,
             }.onSizeChanged { size = it }, contentAlignment = Alignment.Center) {
             if (base == null) CircularProgressIndicator()
             else {
-                val window = PdfWindow(zoom.scale, zoom.x, zoom.y)
-                val detail = if (window.scale > 1f && size.width > 0 && size.height > 0) {
-                    produceState<Detail?>(null, size, window) {
-                        delay(120)
-                        readPdf({ error = it }) {
-                            value = Detail(window, pdf.renderWindow(page, size.width, size.height, window).asImageBitmap())
+                val bitmap = remember(base) { base.bitmap.asImageBitmap() }
+                val detail by produceState<Detail?>(null, size, zoom) {
+                    if (size.width <= 0 || size.height <= 0) return@produceState
+                    snapshotFlow { zoom.window() }.debounce { if (it.scale > 1f) 120L else 0L }.collectLatest { window ->
+                        if (window.scale <= 1f) value = null
+                        else readPdf({ error = it }) {
+                            val crop = pdf.renderWindow(page, size.width, size.height, window)
+                            if (window == zoom.window()) value = Detail(window, crop.asImageBitmap())
                         }
-                    }.value
-                } else null
-                val label = "课件第 ${ordinal} 页"
-                if (detail?.window != window) {
-                    Image(base.bitmap.asImageBitmap(), if (detail == null) label else null,
-                        Modifier.fillMaxSize().pageTransform(window), contentScale = ContentScale.FillBounds)
+                    }
                 }
-                if (detail != null) Image(detail.image, label,
-                    Modifier.fillMaxSize().pageTransform(window.relativeTo(detail.window)), contentScale = ContentScale.FillBounds)
+                val crop = detail
+                Image(bitmap, "课件第 ${ordinal} 页",
+                    Modifier.fillMaxSize().pageTransform(zoom, crop?.window, base = true), contentScale = ContentScale.FillBounds)
+                if (crop != null) Image(crop.image, null,
+                    Modifier.fillMaxSize().pageTransform(zoom, crop.window, base = false), contentScale = ContentScale.FillBounds)
                 if (base.aligned) overlay(page, ordinal, zoom)
             }
         }

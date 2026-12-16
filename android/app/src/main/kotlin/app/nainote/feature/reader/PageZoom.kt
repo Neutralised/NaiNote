@@ -106,7 +106,12 @@ fun Modifier.pageGestures(zoom: PageZoom, onTap: (Float, Float) -> Unit = { _, _
     }
 }
 
-internal fun Modifier.pageTransform(zoom: PdfWindow) = drawWithContent {
+internal fun PageZoom.window() = PdfWindow(scale, x, y)
+
+internal fun Modifier.pageTransform(viewport: PageZoom, crop: PdfWindow?, base: Boolean) = drawWithContent {
+    val current = viewport.window()
+    if (base && current == crop) return@drawWithContent
+    val zoom = if (base) current else current.relativeTo(requireNotNull(crop))
     withTransform({
         translate(zoom.x * size.width, zoom.y * size.height)
         scale(zoom.scale, zoom.scale, Offset.Zero)

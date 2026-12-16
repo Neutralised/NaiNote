@@ -1,0 +1,115 @@
+package app.nainote
+
+import android.graphics.Canvas
+import android.graphics.Color
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.ViewGroup
+import androidx.core.graphics.createBitmap
+import androidx.test.core.app.ActivityScenario
+import app.nainote.feature.ink.InkTools
+import app.nainote.feature.ink.InkPoint
+import app.nainote.feature.ink.Span
+import app.nainote.feature.reader.PageSpace
+import app.nainote.feature.ink.InkView
+import app.nainote.feature.ink.PointCodec
+import app.nainote.feature.ink.Stroke
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class InkInputTest {
+    private fun withPage(strokes: MutableList<Stroke> = mutableListOf(), test: (InkView) -> Unit) {
+        ActivityScenario.launch(ReaderPreviewActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val view = InkView(activity, strokes) {}
+                activity.setContentView(view, ViewGroup.LayoutParams(1000, 1000))
+                view.layout(0, 0, 1000, 1000)
+                test(view)
+            }
+        }
+    }
+
+    private val pen = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_STYLUS }
+    private val start = SystemClock.uptimeMillis()
+
+    private fun InkView.send(action: Int, x: Float, y: Float, force: Float, extra: Int = 0) {
+        val tip = MotionEvent.PointerCoords().apply { this.x = x; this.y = y; pressure = force }
+        val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, 1, arrayOf(pen),
+            arrayOf(tip), 0, 0, 1f, 1f, -100, 0, InputDevice.SOURCE_STYLUS, 0)
+        try {
+            repeat(extra) { event.addBatch(SystemClock.uptimeMillis(), arrayOf(tip), 0) }
+            assertTrue(dispatchTouchEvent(event))
+        } finally {
+            event.recycle()
+        }
+    }
+
+    private fun InkView.image() = createBitmap(width, height).also { draw(Canvas(it)) }
+
+    @Test fun tapsRetainPressureWhenLiftHasZeroPressure() = withPage { page ->
+        page.send(MotionEvent.ACTION_DOWN, 300f, 500f, .85f)
+        page.send(MotionEvent.ACTION_UP, 300f, 500f, 0f)
+        page.send(MotionEvent.ACTION_DOWN, 700f, 500f, 0f)
+        page.send(MotionEvent.ACTION_UP, 700f, 500f, 0f)
+        val bitmap = page.image()
+        fun diameter(x: Int) = (490..510).count { Color.alpha(bitmap.getPixel(x, it)) > 100 }
+        assertTrue(diameter(700) > 0 && diameter(300) >= diameter(700) + 3)
+    }
+
+    @Test fun zoomedExitStopsAtDiagonalIntersection() = withPage { page ->
+        page.setViewport(2f, -.5f, -.5f)
+        page.send(MotionEvent.ACTION_DOWN, 800f, 200f, .8f)
+        page.send(MotionEvent.ACTION_MOVE, 1200f, 600f, .8f)
+        page.send(MotionEvent.ACTION_UP, 1300f, 900f, 0f)
+        page.setViewport(1f, 0f, 0f)
+        val bitmap = page.image()
+        assertTrue(Color.alpha(bitmap.getPixel(749, 449)) > 100)
+        assertTrue((460..700).all { Color.alpha(bitmap.getPixel(750, it)) == 0 })
+    }
+
+    @Test fun continuousEraseOutlastsStrokeEncodingLimit() = withPage { page ->
+        page.send(MotionEvent.ACTION_DOWN, 500f, 500f, .85f)
+        page.send(MotionEvent.ACTION_UP, 500f, 500f, 0f)
+        assertTrue(Color.alpha(page.image().getPixel(500, 500)) > 0)
+        page.tools = InkTools(erasing = true)
+        page.send(MotionEvent.ACTION_DOWN, 500f, 500f, .5f)
+        repeat(PointCodec.MAX_POINTS / 128 + 1) { page.send(MotionEvent.ACTION_MOVE, 510f, 510f, .5f, 127) }
+        page.send(MotionEvent.ACTION_UP, 510f, 510f, 0f)
+        assertTrue(Color.alpha(page.image().getPixel(500, 500)) == 0)
+    }
+
+    @Test fun rotatedInputStaysInIntrinsicSpace() {
+        val strokes = mutableListOf<Stroke>()
+        withPage(strokes) { page ->
+            page.layout(0, 0, 900, 600)
+            page.setPageSpace(PageSpace(1.5f, 90))
+            page.send(MotionEvent.ACTION_DOWN, 720f, 120f, .8f)
+            page.send(MotionEvent.ACTION_UP, 720f, 120f, 0f)
+            val point = strokes.single().points.first()
+            assertTrue(kotlin.math.abs(point.x - .2f) < .0001f && kotlin.math.abs(point.y - .3f) < .0001f)
+            page.layout(0, 0, 600, 900)
+            page.setPageSpace(PageSpace(1.5f))
+            assertTrue(Color.alpha(page.image().getPixel(120, 180)) > 100)
+        }
+    }
+
+    @Test fun eraseInRotatedViewKeepsUntouchedComponentAndOriginalSamples() {
+        val line = Stroke(listOf(InkPoint(.1f, .5f, .5f), InkPoint(.9f, .5f, .5f)),
+            erasedSpans = mapOf("other" to listOf(Span(.4f, .6f))))
+        val strokes = mutableListOf(line)
+        withPage(strokes) { page ->
+            page.setPageSpace(PageSpace(1f, 90))
+            assertTrue(Color.alpha(page.image().getPixel(500, 200)) > 100)
+            page.tools = InkTools(erasing = true)
+            page.send(MotionEvent.ACTION_DOWN, 500f, 200f, .5f)
+            page.send(MotionEvent.ACTION_UP, 500f, 200f, 0f)
+            val result = page.image()
+            assertTrue(Color.alpha(result.getPixel(500, 200)) == 0)
+            assertTrue(Color.alpha(result.getPixel(500, 800)) > 100)
+            val saved = strokes.single()
+            assertTrue(line.objectId == saved.objectId && line.pointsBin.contentEquals(saved.pointsBin))
+            assertTrue(saved.erasedSpans.size == 2 && saved.visible.single().span == Span(.6f, 1f))
+        }
+    }
+}

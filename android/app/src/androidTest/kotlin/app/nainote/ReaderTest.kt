@@ -21,8 +21,8 @@ class ReaderTest {
     @get:Rule val ui = createAndroidComposeRule<ReaderPreviewActivity>()
 
     private fun scrollTo(text: String) {
-        ui.waitUntil(10_000) { ui.onAllNodes(hasScrollAction()).fetchSemanticsNodes().isNotEmpty() }
-        ui.onNode(hasScrollAction()).performScrollToNode(hasText(text))
+        ui.waitUntil(10_000) { ui.onAllNodes(hasScrollToIndexAction()).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(text))
     }
 
     @Test fun opensAndClosesLongNote() {

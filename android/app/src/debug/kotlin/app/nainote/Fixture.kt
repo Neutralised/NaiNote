@@ -2,6 +2,8 @@ package app.nainote
 
 import android.content.Context
 import java.nio.file.Files
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import app.nainote.feature.reader.*
 import java.io.File
@@ -69,7 +71,11 @@ suspend fun Context.loadFixture(reference: Boolean = false): Fixture = withConte
         val temp = File.createTempFile("reader", ".tmp", cacheDir)
         try {
             temp.writeBytes(bytes)
-            Files.move(temp.toPath(), file.toPath(), ATOMIC_MOVE)
+            try {
+                Files.move(temp.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(temp.toPath(), file.toPath(), REPLACE_EXISTING)
+            }
         } finally {
             temp.delete()
         }

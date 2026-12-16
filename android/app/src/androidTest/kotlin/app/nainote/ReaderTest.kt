@@ -3,6 +3,8 @@ package app.nainote
 import android.graphics.Color
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import app.nainote.feature.reader.PdfWindow
+import app.nainote.feature.reader.renderWindow
 import app.nainote.feature.reader.renderPage
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -32,6 +34,20 @@ class ReaderTest {
         scrollTo("第 4 页批注")
         ui.onNodeWithText("第 4 页批注").performClick()
         ui.onNodeWithText("末页批注").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test fun magnifiedWindowsKeepRotatedTargetsAligned() = runBlocking {
+        val document = ui.activity.loadFixture()
+        for (sheet in document.sheets) {
+            for (shift in listOf(0f, -1.5f, -3f)) {
+                val window = PdfWindow(4f, shift, shift)
+                val bitmap = document.file.renderWindow(sheet.page, 600, 540, window)
+                val position = when (shift) { 0f -> .4f; -3f -> .6f; else -> .5f }
+                val pixel = bitmap.getPixel((600 * position).toInt(), (540 * position).toInt())
+                assertTrue("Page ${sheet.page.index + 1}, shift $shift: ${pixel.toHexString()}",
+                    Color.red(pixel) > 200 && Color.green(pixel) in 50..180 && Color.blue(pixel) < 100)
+            }
+        }
     }
 
     @Test fun rendersOrangeCentersAfterCropAndRotation() = runBlocking {

@@ -13,6 +13,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.unit.IntSize
+import kotlinx.coroutines.delay
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -55,16 +58,28 @@ fun Reader(
 
 @Composable
 private fun PageImage(file: File, page: Page, zoom: PageZoom, overlay: @Composable (Page, PageZoom) -> Unit) {
-    var width by remember { mutableIntStateOf(0) }
+    var size by remember { mutableStateOf(IntSize.Zero) }
     Box(Modifier.fillMaxWidth().aspectRatio(page.ratio).background(Color.White)
-        .pageGestures(zoom).onSizeChanged { width = it.width }, contentAlignment = Alignment.Center) {
-        val image by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, file, page, width) {
-            if (width > 0) value = file.renderPage(page, width).asImageBitmap()
+        .pageGestures(zoom).onSizeChanged { size = it }, contentAlignment = Alignment.Center) {
+        val image by produceState<ImageBitmap?>(null, file, page, size.width) {
+            if (size.width > 0) value = file.renderPage(page, size.width).asImageBitmap()
         }
         val bitmap = image
         if (bitmap == null) CircularProgressIndicator()
         else {
-            Image(bitmap, "课件第 ${page.index + 1} 页", Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
+            val window = PdfWindow(zoom.scale, zoom.x, zoom.y)
+            val detail = if (window.scale > 1f && size.width > 0 && size.height > 0) {
+                key(file, page, size, window) {
+                    produceState<ImageBitmap?>(null) {
+                        delay(120)
+                        value = file.renderWindow(page, size.width, size.height, window).asImageBitmap()
+                    }.value
+                }
+            } else null
+            // A new gesture immediately drops the old crop. The pen layer stays mounted.
+            val imageModifier = if (detail == null) Modifier.pageTransform(zoom) else Modifier
+            Image(detail ?: bitmap, "课件第 ${page.index + 1} 页", imageModifier.fillMaxSize(),
+                contentScale = ContentScale.FillBounds)
             overlay(page, zoom)
         }
     }

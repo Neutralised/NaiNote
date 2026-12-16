@@ -51,10 +51,10 @@ class ReaderPreviewActivity : ComponentActivity() {
                         if (document == null) LinearProgressIndicator(Modifier.fillMaxWidth())
                         else Reader(document.file, document.sheets, Modifier.fillMaxSize()) { page, zoom ->
                             AndroidView(modifier = Modifier.fillMaxSize(), factory = { context ->
-                                InkView(context, ink.pages.getOrPut(page.id) { mutableListOf() }, zoom) {
+                                InkView(context, ink.pages.getOrPut(page.id) { mutableListOf() }) {
                                     ink.status = "第 ${page.index + 1} 页 · $it"
                                 }
-                            })
+                            }, update = { it.setViewport(zoom.scale, zoom.x, zoom.y) })
                         }
                     }
                 }

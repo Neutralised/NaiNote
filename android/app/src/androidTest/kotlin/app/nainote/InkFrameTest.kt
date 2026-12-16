@@ -19,7 +19,7 @@ import org.junit.Assert.assertTrue
 class InkFrameTest {
     @Test fun replay() {
         ActivityScenario.launch(ReaderPreviewActivity::class.java).use { scenario ->
-            for (count in listOf(10, 100, 400)) {
+            for ((count, scale) in listOf(10 to 1f, 100 to 1f, 400 to 1f, 400 to 4f)) {
                 val strokes = MutableList(count) { i ->
                     List(100) { j -> InkPoint(
                         .01f + (i % 10) * .098f + j * .00085f,
@@ -31,6 +31,7 @@ class InkFrameTest {
                 scenario.onActivity { activity ->
                     val view = InkView(activity, strokes) {}
                     activity.setContentView(view, ViewGroup.LayoutParams(-1, -1))
+                    view.setViewport(scale, (1f - scale) / 2, (1f - scale) / 2)
                     val pen = MotionEvent.PointerProperties().apply { toolType = MotionEvent.TOOL_TYPE_STYLUS; id = 0 }
                     val coords = MotionEvent.PointerCoords().apply { pressure = .5f }
                     val start = SystemClock.uptimeMillis()
@@ -60,7 +61,7 @@ class InkFrameTest {
                 assertTrue(done.await(60, TimeUnit.SECONDS))
                 val ms = times.asList().zipWithNext { a, b -> (b - a) / 1e6 }.sorted()
                 InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
-                    putString("stream", "strokes=$count p50=${ms[19]} p95=${ms[37]} over25ms=${ms.count { it > 25 }}\n")
+                    putString("stream", "zoom=$scale strokes=$count p50=${ms[19]} p95=${ms[37]} over25ms=${ms.count { it > 25 }}\n")
                 })
             }
         }

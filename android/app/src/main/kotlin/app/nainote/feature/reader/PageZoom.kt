@@ -76,7 +76,9 @@ fun Modifier.pageGestures(zoom: PageZoom) = clipToBounds().pointerInput(zoom) {
             }
         } while (contacts.isNotEmpty())
     }
-}.drawWithContent {
+}
+
+fun Modifier.pageTransform(zoom: PageZoom) = drawWithContent {
     withTransform({
         translate(zoom.x * size.width, zoom.y * size.height)
         scale(zoom.scale, zoom.scale, Offset.Zero)

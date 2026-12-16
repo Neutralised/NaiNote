@@ -2,7 +2,6 @@ package app.nainote.feature.ink
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Rect
 import androidx.core.graphics.createBitmap
@@ -11,23 +10,27 @@ import android.graphics.Paint
 import android.os.Build
 import android.view.MotionEvent
 import android.view.View
-import app.nainote.feature.reader.PageZoom
+import app.nainote.feature.reader.PdfWindow
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** One transparent view per displayed page. Finger gestures stay with the reader. */
 @SuppressLint("ClickableViewAccessibility") // Freehand input has no click action.
 class InkView(
     context: Context,
     private val strokes: MutableList<List<InkPoint>>,
-    private val zoom: PageZoom = PageZoom(),
     private val report: (String) -> Unit
 ) : View(context) {
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF3553CD.toInt()
-        strokeCap = Paint.Cap.ROUND
-    }
-    // The preview owns append-only strokes. Keep vectors for re-layout, rasterize each completed stroke once.
-    private var history: Bitmap? = null
-    private var cachedCount = 0
+    private val pen = InkPen()
+    private var zoom = PdfWindow(1f, 0f, 0f)
+    private var history: InkLayer? = null
+    private var detail: InkLayer? = null
+    private var redraw: Job? = null
     private val destination = Rect()
     private val filter = Paint(Paint.FILTER_BITMAP_FLAG)
     private var active = MotionEvent.INVALID_POINTER_ID
@@ -59,6 +62,7 @@ class InkView(
         if (!sample(event.x, event.y, event.pressure)) return finish("采样越界 · 已取消")
         if (event.actionMasked == MotionEvent.ACTION_UP) {
             strokes.add(preview)
+            if (strokes.size == 1) requestDetail()
             val range = "%.2f–%.2f".format(preview.minOf { it.pressure }, preview.maxOf { it.pressure })
             return finish("本页 ${strokes.size} 笔 · ${preview.size} 点（历史 $historical）· 压力 $range")
         }
@@ -86,41 +90,105 @@ class InkView(
         return true
     }
 
+    fun setViewport(scale: Float, x: Float, y: Float) {
+        val next = PdfWindow(scale, x, y)
+        if (zoom == next) return
+        zoom = next
+        requestDetail()
+        invalidate()
+    }
+
+    private fun requestDetail() {
+        redraw?.cancel()
+        detail = null
+        if (zoom.scale <= 1f || strokes.isEmpty() || width == 0 || height == 0) return
+        val window = zoom
+        val w = width
+        val h = height
+        redraw = CoroutineScope(Dispatchers.Main.immediate).launch {
+            delay(120)
+            // Finished strokes are immutable. The UI can append more while the worker draws.
+            val snapshot = strokes.toList()
+            detail = withContext(Dispatchers.Default) {
+                val layer = InkLayer(w, h, window)
+                for (stroke in snapshot) {
+                    ensureActive()
+                    layer.append(stroke)
+                }
+                layer
+            }
+            invalidate()
+        }
+    }
+
     override fun onDetachedFromWindow() {
         if (active != MotionEvent.INVALID_POINTER_ID) finish("已取消 · 页面离开视口")
+        redraw?.cancel()
+        detail = null
         history = null
         super.onDetachedFromWindow()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        requestDetail()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         destination.set(0, 0, w, h)
         history = null
+        requestDetail()
     }
 
     override fun onDraw(canvas: Canvas) {
-        if (strokes.isNotEmpty() && width > 0 && height > 0) {
-            val bitmap = history ?: createHistory().also { history = it }
-            if (cachedCount < strokes.size) {
-                val layer = Canvas(bitmap)
-                layer.scale(bitmap.width.toFloat() / width, bitmap.height.toFloat() / height)
-                while (cachedCount < strokes.size) {
-                    drawStroke(layer, strokes[cachedCount])
-                    cachedCount++
-                }
-            }
-            canvas.drawBitmap(bitmap, null, destination, filter)
+        if (width <= 0 || height <= 0) return
+        val sharp = detail
+        if (sharp != null) {
+            sharp.catchUp(strokes)
+            canvas.drawBitmap(sharp.bitmap, null, destination, filter)
         }
-        drawStroke(canvas, preview)
+        canvas.save()
+        canvas.translate(zoom.x * width, zoom.y * height)
+        canvas.scale(zoom.scale, zoom.scale)
+        if (strokes.isNotEmpty()) {
+            val base = history ?: InkLayer(width, height, PdfWindow(1f, 0f, 0f)).also { history = it }
+            base.catchUp(strokes)
+            if (sharp == null) canvas.drawBitmap(base.bitmap, null, destination, filter)
+        }
+        pen.draw(canvas, preview, width, height)
+        canvas.restore()
+    }
+}
+
+/** Rasterize in display coordinates. Memory depends on view size, not magnification. */
+private class InkLayer(private val width: Int, private val height: Int, window: PdfWindow) {
+    private val factor = minOf(1f, 2048f / maxOf(width, height))
+    val bitmap = createBitmap(maxOf(1, (width * factor).roundToInt()), maxOf(1, (height * factor).roundToInt()))
+    private val canvas = Canvas(bitmap).apply {
+        scale(bitmap.width.toFloat() / this@InkLayer.width, bitmap.height.toFloat() / this@InkLayer.height)
+        translate(window.x * this@InkLayer.width, window.y * this@InkLayer.height)
+        scale(window.scale, window.scale)
+    }
+    private val pen = InkPen()
+    private var count = 0
+
+    fun append(stroke: List<InkPoint>) {
+        pen.draw(canvas, stroke, width, height)
+        count++
     }
 
-    private fun createHistory(): Bitmap {
-        // Limit each attached page to at most 16 MiB of ARGB pixels.
-        val scale = minOf(1f, 2048f / maxOf(width, height))
-        cachedCount = 0
-        return createBitmap(maxOf(1, (width * scale).roundToInt()), maxOf(1, (height * scale).roundToInt()))
+    fun catchUp(strokes: List<List<InkPoint>>) {
+        while (count < strokes.size) append(strokes[count])
+    }
+}
+
+private class InkPen {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF3553CD.toInt()
+        strokeCap = Paint.Cap.ROUND
     }
 
-    private fun drawStroke(canvas: Canvas, points: List<InkPoint>) {
+    fun draw(canvas: Canvas, points: List<InkPoint>, width: Int, height: Int) {
         var previous = points.firstOrNull() ?: return
         for (point in points) {
             paint.strokeWidth = width * (0.002f + 0.005f * point.pressure)

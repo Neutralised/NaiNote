@@ -1,0 +1,7 @@
+/.kotlin/
+/gradle/gradle-daemon-jvm.properties
+/app/release/
+/app/debug/
+*.hprof
+*.profraw
+*.trace

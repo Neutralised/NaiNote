@@ -1,0 +1,83 @@
+package app.nainote.feature.reader
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import java.io.File
+
+@Composable
+fun Reader(file: File, sheets: List<Sheet>, modifier: Modifier = Modifier) {
+    val state = rememberLazyListState()
+    LazyColumn(
+        modifier, state = state, horizontalAlignment = Alignment.CenterHorizontally,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        sheets.forEach { (page, note) ->
+            item(key = "page:${page.id}") {
+                Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
+                    Text("第 ${page.index + 1} 页   /   ${sheets.size}", Modifier.padding(vertical = 8.dp),
+                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    PageImage(file, page)
+                }
+            }
+            if (note != null) item(key = "note:${page.id}") {
+                NoteCard(page.index + 1, note)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PageImage(file: File, page: Page) {
+    var width by remember { mutableIntStateOf(0) }
+    Box(Modifier.fillMaxWidth().aspectRatio(page.ratio).background(Color.White)
+        .onSizeChanged { width = it.width }, contentAlignment = Alignment.Center) {
+        val image by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, file, page, width) {
+            if (width > 0) value = file.renderPage(page, width).asImageBitmap()
+        }
+        val bitmap = image
+        if (bitmap == null) CircularProgressIndicator()
+        else Image(bitmap, "课件第 ${page.index + 1} 页", Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
+    }
+}
+
+@Composable
+private fun NoteCard(number: Int, note: PageNote) {
+    var expanded by rememberSaveable(note.pageId) { mutableStateOf(false) }
+    Surface(Modifier.widthIn(max = 760.dp).fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+        Column {
+            Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("第 $number 页批注", style = MaterialTheme.typography.titleSmall)
+                Text(if (expanded) "收起" else "展开", color = MaterialTheme.colorScheme.primary)
+            }
+            if (expanded) Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                HorizontalDivider()
+                note.blocks.forEach { block ->
+                    when (block) {
+                        is Block.Heading -> Text(block.text, style = MaterialTheme.typography.titleLarge)
+                        is Block.Paragraph -> Text(block.text, style = MaterialTheme.typography.bodyLarge)
+                        is Block.Formula -> Text(block.latex, fontFamily = FontFamily.Monospace)
+                    }
+                }
+            }
+        }
+    }
+}

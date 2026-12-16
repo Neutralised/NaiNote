@@ -13,9 +13,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.activity.viewModels
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.ViewModel
+import app.nainote.feature.ink.InkPoint
+import app.nainote.feature.ink.InkView
 import app.nainote.feature.reader.Reader
 
+class PreviewInk : ViewModel() {
+    val pages = mutableMapOf<String, MutableList<List<InkPoint>>>()
+    var status by mutableStateOf("手写笔书写 · 手指滚动 · 笔迹仅本次预览有效")
+}
+
 class ReaderPreviewActivity : ComponentActivity() {
+    private val ink by viewModels<PreviewInk>()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -32,10 +44,18 @@ class ReaderPreviewActivity : ComponentActivity() {
                             Text("API ${Build.VERSION.SDK_INT}  ·  ${Build.SUPPORTED_ABIS.joinToString()}",
                                 style = MaterialTheme.typography.labelMedium)
                         }
+                        Text(ink.status, Modifier.padding(start = 18.dp, bottom = 8.dp),
+                            style = MaterialTheme.typography.labelMedium)
                         HorizontalDivider()
                         val document = fixture
                         if (document == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-                        else Reader(document.file, document.sheets, Modifier.fillMaxSize())
+                        else Reader(document.file, document.sheets, Modifier.fillMaxSize()) { page ->
+                            AndroidView(modifier = Modifier.fillMaxSize(), factory = { context ->
+                                InkView(context, ink.pages.getOrPut(page.id) { mutableListOf() }) {
+                                    ink.status = "第 ${page.index + 1} 页 · $it"
+                                }
+                            })
+                        }
                     }
                 }
             }

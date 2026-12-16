@@ -21,7 +21,10 @@ import androidx.compose.ui.unit.dp
 import java.io.File
 
 @Composable
-fun Reader(file: File, sheets: List<Sheet>, modifier: Modifier = Modifier) {
+fun Reader(
+    file: File, sheets: List<Sheet>, modifier: Modifier = Modifier,
+    overlay: @Composable (Page) -> Unit = {}
+) {
     val state = rememberLazyListState()
     LazyColumn(
         modifier, state = state, horizontalAlignment = Alignment.CenterHorizontally,
@@ -33,7 +36,7 @@ fun Reader(file: File, sheets: List<Sheet>, modifier: Modifier = Modifier) {
                 Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
                     Text("第 ${page.index + 1} 页   /   ${sheets.size}", Modifier.padding(vertical = 8.dp),
                         style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    PageImage(file, page)
+                    PageImage(file, page, overlay)
                 }
             }
             if (note != null) item(key = "note:${page.id}") {
@@ -44,7 +47,7 @@ fun Reader(file: File, sheets: List<Sheet>, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun PageImage(file: File, page: Page) {
+private fun PageImage(file: File, page: Page, overlay: @Composable (Page) -> Unit) {
     var width by remember { mutableIntStateOf(0) }
     Box(Modifier.fillMaxWidth().aspectRatio(page.ratio).background(Color.White)
         .onSizeChanged { width = it.width }, contentAlignment = Alignment.Center) {
@@ -53,7 +56,10 @@ private fun PageImage(file: File, page: Page) {
         }
         val bitmap = image
         if (bitmap == null) CircularProgressIndicator()
-        else Image(bitmap, "课件第 ${page.index + 1} 页", Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
+        else {
+            Image(bitmap, "课件第 ${page.index + 1} 页", Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
+            overlay(page)
+        }
     }
 }
 

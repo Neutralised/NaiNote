@@ -1,8 +1,8 @@
 package app.nainote
 
 import android.content.Context
-import android.graphics.pdf.PdfRenderer
-import android.os.ParcelFileDescriptor
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import app.nainote.feature.reader.*
 import java.io.File
 import java.security.MessageDigest
@@ -28,7 +28,8 @@ private fun parsePage(raw: JSONObject): Page {
         else -> error("Invalid PDF rotation")
     }
     require(abs(ratio - raw.getDouble("aspectRatio")) < 0.00001)
-    return Page(raw.getString("pageId"), raw.getInt("pdfPageIndex"), ratio.toFloat())
+    return Page(raw.getString("pageId"), raw.getInt("pdfPageIndex"), ratio.toFloat(),
+        (if (raw.getInt("rotation") % 180 == 0) width else height).toFloat())
 }
 
 private fun parseBlock(raw: JSONObject): Block = when (raw.getString("kind")) {
@@ -49,9 +50,14 @@ suspend fun Context.loadFixture(): Fixture = withContext(Dispatchers.IO) {
     val hash = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
     require(hash == json.getString("sha256")) { "PDF fixture checksum mismatch" }
     val file = File(cacheDir, "$hash.pdf")
-    if (!file.exists()) file.writeBytes(bytes)
-    PdfRenderer(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)).use {
-        require(it.pageCount == sheets.size) { "PDF page count mismatch" }
+    if (!file.isFile || file.length() != bytes.size.toLong() || !file.readBytes().contentEquals(bytes)) {
+        val temp = File.createTempFile("reader", ".tmp", cacheDir)
+        try {
+            temp.writeBytes(bytes)
+            Files.move(temp.toPath(), file.toPath(), ATOMIC_MOVE)
+        } finally {
+            temp.delete()
+        }
     }
     Fixture(file, sheets)
 }

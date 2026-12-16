@@ -1,8 +1,9 @@
 package app.nainote.feature.reader
 
-data class Page(val id: String, val index: Int, val ratio: Float) {
+data class Page(val id: String, val index: Int, val ratio: Float, val displayWidthPt: Float? = null) {
     init {
-        require(id.isNotBlank() && index >= 0 && ratio.isFinite() && ratio > 0)
+        require(id.isNotBlank() && index >= 0 && ratio in 0.1f..10f)
+        require(displayWidthPt == null || (displayWidthPt.isFinite() && displayWidthPt > 0))
     }
 }
 

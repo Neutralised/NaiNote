@@ -27,7 +27,7 @@ class DocumentTest {
     }
 
     @Test fun rejectsInvalidDimensions() {
-        for (ratio in listOf(0f, -1f, Float.NaN, Float.POSITIVE_INFINITY)) {
+        for (ratio in listOf(0f, -1f, .0001f, Float.MAX_VALUE, Float.NaN, Float.POSITIVE_INFINITY)) {
             assertThrows(IllegalArgumentException::class.java) { Page("a", 0, ratio) }
         }
     }

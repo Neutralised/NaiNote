@@ -102,4 +102,76 @@ class StylusTest {
         reset.assertDoesNotExist()
         checkInk(.41f)
     }
+
+    @Test fun verticalSwipeAfterTinyJitterScrollsPastZoomedPage() {
+        val page = ui.onNodeWithContentDescription("课件第 1 页")
+        ui.waitUntil(10000) { ui.onAllNodesWithContentDescription("课件第 1 页").fetchSemanticsNodes().isNotEmpty() }
+        page.performTouchInput {
+            down(0, centerLeft + Offset(width * .35f, 0f))
+            down(1, centerRight - Offset(width * .35f, 0f))
+            updatePointerBy(0, Offset(-width * .15f, 0f))
+            updatePointerBy(1, Offset(width * .15f, 0f))
+            move()
+            up(1)
+            up(0)
+        }
+        // In landscape the visible bounds can be much shorter than the PDF page.
+        val fullHeight = page.fetchSemanticsNode().size.height.toFloat()
+        page.performTouchInput { swipe(center, center - Offset(0f, fullHeight), 500) }
+        val before = page.fetchSemanticsNode().boundsInRoot.top
+        page.performTouchInput {
+            down(center)
+            moveBy(Offset(1f, .2f))
+            repeat(15) { moveBy(Offset(0f, -fullHeight * .055f), 48) }
+            up()
+        }
+        ui.waitForIdle()
+        val remaining = ui.onAllNodesWithContentDescription("课件第 1 页").fetchSemanticsNodes()
+        assertTrue(remaining.isEmpty() || remaining.first().boundsInRoot.top < before - 10f)
+        ui.waitUntil(5000) { ui.onAllNodesWithContentDescription("课件第 2 页").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithContentDescription("课件第 2 页").assertIsDisplayed()
+    }
+
+    @Test fun palmBeforeAndDuringWritingAndPenLeavingPageKeepInk() {
+        val page = hasContentDescription("课件第 1 页")
+        ui.waitUntil(10000) { ui.onAllNodes(page).fetchSemanticsNodes().isNotEmpty() }
+        val bounds = ui.onNode(page).fetchSemanticsNode().boundsInRoot
+        ui.runOnIdle {
+            val start = SystemClock.uptimeMillis()
+            val finger = MotionEvent.PointerProperties().apply { id = 3; toolType = MotionEvent.TOOL_TYPE_FINGER }
+            val pen = MotionEvent.PointerProperties().apply { id = 7; toolType = MotionEvent.TOOL_TYPE_STYLUS }
+            var penX = bounds.center.x
+            fun send(action: Int, vararg tools: MotionEvent.PointerProperties) {
+                val coords = tools.map { tool -> MotionEvent.PointerCoords().apply {
+                    x = if (tool === pen) penX else bounds.center.x - 100f
+                    y = bounds.center.y
+                    pressure = .5f
+                } }.toTypedArray()
+                val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, tools.size,
+                    tools, coords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_STYLUS, 0)
+                ui.activity.dispatchTouchEvent(event)
+                event.recycle()
+            }
+            val second = 1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT
+            send(MotionEvent.ACTION_DOWN, finger)
+            send(MotionEvent.ACTION_POINTER_DOWN or second, finger, pen)
+            penX += 60f
+            send(MotionEvent.ACTION_MOVE, finger, pen)
+            send(MotionEvent.ACTION_POINTER_UP or second, finger, pen)
+            send(MotionEvent.ACTION_UP, finger)
+            send(MotionEvent.ACTION_DOWN, pen)
+            send(MotionEvent.ACTION_POINTER_DOWN or second, pen, finger)
+            penX += 60f
+            send(MotionEvent.ACTION_MOVE, pen, finger)
+            send(MotionEvent.ACTION_POINTER_UP or second, pen, finger)
+            penX = bounds.right + 2f
+            send(MotionEvent.ACTION_UP, pen)
+        }
+        ui.onNodeWithText("本页 2 笔", substring = true).assertIsDisplayed()
+        val pixels = ui.onNode(page).captureToImage().toPixelMap()
+        for (x in listOf(pixels.width / 2 + 30, pixels.width - 5)) {
+            val color = pixels[x, pixels.height / 2]
+            assertTrue("Missing ink at $x: $color", color.blue > color.red + .3f)
+        }
+    }
 }

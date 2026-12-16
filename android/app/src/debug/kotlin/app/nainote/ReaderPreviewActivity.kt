@@ -2,6 +2,7 @@ package app.nainote
 
 import android.os.Build
 import android.os.Bundle
+import app.nainote.feature.ink.InkOverlay
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -14,10 +15,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.activity.viewModels
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.ViewModel
 import app.nainote.feature.ink.InkPoint
-import app.nainote.feature.ink.InkView
 import app.nainote.feature.reader.Reader
 
 class PreviewInk : ViewModel() {
@@ -50,11 +49,9 @@ class ReaderPreviewActivity : ComponentActivity() {
                         val document = fixture
                         if (document == null) LinearProgressIndicator(Modifier.fillMaxWidth())
                         else Reader(document.file, document.sheets, Modifier.fillMaxSize()) { page, zoom ->
-                            AndroidView(modifier = Modifier.fillMaxSize(), factory = { context ->
-                                InkView(context, ink.pages.getOrPut(page.id) { mutableListOf() }) {
-                                    ink.status = "第 ${page.index + 1} 页 · $it"
-                                }
-                            }, update = { it.setViewport(zoom.scale, zoom.x, zoom.y) })
+                            InkOverlay(zoom, ink.pages.getOrPut(page.id) { mutableListOf() }) {
+                                ink.status = "第 ${page.index + 1} 页 · $it"
+                            }
                         }
                     }
                 }

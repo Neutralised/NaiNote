@@ -12,6 +12,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.isFinite
+import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerType
@@ -21,6 +23,8 @@ import kotlin.math.abs
 
 /** Translation is a fraction of the unscaled page, so resizing keeps the same content in view. */
 class PageZoom(scale: Float = 1f, x: Float = 0f, y: Float = 0f) {
+    init { require(valid(scale, x, y)) }
+
     var scale by mutableFloatStateOf(scale)
         private set
     var x by mutableFloatStateOf(x)
@@ -36,6 +40,7 @@ class PageZoom(scale: Float = 1f, x: Float = 0f, y: Float = 0f) {
 
     fun transform(focus: Offset, pan: Offset, factor: Float, size: IntSize) {
         if (size.width <= 0 || size.height <= 0 || !factor.isFinite() || factor <= 0) return
+        if (!focus.isSpecified || !pan.isSpecified || !focus.isFinite || !pan.isFinite) return
         val next = (scale * factor).coerceIn(1f, 4f)
         val change = next / scale
         fun shift(old: Float, center: Float, movement: Float, extent: Int) =
@@ -46,9 +51,14 @@ class PageZoom(scale: Float = 1f, x: Float = 0f, y: Float = 0f) {
     }
 
     companion object {
+        private fun valid(scale: Float, x: Float, y: Float) =
+            scale in 1f..4f && x in (1f - scale)..0f && y in (1f - scale)..0f
+
         val Saver = listSaver<PageZoom, Float>(
             save = { listOf(it.scale, it.x, it.y) },
-            restore = { PageZoom(it[0], it[1], it[2]) }
+            restore = {
+                if (it.size == 3 && valid(it[0], it[1], it[2])) PageZoom(it[0], it[1], it[2]) else null
+            }
         )
     }
 }
@@ -56,18 +66,24 @@ class PageZoom(scale: Float = 1f, x: Float = 0f, y: Float = 0f) {
 fun Modifier.pageGestures(zoom: PageZoom) = clipToBounds().pointerInput(zoom) {
     awaitEachGesture {
         var captured = false
+        var delegated = false
+        var travel = Offset.Zero
         var pen = false
         do {
             val event = awaitPointerEvent(PointerEventPass.Initial)
             val contacts = event.changes.filter { it.pressed }
             if (contacts.any { it.type != PointerType.Touch }) pen = true
-            if (pen || contacts.isEmpty()) continue
-            val pan = event.calculatePan()
+            if (pen || contacts.isEmpty() || delegated) continue
+            var pan = event.calculatePan()
             val focus = event.calculateCentroid(useCurrent = false)
             val multi = contacts.size >= 2
             if (!multi && !captured && zoom.scale > 1f) {
+                travel += pan
+                if (travel.getDistance() <= viewConfiguration.touchSlop) continue
+                pan = travel
                 val verticalRoom = if (pan.y > 0) zoom.y < 0 else zoom.y > 1 - zoom.scale
-                captured = abs(pan.x) > abs(pan.y) || (pan.y != 0f && verticalRoom)
+                captured = abs(pan.x) > abs(pan.y) || verticalRoom
+                delegated = !captured
             }
             if (multi) captured = true
             if (captured) {
@@ -78,7 +94,7 @@ fun Modifier.pageGestures(zoom: PageZoom) = clipToBounds().pointerInput(zoom) {
     }
 }
 
-fun Modifier.pageTransform(zoom: PageZoom) = drawWithContent {
+internal fun Modifier.pageTransform(zoom: PdfWindow) = drawWithContent {
     withTransform({
         translate(zoom.x * size.width, zoom.y * size.height)
         scale(zoom.scale, zoom.scale, Offset.Zero)

@@ -11,12 +11,14 @@ import android.graphics.Paint
 import android.os.Build
 import android.view.MotionEvent
 import android.view.View
+import app.nainote.feature.reader.PageZoom
 
 /** One transparent view per displayed page. Finger gestures stay with the reader. */
 @SuppressLint("ClickableViewAccessibility") // Freehand input has no click action.
 class InkView(
     context: Context,
     private val strokes: MutableList<List<InkPoint>>,
+    private val zoom: PageZoom = PageZoom(),
     private val report: (String) -> Unit
 ) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -67,7 +69,11 @@ class InkView(
     private fun sample(x: Float, y: Float, pressure: Float): Boolean {
         if (width == 0 || height == 0 || x !in 0f..width.toFloat() || y !in 0f..height.toFloat() ||
             !pressure.isFinite()) return false
-        preview.add(InkPoint(x / width, y / height, if (hasPressure) pressure.coerceIn(0f, 1f) else 0.5f))
+        preview.add(InkPoint(
+            ((x / width - zoom.x) / zoom.scale).coerceIn(0f, 1f),
+            ((y / height - zoom.y) / zoom.scale).coerceIn(0f, 1f),
+            if (hasPressure) pressure.coerceIn(0f, 1f) else 0.5f
+        ))
         return true
     }
 

@@ -23,7 +23,7 @@ import java.io.File
 @Composable
 fun Reader(
     file: File, sheets: List<Sheet>, modifier: Modifier = Modifier,
-    overlay: @Composable (Page) -> Unit = {}
+    overlay: @Composable (Page, PageZoom) -> Unit = { _, _ -> }
 ) {
     val state = rememberLazyListState()
     LazyColumn(
@@ -34,9 +34,16 @@ fun Reader(
         sheets.forEach { (page, note) ->
             item(key = "page:${page.id}") {
                 Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
-                    Text("第 ${page.index + 1} 页   /   ${sheets.size}", Modifier.padding(vertical = 8.dp),
-                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    PageImage(file, page, overlay)
+                    val zoom = rememberSaveable(page.id, saver = PageZoom.Saver) { PageZoom() }
+                    Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("第 ${page.index + 1} 页   /   ${sheets.size}", Modifier.padding(vertical = 8.dp),
+                            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.weight(1f))
+                        if (zoom.scale > 1f) TextButton(onClick = zoom::reset) {
+                            Text("${(zoom.scale * 100).toInt()}% · 复位")
+                        }
+                    }
+                    PageImage(file, page, zoom, overlay)
                 }
             }
             if (note != null) item(key = "note:${page.id}") {
@@ -47,10 +54,10 @@ fun Reader(
 }
 
 @Composable
-private fun PageImage(file: File, page: Page, overlay: @Composable (Page) -> Unit) {
+private fun PageImage(file: File, page: Page, zoom: PageZoom, overlay: @Composable (Page, PageZoom) -> Unit) {
     var width by remember { mutableIntStateOf(0) }
     Box(Modifier.fillMaxWidth().aspectRatio(page.ratio).background(Color.White)
-        .onSizeChanged { width = it.width }, contentAlignment = Alignment.Center) {
+        .pageGestures(zoom).onSizeChanged { width = it.width }, contentAlignment = Alignment.Center) {
         val image by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, file, page, width) {
             if (width > 0) value = file.renderPage(page, width).asImageBitmap()
         }
@@ -58,7 +65,7 @@ private fun PageImage(file: File, page: Page, overlay: @Composable (Page) -> Uni
         if (bitmap == null) CircularProgressIndicator()
         else {
             Image(bitmap, "课件第 ${page.index + 1} 页", Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
-            overlay(page)
+            overlay(page, zoom)
         }
     }
 }

@@ -3,6 +3,7 @@ package app.nainote
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -73,5 +74,32 @@ class StylusTest {
         ui.activityRule.scenario.recreate()
         showPage()
         checkCenter()
+    }
+
+    @Test fun pinchPanAndResetPreserveStrokeCoordinates() {
+        val page = ui.onNodeWithContentDescription("课件第 1 页")
+        ui.waitUntil(10000) { ui.onAllNodesWithContentDescription("课件第 1 页").fetchSemanticsNodes().isNotEmpty() }
+        page.performTouchInput {
+            down(0, centerLeft + Offset(width * .35f, 0f))
+            down(1, centerRight - Offset(width * .35f, 0f))
+            updatePointerBy(0, Offset(-width * .15f, 0f))
+            updatePointerBy(1, Offset(width * .15f, 0f))
+            move()
+            up(1)
+            up(0)
+        }
+        val reset = ui.onNodeWithText("复位", substring = true)
+        reset.assertIsDisplayed()
+        page.performTouchInput { swipe(center, center + Offset(width * .2f, 0f), 400) }
+        write(MotionEvent.ACTION_UP)
+        fun checkInk(x: Float) {
+            val pixels = page.captureToImage().toPixelMap()
+            val color = pixels[(pixels.width * x).toInt(), pixels.height / 2]
+            assertTrue("Expected ink at $x, got $color", color.blue > color.red + .3f)
+        }
+        checkInk(.51f)
+        reset.performClick()
+        reset.assertDoesNotExist()
+        checkInk(.41f)
     }
 }

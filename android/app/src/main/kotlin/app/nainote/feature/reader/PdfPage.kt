@@ -56,31 +56,31 @@ internal class OpenPdf(private val renderer: PdfRenderer) {
         }
     }
 
-    suspend fun renderPage(page: Page, widthPx: Int): RenderedPage = read(page.index) { source ->
-        val ratio = source.width.toFloat() / source.height
+    suspend fun renderPage(page: Page, widthPx: Int): RenderedPage = read(page.source.pageIndex) { source ->
+        val ratio = if (page.extraRotation % 180 == 0) source.width.toFloat() / source.height
+            else source.height.toFloat() / source.width
         if (ratio !in 0.1f..10f) throw IOException("Unsupported PDF dimensions")
         // PdfRenderer reports integer points after applying crop and rotation.
-        val expected = page.displayWidthPt
-        val aligned = if (expected == null) abs(ratio / page.ratio - 1) < .005f
-            else abs(source.width - expected) < 1f && abs(source.height - expected / page.ratio) < 1f
+        val aligned = abs(source.width - page.source.width) < 1f && abs(source.height - page.source.height) < 1f
         val width = minOf(widthPx, 1800, (1800 * ratio).roundToInt()).coerceAtLeast(1)
         val height = (width / ratio).roundToInt().coerceIn(1, 1800)
-        RenderedPage(source.renderBitmap(width, height, null), ratio, aligned)
+        RenderedPage(source.renderBitmap(width, height, page.extraRotation, PdfWindow(1f, 0f, 0f)), ratio, aligned)
     }
 
-    suspend fun renderWindow(page: Page, width: Int, height: Int, window: PdfWindow): Bitmap = read(page.index) { source ->
+    suspend fun renderWindow(page: Page, width: Int, height: Int, window: PdfWindow): Bitmap = read(page.source.pageIndex) { source ->
         require(width > 0 && height > 0)
         val factor = minOf(1.0, sqrt(4194304.0 / width / height), 4096.0 / maxOf(width, height))
-        source.renderBitmap((width * factor).toInt().coerceAtLeast(1), (height * factor).toInt().coerceAtLeast(1), window)
+        source.renderBitmap((width * factor).toInt().coerceAtLeast(1), (height * factor).toInt().coerceAtLeast(1), page.extraRotation, window)
     }
 }
 
-private fun PdfRenderer.Page.renderBitmap(w: Int, h: Int, window: PdfWindow?): Bitmap {
-    val matrix = window?.let {
-        Matrix().apply {
-            setScale(w * it.scale / width, h * it.scale / height)
-            postTranslate(w * it.x, h * it.y)
-        }
+private fun PdfRenderer.Page.renderBitmap(w: Int, h: Int, rotation: Int, window: PdfWindow): Bitmap {
+    val space = PageSpace(height.toFloat() / width, rotation)
+    val matrix = Matrix().apply {
+        setRotate(rotation.toFloat())
+        postTranslate(space.originX * width, space.originY * width)
+        postScale(w * window.scale / (space.displayWidth * width), h * window.scale / (space.displayHeight * width))
+        postTranslate(w * window.x, h * window.y)
     }
     return createBitmap(w, h).also { bitmap ->
         bitmap.eraseColor(Color.WHITE)

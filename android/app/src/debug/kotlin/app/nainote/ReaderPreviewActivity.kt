@@ -16,11 +16,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.activity.viewModels
 import androidx.lifecycle.ViewModel
-import app.nainote.feature.ink.InkPoint
+import app.nainote.feature.ink.Stroke
 import app.nainote.feature.reader.Reader
 
 class PreviewInk : ViewModel() {
-    val pages = mutableMapOf<String, MutableList<List<InkPoint>>>()
+    val pages = mutableMapOf<String, MutableList<Stroke>>()
     var status by mutableStateOf("手写笔书写 · 手指滚动 · 笔迹仅本次预览有效")
 }
 
@@ -48,9 +48,9 @@ class ReaderPreviewActivity : ComponentActivity() {
                         HorizontalDivider()
                         val document = fixture
                         if (document == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-                        else Reader(document.file, document.sheets, Modifier.fillMaxSize()) { page, zoom ->
-                            InkOverlay(zoom, ink.pages.getOrPut(page.id) { mutableListOf() }) {
-                                ink.status = "第 ${page.index + 1} 页 · $it"
+                        else Reader(document.file, document.note, Modifier.fillMaxSize()) { page, ordinal, zoom ->
+                            InkOverlay(page.space, zoom, ink.pages.getOrPut(page.unitId) { mutableListOf() }) {
+                                ink.status = "第 ${ordinal} 页 · $it"
                             }
                         }
                     }

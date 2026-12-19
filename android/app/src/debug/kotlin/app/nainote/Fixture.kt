@@ -6,46 +6,53 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import app.nainote.feature.reader.*
 import java.io.File
 import java.security.MessageDigest
-import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class Fixture(val file: File, val sheets: List<Sheet>)
+data class Fixture(val file: File, val note: NoteView)
 
 private fun <T> JSONArray.objects(parse: (JSONObject) -> T) = List(length()) { parse(getJSONObject(it)) }
 
-private fun parsePage(raw: JSONObject): Page {
-    val box = raw.getJSONArray("viewBox")
-    require(box.length() == 4)
-    val width = box.getDouble(2) - box.getDouble(0)
-    val height = box.getDouble(3) - box.getDouble(1)
-    require(width > 0 && height > 0)
-    val ratio = when (raw.getInt("rotation")) {
-        0, 180 -> width / height
-        90, 270 -> height / width
-        else -> error("Invalid PDF rotation")
+private fun parseUnit(raw: JSONObject, hash: String): NoteUnit {
+    val id = raw.getString("unitId")
+    val hidden = raw.optJSONObject("hiddenBy")?.keys()?.asSequence()?.toSet().orEmpty()
+    return when (raw.getString("kind")) {
+        "pdfPage" -> {
+            val src = raw.getJSONObject("source")
+            require(src.getString("hash") == hash)
+            val box = src.getJSONArray("viewBox")
+            require(box.length() == 4)
+            fun at(i: Int) = box.getDouble(i).toFloat()
+            val source = PdfSource(hash, src.getInt("pageIndex"), ViewBox(at(0), at(1), at(2), at(3)),
+                src.getInt("rotation"), src.getDouble("userUnit").toFloat())
+            Page(id, source, raw.getInt("extraRotation"), hidden)
+        }
+        "markdownSection" -> MarkdownSection(id, raw.getJSONArray("blocks").objects(::parseBlock), hidden)
+        else -> error("Unsupported preview unit")
     }
-    require(abs(ratio - raw.getDouble("aspectRatio")) < 0.00001)
-    return Page(raw.getString("pageId"), raw.getInt("pdfPageIndex"), ratio.toFloat(),
-        (if (raw.getInt("rotation") % 180 == 0) width else height).toFloat())
 }
 
-private fun parseBlock(raw: JSONObject): Block = when (raw.getString("kind")) {
-    "heading" -> Block.Heading(raw.getString("text"))
-    "paragraph" -> Block.Paragraph(raw.getString("text"))
-    "mathBlock" -> Block.Formula(raw.getString("latex"))
-    else -> error("Unsupported fixture block: ${raw.getString("kind")}")
+private fun parseBlock(raw: JSONObject): Block {
+    val id = raw.getString("blockId")
+    return when (raw.getString("kind")) {
+        "textBlock" -> {
+            val style = raw.getJSONObject("style")
+            when (style.getString("type")) {
+                "heading" -> Block.Heading(id, raw.getString("text"), style.getInt("level"))
+                "paragraph" -> Block.Paragraph(id, raw.getString("text"))
+                else -> error("Unsupported preview style")
+            }
+        }
+        "mathBlock" -> Block.Formula(id, raw.getString("latex"))
+        else -> error("Unsupported preview block")
+    }
 }
 
 suspend fun Context.loadFixture(): Fixture = withContext(Dispatchers.IO) {
     val json = JSONObject(assets.open("reader.json").bufferedReader().use { it.readText() })
-    require(json.getInt("fixtureVersion") == 1)
-    val sheets = assembleSheets(
-        json.getJSONArray("pages").objects(::parsePage),
-        json.getJSONArray("notes").objects { PageNote(it.getString("pageId"), it.getJSONArray("blocks").objects(::parseBlock)) }
-    )
+    require(json.getInt("fixtureVersion") == 2)
     val bytes = assets.open("reader.pdf").use { it.readBytes() }
     val hash = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
     require(hash == json.getString("sha256")) { "PDF fixture checksum mismatch" }
@@ -59,5 +66,5 @@ suspend fun Context.loadFixture(): Fixture = withContext(Dispatchers.IO) {
             temp.delete()
         }
     }
-    Fixture(file, sheets)
+    Fixture(file, NoteView(json.getJSONArray("units").objects { parseUnit(it, hash) }))
 }

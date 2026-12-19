@@ -29,8 +29,8 @@ import kotlinx.coroutines.withContext
 
 @Composable
 fun Reader(
-    file: File, sheets: List<Sheet>, modifier: Modifier = Modifier,
-    overlay: @Composable (Page, PageZoom) -> Unit = { _, _ -> }
+    file: File, note: NoteView, modifier: Modifier = Modifier,
+    overlay: @Composable (Page, Int, PageZoom) -> Unit = { _, _, _ -> }
 ) {
     key(file) {
         var pdf by remember { mutableStateOf<OpenPdf?>(null) }
@@ -48,7 +48,7 @@ fun Reader(
         when {
             error != null -> Text(error!!)
             document == null -> CircularProgressIndicator()
-            else -> Pages(document, sheets, modifier, overlay)
+            else -> Pages(document, note, modifier, overlay)
         }
     }
 }
@@ -64,34 +64,35 @@ private suspend fun readPdf(failed: (String) -> Unit, read: suspend () -> Unit) 
 }
 
 @Composable
-private fun Pages(pdf: OpenPdf, sheets: List<Sheet>, modifier: Modifier, overlay: @Composable (Page, PageZoom) -> Unit) {
+private fun Pages(pdf: OpenPdf, note: NoteView, modifier: Modifier, overlay: @Composable (Page, Int, PageZoom) -> Unit) {
     val state = rememberLazyListState()
-    val matched = pdf.count == sheets.size
-    val pages = remember(pdf, sheets) {
-        if (matched) sheets else List(pdf.count) { Sheet(Page("readonly-$it", it, 1f), null) }
-    }
     LazyColumn(
         modifier, state = state, horizontalAlignment = Alignment.CenterHorizontally,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        pages.forEach { (page, note) ->
-            item(key = "page:${page.id}") {
+        var number = 0
+        note.visible.forEach { unit ->
+            if (unit is MarkdownSection) {
+                val preceding = number
+                item(key = unit.unitId) { NoteCard(preceding, unit) }
+                return@forEach
+            }
+            val page = unit as Page
+            val ordinal = ++number
+            item(key = page.unitId) {
                 Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
-                    val zoom = rememberSaveable(page.id, saver = PageZoom.Saver) { PageZoom() }
+                    val zoom = rememberSaveable(page.unitId, saver = PageZoom.Saver) { PageZoom() }
                     Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("第 ${page.index + 1} 页   /   ${pdf.count}", Modifier.padding(vertical = 8.dp),
+                        Text("第 ${ordinal} 页   /   ${note.pages.size}", Modifier.padding(vertical = 8.dp),
                             style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.weight(1f))
                         if (zoom.scale > 1f) TextButton(onClick = zoom::reset) {
                             Text("${(zoom.scale * 100).toInt()}% · 复位")
                         }
                     }
-                    PageImage(pdf, page, zoom, matched, overlay)
+                    PageImage(pdf, page, zoom, ordinal, overlay)
                 }
-            }
-            if (note != null) item(key = "note:${page.id}") {
-                NoteCard(page.index + 1, note)
             }
         }
     }
@@ -100,8 +101,8 @@ private fun Pages(pdf: OpenPdf, sheets: List<Sheet>, modifier: Modifier, overlay
 private data class Detail(val window: PdfWindow, val image: ImageBitmap)
 
 @Composable
-private fun PageImage(pdf: OpenPdf, page: Page, zoom: PageZoom, matched: Boolean,
-                      overlay: @Composable (Page, PageZoom) -> Unit) = key(pdf, page) {
+private fun PageImage(pdf: OpenPdf, page: Page, zoom: PageZoom, ordinal: Int,
+                      overlay: @Composable (Page, Int, PageZoom) -> Unit) = key(pdf, page) {
     var size by remember { mutableStateOf(IntSize.Zero) }
     var error by remember { mutableStateOf<String?>(null) }
     val image by produceState<RenderedPage?>(null, size.width) {
@@ -110,9 +111,8 @@ private fun PageImage(pdf: OpenPdf, page: Page, zoom: PageZoom, matched: Boolean
     val base = image
     if (error != null) Text(error!!)
     else {
-        if (!matched) Text("PDF 页数与记录不符，当前只读")
-        else if (base?.aligned == false) Text("PDF 页面尺寸或方向与记录不符，本页只读")
-        Box(Modifier.fillMaxWidth().aspectRatio(base?.ratio ?: page.ratio).background(Color.White)
+        if (base?.aligned == false) Text("PDF 页面尺寸或方向与记录不符，本页只读")
+        Box(Modifier.fillMaxWidth().aspectRatio(base?.ratio ?: (page.space.displayWidth / page.space.displayHeight)).background(Color.White)
             .pageGestures(zoom).onSizeChanged { size = it }, contentAlignment = Alignment.Center) {
             if (base == null) CircularProgressIndicator()
             else {
@@ -125,27 +125,27 @@ private fun PageImage(pdf: OpenPdf, page: Page, zoom: PageZoom, matched: Boolean
                         }
                     }.value
                 } else null
-                val label = "课件第 ${page.index + 1} 页"
+                val label = "课件第 ${ordinal} 页"
                 if (detail?.window != window) {
                     Image(base.bitmap.asImageBitmap(), if (detail == null) label else null,
                         Modifier.fillMaxSize().pageTransform(window), contentScale = ContentScale.FillBounds)
                 }
                 if (detail != null) Image(detail.image, label,
                     Modifier.fillMaxSize().pageTransform(window.relativeTo(detail.window)), contentScale = ContentScale.FillBounds)
-                if (matched && base.aligned) overlay(page, zoom)
+                if (base.aligned) overlay(page, ordinal, zoom)
             }
         }
     }
 }
 
 @Composable
-private fun NoteCard(number: Int, note: PageNote) {
-    var expanded by rememberSaveable(note.pageId) { mutableStateOf(false) }
+private fun NoteCard(number: Int, note: MarkdownSection) {
+    var expanded by rememberSaveable(note.unitId) { mutableStateOf(false) }
     Surface(Modifier.widthIn(max = 760.dp).fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
         Column {
             Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(16.dp),
                 horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("第 $number 页批注", style = MaterialTheme.typography.titleSmall)
+                Text(if (number == 0) "Markdown 章节" else "第 $number 页批注", style = MaterialTheme.typography.titleSmall)
                 Text(if (expanded) "收起" else "展开", color = MaterialTheme.colorScheme.primary)
             }
             if (expanded) Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 18.dp),

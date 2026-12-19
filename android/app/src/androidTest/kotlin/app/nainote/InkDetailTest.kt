@@ -8,6 +8,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import app.nainote.feature.ink.InkPoint
 import app.nainote.feature.ink.InkView
+import app.nainote.feature.ink.Stroke
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -16,7 +17,7 @@ class InkDetailTest {
         val device = InstrumentationRegistry.getInstrumentation()
         val pixels = createBitmap(800, 800)
         val canvas = Canvas(pixels)
-        fun line(y: Float) = listOf(InkPoint(.4f, y, .6f), InkPoint(.6f, y, .6f))
+        fun line(y: Float) = Stroke(listOf(InkPoint(.4f, y, .6f), InkPoint(.6f, y, .6f)))
         val strokes = mutableListOf(line(.5f))
         lateinit var view: InkView
         fun alpha(y: Int) = Color.alpha(pixels.getPixel(400, y))

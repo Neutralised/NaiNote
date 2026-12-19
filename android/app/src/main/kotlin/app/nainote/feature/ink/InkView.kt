@@ -12,6 +12,7 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import app.nainote.feature.reader.PdfWindow
+import app.nainote.feature.reader.PageSpace
 import androidx.lifecycle.findViewTreeLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
@@ -25,10 +26,21 @@ import kotlinx.coroutines.withContext
 @SuppressLint("ClickableViewAccessibility") // Freehand input has no click action.
 class InkView(
     context: Context,
-    private val strokes: MutableList<List<InkPoint>>,
+    private val strokes: MutableList<Stroke>,
     private val report: (String) -> Unit
 ) : View(context) {
+    private var space = PageSpace(1f)
+    fun setPageSpace(value: PageSpace) {
+        if (space == value) return
+        space = value
+        history = null
+        detail = null
+        requestDetail()
+        invalidate()
+    }
+
     private val pen = InkPen()
+    private val brush = Freehand()
     private val original = PdfWindow(1f, 0f, 0f)
     private var zoom = original
     private var history: InkLayer? = null
@@ -72,8 +84,8 @@ class InkView(
         historical += event.historySize
         if (!sample(event.getX(index), event.getY(index), event.getPressure(index))) return finish("采样无效 · 已取消")
         if (up) {
-            strokes.add(preview)
-            if (strokes.size == 1 && zoom.scale > 1f) detail = InkLayer(width, height, zoom)
+            strokes.add(Stroke(preview))
+            if (strokes.size == 1 && zoom.scale > 1f) detail = InkLayer(width, height, zoom, space)
             val range = "%.2f–%.2f".format(preview.minOf { it.pressure }, preview.maxOf { it.pressure })
             return finish("本页 ${strokes.size} 笔 · ${preview.size} 点（历史 $historical）· 压力 $range")
         }
@@ -85,11 +97,11 @@ class InkView(
         if (width == 0 || height == 0 || !x.isFinite() || !y.isFinite() ||
             !pressure.isFinite()) return false
         val normalized = pressureRange?.let { (pressure - it.min) / it.range } ?: if (defaultPressure) .5f else pressure
-        preview.add(InkPoint(
-            (((x / width).coerceIn(0f, 1f) - zoom.x) / zoom.scale).coerceIn(0f, 1f),
-            (((y / height).coerceIn(0f, 1f) - zoom.y) / zoom.scale).coerceIn(0f, 1f),
-            normalized.coerceIn(0f, 1f)
-        ))
+        val (u, v) = space.inverse(
+            ((x / width).coerceIn(0f, 1f) - zoom.x) * space.displayWidth / zoom.scale,
+            ((y / height).coerceIn(0f, 1f) - zoom.y) * space.displayHeight / zoom.scale
+        )
+        preview.add(InkPoint(u, v, normalized.coerceIn(0f, 1f)))
         return true
     }
 
@@ -115,6 +127,7 @@ class InkView(
         if (zoom.scale <= 1f) detail = null
         if (!isAttachedToWindow || zoom.scale <= 1f || detail?.window == zoom || strokes.isEmpty() || width == 0 || height == 0) return
         val window = zoom
+        val geometry = space
         val w = width
         val h = height
         redraw = findViewTreeLifecycleOwner()?.lifecycleScope?.launch {
@@ -122,7 +135,7 @@ class InkView(
             // Finished strokes are immutable. The UI can append more while the worker draws.
             val snapshot = strokes.toList()
             detail = withContext(Dispatchers.Default) {
-                val layer = InkLayer(w, h, window)
+                val layer = InkLayer(w, h, window, geometry)
                 for (stroke in snapshot) {
                     ensureActive()
                     layer.append(stroke)
@@ -153,7 +166,7 @@ class InkView(
         requestDetail()
     }
 
-    private fun baseLayer() = history ?: InkLayer(width, height, original).also { history = it }
+    private fun baseLayer() = history ?: InkLayer(width, height, original, space).also { history = it }
 
     override fun onDraw(canvas: Canvas) {
         if (width <= 0 || height <= 0) return
@@ -186,50 +199,31 @@ class InkView(
         canvas.save()
         canvas.translate(zoom.x * width, zoom.y * height)
         canvas.scale(zoom.scale, zoom.scale)
-        pen.draw(canvas, preview, width, height)
+        canvas.enterPage(space, width)
+        pen.draw(canvas, preview, brush, .0045f, 0xFF3553CD.toInt())
         canvas.restore()
     }
 }
 
 /** Rasterize in display coordinates. Memory depends on view size, not magnification. */
-private class InkLayer(private val width: Int, private val height: Int, val window: PdfWindow) {
+private class InkLayer(private val width: Int, private val height: Int, val window: PdfWindow, space: PageSpace) {
     private val factor = minOf(1f, 2048f / maxOf(width, height))
     val bitmap = createBitmap(maxOf(1, (width * factor).roundToInt()), maxOf(1, (height * factor).roundToInt()))
     private val canvas = Canvas(bitmap).apply {
         scale(bitmap.width.toFloat() / this@InkLayer.width, bitmap.height.toFloat() / this@InkLayer.height)
         translate(window.x * this@InkLayer.width, window.y * this@InkLayer.height)
         scale(window.scale, window.scale)
+        enterPage(space, this@InkLayer.width)
     }
     private val pen = InkPen()
     private var count = 0
 
-    fun append(stroke: List<InkPoint>) {
-        pen.draw(canvas, stroke, width, height)
+    fun append(stroke: Stroke) {
+        pen.draw(canvas, stroke.points, stroke.brush, stroke.width, stroke.color)
         count++
     }
 
-    fun catchUp(strokes: List<List<InkPoint>>) {
+    fun catchUp(strokes: List<Stroke>) {
         while (count < strokes.size) append(strokes[count])
-    }
-}
-
-private class InkPen {
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF3553CD.toInt()
-        strokeCap = Paint.Cap.ROUND
-    }
-
-    fun draw(canvas: Canvas, points: List<InkPoint>, width: Int, height: Int) {
-        var previous = points.firstOrNull() ?: return
-        for (i in (if (points.size == 1) 0 else 1) until points.size) {
-            val point = points[i]
-            paint.strokeWidth = width * (0.002f + 0.005f * point.pressure)
-            if (point.x == previous.x && point.y == previous.y) {
-                canvas.drawPoint(point.x * width, point.y * height, paint)
-            } else {
-                canvas.drawLine(previous.x * width, previous.y * height, point.x * width, point.y * height, paint)
-            }
-            previous = point
-        }
     }
 }

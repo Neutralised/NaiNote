@@ -13,10 +13,11 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import app.nainote.feature.reader.PageZoom
+import app.nainote.feature.reader.PageSpace
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-fun InkOverlay(zoom: PageZoom, strokes: MutableList<List<InkPoint>>, report: (String) -> Unit) {
+fun InkOverlay(space: PageSpace, zoom: PageZoom, strokes: MutableList<Stroke>, report: (String) -> Unit) {
     val bridge = remember { PenBridge() }
     val status = rememberUpdatedState(report)
     AndroidView(
@@ -26,6 +27,7 @@ fun InkOverlay(zoom: PageZoom, strokes: MutableList<List<InkPoint>>, report: (St
         factory = { context -> InkView(context, strokes) { status.value(it) } },
         update = {
             bridge.view = it
+            it.setPageSpace(space)
             it.setViewport(zoom.scale, zoom.x, zoom.y)
         }
     )

@@ -4,6 +4,7 @@ import android.graphics.Color
 import androidx.activity.compose.setContent
 import androidx.compose.material3.Text
 import app.nainote.feature.reader.Reader
+import app.nainote.feature.reader.NoteView
 import java.io.File
 import java.io.IOException
 import androidx.compose.ui.test.*
@@ -43,13 +44,13 @@ class ReaderTest {
     @Test fun magnifiedWindowsKeepRotatedTargetsAligned() = runBlocking {
         val document = ui.activity.loadFixture()
         document.file.withPdf { pdf ->
-            for (sheet in document.sheets) {
+            for (page in document.note.pages) {
                 for (shift in listOf(0f, -1.5f, -3f)) {
                     val window = PdfWindow(4f, shift, shift)
-                    val bitmap = pdf.renderWindow(sheet.page, 600, 540, window)
+                    val bitmap = pdf.renderWindow(page, 600, 540, window)
                     val position = when (shift) { 0f -> .4f; -3f -> .6f; else -> .5f }
                     val pixel = bitmap.getPixel((600 * position).toInt(), (540 * position).toInt())
-                    assertTrue("Page ${sheet.page.index + 1}, shift $shift: ${pixel.toHexString()}",
+                    assertTrue("Page ${page.source.pageIndex + 1}, shift $shift: ${pixel.toHexString()}",
                         Color.red(pixel) > 200 && Color.green(pixel) in 50..180 && Color.blue(pixel) < 100)
                 }
             }
@@ -61,8 +62,8 @@ class ReaderTest {
         val targets = JSONObject(ui.activity.assets.open("reader.json").bufferedReader().use { it.readText() })
             .getJSONObject("targets")
         document.file.withPdf { pdf ->
-            for (sheet in document.sheets) {
-                val rendered = pdf.renderPage(sheet.page, 900)
+            for (page in document.note.pages) {
+                val rendered = pdf.renderPage(page, 900)
                 assertTrue(rendered.aligned)
                 val bitmap = rendered.bitmap
                 for (name in listOf("A", "B", "C", "D", "E")) {
@@ -70,18 +71,38 @@ class ReaderTest {
                     val x = (bitmap.width * target.getDouble(0)).toInt()
                     val y = (bitmap.height * target.getDouble(1)).toInt()
                     val pixel = bitmap.getPixel(x, y)
-                    assertTrue("Page ${sheet.page.index + 1} $name: ${pixel.toHexString()}",
+                    assertTrue("Page ${page.source.pageIndex + 1} $name: ${pixel.toHexString()}",
                         Color.red(pixel) > 200 && Color.green(pixel) in 50..180 && Color.blue(pixel) < 100)
                 }
             }
         }
     }
 
+    @Test fun extraRotationMatchesQuarterTurnOfNativePage() = runBlocking {
+        val document = ui.activity.loadFixture()
+        document.file.withPdf { pdf ->
+            val page = document.note.pages[1]
+            val original = pdf.renderPage(page, 756).bitmap
+            val rotated = pdf.renderPage(page.copy(extraRotation = 90), 560).bitmap
+            assertTrue(rotated.height == original.width && rotated.width == original.height)
+            var compared = 0
+            var matched = 0
+            for (x in 2 until original.width step 3) for (y in 2 until original.height step 3) {
+                val color = original.getPixel(x, y)
+                if (Color.red(color) < 180) {
+                    compared++
+                    if (Color.red(rotated.getPixel(original.height - 1 - y, x)) < 205) matched++
+                }
+            }
+            assertTrue("Matched $matched of $compared", compared > 20 && matched > .85 * compared)
+        }
+    }
+
     @Test fun mismatchedPageUsesNativeGeometryWithoutInk() = runBlocking {
         val document = ui.activity.loadFixture()
-        val sheets = document.sheets.map { it.copy(page = it.page.copy(ratio = 2f)) }
+        val sheets = NoteView(document.note.pages.map { it.copy(source = it.source.copy(rotation = (it.source.rotation + 90) % 360)) })
         ui.runOnIdle {
-            ui.activity.setContent { Reader(document.file, sheets) { _, _ -> Text("可书写") } }
+            ui.activity.setContent { Reader(document.file, sheets) { _, _, _ -> Text("可书写") } }
         }
         ui.waitUntil(10000) { ui.onAllNodesWithText("本页只读", substring = true).fetchSemanticsNodes().isNotEmpty() }
         ui.onNodeWithContentDescription("课件第 1 页").assertIsDisplayed()
@@ -92,7 +113,7 @@ class ReaderTest {
         val file = File.createTempFile("broken", ".pdf", ui.activity.cacheDir)
         try {
             file.writeText("invalid PDF")
-            val sheets = ui.activity.loadFixture().sheets
+            val sheets = ui.activity.loadFixture().note
             repeat(8) {
                 try {
                     file.withPdf { error("Invalid PDF accepted") }

@@ -1,47 +1,42 @@
-# NaiNote
+# NaiNote：多端手写与 Markdown 笔记——《移动互联系统分析与设计》课程设计
 
-《移动互联系统》课程项目，目标是让同一份课件和公式笔记在电脑、平板与手机间接力使用。仓库目前处于设计阶段。以下为两人 21 天的交付目标，各项能力以实际验收结果为准。
+NaiNote 面向一个人在电脑、平板和手机上长期使用同一套笔记的场景。
 
-## 📋 从哪里开始
+在电脑上导入 PDF 课件，在两页之间插入 Markdown 章节，写下公式和代码。上课时，平板可以离线圈画课件，也可以在两个段落之间插入手写块推导公式。手机上正文随屏幕宽度换行，推导图保持比例。
 
-| 文档 | 用途 |
-|---|---|
-| [21 天开发计划](./docs/schedule_21days.md) | 每日分工、里程碑、降级条件和三分钟答辩剧本 |
-| [技术协议 v2.0 草案](./docs/protocol.md) | D2 用真实样本冻结的接口、笔迹坐标、文件归属和同步规则 |
-| [技术路线审阅](./docs/technical_review.md) | 原方案的 9 项阻塞风险、7 项工程风险及可复现的验收用例 |
+手写支持压感笔刷、荧光笔、几何校正、整笔和局部擦除、套索变换、跨页复制与整页旋转。页面与章节可以混排、重排和跨文档复制。笔记可以导出为带书签的 PDF 或附带图片和 SVG 的 Markdown 资源包。
 
-## ✍️ 两条使用路径
+**先保存到本机，联网后自动合并。** 两台设备可以同时改同一段文字、在同一页落笔。大文件还在上传时，其他设备已经可以阅读文字、继续批注。
 
-- **课件批注**。电脑导入 PDF，平板下载后用压感笔批注。离线编辑先写入本机，恢复网络后补传。电脑和手机重新打开时能看到同一页的笔迹。
-- **公式笔记**。电脑编写标题、段落和公式，插入独立手写块。平板补充推导，手机查看。正文和笔迹分别保存，重连时验证两类修改都在。
+一端删页，另一端还在那一页上写，合并后的页面可以从笔记的“已删除内容”中取回。若云端已彻底删除整篇笔记，旧设备会为尚未上传的编辑保留本机恢复副本。
 
-第 6 天验收课件传输，第 10 天验收离线恢复，第 13 天验收双文档与四端联动。通过后优先增加套索平移、删除和 Markdown + SVG 导出。局域网直连与公式文本框各有独立的替换方案。第 16 天冻结功能，余下五天用于回归、部署、打包与答辩。
-
-## 🏗️ 本期架构
+## 系统架构
 
 ```mermaid
 flowchart TB
-    accTitle: NaiNote 多端同步与存储
-    accDescr: Web 与 Windows 共用前端，平板与手机共用 Android 应用。两组客户端通过加密连接访问同一服务，文件与编辑日志分开存储。
-    web["Web 浏览器"] --> vue["Vue 3 · PDF.js · IndexedDB"]
-    desktop["Windows · Tauri 2"] --> vue
-    tablet["Android 平板 · 手写"] --> android["Compose · PdfRenderer · Room"]
-    phone["Android 手机 · 阅读"] --> android
-    vue <-->|HTTPS / WSS| gateway["Nginx · TLS"]
-    android <-->|HTTPS / WSS| gateway
-    gateway <--> backend["Rust Axum · 鉴权与同步"]
-    backend <--> database[("PostgreSQL · 归属与增量日志")]
-    backend <--> files[("私有文件卷或 S3 兼容桶")]
-    classDef client fill:#dbeafe,stroke:#2563eb,color:#1e3a5f
-    classDef storage fill:#dcfce7,stroke:#16a34a,color:#14532d
-    class vue,android client
-    class database,files storage
+    subgraph Clients["客户端 · 各端独立保存本地副本"]
+        Web["网页端<br/>Vue 3 · WebAssembly<br/>IndexedDB"]
+        Desktop["Windows 桌面端<br/>Vue 3 · Tauri 2<br/>SQLite 与本地文件"]
+        Android["Android 平板与手机<br/>Kotlin · Compose<br/>SQLite 与本地文件"]
+        Core["各端内置 Rust 核心<br/>文档编辑 · 几何计算 · 副本合并"]
+        Web --- Core
+        Desktop --- Core
+        Android --- Core
+    end
+
+    Clients <-->|"HTTPS · 版本、更新与文件"| API["Nginx → Axum<br/>账号认证 · 副本同步 · 资源管理 · 云端导出"]
+    API -->|"WSS · 变更通知"| Clients
+    API --- DB["PostgreSQL<br/>工作区、笔记副本与资源索引"]
+    API --- Files["私有对象存储<br/>PDF 原件、图片与导出文件"]
 ```
 
-图中为基础传输路径。若部署环境支持预签名直传，客户端可经授权直接上传到私有桶。同步优先验证 Rust `shared-core`、Loro、WASM 和 UniFFI 的跨端读写。若 D2 真机往返未通过，按协议统一切换到操作日志模式。两种实现只维护一种。
+## 设计文档
 
-## 🗂️ 规划目录与历史设计
-
-`docs/` 存放设计与验收资料。计划新增 `shared-core/`、`backend/`、`web/`、`desktop/`、`android/` 和 `deploy/`，分别用于共享逻辑、服务端、浏览器、桌面壳、移动端及部署配置。
-
-[原 30 天排期](./docs/schedule_30days.md)、[原协议 v1.0 与 SQL 草案](./docs/protocol_v1.md) 和[全量架构图](./docs/assets/system_architecture_v2_hd.png) 保留供复盘及后续扩展。答辩时按实际构建更新本期图，区分已实现能力和后续计划。
+| 想了解的问题 | 文档 |
+| --- | --- |
+| 一次编辑从落笔到其他设备可见，经过了哪些模块？ | [总体架构](./docs/architecture.md) |
+| 目录、页面、段落和大纲如何组织？离线时各改了一半，合并后看到什么？ | [文档模型与编辑语义](./docs/data_model.md) |
+| 为什么换设备后笔迹仍能对准 PDF？如何识别、擦除和移动图形？ | [手写与几何](./docs/ink_engine.md) |
+| 断电后如何恢复？哪些历史与附件可以清理？ | [存储与数据生命周期](./docs/storage_format.md) |
+| 两台设备怎样找出彼此缺少的操作？上传中断后如何继续？ | [同步与接口协议](./docs/protocol.md) |
+| 如何把同一份笔记排成 PDF 或导出为 Markdown？ | [导出格式](./docs/export_format.md) |

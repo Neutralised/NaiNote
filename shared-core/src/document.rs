@@ -1,0 +1,342 @@
+use std::collections::BTreeSet;
+
+use loro::{ExportMode, LoroDoc, LoroMap};
+
+use crate::{
+    Error, NoteView, PageKind, Pen, Points, Result, Rotation, Uuid, VersionVector, history, schema,
+};
+
+/// Store this alongside the log position in the same local transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriterState {
+    doc_id: Uuid,
+    peer_id: u64,
+    next_counter: i32,
+}
+
+impl WriterState {
+    /// Parse the record read from local storage before opening a session.
+    pub fn new(doc_id: Uuid, peer_id: u64, next_counter: i32) -> Result<Self> {
+        schema::require_v7(doc_id)?;
+        if peer_id == u64::MAX || next_counter < 0 {
+            return Err(Error::Invalid("writer state"));
+        }
+        Ok(Self {
+            doc_id,
+            peer_id,
+            next_counter,
+        })
+    }
+
+    pub fn doc_id(self) -> Uuid {
+        self.doc_id
+    }
+
+    pub fn peer_id(self) -> u64 {
+        self.peer_id
+    }
+
+    pub fn next_counter(self) -> i32 {
+        self.next_counter
+    }
+}
+
+/// One editable replica. Create another writer from a snapshot, never by
+/// sharing a Loro handle or copying another device's writer record.
+pub struct NoteDoc {
+    doc: LoroDoc,
+    id: Uuid,
+    // Reuse the projection already parsed when accepting a snapshot or update.
+    imported_view: Option<NoteView>,
+}
+
+impl NoteDoc {
+    pub fn new() -> Result<Self> {
+        let doc = LoroDoc::new();
+        let id = Uuid::now_v7();
+        schema::initialize(&doc, id)?;
+        Ok(Self {
+            doc,
+            id,
+            imported_view: None,
+        })
+    }
+
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    pub fn view(&self) -> Result<NoteView> {
+        match &self.imported_view {
+            Some(view) => Ok(view.clone()),
+            None => schema::view(&self.doc),
+        }
+    }
+
+    pub fn version(&self) -> VersionVector {
+        self.doc.oplog_vv()
+    }
+
+    pub fn writer_state(&self) -> WriterState {
+        self.writer_at(&self.version())
+    }
+
+    fn writer_at(&self, version: &VersionVector) -> WriterState {
+        let peer_id = self.doc.peer_id();
+        WriterState {
+            doc_id: self.id,
+            peer_id,
+            next_counter: version.get(&peer_id).copied().unwrap_or(0),
+        }
+    }
+
+    pub fn snapshot(&self) -> Result<Vec<u8>> {
+        Ok(self.doc.export(ExportMode::Snapshot)?)
+    }
+
+    /// Use an empty version vector for the first upload of a new note.
+    pub fn updates_since(&self, version: &VersionVector) -> Result<Vec<u8>> {
+        if version.values().any(|&counter| counter < 0) {
+            return Err(Error::Invalid("version vector"));
+        }
+        Ok(self.doc.export(ExportMode::updates(version))?)
+    }
+
+    /// Start an independent replica with a fresh writer identity.
+    pub fn from_snapshot(snapshot: &[u8]) -> Result<Self> {
+        Self::recover(Some(snapshot), [], None)
+    }
+
+    /// Replay the local log in storage order. Supply a writer only when
+    /// restarting the same exclusively locked, continuous local history.
+    /// Pass None for backups and device copies, even if counters match.
+    pub fn recover<'a>(
+        snapshot: Option<&[u8]>,
+        updates: impl IntoIterator<Item = &'a [u8]>,
+        writer: Option<WriterState>,
+    ) -> Result<Self> {
+        let doc = LoroDoc::new();
+        if let Some(snapshot) = snapshot {
+            import(&doc, snapshot)?;
+        }
+        for update in updates {
+            import(&doc, update)?;
+        }
+        history::check(&doc, None)?;
+        let view = schema::view(&doc)?;
+        let id = view.doc_id;
+        if let Some(writer) = writer {
+            if writer.doc_id != id {
+                return Err(Error::WrongDocument);
+            }
+            if doc.oplog_vv().get(&writer.peer_id).copied().unwrap_or(0) == writer.next_counter {
+                doc.set_peer_id(writer.peer_id)?;
+            }
+        }
+        Ok(Self {
+            doc,
+            id,
+            imported_view: Some(view),
+        })
+    }
+
+    /// In-memory merge for sessions without a backing store.
+    pub fn merge(&mut self, bytes: &[u8]) -> Result<()> {
+        self.merge_with(bytes, |_, _, _| Ok(()))
+    }
+
+    /// Validate a snapshot or update in isolation, then let the host persist
+    /// the input bytes, asset references, version and writer in one transaction.
+    /// A failed save leaves the session unchanged. Retries of committed data
+    /// skip the callback. The original document retains its subscriptions.
+    pub fn merge_with<E: From<Error>>(
+        &mut self,
+        bytes: &[u8],
+        persist: impl FnOnce(&NoteView, &VersionVector, WriterState) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let candidate = self.doc.fork();
+        import(&candidate, bytes)?;
+        let before = self.version();
+        let version = candidate.oplog_vv();
+        if version == before {
+            return Ok(());
+        }
+        history::check(&candidate, Some(&self.doc))?;
+        let view = schema::view(&candidate)?;
+        if view.doc_id != self.id {
+            return Err(Error::WrongDocument.into());
+        }
+        persist(&view, &version, self.writer_at(&version))?;
+        import(&self.doc, bytes)?;
+        self.imported_view = Some(view);
+        Ok(())
+    }
+
+    pub fn add_page(&mut self, kind: PageKind) -> Result<Uuid> {
+        self.edit(|doc| schema::append_page(doc, kind))
+    }
+
+    /// Move to a zero-based position in the visible page sequence.
+    pub fn move_page(&mut self, unit_id: Uuid, to: usize) -> Result<()> {
+        let units = self.doc.get_movable_list("units");
+        let mut visible = Vec::new();
+        let mut from = None;
+        for (index, page) in schema::maps(&units).enumerate() {
+            let page = page?;
+            let hidden = !schema::child_map(&page, "hiddenBy")?.is_empty();
+            if schema::id(&page, "unitId")? == unit_id {
+                if hidden {
+                    return Err(Error::HiddenPage(unit_id));
+                }
+                from = Some(index);
+            }
+            if !hidden {
+                visible.push(index);
+            }
+        }
+        let from = from.ok_or(Error::PageNotFound(unit_id))?;
+        let &target = visible.get(to).ok_or(Error::Invalid("page position"))?;
+        if from != target {
+            self.edit(|_| Ok(units.mov(from, target)?))?;
+        }
+        Ok(())
+    }
+
+    pub fn set_rotation(&mut self, unit_id: Uuid, rotation: Rotation) -> Result<()> {
+        let page = self.visible_page(unit_id)?;
+        self.edit(|_| Ok(page.insert("extraRotation", rotation as u16)?))
+    }
+
+    /// Return the deletion ID so this action can be undone independently.
+    pub fn delete_page(&mut self, unit_id: Uuid) -> Result<Uuid> {
+        let hidden = schema::child_map(&self.visible_page(unit_id)?, "hiddenBy")?;
+        let delete_id = Uuid::now_v7();
+        self.edit(|_| {
+            hidden.insert(&delete_id.to_string(), true)?;
+            Ok(delete_id)
+        })
+    }
+
+    pub fn undo_delete(&mut self, unit_id: Uuid, delete_id: Uuid) -> Result<()> {
+        let hidden = schema::child_map(&self.page(unit_id)?, "hiddenBy")?;
+        let key = delete_id.to_string();
+        if hidden.get(&key).is_none() {
+            return Ok(());
+        }
+        self.edit(|_| Ok(hidden.delete(&key)?))
+    }
+
+    /// Remove all currently observed deletion reasons. Concurrent deletes survive.
+    pub fn restore_page(&mut self, unit_id: Uuid) -> Result<()> {
+        let hidden = schema::child_map(&self.page(unit_id)?, "hiddenBy")?;
+        if hidden.is_empty() {
+            return Ok(());
+        }
+        // LoroMap::clear also emits deletes for old tombstones.
+        self.edit(|_| {
+            for key in hidden.keys() {
+                hidden.delete(&key)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn add_stroke(&mut self, unit_id: Uuid, points: Points, pen: Pen) -> Result<Uuid> {
+        let ink = schema::ink(&self.visible_page(unit_id)?)?;
+        self.edit(|doc| schema::append_stroke(doc, &ink, points, pen))
+    }
+
+    /// One whole-stroke eraser gesture, with hit testing supplied by the client.
+    pub fn erase_strokes(&mut self, unit_id: Uuid, object_ids: &[Uuid]) -> Result<Uuid> {
+        if object_ids.is_empty() {
+            return Err(Error::Invalid("empty eraser gesture"));
+        }
+        let ink = schema::ink(&self.visible_page(unit_id)?)?;
+        let mut remaining: BTreeSet<_> = object_ids.iter().copied().collect();
+        let mut targets = Vec::new();
+        for stroke in schema::maps(&ink) {
+            let stroke = stroke?;
+            if remaining.remove(&schema::id(&stroke, "objectId")?) {
+                let masks = schema::child_map(&stroke, "erasedSpans")?;
+                if !masks.is_empty() {
+                    return Err(Error::Invalid("already erased stroke"));
+                }
+                targets.push((
+                    masks,
+                    schema::full_span(&schema::points(&stroke.get_value())?),
+                ));
+            }
+        }
+        if let Some(&missing) = remaining.first() {
+            return Err(Error::StrokeNotFound(missing));
+        }
+        let erase_id = Uuid::now_v7();
+        let key = erase_id.to_string();
+        self.edit(|_| {
+            for (masks, span) in targets {
+                masks.insert(&key, span)?;
+            }
+            Ok(erase_id)
+        })
+    }
+
+    pub fn undo_erase(&mut self, unit_id: Uuid, erase_id: Uuid) -> Result<()> {
+        let ink = schema::ink(&self.page(unit_id)?)?;
+        let key = erase_id.to_string();
+        let mut targets = Vec::new();
+        for stroke in schema::maps(&ink) {
+            let masks = schema::child_map(&stroke?, "erasedSpans")?;
+            if masks.get(&key).is_some() {
+                targets.push(masks);
+            }
+        }
+        if targets.is_empty() {
+            return Ok(());
+        }
+        self.edit(|_| {
+            for masks in targets {
+                masks.delete(&key)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn page(&self, unit_id: Uuid) -> Result<LoroMap> {
+        for page in schema::maps(&self.doc.get_movable_list("units")) {
+            let page = page?;
+            if schema::id(&page, "unitId")? == unit_id {
+                return Ok(page);
+            }
+        }
+        Err(Error::PageNotFound(unit_id))
+    }
+
+    fn visible_page(&self, unit_id: Uuid) -> Result<LoroMap> {
+        let page = self.page(unit_id)?;
+        if !schema::child_map(&page, "hiddenBy")?.is_empty() {
+            return Err(Error::HiddenPage(unit_id));
+        }
+        Ok(page)
+    }
+
+    fn edit<T>(&mut self, action: impl FnOnce(&LoroDoc) -> Result<T>) -> Result<T> {
+        let before = self.doc.oplog_frontiers();
+        self.imported_view = None;
+        let result = action(&self.doc);
+        self.doc.commit();
+        if result.is_err() && self.doc.oplog_frontiers() != before {
+            // Loro has no transaction rollback. Only copy history on failure.
+            let restored = self.doc.fork_at(&before)?;
+            restored.set_peer_id(self.doc.peer_id())?;
+            self.doc = restored;
+        }
+        result
+    }
+}
+
+fn import(doc: &LoroDoc, bytes: &[u8]) -> Result<()> {
+    if doc.import(bytes)?.pending.is_some() {
+        return Err(Error::MissingDependencies);
+    }
+    Ok(())
+}

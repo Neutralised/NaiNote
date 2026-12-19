@@ -36,7 +36,7 @@ fun InkToolbar(tools: InkTools, session: InkSession, onHistory: (String, String)
                 session.redo()?.let { onHistory(it, "已重做") }
             }) { Text("重做") }
             DividerMark()
-            ToolChip("压感笔", !tools.erasing, { select(tools.copy(erasing = false)) }) {
+            ToolChip("压感笔", !tools.erasing, { select(tools.copy(eraser = null)) }) {
                 SizeControl("笔刷粗细", brush.width, Brush.WIDTHS, "%.2f×".format(brush.width),
                     { select(tools.copy(brush = brush.copy(width = it))) }) {
                     Canvas(Modifier.fillMaxSize().semantics { contentDescription = "原比例压感预览" }) {
@@ -51,7 +51,7 @@ fun InkToolbar(tools: InkTools, session: InkSession, onHistory: (String, String)
                 }
             }
             Spacer(Modifier.width(6.dp))
-            ToolChip("整笔擦除", tools.erasing, { select(tools.copy(erasing = true)) }) {
+            for (mode in Eraser.entries) ToolChip(mode.label, tools.eraser == mode, { select(tools.copy(eraser = mode)) }) {
                 val diameter = tools.eraserDiameterDp
                 SizeControl("橡皮擦直径", diameter, InkTools.DIAMETERS, "%.1f dp".format(diameter),
                     { select(tools.copy(eraserDiameterDp = it)) }) {
@@ -67,7 +67,7 @@ fun InkToolbar(tools: InkTools, session: InkSession, onHistory: (String, String)
             for (color in InkColor.entries) {
                 val selected = color == brush.color
                 Box(Modifier.size(48.dp).semantics { contentDescription = color.label }
-                    .selectable(selected, role = Role.RadioButton) { select(tools.copy(brush = brush.copy(color = color), erasing = false)) },
+                    .selectable(selected, role = Role.RadioButton) { select(tools.copy(brush = brush.copy(color = color), eraser = null)) },
                     contentAlignment = Alignment.Center) {
                     val ring = if (selected) Modifier.border(2.dp, Color(color.argb), CircleShape) else Modifier
                     Box(ring.padding(5.dp).size(22.dp).background(Color(color.argb), CircleShape))

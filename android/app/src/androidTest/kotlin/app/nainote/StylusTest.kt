@@ -289,7 +289,7 @@ class StylusTest {
         ui.onNodeWithText("压感笔").performScrollTo().performClick()
         ui.onNodeWithText("%.2f×".format(1.37f)).assertIsDisplayed()
         ui.onNodeWithText("完成").performClick()
-        ui.onNodeWithText("整笔擦除").performClick().performClick()
+        ui.onNodeWithText("局部擦除").performScrollTo().performClick().performClick()
         ui.onNodeWithText("%.1f dp".format(31.5f)).assertIsDisplayed()
     }
 }

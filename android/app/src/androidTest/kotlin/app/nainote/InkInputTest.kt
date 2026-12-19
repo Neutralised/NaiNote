@@ -8,6 +8,7 @@ import android.view.MotionEvent
 import android.view.ViewGroup
 import androidx.core.graphics.createBitmap
 import androidx.test.core.app.ActivityScenario
+import app.nainote.feature.ink.Eraser
 import app.nainote.feature.ink.InkTools
 import app.nainote.feature.ink.InkPoint
 import app.nainote.feature.ink.Span
@@ -73,7 +74,7 @@ class InkInputTest {
         page.send(MotionEvent.ACTION_DOWN, 500f, 500f, .85f)
         page.send(MotionEvent.ACTION_UP, 500f, 500f, 0f)
         assertTrue(Color.alpha(page.image().getPixel(500, 500)) > 0)
-        page.tools = InkTools(erasing = true)
+        page.tools = InkTools(eraser = Eraser.Whole)
         page.send(MotionEvent.ACTION_DOWN, 500f, 500f, .5f)
         repeat(PointCodec.MAX_POINTS / 128 + 1) { page.send(MotionEvent.ACTION_MOVE, 510f, 510f, .5f, 127) }
         page.send(MotionEvent.ACTION_UP, 510f, 510f, 0f)
@@ -102,7 +103,7 @@ class InkInputTest {
         withPage(strokes) { page ->
             page.setPageSpace(PageSpace(1f, 90))
             assertTrue(Color.alpha(page.image().getPixel(500, 200)) > 100)
-            page.tools = InkTools(erasing = true)
+            page.tools = InkTools(eraser = Eraser.Whole)
             page.send(MotionEvent.ACTION_DOWN, 500f, 200f, .5f)
             page.send(MotionEvent.ACTION_UP, 500f, 200f, 0f)
             val result = page.image()
@@ -134,7 +135,7 @@ class InkInputTest {
         tap(700f)
         val ids = view.page.objects.map { it.objectId }
         checkDots(true, true)
-        view.tools = InkTools(erasing = true)
+        view.tools = InkTools(eraser = Eraser.Whole)
         view.send(MotionEvent.ACTION_DOWN, 300f, 500f, .5f)
         assertTrue(!session.canUndo && session.undo() == null)
         view.send(MotionEvent.ACTION_UP, 700f, 500f, 0f)
@@ -159,5 +160,36 @@ class InkInputTest {
         assertTrue(!session.canRedo && session.redo() == null)
         view.setViewport(1f, 0f, 0f)
         assertTrue(Color.alpha(view.image().getPixel(500, 500)) > 0)
+    }
+
+    @Test fun partialSweepRepairsZoomAndPreservesSeparateComponents() {
+        val line = Stroke(listOf(InkPoint(.1f, .5f, .8f), InkPoint(.9f, .5f, .8f)))
+        withPage(mutableListOf(line)) { view ->
+            val session = view.page.session
+            view.setViewport(4f, -1.5f, -1.5f)
+            fun checkInk(left: Boolean, middle: Boolean, right: Boolean) {
+                val pixels = view.image()
+                assertTrue(listOf(250, 500, 750).map { Color.alpha(pixels.getPixel(it, 500)) > 0 } == listOf(left, middle, right))
+            }
+            fun sweep(x: Float) {
+                view.send(MotionEvent.ACTION_DOWN, x, 100f, .5f)
+                view.send(MotionEvent.ACTION_UP, x, 900f, .5f)
+            }
+            view.tools = InkTools(eraser = Eraser.Partial)
+            checkInk(true, true, true)
+            sweep(500f)
+            checkInk(true, false, true)
+            view.tools = InkTools(eraser = Eraser.Whole)
+            sweep(250f)
+            checkInk(false, false, true)
+            session.undo()
+            checkInk(true, false, true)
+            session.undo()
+            checkInk(true, true, true)
+            session.redo()
+            checkInk(true, false, true)
+            view.setViewport(1f, 0f, 0f)
+            checkInk(true, false, true)
+        }
     }
 }

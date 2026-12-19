@@ -48,4 +48,38 @@ class StrokeTest {
         assertTrue(split.erase("init", listOf(line.domain)).visible.isEmpty())
         assertEquals(Span(.7f, 1f), split.erase("other", listOf(Span(.2f, .7f))).restore("remote").visible.last().span)
     }
+
+    @Test fun partialSweepCutsSparseLineAtBothTipBoundaries() {
+        val line = Stroke(listOf(point(0f, .5f), point(1f, .5f)), width = .02f)
+        val part = line.visible.single()
+        val gap = part.cuts(point(.5f, 0f), point(.5f, 1f), .04f).single()
+        assertEquals(.45f, gap.start, .00001f)
+        assertEquals(.55f, gap.end, .00001f)
+        assertTrue(part.cuts(point(.1f, .56f), point(.9f, .56f), .04f).isEmpty())
+        val along = part.cuts(point(.2f, .5f), point(.8f, .5f), .04f).single()
+        assertEquals(.15f, along.start, .00001f)
+        assertEquals(.85f, along.end, .00001f)
+    }
+
+    @Test fun repeatedPartialCutsKeepFractionalIndicesAndOriginalMasks() {
+        val line = Stroke(listOf(point(0f, 0f), point(.5f, 0f), point(1f, 0f)), width = .02f,
+            transform = Transform(2f, 0f, .2f, 1f), erasedSpans = mapOf("prior" to listOf(Span(.2f, .4f), Span(1.6f, 2f))))
+        val tap = point(1.2f, 1f)
+        val cut = line.visible.last().cuts(tap, tap, .08f).single()
+        assertEquals(.9f, cut.start, .00001f)
+        assertEquals(1.1f, cut.end, .00001f)
+        val result = line.erase("new", listOf(cut))
+        assertEquals(3, result.visible.size)
+        assertEquals(line.erasedSpans, result.restore("new").erasedSpans)
+        assertArrayEquals(line.pointsBin, result.pointsBin)
+    }
+
+    @Test fun partialEraserUsesPressureAndRemovesWholeDots() {
+        val tap = point(.5f, .5f)
+        val dot = Stroke(listOf(tap, InkPoint(.5f, .5f, 0f)))
+        assertEquals(listOf(dot.domain), dot.visible.single().cuts(tap, tap, .01f))
+        val line = Stroke(listOf(InkPoint(0f,.5f,0f), InkPoint(1f,.5f,1f)), width = .1f)
+        val gap = line.visible.single().cuts(tap, tap, .05f).single()
+        assertTrue(gap.start > .4f && gap.end > .6f)
+    }
 }

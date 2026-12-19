@@ -166,12 +166,17 @@ class InkView(
     private fun eraseSamples(first: Int) {
         val reach = radius * space.displayWidth / (width * zoom.scale)
         val changed = mutableListOf<Stroke>()
+        val mode = checkNotNull(current.eraser)
+        val sweeps = (first..preview.lastIndex).map { Sweep(preview[maxOf(0, it - 1)], preview[it], reach) }
+        val hits = mutableListOf<Span>()
         for (index in strokes.indices) {
             val stroke = strokes[index]
-            val hits = stroke.visible.filter { part ->
-                (first..preview.lastIndex).any { i ->
-                    part.hit(preview[maxOf(0, i - 1)], preview[i], reach)
-                }
+            hits.clear()
+            for (part in stroke.visible) for (sweep in sweeps) {
+                val ranges = part.intersections(sweep, mode)
+                if (ranges.isEmpty()) continue
+                hits.addAll(ranges)
+                if (mode == Eraser.Whole) break
             }
             if (hits.isEmpty()) continue
             if (originals.isEmpty()) {
@@ -179,7 +184,7 @@ class InkView(
                 detail?.catchUp(strokes)
             }
             originals.putIfAbsent(index, stroke)
-            strokes[index] = stroke.erase(eraseId, hits.map { it.span })
+            strokes[index] = stroke.erase(eraseId, hits)
             changed.add(stroke)
         }
         if (changed.isNotEmpty()) repair(changed)

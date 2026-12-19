@@ -1,7 +1,6 @@
 package app.nainote.feature.ink
 
 import kotlin.math.max
-import kotlin.math.min
 
 enum class InkColor(val label: String, val argb: Int) {
     Black("墨黑", 0xFF242B38.toInt()), Blue("靛蓝", 0xFF3553CD.toInt()),
@@ -17,7 +16,10 @@ data class Brush(val color: InkColor = InkColor.Blue, val width: Float = 1f) {
     companion object { val WIDTHS = .25f..4f }
 }
 
-data class InkTools(val brush: Brush = Brush(), val erasing: Boolean = false, val eraserDiameterDp: Float = 20f) {
+enum class Eraser(val label: String) { Whole("整笔擦除"), Partial("局部擦除") }
+
+data class InkTools(val brush: Brush = Brush(), val eraser: Eraser? = null, val eraserDiameterDp: Float = 20f) {
+    val erasing get() = eraser != null
     init { require(eraserDiameterDp in DIAMETERS) }
 
     companion object { val DIAMETERS = 4f..64f }
@@ -100,51 +102,27 @@ class VisiblePart internal constructor(val span: Span, val points: List<InkPoint
     val top = points.minOf { it.y } - pad
     val bottom = points.maxOf { it.y } + pad
 
-    fun hit(from: InkPoint, to: InkPoint, radius: Float): Boolean {
-        require(radius.isFinite() && radius >= 0f)
-        if (max(from.x, to.x) + radius < left || min(from.x, to.x) - radius > right ||
-            max(from.y, to.y) + radius < top || min(from.y, to.y) - radius > bottom) return false
-        val ex = to.x - from.x
-        val ey = to.y - from.y
-        val length = ex * ex + ey * ey
-        fun touches(p: InkPoint, reach: Float): Boolean {
-            val dx = p.x - from.x
-            val dy = p.y - from.y
-            val t = if (length == 0f) 0f else ((dx * ex + dy * ey) / length).coerceIn(0f, 1f)
-            val x = dx - ex * t
-            val y = dy - ey * t
-            return x * x + y * y <= reach * reach
+    fun hit(from: InkPoint, to: InkPoint, radius: Float) =
+        intersections(Sweep(from, to, radius), Eraser.Whole).isNotEmpty()
+
+    fun cuts(from: InkPoint, to: InkPoint, radius: Float) =
+        intersections(Sweep(from, to, radius), Eraser.Partial)
+
+    internal fun intersections(sweep: Sweep, mode: Eraser): List<Span> {
+        if (!sweep.overlaps(left, top, right, bottom)) return emptyList()
+        // A stylus tap may include a second, zero-pressure lift sample at the same position.
+        if (points.all { it.x == points.first().x && it.y == points.first().y }) {
+            return if (sweep.touches(points.first(), radii.first())) listOf(span) else emptyList()
         }
-        if (touches(points.first(), radius + radii.first())) return true
+        val ranges = mutableListOf<Span>()
         for (i in 1 until points.size) {
-            val a = points[i - 1]
-            val b = points[i]
-            val dx = b.x - a.x
-            val dy = b.y - a.y
-            if (dx == 0f && dy == 0f) continue
-            val reach = radius + radii[i - 1]
-            if (touches(a, reach) || touches(b, radius + radii[i])) return true
-            val det = ex * dy - ey * dx
-            if (det != 0f) {
-                val t = ((a.x - from.x) * dy - (a.y - from.y) * dx) / det
-                val u = ((a.x - from.x) * ey - (a.y - from.y) * ex) / det
-                if (t in 0f..1f && u in 0f..1f) return true
-            }
-            // Minimise squared distance minus squared interpolated reach at each sweep endpoint.
-            val dr = radii[i] - radii[i - 1]
-            val quadratic = dx * dx + dy * dy - dr * dr
-            if (quadratic <= 0f) continue
-            fun tip(p: InkPoint): Boolean {
-                val x = p.x - a.x
-                val y = p.y - a.y
-                val t = ((x * dx + y * dy + reach * dr) / quadratic).coerceIn(0f, 1f)
-                val rx = x - t * dx
-                val ry = y - t * dy
-                val r = reach + t * dr
-                return rx * rx + ry * ry <= r * r
-            }
-            if (tip(from) || tip(to)) return true
+            // Clipped endpoints can be fractional. Interior vertices retain the original sample index.
+            val end = if (i == points.lastIndex) span.end else (span.start.toInt() + i).toFloat()
+            val start = if (i == 1) span.start else (span.start.toInt() + i - 1).toFloat()
+            val cut = sweep.cut(points[i - 1], points[i], radii[i - 1], radii[i], start, end, mode) ?: continue
+            if (mode == Eraser.Whole) return listOf(span)
+            ranges.add(cut)
         }
-        return false
+        return mergeSpans(ranges)
     }
 }

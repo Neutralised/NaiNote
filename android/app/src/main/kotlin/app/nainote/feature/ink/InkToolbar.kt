@@ -22,13 +22,20 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
 @Composable
-fun InkToolbar(tools: InkTools, select: (InkTools) -> Unit) {
+fun InkToolbar(tools: InkTools, session: InkSession, onHistory: (String, String) -> Unit, select: (InkTools) -> Unit) {
     val brush = tools.brush
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         // Match the unzoomed reader column, including its horizontal page margins.
         val pageWidth = (maxWidth - 32.dp).coerceIn(1.dp, 760.dp)
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically) {
+            TextButton(enabled = session.canUndo, onClick = {
+                session.undo()?.let { onHistory(it, "已撤销") }
+            }) { Text("撤销") }
+            TextButton(enabled = session.canRedo, onClick = {
+                session.redo()?.let { onHistory(it, "已重做") }
+            }) { Text("重做") }
+            DividerMark()
             ToolChip("压感笔", !tools.erasing, { select(tools.copy(erasing = false)) }) {
                 SizeControl("笔刷粗细", brush.width, Brush.WIDTHS, "%.2f×".format(brush.width),
                     { select(tools.copy(brush = brush.copy(width = it))) }) {

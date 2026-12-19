@@ -8,6 +8,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import app.nainote.feature.ink.InkPoint
 import app.nainote.feature.ink.InkView
+import app.nainote.feature.ink.InkSession
 import app.nainote.feature.ink.Stroke
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -29,12 +30,12 @@ class InkDetailTest {
         ActivityScenario.launch(ReaderPreviewActivity::class.java).use { scenario ->
             var scaled = 0
             scenario.onActivity {
-                view = InkView(it, strokes) {}
+                view = InkView(it, InkSession().page("test").also { layer -> layer.strokes.addAll(strokes) }) {}
                 it.setContentView(view, android.view.ViewGroup.LayoutParams(800, 800))
                 view.layout(0, 0, 800, 800)
                 view.setViewport(4f, -1.5f, -1.5f)
                 scaled = draw()
-                strokes.add(line(.5625f))
+                view.page.strokes.add(line(.5625f))
             }
             val deadline = android.os.SystemClock.elapsedRealtime() + 5000
             var sharp = scaled

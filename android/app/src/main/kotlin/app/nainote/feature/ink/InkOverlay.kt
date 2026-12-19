@@ -17,7 +17,7 @@ import app.nainote.feature.reader.PageZoom
 import app.nainote.feature.reader.PageSpace
 
 @Composable
-fun InkOverlay(router: PenRouter, space: PageSpace, zoom: PageZoom, strokes: MutableList<Stroke>, tools: InkTools, report: (String) -> Unit) {
+fun InkOverlay(router: PenRouter, space: PageSpace, zoom: PageZoom, ink: InkPage, tools: InkTools, report: (String) -> Unit) {
     val page = remember { PenPage() }
     DisposableEffect(router, page) {
         router.pages.add(page)
@@ -26,7 +26,7 @@ fun InkOverlay(router: PenRouter, space: PageSpace, zoom: PageZoom, strokes: Mut
     val status = rememberUpdatedState(report)
     AndroidView(
         modifier = Modifier.fillMaxSize().onGloballyPositioned { page.layout = it },
-        factory = { context -> InkView(context, strokes) { status.value(it) } },
+        factory = { context -> InkView(context, ink) { status.value(it) } },
         update = {
             page.view = it
             it.tools = tools

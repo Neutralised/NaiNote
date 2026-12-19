@@ -27,9 +27,17 @@ import kotlinx.coroutines.withContext
 @SuppressLint("ClickableViewAccessibility") // Freehand input has no click action.
 class InkView(
     context: Context,
-    private val strokes: MutableList<Stroke>,
+    val page: InkPage,
     private val report: (String) -> Unit
 ) : View(context) {
+    private val strokes get() = page.strokes
+    private val refresh: (Collection<Stroke>) -> Unit = { dirty ->
+        // More than one edit may arrive before onDraw catches up with new strokes.
+        history?.catchUp(strokes)
+        detail?.catchUp(strokes)
+        repair(dirty)
+        invalidate()
+    }
     private var space = PageSpace(1f)
     fun setPageSpace(value: PageSpace) {
         if (space == value) return
@@ -75,6 +83,7 @@ class InkView(
             if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_POINTER_DOWN) return false
             if (event.getToolType(changed) != MotionEvent.TOOL_TYPE_STYLUS ||
                 event.getX(changed) !in 0f..width.toFloat() || event.getY(changed) !in 0f..height.toFloat()) return false
+            if (!page.session.begin(page)) return false
             active = event.getPointerId(changed)
             current = tools
             if (current.erasing) eraseId = newId()
@@ -108,14 +117,18 @@ class InkView(
         if (up) {
             if (current.erasing) {
                 val count = originals.size
+                val edit = if (count == 0) null else InkEdit(page, eraseId,
+                    originals.keys.associateWith { strokes[it].erasedSpans.getValue(eraseId) })
                 originals.clear()
-                return finish("已擦除 $count 笔 · 本页 ${visibleCount} 笔")
+                return finish("已擦除 $count 笔 · 本页 ${visibleCount} 笔", edit)
             }
             val brush = current.brush
-            strokes.add(Stroke(preview, brush = brush.preset, width = brush.baseWidth, color = brush.color.argb))
+            val stroke = Stroke(preview, brush = brush.preset, width = brush.baseWidth, color = brush.color.argb)
+            strokes.add(stroke)
+            val edit = InkEdit(page, "init", mapOf(strokes.lastIndex to listOf(stroke.domain)))
             if (visibleCount == 1 && zoom.scale > 1f) detail = InkLayer(width, height, zoom, space)
             val range = "%.2f–%.2f".format(preview.minOf { it.pressure }, preview.maxOf { it.pressure })
-            return finish("本页 ${visibleCount} 笔 · ${preview.size} 点（历史 $historical）· 压力 $range")
+            return finish("本页 ${visibleCount} 笔 · ${preview.size} 点（历史 $historical）· 压力 $range", edit)
         }
         invalidate()
         return true
@@ -178,13 +191,14 @@ class InkView(
         requestDetail()
     }
 
-    private fun finish(message: String, detached: Boolean = false): Boolean {
+    private fun finish(message: String, edit: InkEdit? = null, detached: Boolean = false): Boolean {
         if (originals.isNotEmpty()) {
             originals.forEach { (index, stroke) -> strokes[index] = stroke }
             if (!detached) repair(originals.values)
             originals.clear()
         }
         active = MotionEvent.INVALID_POINTER_ID
+        page.session.finish(page, edit)
         preview = mutableListOf()
         parent?.requestDisallowInterceptTouchEvent(false)
         invalidate()
@@ -236,11 +250,13 @@ class InkView(
         redraw?.cancel()
         detail = null
         history = null
+        page.listeners.remove(refresh)
         super.onDetachedFromWindow()
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        page.listeners.add(refresh)
         requestDetail()
     }
 

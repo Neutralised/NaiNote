@@ -13,6 +13,7 @@ import app.nainote.feature.ink.InkPoint
 import app.nainote.feature.ink.Span
 import app.nainote.feature.reader.PageSpace
 import app.nainote.feature.ink.InkView
+import app.nainote.feature.ink.InkSession
 import app.nainote.feature.ink.PointCodec
 import app.nainote.feature.ink.Stroke
 import org.junit.Assert.assertTrue
@@ -22,7 +23,7 @@ class InkInputTest {
     private fun withPage(strokes: MutableList<Stroke> = mutableListOf(), test: (InkView) -> Unit) {
         ActivityScenario.launch(ReaderPreviewActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
-                val view = InkView(activity, strokes) {}
+                val view = InkView(activity, InkSession().page("test").also { layer -> layer.strokes.addAll(strokes) }) {}
                 activity.setContentView(view, ViewGroup.LayoutParams(1000, 1000))
                 view.layout(0, 0, 1000, 1000)
                 test(view)
@@ -86,7 +87,7 @@ class InkInputTest {
             page.setPageSpace(PageSpace(1.5f, 90))
             page.send(MotionEvent.ACTION_DOWN, 720f, 120f, .8f)
             page.send(MotionEvent.ACTION_UP, 720f, 120f, 0f)
-            val point = strokes.single().points.first()
+            val point = page.page.objects.single().points.first()
             assertTrue(kotlin.math.abs(point.x - .2f) < .0001f && kotlin.math.abs(point.y - .3f) < .0001f)
             page.layout(0, 0, 600, 900)
             page.setPageSpace(PageSpace(1.5f))
@@ -107,9 +108,56 @@ class InkInputTest {
             val result = page.image()
             assertTrue(Color.alpha(result.getPixel(500, 200)) == 0)
             assertTrue(Color.alpha(result.getPixel(500, 800)) > 100)
-            val saved = strokes.single()
+            val saved = page.page.objects.single()
             assertTrue(line.objectId == saved.objectId && line.pointsBin.contentEquals(saved.pointsBin))
             assertTrue(saved.erasedSpans.size == 2 && saved.visible.single().span == Span(.6f, 1f))
+            page.page.session.undo()
+            assertTrue(page.page.objects.single().erasedSpans == line.erasedSpans)
+            page.page.session.redo()
+            assertTrue(page.page.objects.single().erasedSpans == saved.erasedSpans)
         }
+    }
+
+    @Test fun historyRepairsZoomedInkAndGroupsSweepsWithoutLosingRedo() = withPage { view ->
+        val session = view.page.session
+        fun tap(x: Float) {
+            view.send(MotionEvent.ACTION_DOWN, x, 500f, .8f)
+            view.send(MotionEvent.ACTION_UP, x, 500f, 0f)
+        }
+        fun checkDots(left: Boolean, right: Boolean) {
+            val bitmap = view.image()
+            assertTrue((Color.alpha(bitmap.getPixel(300, 500)) > 0) == left)
+            assertTrue((Color.alpha(bitmap.getPixel(700, 500)) > 0) == right)
+        }
+        view.setViewport(4f, -1.5f, -1.5f)
+        tap(300f)
+        tap(700f)
+        val ids = view.page.objects.map { it.objectId }
+        checkDots(true, true)
+        view.tools = InkTools(erasing = true)
+        view.send(MotionEvent.ACTION_DOWN, 300f, 500f, .5f)
+        assertTrue(!session.canUndo && session.undo() == null)
+        view.send(MotionEvent.ACTION_UP, 700f, 500f, 0f)
+        checkDots(false, false)
+        session.undo()
+        checkDots(true, true)
+        tap(100f)
+        view.send(MotionEvent.ACTION_DOWN, 300f, 500f, .5f)
+        view.send(MotionEvent.ACTION_CANCEL, 300f, 500f, .5f)
+        assertTrue(session.canRedo)
+        session.redo()
+        checkDots(false, false)
+        session.undo()
+        session.undo()
+        checkDots(true, false)
+        assertTrue(view.page.objects.last().erasedSpans.keys == setOf("init"))
+        session.redo()
+        checkDots(true, true)
+        assertTrue(view.page.objects.map { it.objectId } == ids)
+        view.tools = InkTools()
+        tap(500f)
+        assertTrue(!session.canRedo && session.redo() == null)
+        view.setViewport(1f, 0f, 0f)
+        assertTrue(Color.alpha(view.image().getPixel(500, 500)) > 0)
     }
 }

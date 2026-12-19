@@ -239,6 +239,32 @@ class StylusTest {
         ui.onNodeWithText("本页 2 笔 · 4 点", substring = true).assertIsDisplayed()
     }
 
+    @Test fun historySurvivesRotationAndFollowsNoteAcrossPages() {
+        fun action(text: String) = ui.onNodeWithText(text).performScrollTo()
+        action("撤销").assertIsNotEnabled()
+        action("重做").assertIsNotEnabled()
+        write(MotionEvent.ACTION_UP)
+        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("第 2 页   /   4"))
+        write(MotionEvent.ACTION_UP, 2)
+        action("撤销").performClick()
+        ui.onNodeWithText("第 2 页 · 已撤销").assertIsDisplayed()
+        ui.activityRule.scenario.recreate()
+        action("撤销").performClick()
+        ui.onNodeWithText("第 1 页 · 已撤销").assertIsDisplayed()
+        action("撤销").assertIsNotEnabled()
+        ui.onNodeWithText("PDF 组件").performClick()
+        ui.onNodeWithText("第 1 页 · 已撤销").assertDoesNotExist()
+        action("重做").assertIsNotEnabled()
+        action("撤销").assertIsNotEnabled()
+        ui.onNodeWithText("定位样本").performClick()
+        ui.waitUntil(10000) { ui.onAllNodes(hasScrollToIndexAction()).fetchSemanticsNodes().isNotEmpty() }
+        action("重做").performClick()
+        ui.onNodeWithText("第 1 页 · 已重做").assertIsDisplayed()
+        action("重做").performClick()
+        ui.onNodeWithText("第 2 页 · 已重做").assertIsDisplayed()
+        action("重做").assertIsNotEnabled()
+    }
+
     @Test fun slidersResizePreviewsAndKeepIndependentSettings() {
         fun adjust(label: String, preview: String, value: Float) {
             val slider = ui.onNodeWithContentDescription(label)

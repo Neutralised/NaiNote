@@ -19,14 +19,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.activity.viewModels
 import androidx.lifecycle.ViewModel
-import app.nainote.feature.ink.Stroke
+import app.nainote.feature.ink.InkSession
 import app.nainote.feature.ink.InkTools
 import app.nainote.feature.ink.InkToolbar
 import app.nainote.feature.reader.Reader
 
 class PreviewInk : ViewModel() {
-    val pages = mutableMapOf<String, MutableList<Stroke>>()
+    val notes = mutableMapOf<Boolean, PreviewNote>()
     var tools by mutableStateOf(InkTools())
+}
+
+class PreviewNote {
+    val session = InkSession()
     var status by mutableStateOf("手写笔书写 · 手指滚动 · 笔迹仅本次预览有效")
 }
 
@@ -43,9 +47,9 @@ class ReaderPreviewActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFF00685C), surface = Color.White)) {
                 var reference by rememberSaveable { mutableStateOf(false) }
-                val fixture by produceState<Fixture?>(null, reference) {
-                    value = null
-                    value = loadFixture(reference)
+                val note = ink.notes.getOrPut(reference) { PreviewNote() }
+                val fixture by key(reference) {
+                    produceState<Fixture?>(null) { value = loadFixture(reference) }
                 }
                 Surface(color = Color(0xFFF0F4F3)) {
                     Column(Modifier.fillMaxSize().safeDrawingPadding()) {
@@ -60,15 +64,18 @@ class ReaderPreviewActivity : ComponentActivity() {
                             Text("API ${Build.VERSION.SDK_INT}  ·  ${Build.SUPPORTED_ABIS.joinToString()}",
                                 style = MaterialTheme.typography.labelMedium)
                         }
-                        InkToolbar(ink.tools) { ink.tools = it }
-                        Text(ink.status, Modifier.padding(start = 18.dp, bottom = 8.dp),
+                        InkToolbar(ink.tools, note.session, { id, action ->
+                            val index = fixture?.note?.pages?.indexOfFirst { it.unitId == id } ?: -1
+                            note.status = if (index >= 0) "第 ${index + 1} 页 · $action" else action
+                        }) { ink.tools = it }
+                        Text(note.status, Modifier.padding(start = 18.dp, bottom = 8.dp),
                             style = MaterialTheme.typography.labelMedium)
                         HorizontalDivider()
                         val document = fixture
                         if (document == null) LinearProgressIndicator(Modifier.fillMaxWidth())
                         else Reader(document.file, document.note, Modifier.fillMaxSize()) { page, ordinal, zoom ->
-                            InkOverlay(router, page.space, zoom, ink.pages.getOrPut(page.unitId) { mutableListOf() }, ink.tools) {
-                                ink.status = "第 ${ordinal} 页 · $it"
+                            InkOverlay(router, page.space, zoom, note.session.page(page.unitId), ink.tools) {
+                                note.status = "第 ${ordinal} 页 · $it"
                             }
                         }
                     }

@@ -30,7 +30,7 @@ data class Page(override val unitId: String, val source: PdfSource, val extraRot
     val space = PageSpace(source.height / source.width, extraRotation)
 }
 
-/** Width-based intrinsic coordinates. Source rotation is already applied by PdfRenderer. */
+/** Width-based intrinsic coordinates. Source rotation is already applied by PDFium. */
 data class PageSpace(val height: Float, val degrees: Int = 0) {
     init { require(height.isFinite() && height > 0 && degrees in turns) }
     val displayWidth = if (degrees % 180 == 0) 1f else height

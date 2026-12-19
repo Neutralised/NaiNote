@@ -1,6 +1,6 @@
 # NaiNote Android
 
-用 Android Studio 打开 `android/`，选择 `app` 的 debug 变体。使用 JDK 21、Android SDK 36，最低 API 26。工程固定 NDK 28.2.13676358，为后续 Rust 绑定预留。配置 `JAVA_HOME` 和 `ANDROID_HOME` 后在本目录执行以下命令。
+用 Android Studio 打开 `android/`，选择 `app` 的 debug 变体。使用 JDK 21、Android SDK 36，最低 API 26。工程固定 NDK 28.2.13676358，用于编译 PDFium 的 JNI 桥，后续 Rust 绑定共用此版本。配置 `JAVA_HOME` 和 `ANDROID_HOME` 后在本目录执行以下命令。
 
 ```powershell
 .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
@@ -9,6 +9,16 @@
 ```
 
 后两条命令需要连接测试设备。调试包位于 `app/build/outputs/apk/debug/app-debug.apk`。启动后顶部显示系统报告的 API 和 ABI 列表。点击第 1 页下的批注卡，检查长正文和公式源码，收起后向下滚动。第 2 页有短批注，第 3 页没有批注卡，第 4 页可展开末页批注。
+
+## PDFium 构建与验证
+
+`app:buildPdfium` 从 [pdfium-binaries 的 chromium/8206 发布包](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium/8206) 获取未启用 V8 和 XFA 的 Android 库。首次构建需要能访问 GitHub API 和发布附件。Gradle 按 ABI 校验 SHA-256，然后用 NDK Clang 编译 `app/src/main/c/pdfium.c`。支持 `arm64-v8a`、`armeabi-v7a`、`x86_64` 和 `x86`。APK 的 `assets/pdfium/` 包含版本及许可证。
+
+下载缓存为 `GRADLE_USER_HOME/caches/nainote-pdfium/8206/`。网络受限时可将上述发布中的 `pdfium-android-{arm64,arm,x64,x86}.tgz` 四份原始压缩包放入此目录。其余依赖已缓存时可用 `./gradlew --offline :app:assembleDebug`。升级时一并更新版本、发布附件 ID 和摘要，复测所有目标 ABI。生成的库和头文件留在构建目录。
+
+PDFium 调用在后台串行执行。只读文件描述符在文档关闭后释放，每次绘制或查找链接后释放页面。整页与高清局部按相同的视窗变换绘制，表单控件另绘一次。仅手指轻点触发链接，内部目标选择阅读顺序中的首个可见副本，HTTP 和 HTTPS 交给系统浏览器。未提供表单填写或原件编辑。
+
+调试包默认打开四页定位样本。点击顶部“PDF 组件”切换至[双页参考样本](../docs/assets/pdf_reference.pdf)，点击“定位样本”返回。`PdfReferenceTest` 检查裁剪与旋转后的靶心、高清窗口、蓝框、表单区域字迹、缺失外观提示和重排后的链接跳转。原版样本第二页应显示一个蓝框和一份 `42`，没有保存外观的便签即使显示默认图标也应保留提示。像素测试不识别具体文本或重复叠绘，需目视核对。
 
 ## 代码边界
 

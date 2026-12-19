@@ -9,6 +9,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -32,7 +33,11 @@ class ReaderPreviewActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFF00685C), surface = Color.White)) {
-                val fixture by produceState<Fixture?>(null) { value = loadFixture() }
+                var reference by rememberSaveable { mutableStateOf(false) }
+                val fixture by produceState<Fixture?>(null, reference) {
+                    value = null
+                    value = loadFixture(reference)
+                }
                 Surface(color = Color(0xFFF0F4F3)) {
                     Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                         Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
@@ -40,6 +45,9 @@ class ReaderPreviewActivity : ComponentActivity() {
                             Text("NaiNote", color = MaterialTheme.colorScheme.primary,
                                 style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                             Spacer(Modifier.weight(1f))
+                            TextButton(onClick = { reference = !reference }) {
+                                Text(if (reference) "定位样本" else "PDF 组件")
+                            }
                             Text("API ${Build.VERSION.SDK_INT}  ·  ${Build.SUPPORTED_ABIS.joinToString()}",
                                 style = MaterialTheme.typography.labelMedium)
                         }

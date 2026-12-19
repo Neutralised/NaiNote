@@ -1,5 +1,10 @@
 package app.nainote.feature.reader
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.widget.Toast
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -91,7 +96,12 @@ private fun Pages(pdf: OpenPdf, note: NoteView, modifier: Modifier, overlay: @Co
                             Text("${(zoom.scale * 100).toInt()}% · 复位")
                         }
                     }
-                    PageImage(pdf, page, zoom, ordinal, overlay)
+                    PageImage(pdf, page, zoom, ordinal, overlay) { target ->
+                        val index = note.visible.indexOfFirst {
+                            it is Page && it.source.hash == page.source.hash && it.source.pageIndex == target
+                        }
+                        if (index >= 0) state.requestScrollToItem(index)
+                    }
                 }
             }
         }
@@ -102,7 +112,11 @@ private data class Detail(val window: PdfWindow, val image: ImageBitmap)
 
 @Composable
 private fun PageImage(pdf: OpenPdf, page: Page, zoom: PageZoom, ordinal: Int,
-                      overlay: @Composable (Page, Int, PageZoom) -> Unit) = key(pdf, page) {
+                      overlay: @Composable (Page, Int, PageZoom) -> Unit,
+                      navigate: (Int) -> Unit) = key(pdf, page) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val onNavigate by rememberUpdatedState(navigate)
     var size by remember { mutableStateOf(IntSize.Zero) }
     var error by remember { mutableStateOf<String?>(null) }
     val image by produceState<RenderedPage?>(null, size.width) {
@@ -111,9 +125,24 @@ private fun PageImage(pdf: OpenPdf, page: Page, zoom: PageZoom, ordinal: Int,
     val base = image
     if (error != null) Text(error!!)
     else {
+        if (base?.missingAppearance == true) Text("本页部分批注或表单缺少保存的外观，请查看原件")
         if (base?.aligned == false) Text("PDF 页面尺寸或方向与记录不符，本页只读")
         Box(Modifier.fillMaxWidth().aspectRatio(base?.ratio ?: (page.space.displayWidth / page.space.displayHeight)).background(Color.White)
-            .pageGestures(zoom).onSizeChanged { size = it }, contentAlignment = Alignment.Center) {
+            .pageGestures(zoom) { x, y ->
+                if (image?.aligned == true) scope.launch(Dispatchers.Main.immediate) {
+                    readPdf({ Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }) {
+                        when (val link = pdf.linkAt(page, x, y)) {
+                            is PdfLink.Destination -> onNavigate(link.index)
+                            is PdfLink.Web -> try {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, link.uri).addCategory(Intent.CATEGORY_BROWSABLE))
+                            } catch (_: ActivityNotFoundException) {
+                                Toast.makeText(context, "没有可打开此链接的浏览器", Toast.LENGTH_SHORT).show()
+                            }
+                            null -> Unit
+                        }
+                    }
+                }
+            }.onSizeChanged { size = it }, contentAlignment = Alignment.Center) {
             if (base == null) CircularProgressIndicator()
             else {
                 val window = PdfWindow(zoom.scale, zoom.x, zoom.y)

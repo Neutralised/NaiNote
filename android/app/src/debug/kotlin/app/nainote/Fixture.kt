@@ -50,12 +50,20 @@ private fun parseBlock(raw: JSONObject): Block {
     }
 }
 
-suspend fun Context.loadFixture(): Fixture = withContext(Dispatchers.IO) {
-    val json = JSONObject(assets.open("reader.json").bufferedReader().use { it.readText() })
-    require(json.getInt("fixtureVersion") == 2)
-    val bytes = assets.open("reader.pdf").use { it.readBytes() }
+suspend fun Context.loadFixture(reference: Boolean = false): Fixture = withContext(Dispatchers.IO) {
+    val bytes = assets.open(if (reference) "pdf_reference.pdf" else "reader.pdf").use { it.readBytes() }
     val hash = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
-    require(hash == json.getString("sha256")) { "PDF fixture checksum mismatch" }
+    val note = if (reference) {
+        NoteView(listOf(
+            Page("reference-target", PdfSource(hash, 0, ViewBox(10f, 20f, 610f, 820f), 90)),
+            Page("reference-controls", PdfSource(hash, 1, ViewBox(0f, 0f, 800f, 600f), 0))
+        ))
+    } else {
+        val json = JSONObject(assets.open("reader.json").bufferedReader().use { it.readText() })
+        require(json.getInt("fixtureVersion") == 2)
+        require(hash == json.getString("sha256")) { "PDF fixture checksum mismatch" }
+        NoteView(json.getJSONArray("units").objects { parseUnit(it, hash) })
+    }
     val file = File(cacheDir, "$hash.pdf")
     if (!file.isFile || file.length() != bytes.size.toLong() || !file.readBytes().contentEquals(bytes)) {
         val temp = File.createTempFile("reader", ".tmp", cacheDir)
@@ -66,5 +74,5 @@ suspend fun Context.loadFixture(): Fixture = withContext(Dispatchers.IO) {
             temp.delete()
         }
     }
-    Fixture(file, NoteView(json.getJSONArray("units").objects { parseUnit(it, hash) }))
+    Fixture(file, note)
 }

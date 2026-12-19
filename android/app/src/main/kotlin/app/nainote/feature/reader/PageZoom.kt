@@ -63,16 +63,28 @@ class PageZoom(scale: Float = 1f, x: Float = 0f, y: Float = 0f) {
     }
 }
 
-fun Modifier.pageGestures(zoom: PageZoom) = clipToBounds().pointerInput(zoom) {
+fun Modifier.pageGestures(zoom: PageZoom, onTap: (Float, Float) -> Unit = { _, _ -> }) = clipToBounds().pointerInput(zoom) {
     awaitEachGesture {
         var captured = false
         var delegated = false
         var travel = Offset.Zero
         var pen = false
+        var start: Offset? = null
+        var tap = true
         do {
             val event = awaitPointerEvent(PointerEventPass.Initial)
             val contacts = event.changes.filter { it.pressed }
             if (contacts.any { it.type != PointerType.Touch }) pen = true
+            val finger = event.changes.singleOrNull()
+            if (finger == null || finger.type != PointerType.Touch || finger.isConsumed) tap = false
+            if (tap && finger != null) {
+                val origin = start ?: finger.position.also { start = it }
+                if ((finger.position - origin).getDistance() > viewConfiguration.touchSlop) tap = false
+                if (tap && finger.previousPressed && !finger.pressed && !captured && !delegated) {
+                    onTap((finger.position.x / size.width - zoom.x) / zoom.scale,
+                        (finger.position.y / size.height - zoom.y) / zoom.scale)
+                }
+            }
             if (pen || contacts.isEmpty() || delegated) continue
             var pan = event.calculatePan()
             val focus = event.calculateCentroid(useCurrent = false)

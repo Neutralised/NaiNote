@@ -45,7 +45,9 @@ flowchart TB
 | --- | --- | --- |
 | Web | Vue 3、PDF.js | Rust 编译成浏览器可执行的 WebAssembly，IndexedDB 存本地数据 |
 | Windows | Tauri 2 承载 Web 界面，PDF.js 绘制底图 | 界面调用桌面进程中的 Rust 核心，SQLite 与应用私有文件存储 |
-| Android 平板、手机 | Kotlin、Compose、PdfRenderer | 通过原生绑定调用 Rust 核心，Room 管理 SQLite，附件放在私有目录 |
+| Android 平板、手机 | Kotlin、Compose、应用内置 PDFium | 通过原生绑定调用 Rust 核心，Room 管理 SQLite，附件放在私有目录 |
+
+Android 底图适配器通过 JNI 调用 PDFium，负责整页与局部高清渲染，处理原有批注、表单静态外观和链接目标。共享核心管理页面编排、手写对象与编辑历史。PDFium 的句柄、位图和缓存只在设备本地使用，不写入文档或同步。各端只读原件，PDF 导出仍由独立导出器保留文字和矢量内容。
 
 每台设备独立编辑自己的副本。同一设备上，每个可写副本由一个编辑会话串行处理本地提交和远端导入。桌面界面与 Rust 进程共用同一个会话。
 

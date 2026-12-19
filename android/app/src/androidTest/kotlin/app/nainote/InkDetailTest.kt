@@ -1,0 +1,59 @@
+package app.nainote
+
+import android.graphics.Canvas
+import android.graphics.Color
+import android.os.Bundle
+import androidx.core.graphics.createBitmap
+import androidx.test.core.app.ActivityScenario
+import androidx.test.platform.app.InstrumentationRegistry
+import app.nainote.feature.ink.InkPoint
+import app.nainote.feature.ink.InkView
+import app.nainote.feature.ink.InkSession
+import app.nainote.feature.ink.Stroke
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class InkDetailTest {
+    @Test fun zoomSharpensEdgesAndKeepsNewInkAligned() {
+        val device = InstrumentationRegistry.getInstrumentation()
+        val pixels = createBitmap(800, 800)
+        val canvas = Canvas(pixels)
+        fun line(y: Float) = Stroke(listOf(InkPoint(.4f, y, .6f), InkPoint(.6f, y, .6f)))
+        val strokes = mutableListOf(line(.5f))
+        lateinit var view: InkView
+        fun alpha(y: Int) = Color.alpha(pixels.getPixel(400, y))
+        fun draw(): Int {
+            pixels.eraseColor(Color.TRANSPARENT)
+            view.draw(canvas)
+            return (380..420).count { alpha(it) in 1..254 }
+        }
+        ActivityScenario.launch(ReaderPreviewActivity::class.java).use { scenario ->
+            var scaled = 0
+            scenario.onActivity {
+                view = InkView(it, InkSession().page("test").also { layer -> layer.strokes.addAll(strokes) }) {}
+                it.setContentView(view, android.view.ViewGroup.LayoutParams(800, 800))
+                view.layout(0, 0, 800, 800)
+                view.setViewport(4f, -1.5f, -1.5f)
+                scaled = draw()
+                view.page.strokes.add(line(.5625f))
+            }
+            val deadline = android.os.SystemClock.elapsedRealtime() + 5000
+            var sharp = scaled
+            while (sharp > 2 && android.os.SystemClock.elapsedRealtime() < deadline) {
+                Thread.sleep(32)
+                scenario.onActivity { sharp = draw() }
+            }
+            device.sendStatus(2, Bundle().apply { putString("stream", "4x partial pixels: $scaled -> $sharp\n") })
+            assertTrue(sharp <= 2 && sharp < scaled)
+            assertTrue(alpha(400) == 255 && alpha(600) == 255)
+            scenario.onActivity {
+                view.setViewport(4f, -1.5f, -1.75f)
+                draw()
+                assertTrue(alpha(200) == 255 && alpha(600) == 0)
+                view.setViewport(1f, 0f, 0f)
+                draw()
+                assertTrue(alpha(200) == 0 && alpha(400) == 255 && alpha(450) == 255)
+            }
+        }
+    }
+}

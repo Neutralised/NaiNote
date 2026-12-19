@@ -1,0 +1,281 @@
+{
+  "fixtureVersion": 2,
+  "sha256": "d768f0a41f48fc58c0c1b84ef333b99b558cc6d187c7265f7b34f53fd8b7e835",
+  "targets": {
+    "A": [
+      0.1,
+      0.1
+    ],
+    "B": [
+      0.9,
+      0.1
+    ],
+    "C": [
+      0.5,
+      0.5
+    ],
+    "D": [
+      0.1,
+      0.9
+    ],
+    "E": [
+      0.9,
+      0.9
+    ]
+  },
+  "units": [
+    {
+      "kind": "pdfPage",
+      "unitId": "019ac800-0000-7000-8000-000000000001",
+      "source": {
+        "hash": "d768f0a41f48fc58c0c1b84ef333b99b558cc6d187c7265f7b34f53fd8b7e835",
+        "pageIndex": 0,
+        "viewBox": [
+          0,
+          0,
+          640,
+          860
+        ],
+        "userUnit": 1,
+        "rotation": 0
+      },
+      "extraRotation": 0
+    },
+    {
+      "kind": "markdownSection",
+      "unitId": "019ac800-0000-7002-8000-000000000001",
+      "blocks": [
+        {
+          "kind": "textBlock",
+          "text": "页间批注",
+          "blockId": "019ac800-0000-7001-8000-000000000001",
+          "style": {
+            "type": "heading",
+            "level": 2
+          }
+        },
+        {
+          "kind": "textBlock",
+          "text": "第 1 页。折叠再展开，检查正文与原页的对应关系。",
+          "blockId": "019ac800-0000-7001-8000-000000000002",
+          "style": {
+            "type": "paragraph",
+            "quoteDepth": 0
+          }
+        },
+        {
+          "kind": "mathBlock",
+          "latex": "f(x)=x^2,\\quad f^{\\prime}(x)=2x",
+          "blockId": "019ac800-0000-7001-8000-000000000003"
+        },
+        {
+          "kind": "textBlock",
+          "text": "第 1 段。请滚动到下一页再返回，确认公式加载后阅读位置稳定，页码不随批注展开改变。",
+          "blockId": "019ac800-0000-7001-8000-000000000004",
+          "style": {
+            "type": "paragraph",
+            "quoteDepth": 0
+          }
+        },
+        {
+          "kind": "textBlock",
+          "text": "第 2 段。请滚动到下一页再返回，确认公式加载后阅读位置稳定，页码不随批注展开改变。",
+          "blockId": "019ac800-0000-7001-8000-000000000005",
+          "style": {
+            "type": "paragraph",
+            "quoteDepth": 0
+          }
+        },
+        {
+          "kind": "textBlock",
+          "text": "第 3 段。请滚动到下一页再返回，确认公式加载后阅读位置稳定，页码不随批注展开改变。",
+          "blockId": "019ac800-0000-7001-8000-000000000006",
+          "style": {
+            "type": "paragraph",
+            "quoteDepth": 0
+          }
+        },
+        {
+          "kind": "textBlock",
+          "text": "第 4 段。请滚动到下一页再返回，确认公式加载后阅读位置稳定，页码不随批注展开改变。",
+          "blockId": "019ac800-0000-7001-8000-000000000007",
+          "style": {
+            "type": "paragraph",
+            "quoteDepth": 0
+          }
+        },
+        {
+          "kind": "textBlock",
+          "text": "第 5 段。请滚动到下一页再返回，确认公式加载后阅读位置稳定，页码不随批注展开改变。",
+          "blockId": "019ac800-0000-7001-8000-000000000008",
+          "style": {
+            "type": "paragraph",
+            "quoteDepth": 0
+          }
+        },
+        {
+          "kind": "textBlock",
+          "text": "第 6 段。请滚动到下一页再返回，确认公式加载后阅读位置稳定，页码不随批注展开改变。",
+          "blockId": "019ac800-0000-7001-8000-000000000009",
+          "style": {
+            "type": "paragraph",
+            "quoteDepth": 0
+          }
+        },
+        {
+          "kind": "textBlock",
+          "text": "第 7 段。请滚动到下一页再返回，确认公式加载后阅读位置稳定，页码不随批注展开改变。",
+          "blockId": "019ac800-0000-7001-8000-000000000010",
+          "style": {
+            "type": "paragraph",
+            "quoteDepth": 0
+          }
+        },
+        {
+          "kind": "textBlock",
+          "text": "第 8 段。请滚动到下一页再返回，确认公式加载后阅读位置稳定，页码不随批注展开改变。",
+          "blockId": "019ac800-0000-7001-8000-000000000011",
+          "style": {
+            "type": "paragraph",
+            "quoteDepth": 0
+          }
+        },
+        {
+          "kind": "textBlock",
+          "text": "第 9 段。请滚动到下一页再返回，确认公式加载后阅读位置稳定，页码不随批注展开改变。",
+          "blockId": "019ac800-0000-7001-8000-000000000012",
+          "style": {
+            "type": "paragraph",
+            "quoteDepth": 0
+          }
+        },
+        {
+          "kind": "textBlock",
+          "text": "第 10 段。请滚动到下一页再返回，确认公式加载后阅读位置稳定，页码不随批注展开改变。",
+          "blockId": "019ac800-0000-7001-8000-000000000013",
+          "style": {
+            "type": "paragraph",
+            "quoteDepth": 0
+          }
+        },
+        {
+          "kind": "textBlock",
+          "text": "第 11 段。请滚动到下一页再返回，确认公式加载后阅读位置稳定，页码不随批注展开改变。",
+          "blockId": "019ac800-0000-7001-8000-000000000014",
+          "style": {
+            "type": "paragraph",
+            "quoteDepth": 0
+          }
+        },
+        {
+          "kind": "textBlock",
+          "text": "第 12 段。请滚动到下一页再返回，确认公式加载后阅读位置稳定，页码不随批注展开改变。",
+          "blockId": "019ac800-0000-7001-8000-000000000015",
+          "style": {
+            "type": "paragraph",
+            "quoteDepth": 0
+          }
+        }
+      ]
+    },
+    {
+      "kind": "pdfPage",
+      "unitId": "019ac800-0000-7000-8000-000000000002",
+      "source": {
+        "hash": "d768f0a41f48fc58c0c1b84ef333b99b558cc6d187c7265f7b34f53fd8b7e835",
+        "pageIndex": 1,
+        "viewBox": [
+          32,
+          44,
+          592,
+          800
+        ],
+        "userUnit": 1,
+        "rotation": 90
+      },
+      "extraRotation": 0
+    },
+    {
+      "kind": "markdownSection",
+      "unitId": "019ac800-0000-7002-8000-000000000002",
+      "blocks": [
+        {
+          "kind": "textBlock",
+          "text": "旋转与裁剪",
+          "blockId": "019ac800-0000-7001-8000-000000000101",
+          "style": {
+            "type": "heading",
+            "level": 2
+          }
+        },
+        {
+          "kind": "textBlock",
+          "text": "第 2 页。折叠再展开，检查正文与原页的对应关系。",
+          "blockId": "019ac800-0000-7001-8000-000000000102",
+          "style": {
+            "type": "paragraph",
+            "quoteDepth": 0
+          }
+        }
+      ]
+    },
+    {
+      "kind": "pdfPage",
+      "unitId": "019ac800-0000-7000-8000-000000000003",
+      "source": {
+        "hash": "d768f0a41f48fc58c0c1b84ef333b99b558cc6d187c7265f7b34f53fd8b7e835",
+        "pageIndex": 2,
+        "viewBox": [
+          54,
+          62,
+          606,
+          782
+        ],
+        "userUnit": 1,
+        "rotation": 180
+      },
+      "extraRotation": 0
+    },
+    {
+      "kind": "pdfPage",
+      "unitId": "019ac800-0000-7000-8000-000000000004",
+      "source": {
+        "hash": "d768f0a41f48fc58c0c1b84ef333b99b558cc6d187c7265f7b34f53fd8b7e835",
+        "pageIndex": 3,
+        "viewBox": [
+          40,
+          26,
+          570,
+          818
+        ],
+        "userUnit": 1,
+        "rotation": 270
+      },
+      "extraRotation": 0
+    },
+    {
+      "kind": "markdownSection",
+      "unitId": "019ac800-0000-7002-8000-000000000004",
+      "blocks": [
+        {
+          "kind": "textBlock",
+          "text": "末页批注",
+          "blockId": "019ac800-0000-7001-8000-000000000301",
+          "style": {
+            "type": "heading",
+            "level": 2
+          }
+        },
+        {
+          "kind": "textBlock",
+          "text": "第 4 页。折叠再展开，检查正文与原页的对应关系。",
+          "blockId": "019ac800-0000-7001-8000-000000000302",
+          "style": {
+            "type": "paragraph",
+            "quoteDepth": 0
+          }
+        }
+      ]
+    }
+  ]
+}

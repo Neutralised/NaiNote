@@ -34,6 +34,10 @@ data class Transform(val scale: Float = 1f, val angle: Float = 0f, val tx: Float
 
 data class Span(val start: Float, val end: Float) {
     init { require(start >= 0 && start < end && end.isFinite()) }
+
+    companion object {
+        fun full(points: List<InkPoint>) = Span(0f, max(1, points.lastIndex).toFloat())
+    }
 }
 
 private fun mergeSpans(spans: List<Span>): List<Span> {
@@ -53,7 +57,7 @@ class Stroke(samples: List<InkPoint>, val objectId: String = newId(), val brush:
     val points = samples.toList()
     val pointsBin get() = PointCodec.encode(points)
     val pageWidth = (width * transform.scale).coerceIn(.00001f, 1f)
-    val domain = Span(0f, max(1, points.lastIndex).toFloat())
+    val domain = Span.full(points)
     val erasedSpans = erasedSpans.mapValues { mergeSpans(it.value) }
     val visible: List<VisiblePart>
 

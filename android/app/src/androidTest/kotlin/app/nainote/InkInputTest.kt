@@ -8,6 +8,10 @@ import android.view.MotionEvent
 import android.view.ViewGroup
 import androidx.core.graphics.createBitmap
 import androidx.test.core.app.ActivityScenario
+import app.nainote.core.NoteSession
+import app.nainote.core.Paper
+import app.nainote.data.core.appendStroke
+import app.nainote.data.core.toStroke
 import app.nainote.feature.ink.Eraser
 import app.nainote.feature.ink.InkTools
 import app.nainote.feature.ink.InkPoint
@@ -48,6 +52,27 @@ class InkInputTest {
     }
 
     private fun InkView.image() = createBitmap(width, height).also { draw(Canvas(it)) }
+
+    @Test fun stylusInputSurvivesCoreSnapshotAndRedraw() {
+        lateinit var original: Stroke
+        withPage { view ->
+            view.send(MotionEvent.ACTION_DOWN, 200f, 500f, .8f)
+            view.send(MotionEvent.ACTION_MOVE, 500f, 500f, .6f)
+            view.send(MotionEvent.ACTION_UP, 800f, 500f, 0f)
+            original = view.page.objects.single()
+        }
+        val bytes = NoteSession().use { note ->
+            note.appendStroke(note.addPage(Paper.Blank(1.0)), original)
+            note.snapshot()
+        }
+        val restored = NoteSession.fromSnapshot(bytes).use { note ->
+            note.view().pages.single().strokes.single().toStroke()
+        }
+        assertTrue(original.points == restored.points)
+        withPage(mutableListOf(restored)) { view ->
+            assertTrue(Color.alpha(view.image().getPixel(500, 500)) > 100)
+        }
+    }
 
     @Test fun tapsRetainPressureWhenLiftHasZeroPressure() = withPage { page ->
         page.send(MotionEvent.ACTION_DOWN, 300f, 500f, .85f)

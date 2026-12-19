@@ -1,8 +1,9 @@
 # NaiNote Android
 
-用 Android Studio 打开 `android/`，选择 `app` 的 debug 变体。使用 JDK 21、Android SDK 36，最低 API 26。工程固定 NDK 28.2.13676358，用于编译 PDFium 的 JNI 桥，后续 Rust 绑定共用此版本。配置 `JAVA_HOME` 和 `ANDROID_HOME` 后在本目录执行以下命令。
+用 Android Studio 打开 `android/`，选择 `app` 的 debug 变体。使用 JDK 21、Android SDK 36，最低 API 26。工程固定 NDK 28.2.13676358，用于编译 PDFium 的 JNI 桥和链接 Rust 核心。安装 Rust stable（含宿主链接器），确保 Android Studio 能从 PATH 调用 `cargo`。使用自定义 Rust 目录时，请先设置 `RUSTUP_HOME` 和 `CARGO_HOME` 并重启 IDE。配置 `JAVA_HOME` 和 `ANDROID_HOME` 后在本目录执行以下命令。
 
 ```powershell
+rustup target add aarch64-linux-android x86_64-linux-android
 .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
 .\gradlew.bat :app:connectedDebugAndroidTest
 .\gradlew.bat :app:installDebug
@@ -12,9 +13,9 @@
 
 ## PDFium 构建与验证
 
-`app:buildPdfium` 从 [pdfium-binaries 的 chromium/8206 发布包](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium/8206) 获取未启用 V8 和 XFA 的 Android 库。首次构建需要能访问 GitHub API 和发布附件。Gradle 按 ABI 校验 SHA-256，然后用 NDK Clang 编译 `app/src/main/c/pdfium.c`。支持 `arm64-v8a`、`armeabi-v7a`、`x86_64` 和 `x86`。APK 的 `assets/pdfium/` 包含版本及许可证。
+`app:buildPdfium` 从 [pdfium-binaries 的 chromium/8206 发布包](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium/8206) 获取未启用 V8 和 XFA 的 Android 库。首次构建需要能访问 GitHub API 和发布附件。Gradle 按 ABI 校验 SHA-256，然后用 NDK Clang 编译 `app/src/main/c/pdfium.c`。应用仅支持 `arm64-v8a` 和 `x86_64`。APK 的 `assets/pdfium/` 包含版本及许可证。
 
-下载缓存为 `GRADLE_USER_HOME/caches/nainote-pdfium/8206/`。网络受限时可将上述发布中的 `pdfium-android-{arm64,arm,x64,x86}.tgz` 四份原始压缩包放入此目录。其余依赖已缓存时可用 `./gradlew --offline :app:assembleDebug`。升级时一并更新版本、发布附件 ID 和摘要，复测所有目标 ABI。生成的库和头文件留在构建目录。
+下载缓存为 `GRADLE_USER_HOME/caches/nainote-pdfium/8206/`。网络受限时可将上述发布中的 `pdfium-android-{arm64,x64}.tgz` 两份原始压缩包放入此目录。其余依赖已缓存时可用 `./gradlew --offline :app:assembleDebug`。升级时一并更新版本、发布附件 ID 和摘要，复测所有目标 ABI。生成的库和头文件留在构建目录。
 
 PDFium 调用在后台串行执行。只读文件描述符在文档关闭后释放，每次绘制或查找链接后释放页面。整页与高清局部按相同的视窗变换绘制，表单控件另绘一次。仅手指轻点触发链接，内部目标选择阅读顺序中的首个可见副本，HTTP 和 HTTPS 交给系统浏览器。未提供表单填写或原件编辑。
 
@@ -26,7 +27,7 @@ PDFium 调用在后台串行执行。只读文件描述符在文档关闭后释�
 - `app/src/debug` 提供启动入口，读取[本地样本](../tests/fixtures/v2/reader/reader.json)。`fixtureVersion` 只标识调试格式。样本的 `units` 和已排版的 `blocks` 是共享核心只读视图的本地投影，不编码 Loro 操作。当前预览绑定一份校验过摘要的 PDF，支持选页、重复引用、重排和独立折叠。Release 目前没有启动入口。
 - `app/src/test` 检查页面组合与无效输入。`app/src/androidTest` 检查可见交互，并从渲染位图读取四页共 20 个橙心。样本分别旋转 0°、90°、180°、270°，后三页带偏移裁剪。`targets` 使用旋转裁剪后左上角为原点的归一化坐标。
 
-Room 和 Ktor 已声明依赖。当前可预览本地 PDF、书写临时笔迹，尚未接入数据库、网络、公式排版或正式 Rust 绑定。
+Room 和 Ktor 已声明依赖。当前可预览本地 PDF、书写临时笔迹，尚未接入数据库、网络或公式排版。
 
 ## 手写预览
 
@@ -52,6 +53,22 @@ MatePad 11.5''S（TGR-W00，8 GB）报告 API 31、arm64-v8a、1840 × 2800。�
 
 再次点击已选中的笔或橡皮擦可连续调节粗细并预览。每次擦除手势用独立 ID 记录 `erasedSpans`，保留原始采样、对象 ID 和顺序。“整笔擦除”命中完整笔迹后整笔隐藏，已有缺口时只隐藏触及的连续部分。“局部擦除”只擦掉扫过的部分，断口计入压感笔尖半径，单点命中后完全隐藏。两种模式共用橡皮擦直径，连续擦过多个位置仍可一步撤销。系统取消手势会恢复原状。当前仅预览实色压感自由笔。
 
-## 待联调
+## UniFFI 与文档会话
 
-本地已验证 ARM64 和 x86_64 原生库编译，以及模拟器上临时 JNI 桥的采样点往返。待共享核心绑定就绪，用 Web 生成的 Loro 快照验证 Android 通过 UniFFI 读取中文、公式和手写层，追加一笔后由 Web 重开，核对块和图层 ID、公式源码与笔迹点数据。正式绑定和跨端样本尚未接入。
+`:app:buildSharedCore` 使用仓库根目录的 `Cargo.lock` 编译 [shared-core-ffi](../shared-core-ffi/)，为两种 ABI 生成 `libnainote_core.so`。Gradle 再运行同版本的宿主绑定生成器，生成 `app.nainote.core` Kotlin 接口，通过 JNA 调用。无需全局安装 `uniffi-bindgen` 或 `cargo-ndk`。首次构建需要访问 crates.io 和 Maven Central。生成文件位于 `target/`、`app/build/`，不提交。Web 端继续依赖 `shared-core`，不使用 Android 绑定。
+
+```kotlin
+val snapshot = NoteSession().use { note ->
+    val page = note.addPage(Paper.Blank(note.view().defaultHeight))
+    note.appendStroke(page, stroke) // app.nainote.data.core.appendStroke
+    note.snapshot()
+}
+NoteSession.fromSnapshot(snapshot).use { copy ->
+    val restored = copy.view().pages.single().strokes.single().toStroke()
+}
+```
+
+- 在后台串行调用同步接口。用 `use` 或 `close()` 释放会话。`view()` 会复制整篇笔记，勿在每个采样点调用。新笔迹采用核心返回的对象 ID。`CoreException` 区分格式、功能、依赖、文档身份和对象错误。
+- `fromSnapshot` 创建独立写入者。仅在持有独占存储锁且确认本地历史连续时，向 `recover` 传入原 `Writer`。本地保存需要在同一事务中持久化更新和写入者记录。`version()` 的字节只用于 `updatesSince`，传 `null` 表示从头导出。`merge` 仅用于内存合并，持久化同步仍需对接 `merge_with`。
+- 运行 `CoreBindingsTest` 检查 PDF 和画布、整笔擦除、双副本增量、错误与日志恢复。`InkInputTest.stylusInputSurvivesCoreSnapshotAndRedraw` 检查触控笔输入经 Rust 快照重开后可重新绘制。
+- 现有阅读器预览仍用内存会话，以保留局部擦除、撤销和 Markdown 样本。`appendStroke` 仅接受新笔迹，拒绝携带遮挡或变换的对象。正式编辑器接管、Room 保存与 Web 互操作另行联调。

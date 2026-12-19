@@ -1,0 +1,267 @@
+use std::collections::BTreeSet;
+
+use loro::LoroBinaryValue;
+
+use crate::{Error, Result, Uuid};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u16)]
+pub enum Rotation {
+    #[default]
+    Deg0 = 0,
+    Deg90 = 90,
+    Deg180 = 180,
+    Deg270 = 270,
+}
+
+impl TryFrom<i64> for Rotation {
+    type Error = Error;
+
+    fn try_from(degrees: i64) -> Result<Self> {
+        match degrees {
+            0 => Ok(Self::Deg0),
+            90 => Ok(Self::Deg90),
+            180 => Ok(Self::Deg180),
+            270 => Ok(Self::Deg270),
+            _ => Err(Error::Invalid("rotation")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PdfSource {
+    hash: String,
+    pub page_index: u32,
+    view_box: [f64; 4],
+    user_unit: f64,
+    pub rotation: Rotation,
+}
+
+impl PdfSource {
+    /// The zero-based source page uses the effective PDF crop box before rotation.
+    pub fn new(
+        hash: impl Into<String>,
+        page_index: u32,
+        view_box: [f64; 4],
+        user_unit: f64,
+        rotation: Rotation,
+    ) -> Result<Self> {
+        let hash = hash.into();
+        if hash.len() != 64
+            || !hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(Error::Invalid("PDF hash"));
+        }
+        let [x0, y0, x1, y1] = view_box;
+        let (width, height) = (x1 - x0, y1 - y0);
+        // Match the aspect ratios supported by Android's PdfSource.
+        if !width.is_finite()
+            || !height.is_finite()
+            || width <= 0.0
+            || height <= 0.0
+            || !(0.1..=10.0).contains(&(width / height))
+        {
+            return Err(Error::Invalid("PDF view box"));
+        }
+        if !user_unit.is_finite() || user_unit <= 0.0 {
+            return Err(Error::Invalid("PDF user unit"));
+        }
+        Ok(Self {
+            hash,
+            page_index,
+            view_box,
+            user_unit,
+            rotation,
+        })
+    }
+
+    pub fn hash(&self) -> &str {
+        &self.hash
+    }
+
+    pub fn view_box(&self) -> [f64; 4] {
+        self.view_box
+    }
+
+    pub fn user_unit(&self) -> f64 {
+        self.user_unit
+    }
+}
+
+/// Blank paper, with height measured in page widths.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Canvas {
+    height: f64,
+}
+
+impl Canvas {
+    pub const A4: Self = Self {
+        height: 297.0 / 210.0,
+    };
+
+    pub fn new(height: f64) -> Result<Self> {
+        if !height.is_finite() || height <= 0.0 {
+            return Err(Error::Invalid("canvas height"));
+        }
+        Ok(Self { height })
+    }
+
+    pub fn height(self) -> f64 {
+        self.height
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PageKind {
+    Pdf(PdfSource),
+    Canvas(Canvas),
+}
+
+impl Default for PageKind {
+    fn default() -> Self {
+        Self::Canvas(Canvas::A4)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InkPoint {
+    pub u: f32,
+    pub v: f32,
+    pub pressure: f32,
+}
+
+/// Validated, nonempty pointsBin. Coordinates can extend beyond the page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Points(pub(crate) LoroBinaryValue);
+
+impl Points {
+    const STRIDE: usize = 12;
+
+    pub fn new(samples: &[InkPoint]) -> Result<Self> {
+        let mut bytes = Vec::with_capacity(samples.len() * Self::STRIDE);
+        for sample in samples {
+            bytes.extend(sample.u.to_le_bytes());
+            bytes.extend(sample.v.to_le_bytes());
+            bytes.extend(sample.pressure.to_le_bytes());
+        }
+        Self::from_bytes(bytes)
+    }
+
+    pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Result<Self> {
+        Self::parse(bytes.into().into())
+    }
+
+    pub(crate) fn parse(bytes: LoroBinaryValue) -> Result<Self> {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(Self::STRIDE) {
+            return Err(Error::Invalid("pointsBin length"));
+        }
+        let points = Self(bytes);
+        for sample in points.iter() {
+            if !sample.u.is_finite()
+                || !sample.v.is_finite()
+                || !(0.0..=1.0).contains(&sample.pressure)
+            {
+                return Err(Error::Invalid("ink sample"));
+            }
+        }
+        Ok(points)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = InkPoint> + '_ {
+        self.0.chunks_exact(Self::STRIDE).map(|bytes| InkPoint {
+            u: f32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            v: f32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            pressure: f32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+        })
+    }
+}
+
+/// Solid, round freehand pen with linear pressure response. Color is ARGB.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pen {
+    pub color: u32,
+    width: f32,
+    thinning: f32,
+}
+
+impl Default for Pen {
+    fn default() -> Self {
+        Self {
+            color: 0xff3553cd,
+            width: 0.0045,
+            thinning: 5.0 / 9.0,
+        }
+    }
+}
+
+impl Pen {
+    pub fn new(color: u32, width: f32, thinning: f32) -> Result<Self> {
+        if !width.is_finite() || width <= 0.0 || !(-1.0..=1.0).contains(&thinning) {
+            return Err(Error::Invalid("pen"));
+        }
+        Ok(Self {
+            color,
+            width,
+            thinning,
+        })
+    }
+
+    pub fn width(self) -> f32 {
+        self.width
+    }
+
+    pub fn thinning(self) -> f32 {
+        self.thinning
+    }
+}
+
+/// An owned projection. Hidden pages and erased strokes retain their original order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoteView {
+    pub doc_id: Uuid,
+    pub default_canvas: Canvas,
+    pub pages: Vec<Page>,
+}
+
+impl NoteView {
+    pub fn visible_pages(&self) -> impl Iterator<Item = &Page> {
+        self.pages
+            .iter()
+            .filter(|page| !page.creation_undone && page.hidden_by.is_empty())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Page {
+    pub unit_id: Uuid,
+    pub kind: PageKind,
+    pub extra_rotation: Rotation,
+    /// The reserved init mask is independent of explicit deletion IDs.
+    pub creation_undone: bool,
+    pub hidden_by: BTreeSet<Uuid>,
+    pub strokes: Vec<Stroke>,
+}
+
+impl Page {
+    pub fn visible_strokes(&self) -> impl Iterator<Item = &Stroke> {
+        self.strokes
+            .iter()
+            .filter(|stroke| !stroke.creation_undone && stroke.erased_by.is_empty())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stroke {
+    pub object_id: Uuid,
+    pub points: Points,
+    pub pen: Pen,
+    pub creation_undone: bool,
+    /// Every erasure in this schema covers the entire stroke.
+    pub erased_by: BTreeSet<Uuid>,
+}

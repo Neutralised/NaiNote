@@ -71,9 +71,13 @@ outline: Tree
 | `canvasPage` | `height`，以页宽为单位的页高 | `template`、`extraRotation`、`ink` |
 | `markdownSection` | 章节身份 | `flow: Text`、`blocks: Map` |
 
+`schemaVersion = 1` 的单元只包含三个公共字段和表中对应类型的字段，所有字段均必填。PDF 页的尺寸由 `source` 推导，画布页单独保存 `height` 和 `template`。创建后，固定字段只能保留初始值，各子容器也保留创建时的身份。编辑手写层时向原有的 `ink` 列表写入操作。字段的可编辑性取决于容器，例如画布页的 `height` 固定，章节内 `inkBlock` 的 `height` 可调。
+
 `pageIndex` 从 0 开始。导入时从原件解析每页可视框、单位和固有旋转，生成独立页面。`extraRotation` 表示用户设置的显示方向，取顺时针 0、90、180、270 度。两个设备同时旋转同一页按最终方向裁决。页面内的点始终保存在固有方向。
 
-画布模板为 `{pattern, paperColor, lineColor, spacing, topMargin}`，支持空白、横线、方格、点阵和康奈尔笔记纸。间距与边距以页宽为单位。`ink` 表示[手写层](./ink_engine.md)，PDF 页、画布页、章节手写块使用相同的结构。
+画布的 `template` 和笔记的 `defaultTemplate` 均为 `{pattern, paperColor, lineColor, spacing, topMargin}`，恰含这五个字段。`pattern` 按大小写精确匹配，空白、横线、方格、点阵、康奈尔笔记纸依次写为 `blank`、`lined`、`grid`、`dotted`、`cornell`。两种颜色均为 32 位无符号 ARGB 整数。间距 `spacing` 为正，上边距 `topMargin` 非负，两者均为以页宽为单位的有限浮点数。
+
+`ink` 表示[手写层](./ink_engine.md)，PDF 页、画布页、章节手写块使用相同的结构。
 
 ### 对象何时可见
 

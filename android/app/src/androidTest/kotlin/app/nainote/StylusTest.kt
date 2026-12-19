@@ -216,6 +216,29 @@ class StylusTest {
         ui.onNodeWithText("压感笔").performScrollTo().assertIsSelected()
     }
 
+    @Test fun switchingPdfKeepsInkAndErasureLocalToEachDocument() {
+        fun switch(label: String, pages: Int) {
+            ui.onNodeWithText(label).performClick()
+            ui.waitUntil(10000) {
+                ui.onAllNodesWithText("第 1 页   /   $pages").fetchSemanticsNodes().isNotEmpty()
+            }
+        }
+        fun writeOne() {
+            write(MotionEvent.ACTION_UP)
+            ui.onNodeWithText("本页 1 笔 · 4 点", substring = true).assertIsDisplayed()
+        }
+        writeOne()
+        switch("PDF 组件", 2)
+        writeOne()
+        ui.onNodeWithText("整笔擦除").performScrollTo().performClick()
+        write(MotionEvent.ACTION_UP)
+        ui.onNodeWithText("已擦除 1 笔 · 本页 0 笔", substring = true).assertIsDisplayed()
+        switch("定位样本", 4)
+        ui.onNodeWithText("压感笔").performScrollTo().performClick()
+        write(MotionEvent.ACTION_UP)
+        ui.onNodeWithText("本页 2 笔 · 4 点", substring = true).assertIsDisplayed()
+    }
+
     @Test fun slidersResizePreviewsAndKeepIndependentSettings() {
         fun adjust(label: String, preview: String, value: Float) {
             val slider = ui.onNodeWithContentDescription(label)

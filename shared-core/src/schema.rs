@@ -1,12 +1,13 @@
 //! Loro storage schema. Lists contain real child maps, so concurrent edits
 //! continue to address the same page or stroke after a move.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use loro::{Container, LoroDoc, LoroMap, LoroMovableList, LoroValue, ValueOrContainer, loro_value};
 
 use crate::{
-    Canvas, Error, NoteView, Page, PageKind, PdfSource, Pen, Points, Result, Rotation, Stroke, Uuid,
+    Canvas, Error, InkRange, NoteView, Page, PageKind, PdfSource, Pen, Points, Result, Rotation,
+    Stroke, Uuid,
 };
 
 const SCHEMA_VERSION: i64 = 1;
@@ -146,25 +147,29 @@ fn choice(value: &LoroValue, allowed: &[&str], label: &'static str) -> Result<()
     Ok(())
 }
 
-fn covers_stroke(value: &LoroValue, end: f64) -> Result<bool> {
+fn read_ranges(value: &LoroValue, end: f64) -> Result<Vec<InkRange>> {
     let ranges = value.as_list().ok_or(Error::Invalid("erasure ranges"))?;
     if ranges.is_empty() {
         return Err(Error::Invalid("empty erasure"));
     }
-    let mut previous = None;
+    let mut parsed = Vec::<InkRange>::new();
     for range in ranges.iter() {
         exact_fields(range, &["start", "end"], "erasure range")?;
         let start = number(&range["start"])?;
         let stop = number(&range["end"])?;
-        if start < 0.0 || start >= stop || stop > end || previous.is_some_and(|p| start <= p) {
+        if start < 0.0
+            || start >= stop
+            || stop > end
+            || parsed.last().is_some_and(|p| start <= p.end)
+        {
             return Err(Error::Invalid("erasure range"));
         }
-        previous = Some(stop);
+        parsed.push(InkRange { start, end: stop });
     }
-    Ok(ranges.len() == 1 && number(&ranges[0]["start"])? == 0.0 && previous == Some(end))
+    Ok(parsed)
 }
 
-// The init commit can later be excluded from local undo. Its removal and the
+// The init commit is excluded from local undo. Its removal and the
 // initialization are always exported together by the public editing session.
 fn reveal(doc: &LoroDoc, masks: LoroMap) -> Result<()> {
     doc.set_next_commit_origin("init");
@@ -218,7 +223,7 @@ fn identity_transform() -> LoroValue {
     loro_value!({"scale": 1.0, "angle": 0.0, "tx": 0.0, "ty": 0.0})
 }
 
-fn domain_end(points: &Points) -> f64 {
+pub fn domain_end(points: &Points) -> f64 {
     (points.iter().len() - 1).max(1) as f64
 }
 
@@ -279,45 +284,6 @@ impl Reader {
         Ok(id)
     }
 
-    fn reasons(
-        &mut self,
-        map: &LoroMap,
-        stroke_end: Option<f64>,
-    ) -> Result<(bool, BTreeSet<Uuid>)> {
-        let values = map
-            .get_value()
-            .into_map()
-            .map_err(|_| Error::Invalid("visibility masks"))?;
-        let mut creation_undone = false;
-        let mut ids = BTreeSet::new();
-        for (key, value) in values.iter() {
-            let replacement = key.strip_prefix("replaced:");
-            if key == "init" {
-                creation_undone = true;
-            } else if let Some(target) = replacement {
-                if stroke_end.is_none() {
-                    return Err(Error::Invalid("page mask key"));
-                }
-                parse_id(target)?;
-                self.unsupported.get_or_insert("geometry correction");
-            } else {
-                ids.insert(parse_id(key)?);
-            }
-
-            if let Some(end) = stroke_end {
-                if !covers_stroke(value, end)? {
-                    if key == "init" || replacement.is_some() {
-                        return Err(Error::Invalid("whole-stroke mask"));
-                    }
-                    self.unsupported.get_or_insert("partial erasure");
-                }
-            } else if value != &LoroValue::Bool(true) {
-                return Err(Error::Invalid("page visibility mask"));
-            }
-        }
-        Ok((creation_undone, ids))
-    }
-
     fn template(&mut self, template: &LoroValue) -> Result<()> {
         exact_fields(
             template,
@@ -343,7 +309,23 @@ impl Reader {
     fn unit(&mut self, page: &LoroMap) -> Result<Option<Page>> {
         let fields = page.get_value();
         let unit_id = self.entity_id(string(&fields["unitId"])?)?;
-        let (creation_undone, hidden_by) = self.reasons(&child_map(page, "hiddenBy")?, None)?;
+        let mut creation_undone = false;
+        let mut hidden_by = BTreeSet::new();
+        for (key, value) in child_map(page, "hiddenBy")?
+            .get_value()
+            .as_map()
+            .ok_or(Error::Invalid("visibility masks"))?
+            .iter()
+        {
+            if value != &LoroValue::Bool(true) {
+                return Err(Error::Invalid("page visibility mask"));
+            }
+            if key == "init" {
+                creation_undone = true;
+            } else {
+                hidden_by.insert(parse_id(key)?);
+            }
+        }
         let kind = match string(&fields["kind"])? {
             "pdfPage" => {
                 exact_fields(&fields, PDF_PAGE_FIELDS, "PDF page fields")?;
@@ -489,11 +471,15 @@ impl Reader {
         if fill != 0 {
             return Err(Error::Invalid("freehand fill"));
         }
-        let (creation_undone, erased_by) = self.reasons(&erased, Some(domain_end(&points)))?;
+        let masks = read_masks(&erased, &points)?;
+        if masks.replaced {
+            self.unsupported.get_or_insert("geometry correction");
+        }
         Ok(Some(Stroke {
             object_id,
-            erased_by,
-            creation_undone,
+            erased_by: masks.whole,
+            partial_erases: masks.partial,
+            creation_undone: masks.init,
             points,
             pen,
         }))
@@ -524,4 +510,68 @@ pub fn view(doc: &LoroDoc) -> Result<NoteView> {
         default_canvas,
         pages,
     })
+}
+
+#[derive(Default)]
+pub struct Masks {
+    init: bool,
+    replaced: bool,
+    whole: BTreeSet<Uuid>,
+    partial: BTreeMap<Uuid, Vec<InkRange>>,
+}
+
+impl Masks {
+    pub fn visible(&self, end: f64) -> bool {
+        !self.init
+            && !self.replaced
+            && self.whole.is_empty()
+            && crate::model::partial_visible(&self.partial, end)
+    }
+}
+
+pub fn read_masks(map: &LoroMap, points: &Points) -> Result<Masks> {
+    let mut masks = Masks::default();
+    let end = domain_end(points);
+    for (key, value) in map
+        .get_value()
+        .as_map()
+        .ok_or(Error::Invalid("visibility masks"))?
+        .iter()
+    {
+        let ranges = read_ranges(value, end)?;
+        let full = ranges == [InkRange { start: 0.0, end }];
+        if !full && (points.iter().len() == 1 || key == "init" || key.starts_with("replaced:")) {
+            return Err(Error::Invalid("whole-stroke mask"));
+        }
+        if key == "init" {
+            masks.init = true;
+        } else if let Some(target) = key.strip_prefix("replaced:") {
+            parse_id(target)?;
+            masks.replaced = true;
+        } else if full {
+            masks.whole.insert(parse_id(key)?);
+        } else {
+            masks.partial.insert(parse_id(key)?, ranges);
+        }
+    }
+    Ok(masks)
+}
+
+pub fn encode_ranges(points: &Points, ranges: Vec<InkRange>) -> Result<LoroValue> {
+    let end = domain_end(points);
+    if ranges.is_empty()
+        || ranges
+            .iter()
+            .any(|r| !(0.0 <= r.start && r.start < r.end && r.end <= end))
+    {
+        return Err(Error::Invalid("erasure range"));
+    }
+    if points.iter().len() == 1 {
+        return Ok(full_span(points));
+    }
+    Ok(InkRange::union(ranges)
+        .into_iter()
+        .map(|r| loro_value!({"start":r.start,"end":r.end}))
+        .collect::<Vec<_>>()
+        .into())
 }

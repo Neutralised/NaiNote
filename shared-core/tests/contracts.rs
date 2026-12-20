@@ -252,7 +252,7 @@ fn failed_save_and_retried_merge_publish_exactly_once() -> Result<()> {
 }
 
 #[test]
-fn unsupported_edits_and_malformed_masks_leave_the_replica_untouched() -> Result<()> {
+fn partial_dot_and_malformed_masks_leave_the_replica_untouched() -> Result<()> {
     let (mut note, remote, _, stroke) = ink_fixture()?;
     let before = note.version();
     let masks = map(stroke.get("erasedSpans"));
@@ -260,7 +260,7 @@ fn unsupported_edits_and_malformed_masks_leave_the_replica_untouched() -> Result
     masks.insert(&key, loro_value!([{"start":0.0, "end":0.5}]))?;
     assert!(matches!(
         note.merge(&remote.export(ExportMode::updates(&before))?),
-        Err(Error::UnsupportedFeature(_))
+        Err(Error::Invalid(_))
     ));
     masks.insert(&key, loro_value!([{"start":0.0, "end":2.0}]))?;
     assert!(matches!(

@@ -25,7 +25,7 @@ mod schema;
 pub use document::{NoteDoc, WriterState};
 pub use loro::VersionVector;
 pub use model::{
-    Canvas, InkPoint, NoteView, Page, PageKind, PdfSource, Pen, Points, Rotation, Stroke,
+    Canvas, InkPoint, InkRange, NoteView, Page, PageKind, PdfSource, Pen, Points, Rotation, Stroke,
 };
 pub use uuid::Uuid;
 

@@ -31,7 +31,7 @@ class InkFrameTest {
                 val done = CountDownLatch(1)
                 val times = LongArray(41)
                 scenario.onActivity { activity ->
-                    val view = InkView(activity, InkSession().page("test").also { layer -> layer.strokes.addAll(strokes) }) {}
+                    val view = InkView(activity, InkSession {}.page("test").also { layer -> layer.strokes.addAll(strokes) }) {}
                     activity.setContentView(view, ViewGroup.LayoutParams(-1, -1))
                     view.setViewport(scale, (1f - scale) / 2, (1f - scale) / 2)
                     val pen = MotionEvent.PointerProperties().apply { toolType = MotionEvent.TOOL_TYPE_STYLUS; id = 0 }

@@ -73,4 +73,18 @@ NoteSession.fromSnapshot(snapshot).use { copy ->
 - 在后台串行调用同步接口。用 `use` 或 `close()` 释放会话。`view()` 会复制整篇笔记，勿在每个采样点调用。新笔迹采用核心返回的对象 ID。`CoreException` 区分格式、功能、依赖、文档身份和对象错误。
 - `fromSnapshot` 创建独立写入者。仅在持有独占存储锁且确认本地历史连续时，向 `recover` 传入原 `Writer`。本地保存需要在同一事务中持久化更新和写入者记录。`version()` 的字节只用于 `updatesSince`，传 `null` 表示从头导出。`merge` 仅用于内存合并，持久化同步仍需对接 `merge_with`。
 - 运行 `CoreBindingsTest` 检查 PDF 和画布、整笔擦除、双副本增量、错误与日志恢复。`InkInputTest.stylusInputSurvivesCoreSnapshotAndRedraw` 检查触控笔输入经 Rust 快照重开后可重新绘制。
-- 现有阅读器预览仍用内存会话，以保留局部擦除、撤销和 Markdown 样本。`appendStroke` 仅接受新笔迹，拒绝携带遮挡或变换的对象。正式编辑器接管、Room 保存与 Web 互操作另行联调。
+
+### 阅读器接入范围
+
+`PreviewInk` 为每份调试样本保留一个 `ReaderSession`。首次打开时，后台将可见 PDF 页面按阅读顺序加入 Rust `NoteSession`，从 `view()` 读取核心分配的 `unitId`、源页和旋转。重复引用同一 PDF 页会得到不同的单元 ID。只读 Markdown 章节仍由样本提供，按原位置插入。切换样本或重建 Activity 时复用原会话，释放 ViewModel 时关闭原生对象。
+
+| 操作 | 写入核心的内容 |
+| --- | --- |
+| 落笔 | 抬笔后提交原始点列和笔刷。取消或无效手势不提交 |
+| 完整擦除一笔或多笔 | 同一手势一次调用 `eraseStrokes`，撤销调用 `undoErase`，重做取得新的擦除 ID |
+| 任一目标只擦掉部分区间 | 整个手势仅在预览层生效，保留缺口和其他可见片段 |
+| 撤销落笔 | 预览层设置 `init`，重做时移除。等待核心提供对应的创建撤销能力 |
+
+`InkSession` 在主线程维护即时显示与操作顺序。后台按提交顺序将临时笔迹和手势 ID 映射到核心返回的 ID，触笔采样时不调用 FFI。`pdfSnapshot()` 排在先前的写入之后，只包含 PDF 页面描述和笔迹，不包含 PDF 原件、Markdown 或本地历史。手势未结束或仍有仅在预览层生效的遮挡时拒绝生成快照，避免重新打开时显示已被擦掉的内容。撤销落笔后若新建笔迹使重做栈清空，该遮挡会保留到会话结束。当前没有自动保存或同步。
+
+运行 `StylusTest.readerCommitsOnlyCompletedGesturesAndReplaysWholeErases` 检查触笔到核心快照的完整路径。`StylusTest.partialEraseCannotPublishAnIncompletePdfSnapshot` 检查局部擦除、撤销和重做对快照的影响。

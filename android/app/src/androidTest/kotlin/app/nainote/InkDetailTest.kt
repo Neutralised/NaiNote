@@ -30,7 +30,7 @@ class InkDetailTest {
         ActivityScenario.launch(ReaderPreviewActivity::class.java).use { scenario ->
             var scaled = 0
             scenario.onActivity {
-                view = InkView(it, InkSession().page("test").also { layer -> layer.strokes.addAll(strokes) }) {}
+                view = InkView(it, InkSession {}.page("test").also { layer -> layer.strokes.addAll(strokes) }) {}
                 it.setContentView(view, android.view.ViewGroup.LayoutParams(800, 800))
                 view.layout(0, 0, 800, 800)
                 view.setViewport(4f, -1.5f, -1.5f)

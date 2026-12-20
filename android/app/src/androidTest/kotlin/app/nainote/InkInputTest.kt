@@ -28,7 +28,7 @@ class InkInputTest {
     private fun withPage(strokes: MutableList<Stroke> = mutableListOf(), test: (InkView) -> Unit) {
         ActivityScenario.launch(ReaderPreviewActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
-                val view = InkView(activity, InkSession().page("test").also { layer -> layer.strokes.addAll(strokes) }) {}
+                val view = InkView(activity, InkSession {}.page("test").also { layer -> layer.strokes.addAll(strokes) }) {}
                 activity.setContentView(view, ViewGroup.LayoutParams(1000, 1000))
                 view.layout(0, 0, 1000, 1000)
                 test(view)

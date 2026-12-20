@@ -8,6 +8,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.lifecycle.ViewModelProvider
+import app.nainote.core.NoteSession
+import app.nainote.data.core.toPaper
+import app.nainote.data.core.toStroke
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -15,7 +23,7 @@ import org.junit.Test
 class StylusTest {
     @get:Rule val ui = createAndroidComposeRule<ReaderPreviewActivity>()
 
-    private fun write(end: Int, number: Int = 1) {
+    private fun write(end: Int, number: Int = 1, wide: Boolean = false) {
         val page = hasContentDescription("课件第 $number 页")
         ui.waitUntil(10000) { ui.onAllNodes(page).fetchSemanticsNodes().isNotEmpty() }
         val bounds = ui.onNode(page).fetchSemanticsNode().boundsInRoot
@@ -23,7 +31,7 @@ class StylusTest {
         ui.runOnIdle {
             val pen = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_STYLUS }
             val coords = MotionEvent.PointerCoords().apply {
-                x = bounds.center.x
+                x = if (wide) bounds.center.x - bounds.width / 3 else bounds.center.x
                 y = bounds.center.y
                 pressure = .5f
             }
@@ -31,13 +39,74 @@ class StylusTest {
                 val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, 1, arrayOf(pen),
                     arrayOf(coords), 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_STYLUS, 0)
                 if (action == MotionEvent.ACTION_MOVE) {
-                    coords.x += 60f
+                    coords.x += if (wide) bounds.width * 2 / 3 else 60f
                     event.addBatch(SystemClock.uptimeMillis(), arrayOf(coords), 0)
                 }
                 ui.activity.dispatchTouchEvent(event)
                 event.recycle()
             }
         }
+    }
+
+    private fun currentNote() = ui.runOnIdle {
+        ViewModelProvider(ui.activity)[PreviewInk::class.java].open(ui.activity, false)
+    }
+
+    private fun snapshot(): ByteArray {
+        val note = currentNote()
+        val result = ui.runOnIdle { note.reader.pdfSnapshot() }
+        return runBlocking { withTimeout(10000) { result.await() } }
+    }
+
+    private fun firstStroke() = NoteSession.fromSnapshot(snapshot()).use { it.view().pages.first().strokes.single() }
+    private fun click(text: String) = ui.onNodeWithText(text).performScrollTo().performClick()
+
+    @Test fun partialEraseCannotPublishAnIncompletePdfSnapshot() {
+        write(MotionEvent.ACTION_UP, wide = true)
+        val original = firstStroke()
+        click("局部擦除")
+        write(MotionEvent.ACTION_UP)
+        val note = currentNote()
+        ui.onNodeWithText("部分笔迹变更仅在预览中生效").assertIsDisplayed()
+        ui.runOnIdle { assertThrows(IllegalStateException::class.java) { note.reader.pdfSnapshot() } }
+        click("撤销")
+        val restored = firstStroke()
+        assertEquals(original.objectId, restored.objectId)
+        assertTrue(restored.erasedBy.isEmpty())
+        assertTrue(original.pointsBin.contentEquals(restored.pointsBin))
+        click("重做")
+        ui.runOnIdle { assertThrows(IllegalStateException::class.java) { note.reader.pdfSnapshot() } }
+    }
+
+    @Test fun readerCommitsOnlyCompletedGesturesAndReplaysWholeErases() {
+        val note = currentNote()
+        write(MotionEvent.ACTION_CANCEL)
+        val original = NoteSession.fromSnapshot(snapshot()).use { it.view() }
+        val pages = ui.runOnIdle { checkNotNull(note.fixture).note.pages }
+        assertEquals(4, original.pages.size)
+        assertEquals(pages.map { it.unitId }, original.pages.map { it.unitId })
+        assertEquals(pages.map { it.source.toPaper() }, original.pages.map { it.paper })
+        assertTrue(original.pages.all { it.strokes.isEmpty() })
+        write(MotionEvent.ACTION_UP)
+        val line = firstStroke()
+        assertEquals(4, line.toStroke().points.size)
+        click("整笔擦除")
+        write(MotionEvent.ACTION_CANCEL)
+        assertTrue(firstStroke().erasedBy.isEmpty())
+        write(MotionEvent.ACTION_UP)
+        val firstErase = firstStroke().erasedBy.single()
+        click("撤销")
+        assertTrue(firstStroke().erasedBy.isEmpty())
+        click("重做")
+        assertTrue(firstStroke().erasedBy.single() != firstErase)
+        click("撤销")
+        click("撤销")
+        ui.onNodeWithText("部分笔迹变更仅在预览中生效").assertIsDisplayed()
+        ui.runOnIdle { assertThrows(IllegalStateException::class.java) { note.reader.pdfSnapshot() } }
+        click("重做")
+        assertEquals(line.objectId, firstStroke().objectId)
+        ui.activityRule.scenario.recreate()
+        NoteSession.fromSnapshot(snapshot()).use { assertEquals(original.docId, it.view().docId) }
     }
 
     @Test fun cancelDiscardsPreviewAndPenCapturesHistory() {

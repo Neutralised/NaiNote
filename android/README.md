@@ -1,0 +1,57 @@
+# NaiNote Android
+
+用 Android Studio 打开 `android/`，选择 `app` 的 debug 变体。使用 JDK 21、Android SDK 36，最低 API 26。工程固定 NDK 28.2.13676358，用于编译 PDFium 的 JNI 桥，后续 Rust 绑定共用此版本。配置 `JAVA_HOME` 和 `ANDROID_HOME` 后在本目录执行以下命令。
+
+```powershell
+.\gradlew.bat :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+.\gradlew.bat :app:connectedDebugAndroidTest
+.\gradlew.bat :app:installDebug
+```
+
+后两条命令需要连接测试设备。调试包位于 `app/build/outputs/apk/debug/app-debug.apk`。启动后顶部显示系统报告的 API 和 ABI 列表。点击第 1 页下的批注卡，检查长正文和公式源码，收起后向下滚动。第 2 页有短批注，第 3 页没有批注卡，第 4 页可展开末页批注。
+
+## PDFium 构建与验证
+
+`app:buildPdfium` 从 [pdfium-binaries 的 chromium/8206 发布包](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium/8206) 获取未启用 V8 和 XFA 的 Android 库。首次构建需要能访问 GitHub API 和发布附件。Gradle 按 ABI 校验 SHA-256，然后用 NDK Clang 编译 `app/src/main/c/pdfium.c`。支持 `arm64-v8a`、`armeabi-v7a`、`x86_64` 和 `x86`。APK 的 `assets/pdfium/` 包含版本及许可证。
+
+下载缓存为 `GRADLE_USER_HOME/caches/nainote-pdfium/8206/`。网络受限时可将上述发布中的 `pdfium-android-{arm64,arm,x64,x86}.tgz` 四份原始压缩包放入此目录。其余依赖已缓存时可用 `./gradlew --offline :app:assembleDebug`。升级时一并更新版本、发布附件 ID 和摘要，复测所有目标 ABI。生成的库和头文件留在构建目录。
+
+PDFium 调用在后台串行执行。只读文件描述符在文档关闭后释放，每次绘制或查找链接后释放页面。整页与高清局部按相同的视窗变换绘制，表单控件另绘一次。仅手指轻点触发链接，内部目标选择阅读顺序中的首个可见副本，HTTP 和 HTTPS 交给系统浏览器。未提供表单填写或原件编辑。
+
+调试包默认打开四页定位样本。点击顶部“PDF 组件”切换至[双页参考样本](../docs/assets/pdf_reference.pdf)，点击“定位样本”返回。`PdfReferenceTest` 检查裁剪与旋转后的靶心、高清窗口、蓝框、表单区域字迹、缺失外观提示和重排后的链接跳转。原版样本第二页应显示一个蓝框和一份 `42`，没有保存外观的便签即使显示默认图标也应保留提示。像素测试不识别具体文本或重复叠绘，需目视核对。
+
+## 代码边界
+
+- `app/src/main/kotlin/app/nainote/feature/reader` 按 `NoteView` 的可见单元顺序组织页面和独立 Markdown 章节，负责底图对齐、PDF 后台渲染和连续阅读。位图长边最多 1800 像素。
+- `app/src/debug` 提供启动入口，读取[本地样本](../tests/fixtures/v2/reader/reader.json)。`fixtureVersion` 只标识调试格式。样本的 `units` 和已排版的 `blocks` 是共享核心只读视图的本地投影，不编码 Loro 操作。当前预览绑定一份校验过摘要的 PDF，支持选页、重复引用、重排和独立折叠。Release 目前没有启动入口。
+- `app/src/test` 检查页面组合与无效输入。`app/src/androidTest` 检查可见交互，并从渲染位图读取四页共 20 个橙心。样本分别旋转 0°、90°、180°、270°，后三页带偏移裁剪。`targets` 使用旋转裁剪后左上角为原点的归一化坐标。
+
+Room 和 Ktor 已声明依赖。当前可预览本地 PDF、书写临时笔迹，尚未接入数据库、网络、公式排版或正式 Rust 绑定。
+
+## 手写预览
+
+工具栏的“撤销”和“重做”按当前笔记的编辑时间跨页执行，顶部提示受影响的页码。写一笔算一步，连续擦除多笔也只算一步。撤销后完成新的书写或有效擦除会清空重做记录，空擦、取消手势、缩放和切换工具不会。两个调试样本各自保留历史，旋屏后可继续操作。历史仅在本次预览会话中有效，尚未接入共享核心的 Loro `UndoManager`。
+
+在调试包中用笔在第 2 页橙心上画圈，抬笔后查看顶部页号、点数、历史采样数和归一化压力范围。用手指向上或向下滚动，展开第 1 页长批注，再回到第 2 页，旋屏后检查笔迹与橙心是否仍重合。系统取消时丢弃当前预览。已完成的笔迹按 `unitId` 存在内存中，退出或进程终止后丢失。
+
+`feature/ink` 的 `PointCodec` 每点编码三个小端 Float32。两个坐标轴均以固有页宽为单位，竖页纵坐标可超过 1。PDF 源旋转由渲染器处理，`extraRotation` 仅作用于显示与输入逆映射。协议样本 `(0.25, 0.75, 0.5)` 应得到 `0000803e0000403f0000003f`。模拟输入仅验证事件处理，真实压力、拒掌和采样率需用目标设备检查。
+
+## D2 真机与性能记录
+
+MatePad 11.5''S（TGR-W00，8 GB）报告 API 31、arm64-v8a、1840 × 2800。已通过阅读、手写和帧间隔测试。M-Pencil 3 手动复测确认密集书写的卡顿明显改善。真实压感范围、拒掌和端到端延迟仍待专项测试。Mate60 Pro（ALN-AL00，12 GB）待确认 API、ABI、窄屏正文与末页批注。
+
+在解锁的平板上运行 `InkFrameTest.replay`。每组预置每笔 100 点的笔迹，再向全屏 `InkView` 回放同一段模拟笔输入。预热后统计 40 个帧回调间隔，比较缓存前后的中位数。结果只反映该设备上连续书写时的回调间隔，不包含首帧缓存构建和真实笔尖延迟。
+
+| 已有笔迹 | 优化前 | 优化后 |
+| --- | ---: | ---: |
+| 10 笔 | 18.03 ms | 8.30 ms |
+| 100 笔 | 167.30 ms | 8.32 ms |
+| 400 笔 | 666.86 ms | 8.29 ms |
+
+每个页面保留原始采样点，已完成的笔迹增量绘入透明位图，当前笔迹单独绘制。单页位图长边上限 2048 像素，尺寸改变后重建，视图脱离窗口后释放引用。放大后，视窗稳定 120 ms 再重绘局部高清笔迹。擦除同步修复基础和高清缓存的受影响区域。
+
+再次点击已选中的笔或橡皮擦可连续调节粗细并预览。每次擦除手势用独立 ID 记录 `erasedSpans`，保留原始采样、对象 ID 和顺序。完整笔迹命中后整笔隐藏，已有缺口时只隐藏触及的连续部分。系统取消手势会恢复原状。当前仅预览实色压感自由笔。
+
+## 待联调
+
+本地已验证 ARM64 和 x86_64 原生库编译，以及模拟器上临时 JNI 桥的采样点往返。待共享核心绑定就绪，用 Web 生成的 Loro 快照验证 Android 通过 UniFFI 读取中文、公式和手写层，追加一笔后由 Web 重开，核对块和图层 ID、公式源码与笔迹点数据。正式绑定和跨端样本尚未接入。

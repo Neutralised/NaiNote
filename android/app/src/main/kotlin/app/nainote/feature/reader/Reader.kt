@@ -1,0 +1,201 @@
+package app.nainote.feature.reader
+
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.widget.Toast
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.launch
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.unit.IntSize
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.collectLatest
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import java.io.File
+import java.io.IOException
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+@Composable
+fun Reader(
+    file: File, note: NoteView, modifier: Modifier = Modifier,
+    overlay: @Composable (Page, Int, PageZoom) -> Unit = { _, _, _ -> }
+) {
+    key(file) {
+        var pdf by remember { mutableStateOf<OpenPdf?>(null) }
+        var error by remember { mutableStateOf<String?>(null) }
+        LaunchedEffect(file) {
+            readPdf({ error = it }) {
+                file.withPdf { opened ->
+                    if (opened.count == 0) throw IOException("Empty PDF")
+                    withContext(Dispatchers.Main) { pdf = opened }
+                    awaitCancellation()
+                }
+            }
+        }
+        val document = pdf
+        when {
+            error != null -> Text(error!!)
+            document == null -> CircularProgressIndicator()
+            else -> Pages(document, note, modifier, overlay)
+        }
+    }
+}
+
+private suspend fun readPdf(failed: (String) -> Unit, read: suspend () -> Unit) {
+    try {
+        read()
+    } catch (_: SecurityException) {
+        failed("PDF 受密码保护或无权读取")
+    } catch (_: IOException) {
+        failed("无法读取 PDF，请检查文件是否完整、大小及页面尺寸是否受支持")
+    }
+}
+
+@Composable
+private fun Pages(pdf: OpenPdf, note: NoteView, modifier: Modifier, overlay: @Composable (Page, Int, PageZoom) -> Unit) {
+    val state = rememberLazyListState()
+    LazyColumn(
+        modifier, state = state, horizontalAlignment = Alignment.CenterHorizontally,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        var number = 0
+        note.visible.forEach { unit ->
+            if (unit is MarkdownSection) {
+                val preceding = number
+                item(key = unit.unitId) { NoteCard(preceding, unit) }
+                return@forEach
+            }
+            val page = unit as Page
+            val ordinal = ++number
+            item(key = page.unitId) {
+                Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
+                    val zoom = rememberSaveable(page.unitId, saver = PageZoom.Saver) { PageZoom() }
+                    Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("第 ${ordinal} 页   /   ${note.pages.size}", Modifier.padding(vertical = 8.dp),
+                            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.weight(1f))
+                        ZoomReset(zoom)
+                    }
+                    PageImage(pdf, page, zoom, ordinal, overlay) { target ->
+                        val index = note.visible.indexOfFirst {
+                            it is Page && it.source.hash == page.source.hash && it.source.pageIndex == target
+                        }
+                        if (index >= 0) state.requestScrollToItem(index)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ZoomReset(zoom: PageZoom) {
+    if (zoom.scale > 1f) TextButton(onClick = zoom::reset) {
+        Text("${(zoom.scale * 100).toInt()}% · 复位")
+    }
+}
+
+private data class Detail(val window: PdfWindow, val image: ImageBitmap)
+
+@OptIn(FlowPreview::class)
+@Composable
+private fun PageImage(pdf: OpenPdf, page: Page, zoom: PageZoom, ordinal: Int,
+                      overlay: @Composable (Page, Int, PageZoom) -> Unit,
+                      navigate: (Int) -> Unit) = key(pdf, page) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val onNavigate by rememberUpdatedState(navigate)
+    var size by remember { mutableStateOf(IntSize.Zero) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val image by produceState<RenderedPage?>(null, size.width) {
+        if (size.width > 0) readPdf({ error = it }) { value = pdf.renderPage(page, size.width) }
+    }
+    val base = image
+    if (error != null) Text(error!!)
+    else {
+        if (base?.missingAppearance == true) Text("本页部分批注或表单缺少保存的外观，请查看原件")
+        if (base?.aligned == false) Text("PDF 页面尺寸或方向与记录不符，本页只读")
+        Box(Modifier.fillMaxWidth().aspectRatio(base?.ratio ?: (page.space.displayWidth / page.space.displayHeight)).background(Color.White)
+            .pageGestures(zoom) { x, y ->
+                if (image?.aligned == true) scope.launch(Dispatchers.Main.immediate) {
+                    readPdf({ Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }) {
+                        when (val link = pdf.linkAt(page, x, y)) {
+                            is PdfLink.Destination -> onNavigate(link.index)
+                            is PdfLink.Web -> try {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, link.uri).addCategory(Intent.CATEGORY_BROWSABLE))
+                            } catch (_: ActivityNotFoundException) {
+                                Toast.makeText(context, "没有可打开此链接的浏览器", Toast.LENGTH_SHORT).show()
+                            }
+                            null -> Unit
+                        }
+                    }
+                }
+            }.onSizeChanged { size = it }, contentAlignment = Alignment.Center) {
+            if (base == null) CircularProgressIndicator()
+            else {
+                val bitmap = remember(base) { base.bitmap.asImageBitmap() }
+                val detail by produceState<Detail?>(null, size, zoom) {
+                    if (size.width <= 0 || size.height <= 0) return@produceState
+                    snapshotFlow { zoom.window() }.debounce { if (it.scale > 1f) 120L else 0L }.collectLatest { window ->
+                        if (window.scale <= 1f) value = null
+                        else readPdf({ error = it }) {
+                            val crop = pdf.renderWindow(page, size.width, size.height, window)
+                            if (window == zoom.window()) value = Detail(window, crop.asImageBitmap())
+                        }
+                    }
+                }
+                val crop = detail
+                Image(bitmap, "课件第 ${ordinal} 页",
+                    Modifier.fillMaxSize().pageTransform(zoom, crop?.window, base = true), contentScale = ContentScale.FillBounds)
+                if (crop != null) Image(crop.image, null,
+                    Modifier.fillMaxSize().pageTransform(zoom, crop.window, base = false), contentScale = ContentScale.FillBounds)
+                if (base.aligned) overlay(page, ordinal, zoom)
+            }
+        }
+    }
+}
+
+@Composable
+private fun NoteCard(number: Int, note: MarkdownSection) {
+    var expanded by rememberSaveable(note.unitId) { mutableStateOf(false) }
+    Surface(Modifier.widthIn(max = 760.dp).fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+        Column {
+            Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(if (number == 0) "Markdown 章节" else "第 $number 页批注", style = MaterialTheme.typography.titleSmall)
+                Text(if (expanded) "收起" else "展开", color = MaterialTheme.colorScheme.primary)
+            }
+            if (expanded) Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                HorizontalDivider()
+                note.blocks.forEach { block ->
+                    when (block) {
+                        is Block.Heading -> Text(block.text, style = MaterialTheme.typography.titleLarge)
+                        is Block.Paragraph -> Text(block.text, style = MaterialTheme.typography.bodyLarge)
+                        is Block.Formula -> Text(block.latex, fontFamily = FontFamily.Monospace)
+                    }
+                }
+            }
+        }
+    }
+}

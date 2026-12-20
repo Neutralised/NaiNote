@@ -3,11 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use loro::{Container, LoroDoc, LoroMap, LoroMovableList, LoroValue, ValueOrContainer, loro_value};
+use loro::{
+    Container, ContainerID, Index, LoroDoc, LoroMap, LoroMovableList, LoroValue, ValueOrContainer,
+    loro_value,
+};
 
 use crate::{
-    Canvas, Error, InkRange, NoteView, Page, PageKind, PdfSource, Pen, Points, Result, Rotation,
-    Stroke, Uuid,
+    Canvas, Error, InkRange, InkUpdate, NoteView, Page, PageKind, PdfSource, Pen, Points, Result,
+    Rotation, Stroke, Uuid,
 };
 
 const SCHEMA_VERSION: i64 = 1;
@@ -109,7 +112,7 @@ fn number(value: &LoroValue) -> Result<f64> {
         .ok_or(Error::Invalid("number"))
 }
 
-fn parse_id(text: &str) -> Result<Uuid> {
+pub fn parse_id(text: &str) -> Result<Uuid> {
     let id = Uuid::parse_str(text).map_err(|_| Error::Invalid("UUID"))?;
     require_v7(id)?;
     if id.to_string() != text {
@@ -486,6 +489,40 @@ impl Reader {
     }
 }
 
+pub fn page_for_ink(page: &LoroMap) -> Result<Page> {
+    let mut reader = Reader::default();
+    let result = reader.unit(page)?;
+    if let Some(feature) = reader.unsupported {
+        return Err(Error::UnsupportedFeature(feature));
+    }
+    result.ok_or(Error::UnsupportedFeature("ink page"))
+}
+
+pub fn ink_update(doc: &LoroDoc, container: &ContainerID) -> Result<Option<InkUpdate>> {
+    let Some(path) = doc.get_path_to_container(container) else {
+        return Ok(None);
+    };
+    let [_, (page, _), _, (stroke, _), (_, Index::Key(key))] = path.as_slice() else {
+        return Ok(None);
+    };
+    if key.as_str() != "erasedSpans" {
+        return Ok(None);
+    }
+    let Some(Container::Map(page)) = doc.get_container(page.clone()) else {
+        return Err(Error::Invalid("history page"));
+    };
+    let Some(Container::Map(stroke)) = doc.get_container(stroke.clone()) else {
+        return Err(Error::Invalid("history stroke"));
+    };
+    let points = points(&stroke.get_value())?;
+    let masks = read_masks(&child_map(&stroke, "erasedSpans")?, &points)?;
+    Ok(Some(InkUpdate {
+        unit_id: id(&page, "unitId")?,
+        object_id: id(&stroke, "objectId")?,
+        visible: masks.visible_ranges(domain_end(&points)),
+    }))
+}
+
 pub fn view(doc: &LoroDoc) -> Result<NoteView> {
     let fields = doc.get_map("meta").get_value();
     let version = integer(&fields["schemaVersion"])?;
@@ -521,11 +558,11 @@ pub struct Masks {
 }
 
 impl Masks {
-    pub fn visible(&self, end: f64) -> bool {
-        !self.init
-            && !self.replaced
-            && self.whole.is_empty()
-            && crate::model::partial_visible(&self.partial, end)
+    pub fn visible_ranges(&self, end: f64) -> Vec<InkRange> {
+        if self.init || self.replaced || !self.whole.is_empty() {
+            return Vec::new();
+        }
+        crate::model::visible_ranges(&self.partial, end)
     }
 }
 
@@ -548,7 +585,8 @@ pub fn read_masks(map: &LoroMap, points: &Points) -> Result<Masks> {
         } else if let Some(target) = key.strip_prefix("replaced:") {
             parse_id(target)?;
             masks.replaced = true;
-        } else if full {
+        } else if full || points.is_dot() {
+            // Earlier writers could save a partial range on a stationary multi-sample tap.
             masks.whole.insert(parse_id(key)?);
         } else {
             masks.partial.insert(parse_id(key)?, ranges);
@@ -566,7 +604,7 @@ pub fn encode_ranges(points: &Points, ranges: Vec<InkRange>) -> Result<LoroValue
     {
         return Err(Error::Invalid("erasure range"));
     }
-    if points.iter().len() == 1 {
+    if points.is_dot() {
         return Ok(full_span(points));
     }
     Ok(InkRange::union(ranges)

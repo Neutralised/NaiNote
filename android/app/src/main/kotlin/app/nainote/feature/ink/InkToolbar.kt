@@ -30,10 +30,10 @@ fun InkToolbar(tools: InkTools, session: InkSession, onHistory: (String, String)
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically) {
             TextButton(enabled = session.canUndo, onClick = {
-                session.undo()?.let { onHistory(it, "已撤销") }
+                session.undo { onHistory(it, "已撤销") }
             }) { Text("撤销") }
             TextButton(enabled = session.canRedo, onClick = {
-                session.redo()?.let { onHistory(it, "已重做") }
+                session.redo { onHistory(it, "已重做") }
             }) { Text("重做") }
             DividerMark()
             ToolChip("压感笔", !tools.erasing, { select(tools.copy(eraser = null)) }) {

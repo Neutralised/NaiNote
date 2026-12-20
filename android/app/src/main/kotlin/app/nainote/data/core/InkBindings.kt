@@ -6,37 +6,29 @@ import app.nainote.core.NoteSession
 import app.nainote.core.Paper
 import app.nainote.feature.ink.Freehand
 import app.nainote.feature.ink.PointCodec
-import app.nainote.feature.ink.Span
+import app.nainote.feature.ink.InkChange
+import app.nainote.feature.ink.Eraser
 import app.nainote.feature.ink.Stroke
-import app.nainote.feature.ink.Transform
 import app.nainote.feature.reader.PdfSource
 
 fun PdfSource.toPaper() = Paper.Pdf(hash, pageIndex.toUInt(),
     listOf(viewBox.x0, viewBox.y0, viewBox.x1, viewBox.y1).map { it.toDouble() },
     userUnit.toDouble(), rotation)
 
-/** Only a fresh pen gesture can be appended. The returned ID replaces the preview ID. */
+private fun Stroke.pen() = InkPen(color.toUInt(), width, brush.thinning)
+
 fun NoteSession.appendStroke(unitId: String, stroke: Stroke): String {
-    require(stroke.erasedSpans.isEmpty() && stroke.transform == Transform()) {
-        "The core MVP cannot import masked or transformed strokes"
-    }
-    return addStroke(unitId, stroke.pointsBin, InkPen(stroke.color.toUInt(), stroke.width, stroke.brush.thinning))
+    require(stroke.objectId == null) { "Only fresh pen input can be appended" }
+    return addStroke(unitId, stroke.pointsBin, stroke.pen())
 }
 
-fun InkStroke.toStroke(): Stroke {
-    val points = PointCodec.decode(pointsBin)
-    val full = listOf(Span.full(points))
-    val masks = buildMap {
-        erasedBy.forEach { put(it, full) }
-        if (creationUndone) put("init", full)
-        partialErases.forEach { (id, ranges) ->
-            // Rendering uses Float. Sub-pixel gaps may collapse at this precision.
-            put(id, ranges.mapNotNull { range ->
-                val start = range.start.toFloat()
-                val end = range.end.toFloat()
-                if (start < end) Span(start, end) else null
-            })
-        }
-    }
-    return Stroke(points, objectId, Freehand(pen.thinning), pen.width, pen.color.toInt(), erasedSpans = masks)
+fun InkStroke.toStroke() = Stroke(PointCodec.decode(pointsBin), objectId, Freehand(pen.thinning),
+    pen.width, pen.color.toInt(), visible)
+
+internal fun NoteSession.execute(change: InkChange) = when (change) {
+    is InkChange.Append -> appendInk(change.unitId, change.stroke.pointsBin, change.stroke.pen())
+    is InkChange.Erase -> eraseBatch(change.unitId, change.mode == Eraser.Partial, change.radius.toDouble(),
+        change.window, PointCodec.encode(change.samples), change.finish)
+    InkChange.Cancel -> cancelErase()
+    is InkChange.History -> inkHistory(change.redo)
 }

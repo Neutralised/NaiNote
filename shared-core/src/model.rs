@@ -169,6 +169,12 @@ impl Points {
         Ok(points)
     }
 
+    pub fn is_dot(&self) -> bool {
+        let mut samples = self.iter();
+        let first = samples.next().unwrap(); // Points is nonempty.
+        samples.all(|p| p.u == first.u && p.v == first.v)
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
@@ -278,6 +284,34 @@ pub struct InkRange {
 }
 
 impl InkRange {
+    /// Both inputs are sorted, disjoint intervals in original sample coordinates.
+    pub(crate) fn subtract(visible: &[Self], cuts: &[Self]) -> Vec<Self> {
+        let mut result = Vec::new();
+        let mut cuts = cuts.iter().peekable();
+        for &Self { mut start, end } in visible {
+            while let Some(cut) = cuts.peek() {
+                if cut.start >= end {
+                    break;
+                }
+                if start < cut.start {
+                    result.push(Self {
+                        start,
+                        end: cut.start,
+                    });
+                }
+                start = start.max(cut.end);
+                if cut.end > end {
+                    break;
+                }
+                cuts.next();
+            }
+            if start < end {
+                result.push(Self { start, end });
+            }
+        }
+        result
+    }
+
     pub(crate) fn union(mut ranges: Vec<Self>) -> Vec<Self> {
         ranges.sort_unstable_by(|a, b| a.start.total_cmp(&b.start));
         let mut merged: Vec<Self> = Vec::new();
@@ -295,18 +329,24 @@ impl InkRange {
 }
 
 impl Stroke {
+    pub fn visible_ranges(&self) -> Vec<InkRange> {
+        if self.creation_undone || !self.erased_by.is_empty() {
+            return Vec::new();
+        }
+        visible_ranges(
+            &self.partial_erases,
+            crate::schema::domain_end(&self.points),
+        )
+    }
+
     pub fn is_visible(&self) -> bool {
         !self.creation_undone
             && self.erased_by.is_empty()
-            && partial_visible(
-                &self.partial_erases,
-                crate::schema::domain_end(&self.points),
-            )
+            && (self.partial_erases.len() < 2 || !self.visible_ranges().is_empty())
     }
 }
 
-pub(crate) fn partial_visible(masks: &BTreeMap<Uuid, Vec<InkRange>>, end: f64) -> bool {
-    masks.len() < 2
-        || InkRange::union(masks.values().flatten().copied().collect())
-            != [InkRange { start: 0.0, end }]
+pub(crate) fn visible_ranges(masks: &BTreeMap<Uuid, Vec<InkRange>>, end: f64) -> Vec<InkRange> {
+    let cuts = InkRange::union(masks.values().flatten().copied().collect());
+    InkRange::subtract(&[InkRange { start: 0., end }], &cuts)
 }

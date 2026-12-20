@@ -19,14 +19,17 @@
 
 mod document;
 mod history;
+mod ink;
 mod model;
 mod schema;
 
 pub use document::{NoteDoc, WriterState};
+pub use ink::{Eraser, InkUpdate};
 pub use loro::VersionVector;
 pub use model::{
     Canvas, InkPoint, InkRange, NoteView, Page, PageKind, PdfSource, Pen, Points, Rotation, Stroke,
 };
+pub use schema::parse_id;
 pub use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, Error>;

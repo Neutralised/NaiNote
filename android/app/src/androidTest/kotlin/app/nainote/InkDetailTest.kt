@@ -8,18 +8,18 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import app.nainote.feature.ink.InkPoint
 import app.nainote.feature.ink.InkView
-import app.nainote.feature.ink.InkSession
+import app.nainote.core.NoteSession
 import app.nainote.feature.ink.Stroke
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InkDetailTest {
-    @Test fun zoomSharpensEdgesAndKeepsNewInkAligned() {
+    @Test fun zoomSharpensEdgesAndKeepsNewInkAligned(): Unit = NoteSession().use { note ->
         val device = InstrumentationRegistry.getInstrumentation()
         val pixels = createBitmap(800, 800)
         val canvas = Canvas(pixels)
         fun line(y: Float) = Stroke(listOf(InkPoint(.4f, y, .6f), InkPoint(.6f, y, .6f)))
-        val strokes = mutableListOf(line(.5f))
+        val layer = note.testPage(listOf(line(.5f)))
         lateinit var view: InkView
         fun alpha(y: Int) = Color.alpha(pixels.getPixel(400, y))
         fun draw(): Int {
@@ -30,12 +30,12 @@ class InkDetailTest {
         ActivityScenario.launch(ReaderPreviewActivity::class.java).use { scenario ->
             var scaled = 0
             scenario.onActivity {
-                view = InkView(it, InkSession {}.page("test").also { layer -> layer.strokes.addAll(strokes) }) {}
+                view = InkView(it, layer) {}
                 it.setContentView(view, android.view.ViewGroup.LayoutParams(800, 800))
                 view.layout(0, 0, 800, 800)
                 view.setViewport(4f, -1.5f, -1.5f)
                 scaled = draw()
-                view.page.strokes.add(line(.5625f))
+                view.page.add(line(.5625f))
             }
             val deadline = android.os.SystemClock.elapsedRealtime() + 5000
             var sharp = scaled

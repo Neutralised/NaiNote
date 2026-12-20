@@ -1,7 +1,7 @@
 package app.nainote.data.core
 
 import app.nainote.core.CoreException
-import app.nainote.core.InkRange
+import app.nainote.core.InkDelta
 import app.nainote.core.NoteSession
 import app.nainote.core.Paper
 import app.nainote.feature.ink.InkChange
@@ -20,7 +20,7 @@ import kotlinx.coroutines.withContext
 /** One FIFO per open PDF. No native calls or document copies on the input thread. */
 internal class ReaderSession {
     private sealed interface Command {
-        data class Edit(val change: InkChange) : Command
+        class Edit(val change: InkChange, val accept: (InkDelta) -> Unit) : Command
         class Snapshot(val result: CompletableDeferred<ByteArray>) : Command
     }
 
@@ -28,7 +28,11 @@ internal class ReaderSession {
         if (it is Command.Snapshot) it.result.cancel()
     })
     private var opened = false
-    val ink = InkSession { commands.trySend(Command.Edit(it)).getOrThrow() }
+    val ink = InkSession { change, accept ->
+        val result = commands.trySend(Command.Edit(change, accept))
+        // Detaching a view can cancel a preview after its native session has closed.
+        if (change != InkChange.Cancel || !result.isClosed) result.getOrThrow()
+    }
 
     /** Main-thread barrier for PDF and ink only. Markdown is a separate fixture overlay. */
     fun pdfSnapshot(): Deferred<ByteArray> {
@@ -48,18 +52,10 @@ internal class ReaderSession {
                     opened = true
                     ready(projection)
                 }
-                // IDs stay local to this writer. Subsequent gestures can be queued before
-                // their preceding addStroke has returned its canonical ID.
-                val objects = mutableMapOf<String, String>()
                 for (command in commands) when (command) {
-                    is Command.Edit -> when (val change = command.change) {
-                        is InkChange.Append -> objects[change.stroke.objectId] =
-                            core.appendStroke(change.unitId, change.stroke)
-                        is InkChange.Erase -> core.eraseRanges(change.unitId, change.hits.entries.associate { (id, spans) ->
-                            objects.getValue(id) to spans.map { InkRange(it.start.toDouble(), it.end.toDouble()) }
-                        })
-                        InkChange.Undo -> check(core.undo()) { "Missing core undo step" }
-                        InkChange.Redo -> check(core.redo()) { "Missing core redo step" }
+                    is Command.Edit -> {
+                        val delta = core.execute(command.change)
+                        withContext(Dispatchers.Main) { command.accept(delta) }
                     }
                     is Command.Snapshot -> try {
                         command.result.complete(core.snapshot())

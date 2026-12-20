@@ -62,12 +62,7 @@ impl From<Error> for CoreError {
 type Result<T> = std::result::Result<T, CoreError>;
 
 fn id(text: &str) -> Result<Uuid> {
-    Uuid::parse_str(text)
-        .ok()
-        .filter(|v| {
-            v.get_version_num() == 7 && (v.as_bytes()[8] & 0xc0) == 0x80 && v.to_string() == text
-        })
-        .ok_or_else(|| Error::Invalid("UUIDv7").into())
+    Ok(shared_core::parse_id(text)?)
 }
 
 #[derive(uniffi::Record)]
@@ -126,8 +121,62 @@ pub struct InkRange {
     pub start: f64,
     pub end: f64,
 }
+fn ranges(input: Vec<shared_core::InkRange>) -> Vec<InkRange> {
+    input
+        .into_iter()
+        .map(|r| InkRange {
+            start: r.start,
+            end: r.end,
+        })
+        .collect()
+}
+
+#[derive(uniffi::Record)]
+pub struct InkWindow {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+#[derive(uniffi::Record)]
+pub struct InkUpdate {
+    pub unit_id: String,
+    pub object_id: String,
+    pub visible: Vec<InkRange>,
+}
+
+#[derive(uniffi::Record)]
+pub struct InkDelta {
+    pub appended_id: Option<String>,
+    pub updates: Vec<InkUpdate>,
+    pub touched: u32,
+    pub can_undo: bool,
+    pub can_redo: bool,
+}
+
+impl InkDelta {
+    fn new(doc: &NoteDoc, changes: Vec<shared_core::InkUpdate>, touched: usize) -> Self {
+        Self {
+            appended_id: None,
+            updates: changes
+                .into_iter()
+                .map(|c| InkUpdate {
+                    unit_id: c.unit_id.to_string(),
+                    object_id: c.object_id.to_string(),
+                    visible: ranges(c.visible),
+                })
+                .collect(),
+            touched: touched as u32,
+            can_undo: doc.can_undo(),
+            can_redo: doc.can_redo(),
+        }
+    }
+}
+
 #[derive(uniffi::Record)]
 pub struct InkStroke {
+    pub visible: Vec<InkRange>,
     pub object_id: String,
     pub points_bin: Vec<u8>,
     pub pen: InkPen,
@@ -173,6 +222,7 @@ impl From<shared_core::Page> for Sheet {
                 .strokes
                 .into_iter()
                 .map(|s| InkStroke {
+                    visible: ranges(s.visible_ranges()),
                     object_id: s.object_id.to_string(),
                     points_bin: s.points.as_bytes().to_vec(),
                     pen: InkPen {
@@ -184,18 +234,7 @@ impl From<shared_core::Page> for Sheet {
                     partial_erases: s
                         .partial_erases
                         .into_iter()
-                        .map(|(key, ranges)| {
-                            (
-                                key.to_string(),
-                                ranges
-                                    .into_iter()
-                                    .map(|r| InkRange {
-                                        start: r.start,
-                                        end: r.end,
-                                    })
-                                    .collect(),
-                            )
-                        })
+                        .map(|(key, spans)| (key.to_string(), ranges(spans)))
                         .collect(),
                     erased_by: s.erased_by.into_iter().map(|v| v.to_string()).collect(),
                 })
@@ -316,9 +355,58 @@ impl NoteSession {
     }
 
     pub fn add_stroke(&self, page: String, points_bin: Vec<u8>, pen: InkPen) -> Result<String> {
-        let points = Points::from_bytes(points_bin)?;
-        let pen = Pen::new(pen.color, pen.width, pen.thinning)?;
-        Ok(self.doc()?.add_stroke(id(&page)?, points, pen)?.to_string())
+        let mut doc = self.doc()?;
+        append(&mut doc, page, points_bin, pen)
+    }
+
+    /// One crossing per completed pen gesture. Return the canonical ID and
+    /// history flags without copying the points back out of the document.
+    pub fn append_ink(&self, page: String, points_bin: Vec<u8>, pen: InkPen) -> Result<InkDelta> {
+        let mut doc = self.doc()?;
+        let appended_id = Some(append(&mut doc, page, points_bin, pen)?);
+        Ok(InkDelta {
+            appended_id,
+            ..InkDelta::new(&doc, vec![], 1)
+        })
+    }
+
+    pub fn erase_batch(
+        &self,
+        page: String,
+        partial: bool,
+        radius: f64,
+        window: InkWindow,
+        samples: Vec<u8>,
+        finish: bool,
+    ) -> Result<InkDelta> {
+        let mut doc = self.doc()?;
+        let mode = if partial {
+            shared_core::Eraser::Partial
+        } else {
+            shared_core::Eraser::Whole
+        };
+        let (changes, count) = doc.erase_batch(
+            id(&page)?,
+            mode,
+            radius,
+            Some([window.left, window.top, window.right, window.bottom].map(f64::from)),
+            &Points::from_bytes(samples)?,
+            finish,
+        )?;
+        Ok(InkDelta::new(&doc, changes, count))
+    }
+
+    pub fn cancel_erase(&self) -> Result<InkDelta> {
+        let mut doc = self.doc()?;
+        let changes = doc.cancel_erase();
+        Ok(InkDelta::new(&doc, changes, 0))
+    }
+
+    pub fn ink_history(&self, redo: bool) -> Result<InkDelta> {
+        let mut doc = self.doc()?;
+        let changes = doc.ink_history(redo)?;
+        let count = changes.len();
+        Ok(InkDelta::new(&doc, changes, count))
     }
 
     pub fn erase_strokes(&self, page: String, objects: Vec<String>) -> Result<String> {
@@ -340,11 +428,7 @@ impl NoteSession {
                     end: r.end,
                 })
                 .collect();
-            if targets.insert(id(&key)?, spans).is_some() {
-                return Err(CoreError::Invalid {
-                    reason: "duplicate stroke".into(),
-                });
-            }
+            targets.insert(id(&key)?, spans);
         }
         Ok(self.doc()?.erase_ranges(id(&page)?, targets)?.to_string())
     }
@@ -369,4 +453,10 @@ impl NoteSession {
     pub fn undo_erase(&self, page: String, gesture: String) -> Result<()> {
         Ok(self.doc()?.undo_erase(id(&page)?, id(&gesture)?)?)
     }
+}
+
+fn append(doc: &mut NoteDoc, page: String, points_bin: Vec<u8>, pen: InkPen) -> Result<String> {
+    let points = Points::from_bytes(points_bin)?;
+    let pen = Pen::new(pen.color, pen.width, pen.thinning)?;
+    Ok(doc.add_stroke(id(&page)?, points, pen)?.to_string())
 }

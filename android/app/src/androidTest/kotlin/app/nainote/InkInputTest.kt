@@ -9,26 +9,27 @@ import android.view.ViewGroup
 import androidx.core.graphics.createBitmap
 import androidx.test.core.app.ActivityScenario
 import app.nainote.core.NoteSession
-import app.nainote.core.Paper
-import app.nainote.data.core.appendStroke
-import app.nainote.data.core.toStroke
+import app.nainote.core.InkRange
 import app.nainote.feature.ink.Eraser
 import app.nainote.feature.ink.InkTools
 import app.nainote.feature.ink.InkPoint
-import app.nainote.feature.ink.Span
+import app.nainote.feature.ink.InkPage
 import app.nainote.feature.reader.PageSpace
 import app.nainote.feature.ink.InkView
-import app.nainote.feature.ink.InkSession
 import app.nainote.feature.ink.PointCodec
 import app.nainote.feature.ink.Stroke
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InkInputTest {
-    private fun withPage(strokes: MutableList<Stroke> = mutableListOf(), test: (InkView) -> Unit) {
+    private fun withPage(strokes: List<Stroke> = emptyList(), gap: InkRange? = null, test: (InkView) -> Unit) {
+        NoteSession().use { withPage(it.testPage(strokes, gap), test) }
+    }
+
+    private fun withPage(layer: InkPage, test: (InkView) -> Unit) {
         ActivityScenario.launch(ReaderPreviewActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
-                val view = InkView(activity, InkSession {}.page("test").also { layer -> layer.strokes.addAll(strokes) }) {}
+                val view = InkView(activity, layer) {}
                 activity.setContentView(view, ViewGroup.LayoutParams(1000, 1000))
                 view.layout(0, 0, 1000, 1000)
                 test(view)
@@ -54,34 +55,35 @@ class InkInputTest {
     private fun InkView.image() = createBitmap(width, height).also { draw(Canvas(it)) }
 
     @Test fun stylusInputSurvivesCoreSnapshotAndRedraw() {
-        lateinit var original: Stroke
-        withPage { view ->
-            view.send(MotionEvent.ACTION_DOWN, 200f, 500f, .8f)
-            view.send(MotionEvent.ACTION_MOVE, 500f, 500f, .6f)
-            view.send(MotionEvent.ACTION_UP, 800f, 500f, 0f)
-            original = view.page.objects.single()
+        val (bytes, original) = NoteSession().use { note ->
+            val layer = note.testPage()
+            withPage(layer) { view ->
+                view.send(MotionEvent.ACTION_DOWN, 200f, 500f, .8f)
+                view.send(MotionEvent.ACTION_MOVE, 500f, 500f, .6f)
+                view.send(MotionEvent.ACTION_UP, 800f, 500f, 0f)
+            }
+            note.snapshot() to layer.objects.single()
         }
-        val bytes = NoteSession().use { note ->
-            note.appendStroke(note.addPage(Paper.Blank(1.0)), original)
-            note.snapshot()
-        }
-        val restored = NoteSession.fromSnapshot(bytes).use { note ->
-            note.view().pages.single().strokes.single().toStroke()
-        }
-        assertTrue(original.points == restored.points)
-        withPage(mutableListOf(restored)) { view ->
-            assertTrue(Color.alpha(view.image().getPixel(500, 500)) > 100)
+        NoteSession.fromSnapshot(bytes).use { note ->
+            withPage(note.loadTestPage()) { view ->
+                val restored = view.page.objects.single()
+                assertTrue(original.objectId == restored.objectId && original.points == restored.points)
+                assertTrue(Color.alpha(view.image().getPixel(500, 500)) > 100)
+            }
         }
     }
 
     @Test fun tapsRetainPressureWhenLiftHasZeroPressure() = withPage { page ->
-        page.send(MotionEvent.ACTION_DOWN, 300f, 500f, .85f)
+        page.send(MotionEvent.ACTION_DOWN, 300f, 500f, 1f)
         page.send(MotionEvent.ACTION_UP, 300f, 500f, 0f)
         page.send(MotionEvent.ACTION_DOWN, 700f, 500f, 0f)
         page.send(MotionEvent.ACTION_UP, 700f, 500f, 0f)
+        page.send(MotionEvent.ACTION_DOWN, 500f, 500f, 0f)
+        page.send(MotionEvent.ACTION_MOVE, 500f, 500f, 1f)
+        page.send(MotionEvent.ACTION_UP, 500f, 500f, 0f)
         val bitmap = page.image()
         fun diameter(x: Int) = (490..510).count { Color.alpha(bitmap.getPixel(x, it)) > 100 }
-        assertTrue(diameter(700) > 0 && diameter(300) >= diameter(700) + 3)
+        assertTrue(diameter(700) > 0 && diameter(500) == diameter(300) && diameter(300) >= diameter(700) + 3)
     }
 
     @Test fun zoomedExitFollowsDiagonalWithoutDrawingAlongEdge() = withPage { page ->
@@ -117,12 +119,6 @@ class InkInputTest {
         checkClipped()
         val original = view.page.objects.single()
         assertTrue(original.points[2] == InkPoint(1.2f, .8f, .4f))
-        NoteSession().use { core ->
-            core.appendStroke(core.addPage(Paper.Blank(1.0)), original)
-            NoteSession.fromSnapshot(core.snapshot()).use { copy ->
-                assertTrue(copy.view().pages.single().strokes.single().toStroke().points == original.points)
-            }
-        }
         session.undo()
         assertTrue(!session.canUndo && view.page.objects.single().visible.isEmpty())
         session.redo()
@@ -132,7 +128,7 @@ class InkInputTest {
     @Test fun bothErasersReenterWithoutSweepingTheEdgeAndCancelAsOneGesture() {
         for (mode in Eraser.entries) {
             val dots = listOf(.2f, .5f, .8f).map { y -> Stroke(listOf(InkPoint(.995f, y, .5f))) }
-            withPage(dots.toMutableList()) { view ->
+            withPage(dots) { view ->
                 view.tools = InkTools(eraser = mode)
                 val session = view.page.session
                 fun visible() = view.page.objects.map { it.visible.isNotEmpty() }
@@ -141,12 +137,12 @@ class InkInputTest {
                     view.send(MotionEvent.ACTION_MOVE, 1100f, 200f, .5f)
                     view.send(MotionEvent.ACTION_MOVE, 1100f, 800f, .5f)
                     view.send(MotionEvent.ACTION_MOVE, 700f, 800f, .5f)
-                    assertTrue(visible() == listOf(false, true, false))
                     view.send(end, 600f, 800f, .5f)
                 }
                 sweep(MotionEvent.ACTION_CANCEL)
                 assertTrue(visible().all { it } && !session.canUndo)
                 sweep(MotionEvent.ACTION_UP)
+                assertTrue(visible() == listOf(false, true, false))
                 session.undo()
                 assertTrue(visible().all { it } && !session.canUndo)
                 session.redo()
@@ -157,7 +153,7 @@ class InkInputTest {
 
     @Test fun zoomedEraserSkipsHiddenInkAndKeepsFastCrossingsBetweenOutsideSamples() {
         val dots = listOf(.5f, .85f).map { x -> Stroke(listOf(InkPoint(x, .5f, .5f))) }
-        withPage(dots.toMutableList()) { view ->
+        withPage(dots) { view ->
             view.setViewport(2f, -.5f, -.5f)
             view.tools = InkTools(eraser = Eraser.Whole)
             view.send(MotionEvent.ACTION_DOWN, 500f, 100f, .5f)
@@ -173,15 +169,14 @@ class InkInputTest {
         page.send(MotionEvent.ACTION_UP, 500f, 500f, 0f)
         assertTrue(Color.alpha(page.image().getPixel(500, 500)) > 0)
         page.tools = InkTools(eraser = Eraser.Whole)
-        page.send(MotionEvent.ACTION_DOWN, 500f, 500f, .5f)
-        repeat(PointCodec.MAX_POINTS / 128 + 1) { page.send(MotionEvent.ACTION_MOVE, 510f, 510f, .5f, 127) }
-        page.send(MotionEvent.ACTION_UP, 510f, 510f, 0f)
+        page.send(MotionEvent.ACTION_DOWN, 100f, 100f, .5f)
+        repeat(PointCodec.MAX_POINTS / 128 + 1) { page.send(MotionEvent.ACTION_MOVE, 100f, 100f, .5f, 127) }
+        page.send(MotionEvent.ACTION_UP, 500f, 500f, 0f)
         assertTrue(Color.alpha(page.image().getPixel(500, 500)) == 0)
     }
 
     @Test fun rotatedInputStaysInIntrinsicSpace() {
-        val strokes = mutableListOf<Stroke>()
-        withPage(strokes) { page ->
+        withPage { page ->
             page.layout(0, 0, 900, 600)
             page.setPageSpace(PageSpace(1.5f, 90))
             page.send(MotionEvent.ACTION_DOWN, 720f, 120f, .8f)
@@ -195,10 +190,9 @@ class InkInputTest {
     }
 
     @Test fun eraseInRotatedViewKeepsUntouchedComponentAndOriginalSamples() {
-        val line = Stroke(listOf(InkPoint(.1f, .5f, .5f), InkPoint(.9f, .5f, .5f)),
-            erasedSpans = mapOf("other" to listOf(Span(.4f, .6f))))
-        val strokes = mutableListOf(line)
-        withPage(strokes) { page ->
+        val line = Stroke(listOf(InkPoint(.1f, .5f, .5f), InkPoint(.9f, .5f, .5f)))
+        withPage(listOf(line), InkRange(.4, .6)) { page ->
+            val original = page.page.objects.single()
             page.setPageSpace(PageSpace(1f, 90))
             assertTrue(Color.alpha(page.image().getPixel(500, 200)) > 100)
             page.tools = InkTools(eraser = Eraser.Whole)
@@ -208,12 +202,12 @@ class InkInputTest {
             assertTrue(Color.alpha(result.getPixel(500, 200)) == 0)
             assertTrue(Color.alpha(result.getPixel(500, 800)) > 100)
             val saved = page.page.objects.single()
-            assertTrue(line.objectId == saved.objectId && line.pointsBin.contentEquals(saved.pointsBin))
-            assertTrue(saved.erasedSpans.size == 2 && saved.visible.single().span == Span(.6f, 1f))
+            assertTrue(original.objectId == saved.objectId && line.pointsBin.contentEquals(saved.pointsBin))
+            assertTrue(saved.visible.single().span == InkRange(.6, 1.0))
             page.page.session.undo()
-            assertTrue(page.page.objects.single().erasedSpans == line.erasedSpans)
+            assertTrue(page.page.objects.single().visible.map { it.span } == original.visible.map { it.span })
             page.page.session.redo()
-            assertTrue(page.page.objects.single().erasedSpans == saved.erasedSpans)
+            assertTrue(page.page.objects.single().visible.map { it.span } == saved.visible.map { it.span })
         }
     }
 
@@ -235,7 +229,7 @@ class InkInputTest {
         checkDots(true, true)
         view.tools = InkTools(eraser = Eraser.Whole)
         view.send(MotionEvent.ACTION_DOWN, 300f, 500f, .5f)
-        assertTrue(!session.canUndo && session.undo() == null)
+        assertTrue(!session.canUndo && !session.undo())
         view.send(MotionEvent.ACTION_UP, 700f, 500f, 0f)
         checkDots(false, false)
         session.undo()
@@ -249,20 +243,20 @@ class InkInputTest {
         session.undo()
         session.undo()
         checkDots(true, false)
-        assertTrue(view.page.objects.last().erasedSpans.keys == setOf("init"))
+        assertTrue(view.page.objects.last().visible.isEmpty())
         session.redo()
         checkDots(true, true)
         assertTrue(view.page.objects.map { it.objectId } == ids)
         view.tools = InkTools()
         tap(500f)
-        assertTrue(!session.canRedo && session.redo() == null)
+        assertTrue(!session.canRedo && !session.redo())
         view.setViewport(1f, 0f, 0f)
         assertTrue(Color.alpha(view.image().getPixel(500, 500)) > 0)
     }
 
     @Test fun sideSweepKeepsThickInkAndRedoUntilTheCentrelineIsHit() {
         val line = Stroke(listOf(InkPoint(.5f, .3f, .5f), InkPoint(.5f, .7f, .5f)), width = .03f)
-        withPage(mutableListOf(line)) { view ->
+        withPage(listOf(line)) { view ->
             val session = view.page.session
             view.tools = InkTools(eraser = Eraser.Partial, eraserDiameterDp = 4f)
             fun sweepTo(x: Float) {
@@ -286,7 +280,7 @@ class InkInputTest {
 
     @Test fun partialSweepRepairsZoomAndPreservesSeparateComponents() {
         val line = Stroke(listOf(InkPoint(.1f, .5f, .8f), InkPoint(.9f, .5f, .8f)))
-        withPage(mutableListOf(line)) { view ->
+        withPage(listOf(line)) { view ->
             val session = view.page.session
             view.setViewport(4f, -1.5f, -1.5f)
             fun checkInk(left: Boolean, middle: Boolean, right: Boolean) {

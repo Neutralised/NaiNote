@@ -4,7 +4,15 @@ fn span(start: f64, end: f64) -> InkRange {
     InkRange { start, end }
 }
 fn line(doc: &mut NoteDoc, page: Uuid) -> Result<Uuid> {
-    doc.add_stroke(page, Points::from_bytes([0; 36])?, Pen::default())
+    doc.add_stroke(
+        page,
+        Points::new(&[0., 0.5, 1.].map(|u| shared_core::InkPoint {
+            u,
+            v: 0.5,
+            pressure: 0.5,
+        }))?,
+        Pen::default(),
+    )
 }
 
 #[test]
@@ -72,7 +80,7 @@ fn local_undo_preserves_remote_overlap_and_syncs_compensation() -> Result<()> {
     let other = b.erase_ranges(page, [(id, vec![span(1., 2.)])].into())?;
     a.merge(&b.updates_since(&a.version())?)?;
     assert_eq!(a.view()?.pages[0].visible_strokes().count(), 0);
-    assert!(a.undo()?);
+    assert_eq!(a.ink_history(false)?[0].visible, [span(0., 1.)]);
     assert!(!a.can_undo());
     b.merge(&a.updates_since(&b.version())?)?;
     assert_eq!(a.view()?, b.view()?);

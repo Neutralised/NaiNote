@@ -22,19 +22,20 @@ import org.junit.Test
 class StylusTest {
     @get:Rule val ui = createAndroidComposeRule<ReaderPreviewActivity>()
 
-    private fun write(end: Int, number: Int = 1, wide: Boolean = false) {
+    private fun write(end: Int, number: Int = 1, wide: Boolean = false, beforeLift: (() -> Unit)? = null) {
         val page = hasContentDescription("课件第 $number 页")
         ui.waitUntil(10000) { ui.onAllNodes(page).fetchSemanticsNodes().isNotEmpty() }
         val bounds = ui.onNode(page).fetchSemanticsNode().boundsInRoot
         val start = SystemClock.uptimeMillis()
-        ui.runOnIdle {
-            val pen = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_STYLUS }
-            val coords = MotionEvent.PointerCoords().apply {
-                x = if (wide) bounds.center.x - bounds.width / 3 else bounds.center.x
-                y = bounds.center.y
-                pressure = .5f
-            }
-            for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, end)) {
+        val pen = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_STYLUS }
+        val coords = MotionEvent.PointerCoords().apply {
+            x = if (wide) bounds.center.x - bounds.width / 3 else bounds.center.x
+            y = bounds.center.y
+            pressure = .5f
+        }
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, end)) {
+            if (action == end) beforeLift?.invoke()
+            ui.runOnUiThread {
                 val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, 1, arrayOf(pen),
                     arrayOf(coords), 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_STYLUS, 0)
                 if (action == MotionEvent.ACTION_MOVE) {
@@ -58,7 +59,10 @@ class StylusTest {
     }
 
     private fun firstStroke() = NoteSession.fromSnapshot(snapshot()).use { it.view().pages.first().strokes.single() }
-    private fun click(text: String) = ui.onNodeWithText(text).performScrollTo().performClick()
+    private fun click(text: String) {
+        ui.waitUntil(5000) { ui.onAllNodes(hasText(text) and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithText(text).performScrollTo().performClick()
+    }
 
     @Test fun partialEraseRoundTripsThroughReaderSnapshot() {
         write(MotionEvent.ACTION_UP, wide = true)
@@ -77,7 +81,7 @@ class StylusTest {
         click("撤销")
         val restored = firstStroke()
         assertEquals(original.objectId, restored.objectId)
-        assertTrue(restored.toStroke().erasedSpans.isEmpty())
+        assertTrue(restored.partialErases.isEmpty() && restored.erasedBy.isEmpty())
         assertTrue(original.pointsBin.contentEquals(restored.pointsBin))
         click("重做")
         assertEquals(cut.partialErases, firstStroke().partialErases)
@@ -110,8 +114,13 @@ class StylusTest {
         val line = firstStroke()
         assertEquals(4, line.toStroke().points.size)
         click("整笔擦除")
-        write(MotionEvent.ACTION_CANCEL)
+        val layer = ui.runOnIdle { note.session.page(pages.first().unitId) }
+        write(MotionEvent.ACTION_CANCEL) {
+            // Wait for at least one real frame and native preview before cancelling.
+            ui.waitUntil(5000) { ui.runOnUiThread { layer.objects.single().visible.isEmpty() } }
+        }
         assertTrue(firstStroke().erasedBy.isEmpty())
+        assertTrue(ui.runOnIdle { layer.objects.single().visible.isNotEmpty() })
         write(MotionEvent.ACTION_UP)
         val firstErase = firstStroke().erasedBy.single()
         click("撤销")

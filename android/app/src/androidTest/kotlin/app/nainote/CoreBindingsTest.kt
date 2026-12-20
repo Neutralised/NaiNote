@@ -9,7 +9,6 @@ import app.nainote.data.core.appendStroke
 import app.nainote.data.core.toPaper
 import app.nainote.data.core.toStroke
 import app.nainote.feature.ink.InkPoint
-import app.nainote.feature.ink.Span
 import app.nainote.feature.ink.Stroke
 import app.nainote.feature.reader.PdfSource
 import app.nainote.feature.reader.ViewBox
@@ -90,7 +89,7 @@ class CoreBindingsTest {
                 assertTrue(note.canRedo() && note.redo())
                 val restored = note.view().pages.first().strokes.single()
                 assertEquals(setOf(other, gesture), restored.partialErases.keys)
-                assertEquals(listOf(Span(0f, .25f), Span(.75f, 1f)), restored.toStroke().visible.map { it.span })
+                assertEquals(listOf(InkRange(0.0, .25), InkRange(.75, 1.0)), restored.toStroke().visible.map { it.span })
             }
         }
     }
@@ -112,16 +111,13 @@ class CoreBindingsTest {
         }
     }
 
-    @Test fun errorsDoNotPublishEditsOrDiscardPartialMasks() {
+    @Test fun errorsDoNotPublishEdits() {
         NoteSession().use { note ->
             val page = note.addPage(paper)
             val before = note.version()
             assertThrows(CoreException.Invalid::class.java) { note.setRotation(page, 45) }
             assertThrows(CoreException.Invalid::class.java) { note.deletePage("bad-id") }
             assertThrows(CoreException.Invalid::class.java) { note.addStroke(page, byteArrayOf(1), InkPen(0u, .01f, .5f)) }
-            assertThrows(IllegalArgumentException::class.java) {
-                note.appendStroke(page, line.erase("partial", listOf(Span(.2f, .4f))))
-            }
             NoteSession().use { other ->
                 assertThrows(CoreException.WrongDocument::class.java) { note.merge(other.snapshot()) }
             }

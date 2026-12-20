@@ -5,14 +5,6 @@ import android.graphics.Paint
 import android.graphics.Path
 import kotlin.math.sqrt
 import app.nainote.feature.reader.PageSpace
-import java.util.UUID
-
-/** Local preview objects, ordered by insertion, never by clock or ID. */
-internal fun newId(): String {
-    val random = UUID.randomUUID()
-    val high = (System.currentTimeMillis() shl 16) or 0x7000L or (random.mostSignificantBits and 0xfffL)
-    return UUID(high, random.leastSignificantBits).toString()
-}
 
 /** Expanded parameters for the preview's solid, linear, round freehand preset.
  * No filtering or taper. These defaults reproduce 0.002..0.007 page widths. */
@@ -44,11 +36,15 @@ internal class InkPen {
             val dx = b.x - a.x
             val dy = b.y - a.y
             val length = sqrt(dx * dx + dy * dy)
-            if (length == 0f) continue
-            val nx = -dy / length
-            val ny = dx / length
             val r0 = brush.diameter(base, a.pressure) / 2
             val r1 = brush.diameter(base, b.pressure) / 2
+            if (length == 0f) {
+                // A stationary pen can deposit more ink as pressure increases.
+                if (r1 > r0) canvas.drawCircle(b.x, b.y, r1, paint)
+                continue
+            }
+            val nx = -dy / length
+            val ny = dx / length
             strip.rewind()
             strip.moveTo(a.x + nx * r0, a.y + ny * r0)
             strip.lineTo(b.x + nx * r1, b.y + ny * r1)

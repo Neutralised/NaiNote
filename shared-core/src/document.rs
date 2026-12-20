@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
-use loro::{ExportMode, LoroDoc, LoroMap, UndoManager};
+use loro::{ExportMode, ID, LoroDoc, LoroMap, UndoManager};
 
 use crate::{
-    Error, InkRange, NoteView, PageKind, Pen, Points, Result, Rotation, Uuid, VersionVector,
-    history, schema,
+    Eraser, Error, InkRange, InkUpdate, NoteView, PageKind, Pen, Points, Result, Rotation, Uuid,
+    VersionVector, history, ink::Gesture, schema,
 };
 
 /// Store this alongside the log position in the same local transaction.
@@ -46,6 +46,7 @@ impl WriterState {
 /// sharing a Loro handle or copying another device's writer record.
 pub struct NoteDoc {
     history: UndoManager,
+    gesture: Option<Gesture>,
     doc: LoroDoc,
     id: Uuid,
     // Reuse the projection already parsed when accepting a snapshot or update.
@@ -59,6 +60,7 @@ impl NoteDoc {
         schema::initialize(&doc, id)?;
         Ok(Self {
             history: local_history(&doc),
+            gesture: None,
             doc,
             id,
             imported_view: None,
@@ -138,6 +140,7 @@ impl NoteDoc {
         }
         Ok(Self {
             history: local_history(&doc),
+            gesture: None,
             doc,
             id,
             imported_view: Some(view),
@@ -158,6 +161,7 @@ impl NoteDoc {
         bytes: &[u8],
         persist: impl FnOnce(&NoteView, &VersionVector, WriterState) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
+        self.require_idle()?;
         let candidate = self.doc.fork();
         import(&candidate, bytes)?;
         let before = self.version();
@@ -250,7 +254,60 @@ impl NoteDoc {
         self.edit(|doc| schema::append_stroke(doc, &ink, points, pen))
     }
 
-    /// One whole-stroke eraser gesture, with hit testing supplied by the client.
+    /// The optional viewport is [left, top, right, bottom] in intrinsic page units.
+    /// Extend one gesture without writing to Loro until the final batch. A
+    /// cancelled gesture restores the original projection and leaves redo intact.
+    pub fn erase_batch(
+        &mut self,
+        page: Uuid,
+        mode: Eraser,
+        radius: f64,
+        window: Option<[f64; 4]>,
+        batch: &Points,
+        finish: bool,
+    ) -> Result<(Vec<InkUpdate>, usize)> {
+        if !radius.is_finite() || radius <= 0. {
+            return Err(Error::Invalid("eraser radius"));
+        }
+        if let Some([l, t, r, b]) = window
+            && (!(l < r && t < b) || ![l, t, r, b].iter().all(|v| v.is_finite()))
+        {
+            return Err(Error::Invalid("eraser window"));
+        }
+        if self.gesture.is_none() {
+            let source = schema::page_for_ink(&self.visible_page(page)?)?;
+            self.gesture = Some(Gesture::new(source, mode, radius));
+        }
+        let gesture = self.gesture.as_mut().unwrap();
+        if gesture.page != page || gesture.mode != mode || gesture.radius != radius {
+            return Err(Error::Invalid("eraser changed during gesture"));
+        }
+        let changes = gesture.extend(batch, window);
+        let count = gesture.hits.len();
+        if finish {
+            let gesture = self.gesture.take().unwrap();
+            if count != 0 {
+                self.erase_ranges(page, gesture.hits)?;
+            }
+        }
+        Ok((changes, count))
+    }
+
+    pub fn cancel_erase(&mut self) -> Vec<InkUpdate> {
+        self.gesture
+            .take()
+            .map(Gesture::rollback)
+            .unwrap_or_default()
+    }
+
+    fn require_idle(&self) -> Result<()> {
+        if self.gesture.is_some() {
+            return Err(Error::Invalid("unfinished erase"));
+        }
+        Ok(())
+    }
+
+    /// Hide complete objects by ID, including any previously separated parts.
     pub fn erase_strokes(&mut self, unit_id: Uuid, object_ids: &[Uuid]) -> Result<Uuid> {
         self.erase(unit_id, object_ids.iter().map(|&id| (id, None)).collect())
     }
@@ -282,10 +339,18 @@ impl NoteDoc {
             if let Some(ranges) = remaining.remove(&schema::id(&stroke, "objectId")?) {
                 let masks = schema::child_map(&stroke, "erasedSpans")?;
                 let points = schema::points(&stroke.get_value())?;
-                if !masks.is_empty()
-                    && !schema::read_masks(&masks, &points)?.visible(schema::domain_end(&points))
-                {
-                    return Err(Error::Invalid("already erased stroke"));
+                if !masks.is_empty() {
+                    let visible = schema::read_masks(&masks, &points)?
+                        .visible_ranges(schema::domain_end(&points));
+                    if visible.is_empty()
+                        || ranges.as_ref().is_some_and(|ranges| {
+                            !ranges
+                                .iter()
+                                .any(|r| visible.iter().any(|v| v.start < r.end && r.start < v.end))
+                        })
+                    {
+                        return Err(Error::Invalid("already erased stroke"));
+                    }
                 }
                 let value = match ranges {
                     Some(r) => schema::encode_ranges(&points, r)?,
@@ -337,11 +402,35 @@ impl NoteDoc {
     pub fn can_redo(&self) -> bool {
         self.history.can_redo()
     }
+
+    /// Read only the visibility maps changed by Loro's compensating operations.
+    /// The editor uses this after seeding pages and clearing their history.
+    pub fn ink_history(&mut self, redo: bool) -> Result<Vec<InkUpdate>> {
+        let before = self.writer_state();
+        let moved = if redo { self.redo()? } else { self.undo()? };
+        if !moved {
+            return Ok(vec![]);
+        }
+        let start = ID::new(before.peer_id, before.next_counter);
+        let count = (self.writer_state().next_counter - before.next_counter) as usize;
+        let changed = self.doc.try_get_changed_containers_in(start, count)?;
+        let mut updates = Vec::new();
+        for container in changed {
+            if let Some(update) = schema::ink_update(&self.doc, &container)? {
+                updates.push(update);
+            }
+        }
+        updates.sort_unstable_by_key(|u| u.object_id);
+        Ok(updates)
+    }
+
     pub fn undo(&mut self) -> Result<bool> {
+        self.require_idle()?;
         self.imported_view = None;
         Ok(self.history.undo()?)
     }
     pub fn redo(&mut self) -> Result<bool> {
+        self.require_idle()?;
         self.imported_view = None;
         Ok(self.history.redo()?)
     }
@@ -369,6 +458,7 @@ impl NoteDoc {
     }
 
     fn edit<T>(&mut self, action: impl FnOnce(&LoroDoc) -> Result<T>) -> Result<T> {
+        self.require_idle()?;
         let before = self.doc.oplog_frontiers();
         self.imported_view = None;
         let result = action(&self.doc);

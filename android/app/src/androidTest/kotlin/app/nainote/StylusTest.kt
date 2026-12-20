@@ -221,6 +221,43 @@ class StylusTest {
         ui.onNodeWithContentDescription("课件第 2 页").assertIsDisplayed()
     }
 
+    @Test fun batchedExcursionsReturnToOriginalPageAndUndoTogether() {
+        val page = hasContentDescription("课件第 1 页")
+        ui.waitUntil(10000) { ui.onAllNodes(page).fetchSemanticsNodes().isNotEmpty() }
+        val bounds = ui.onNode(page).fetchSemanticsNode().boundsInRoot
+        ui.runOnIdle {
+            val start = SystemClock.uptimeMillis()
+            val pen = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_STYLUS }
+            val tip = MotionEvent.PointerCoords().apply { x = bounds.center.x; y = bounds.center.y; pressure = .5f }
+            fun send(action: Int, vararg xs: Float) {
+                val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, 1, arrayOf(pen),
+                    arrayOf(tip), 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_STYLUS, 0)
+                try {
+                    for (x in xs) {
+                        tip.x = x
+                        event.addBatch(SystemClock.uptimeMillis(), arrayOf(tip), 0)
+                    }
+                    ui.activity.dispatchTouchEvent(event)
+                } finally {
+                    event.recycle()
+                }
+            }
+            send(MotionEvent.ACTION_DOWN)
+            send(MotionEvent.ACTION_MOVE, bounds.right + 50f, bounds.center.x, bounds.left - 50f, bounds.center.x)
+            send(MotionEvent.ACTION_UP)
+        }
+        val doc = NoteSession.fromSnapshot(snapshot()).use { it.view() }
+        assertTrue(doc.pages.drop(1).all { it.strokes.isEmpty() })
+        val stroke = doc.pages.first().strokes.single()
+        val points = stroke.toStroke().points
+        assertEquals(7, points.size)
+        assertTrue(points[2].x > 1f && points[4].x < 0f && points.last().x in 0f..1f)
+        click("撤销")
+        assertTrue(firstStroke().creationUndone)
+        click("重做")
+        assertTrue(firstStroke().pointsBin.contentEquals(stroke.pointsBin))
+    }
+
     @Test fun palmBeforeAndDuringWritingAndPenLeavingPageKeepInk() {
         val page = hasContentDescription("课件第 1 页")
         ui.waitUntil(10000) { ui.onAllNodes(page).fetchSemanticsNodes().isNotEmpty() }

@@ -84,15 +84,88 @@ class InkInputTest {
         assertTrue(diameter(700) > 0 && diameter(300) >= diameter(700) + 3)
     }
 
-    @Test fun zoomedExitStopsAtDiagonalIntersection() = withPage { page ->
+    @Test fun zoomedExitFollowsDiagonalWithoutDrawingAlongEdge() = withPage { page ->
         page.setViewport(2f, -.5f, -.5f)
         page.send(MotionEvent.ACTION_DOWN, 800f, 200f, .8f)
         page.send(MotionEvent.ACTION_MOVE, 1200f, 600f, .8f)
         page.send(MotionEvent.ACTION_UP, 1300f, 900f, 0f)
+        val zoomed = page.image()
+        assertTrue(Color.alpha(zoomed.getPixel(999, 399)) > 100)
+        assertTrue((420..700).all { Color.alpha(zoomed.getPixel(999, it)) == 0 })
         page.setViewport(1f, 0f, 0f)
         val bitmap = page.image()
         assertTrue(Color.alpha(bitmap.getPixel(749, 449)) > 100)
         assertTrue((460..700).all { Color.alpha(bitmap.getPixel(750, it)) == 0 })
+        assertTrue(Color.alpha(bitmap.getPixel(800, 500)) > 100)
+    }
+
+    @Test fun penReentersAsOneStrokeWithoutBridgingOrLeakingAcrossThePageEdge() = withPage { view ->
+        val session = view.page.session
+        fun checkClipped() {
+            val image = createBitmap(1300, 1000)
+            view.draw(Canvas(image))
+            fun ink(x: Int, y: Int) = Color.alpha(image.getPixel(x, y)) > 0
+            assertTrue(ink(850, 200) && ink(850, 800))
+            assertTrue(!ink(999, 500) && !ink(1100, 200) && !ink(1200, 500))
+        }
+        view.send(MotionEvent.ACTION_DOWN, 500f, 200f, .7f)
+        view.send(MotionEvent.ACTION_MOVE, 1200f, 200f, .6f)
+        view.send(MotionEvent.ACTION_MOVE, 1200f, 800f, .4f)
+        view.send(MotionEvent.ACTION_MOVE, 500f, 800f, .7f)
+        checkClipped()
+        view.send(MotionEvent.ACTION_UP, 400f, 800f, .5f)
+        checkClipped()
+        val original = view.page.objects.single()
+        assertTrue(original.points[2] == InkPoint(1.2f, .8f, .4f))
+        NoteSession().use { core ->
+            core.appendStroke(core.addPage(Paper.Blank(1.0)), original)
+            NoteSession.fromSnapshot(core.snapshot()).use { copy ->
+                assertTrue(copy.view().pages.single().strokes.single().toStroke().points == original.points)
+            }
+        }
+        session.undo()
+        assertTrue(!session.canUndo && view.page.objects.single().visible.isEmpty())
+        session.redo()
+        checkClipped()
+    }
+
+    @Test fun bothErasersReenterWithoutSweepingTheEdgeAndCancelAsOneGesture() {
+        for (mode in Eraser.entries) {
+            val dots = listOf(.2f, .5f, .8f).map { y -> Stroke(listOf(InkPoint(.995f, y, .5f))) }
+            withPage(dots.toMutableList()) { view ->
+                view.tools = InkTools(eraser = mode)
+                val session = view.page.session
+                fun visible() = view.page.objects.map { it.visible.isNotEmpty() }
+                fun sweep(end: Int) {
+                    view.send(MotionEvent.ACTION_DOWN, 700f, 200f, .5f)
+                    view.send(MotionEvent.ACTION_MOVE, 1100f, 200f, .5f)
+                    view.send(MotionEvent.ACTION_MOVE, 1100f, 800f, .5f)
+                    view.send(MotionEvent.ACTION_MOVE, 700f, 800f, .5f)
+                    assertTrue(visible() == listOf(false, true, false))
+                    view.send(end, 600f, 800f, .5f)
+                }
+                sweep(MotionEvent.ACTION_CANCEL)
+                assertTrue(visible().all { it } && !session.canUndo)
+                sweep(MotionEvent.ACTION_UP)
+                session.undo()
+                assertTrue(visible().all { it } && !session.canUndo)
+                session.redo()
+                assertTrue(visible() == listOf(false, true, false))
+            }
+        }
+    }
+
+    @Test fun zoomedEraserSkipsHiddenInkAndKeepsFastCrossingsBetweenOutsideSamples() {
+        val dots = listOf(.5f, .85f).map { x -> Stroke(listOf(InkPoint(x, .5f, .5f))) }
+        withPage(dots.toMutableList()) { view ->
+            view.setViewport(2f, -.5f, -.5f)
+            view.tools = InkTools(eraser = Eraser.Whole)
+            view.send(MotionEvent.ACTION_DOWN, 500f, 100f, .5f)
+            view.send(MotionEvent.ACTION_MOVE, 1200f, 100f, .5f)
+            view.send(MotionEvent.ACTION_MOVE, 1200f, 500f, .5f)
+            view.send(MotionEvent.ACTION_UP, -200f, 500f, .5f)
+            assertTrue(view.page.objects.map { it.visible.isNotEmpty() } == listOf(false, true))
+        }
     }
 
     @Test fun continuousEraseOutlastsStrokeEncodingLimit() = withPage { page ->

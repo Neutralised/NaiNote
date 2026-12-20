@@ -4,6 +4,35 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
 
+/** Clip each consecutive movement independently, including crossings with both tips outside. */
+internal class SweepWindow(private val left: Float, private val top: Float,
+                           private val right: Float, private val bottom: Float) {
+    fun clip(a: InkPoint, b: InkPoint, radius: Float): Sweep? {
+        var enter = 0.0
+        var exit = 1.0
+        fun intersect(start: Float, end: Float, low: Float, high: Float): Boolean {
+            if (start in low..high && end in low..high) return true
+            if (start == end) return false
+            val delta = end.toDouble() - start
+            val t0 = (low.toDouble() - start) / delta
+            val t1 = (high.toDouble() - start) / delta
+            enter = max(enter, min(t0, t1))
+            exit = min(exit, max(t0, t1))
+            return enter <= exit
+        }
+        if (!intersect(a.x, b.x, left, right) || !intersect(a.y, b.y, top, bottom)) return null
+        fun at(t: Double): InkPoint = when (t) {
+            0.0 -> a
+            1.0 -> b
+            else -> {
+                fun mix(from: Float, to: Float) = ((1 - t) * from + t * to).toFloat()
+                InkPoint(mix(a.x, b.x), mix(a.y, b.y), mix(a.pressure, b.pressure))
+            }
+        }
+        return Sweep(at(enter), at(exit), radius)
+    }
+}
+
 /** Capsule swept between two consecutive eraser samples, in page coordinates. */
 internal class Sweep(private val from: InkPoint, to: InkPoint, private val radius: Float) {
     init { require(radius.isFinite() && radius >= 0f) }

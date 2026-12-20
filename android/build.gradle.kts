@@ -4,6 +4,6 @@ plugins {
 }
 
 tasks.wrapper {
-    gradleVersion = "9.3.1"
-    distributionSha256Sum = "b266d5ff6b90eada6dc3b20cb090e3731302e553a27c5d3e4df1f0d76beaff06"
+    gradleVersion = "9.9.4"
+    distributionSha256Sum = "b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b"
 }

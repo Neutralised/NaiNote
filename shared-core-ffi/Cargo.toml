@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 shared-core = { path = "../shared-core" }
 thiserror = "2"
-uniffi = { version = "=0.31.0", default-features = false }
+uniffi = { version = "=0.33.0", default-features = false, features = ["macro-scaffolding"] }
 
 [features]
 bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]

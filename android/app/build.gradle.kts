@@ -13,13 +13,13 @@ plugins {
 
 android {
     namespace = "app.nainote"
-    compileSdk = 36
-    ndkVersion = "28.2.13676358"
+    compileSdk { version = release(37) { minorApiLevel = 2 } }
+    ndkVersion = "30.0.16248370"
     defaultConfig {
         applicationId = "app.nainote"
         ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
         minSdk = 26
-        targetSdk = 36
+        targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -35,6 +35,7 @@ android {
 
 dependencies {
     implementation(libs.jna) { artifact { type = "aar" } }
+    implementation(platform(libs.compose.bom))
     implementation(libs.activity.compose)
     implementation(libs.material3)
     implementation(libs.room)
@@ -43,6 +44,7 @@ dependencies {
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.runner)
+    androidTestImplementation(platform(libs.compose.bom))
     androidTestImplementation(libs.compose.test)
 }
 
@@ -161,8 +163,8 @@ abstract class BuildSharedCore : DefaultTask() {
             *triples.keys.flatMap { listOf("--target", it) }.toTypedArray())
         fun library(triple: String) = target.resolve("$triple/release/libnainote_core.so")
         cargo("run", "--locked", "-p", "shared-core-ffi", "--features", "bindgen", "--bin", "nainote-bindgen",
-            "--", "generate", "--library", library(triples.keys.first()).absolutePath, "--language", "kotlin",
-            "--config", "shared-core-ffi/uniffi.toml", "--no-format", "--out-dir", bindings.get().asFile.absolutePath)
+            "--", "generate", library(triples.keys.first()).absolutePath, "--language", "kotlin",
+            "--no-format", "--out-dir", bindings.get().asFile.absolutePath)
         for ((triple, abi) in triples) {
             library(triple).copyTo(libs.file("$abi/libnainote_core.so").get().asFile, overwrite = true)
         }

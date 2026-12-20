@@ -8,7 +8,7 @@ import app.nainote.feature.reader.NoteView
 import java.io.File
 import java.io.IOException
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import app.nainote.feature.reader.PdfWindow
 import app.nainote.feature.reader.withPdf
 import kotlinx.coroutines.runBlocking

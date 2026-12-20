@@ -65,7 +65,8 @@ class PenRouter {
                     val cancel = MotionEvent.obtain(event)
                     try {
                         cancel.action = MotionEvent.ACTION_CANCEL
-                        normal(cancel)
+                        // The stylus takes over whether or not the previous target handled cancellation.
+                        val _ = normal(cancel)
                     } finally {
                         cancel.recycle()
                     }

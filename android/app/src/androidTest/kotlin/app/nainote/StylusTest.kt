@@ -7,7 +7,7 @@ import android.view.MotionEvent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -184,7 +184,7 @@ class StylusTest {
     @Test fun toolbarStyleSurvivesZoomAndCancelledErase() {
         ui.onNodeWithContentDescription("朱红").performScrollTo().performClick()
         ui.onNodeWithText("压感笔").performClick()
-        ui.onNodeWithContentDescription("笔刷粗细").performSemanticsAction(SemanticsActions.SetProgress) { it(1.8f) }
+        ui.onNodeWithContentDescription("笔刷粗细").performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(1.8f)) }
         ui.onNodeWithText("完成").performClick()
         write(MotionEvent.ACTION_UP)
         val page = ui.onNodeWithContentDescription("课件第 1 页")
@@ -245,7 +245,9 @@ class StylusTest {
         action("重做").assertIsNotEnabled()
         write(MotionEvent.ACTION_UP)
         ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("第 2 页   /   4"))
+        ui.onNodeWithContentDescription("课件第 2 页").performScrollTo().assertIsDisplayed()
         write(MotionEvent.ACTION_UP, 2)
+        ui.onNodeWithText("第 2 页 · 本页 1 笔", substring = true).assertIsDisplayed()
         action("撤销").performClick()
         ui.onNodeWithText("第 2 页 · 已撤销").assertIsDisplayed()
         ui.activityRule.scenario.recreate()
@@ -276,7 +278,7 @@ class StylusTest {
             val initial = thickness()
             slider.performTouchInput { swipe(centerLeft + Offset(width * .25f, 0f), centerRight - Offset(8f, 0f), 400) }
             assertTrue("$label preview did not grow", thickness() > initial)
-            slider.performSemanticsAction(SemanticsActions.SetProgress) { it(value) }
+            slider.performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(value)) }
             ui.onNodeWithText("完成").performClick()
         }
         ui.onNodeWithText("压感笔").performClick()

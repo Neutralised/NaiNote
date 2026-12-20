@@ -98,7 +98,9 @@ private fun SizeControl(label: String, value: Float, range: ClosedFloatingPointR
             Text(display, color = MaterialTheme.colorScheme.primary)
         }
         Box(Modifier.fillMaxWidth().height(72.dp).padding(horizontal = 12.dp)) { preview() }
-        Slider(value, change, Modifier.semantics { contentDescription = label }, valueRange = range)
+        val state = remember(range) { SliderState(value, trackRange = range) }
+        state.value = value
+        Slider(state, change, Modifier.semantics { contentDescription = label })
     }
 }
 

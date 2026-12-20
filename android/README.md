@@ -1,6 +1,6 @@
 # NaiNote Android
 
-用 Android Studio 打开 `android/`，选择 `app` 的 debug 变体。使用 JDK 21、Android SDK 36，最低 API 26。工程固定 NDK 28.2.13676358，用于编译 PDFium 的 JNI 桥和链接 Rust 核心。安装 Rust stable（含宿主链接器），确保 Android Studio 能从 PATH 调用 `cargo`。使用自定义 Rust 目录时，请先设置 `RUSTUP_HOME` 和 `CARGO_HOME` 并重启 IDE。配置 `JAVA_HOME` 和 `ANDROID_HOME` 后在本目录执行以下命令。
+用 Android Studio 打开 `android/`，选择 `app` 的 debug 变体。使用 JDK 21、Android SDK Platform 37.2、Build Tools 37.0.0，目标 API 37，最低 API 26。工程固定 NDK 30.0.16248370，用于编译 PDFium 的 JNI 桥和链接 Rust 核心。安装 Rust stable（含宿主链接器），确保 Android Studio 能从 PATH 调用 `cargo`。使用自定义 Rust 目录时，请先设置 `RUSTUP_HOME` 和 `CARGO_HOME` 并重启 IDE。配置 `JAVA_HOME` 和 `ANDROID_HOME` 后在本目录执行以下命令。
 
 ```powershell
 rustup target add aarch64-linux-android x86_64-linux-android
@@ -9,7 +9,9 @@ rustup target add aarch64-linux-android x86_64-linux-android
 .\gradlew.bat :app:installDebug
 ```
 
-后两条命令需要连接测试设备。调试包位于 `app/build/outputs/apk/debug/app-debug.apk`。启动后顶部显示系统报告的 API 和 ABI 列表。点击第 1 页下的批注卡，检查长正文和公式源码，收起后向下滚动。第 2 页有短批注，第 3 页没有批注卡，第 4 页可展开末页批注。
+后两条命令需要连接测试设备。至少在 API 37 模拟器上运行一次完整的仪器测试，检查 Espresso 能否正常初始化。Compose 运行库和 UI 测试由 `gradle/libs.versions.toml` 中的同一份 Compose BOM 管理。可用 `./gradlew :app:dependencyInsight --configuration debugAndroidTestRuntimeClasspath --dependency espresso-core` 检查实际解析版本。
+
+调试包位于 `app/build/outputs/apk/debug/app-debug.apk`。启动后顶部显示系统报告的 API 和 ABI 列表。点击第 1 页下的批注卡，检查长正文和公式源码，收起后向下滚动。第 2 页有短批注，第 3 页没有批注卡，第 4 页可展开末页批注。
 
 ## PDFium 构建与验证
 

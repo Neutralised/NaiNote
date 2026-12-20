@@ -25,11 +25,18 @@ fun NoteSession.appendStroke(unitId: String, stroke: Stroke): String {
 
 fun InkStroke.toStroke(): Stroke {
     val points = PointCodec.decode(pointsBin)
-    val masks = buildList {
-        addAll(erasedBy)
-        if (creationUndone) add("init")
-    }
     val full = listOf(Span.full(points))
-    return Stroke(points, objectId, Freehand(pen.thinning), pen.width, pen.color.toInt(),
-        erasedSpans = masks.associateWith { full })
+    val masks = buildMap {
+        erasedBy.forEach { put(it, full) }
+        if (creationUndone) put("init", full)
+        partialErases.forEach { (id, ranges) ->
+            // Rendering uses Float. Sub-pixel gaps may collapse at this precision.
+            put(id, ranges.mapNotNull { range ->
+                val start = range.start.toFloat()
+                val end = range.end.toFloat()
+                if (start < end) Span(start, end) else null
+            })
+        }
+    }
+    return Stroke(points, objectId, Freehand(pen.thinning), pen.width, pen.color.toInt(), erasedSpans = masks)
 }

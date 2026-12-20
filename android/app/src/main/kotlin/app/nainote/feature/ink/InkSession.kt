@@ -1,14 +1,11 @@
 package app.nainote.feature.ink
 
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
-/** Main-thread render projection and undo order until the core exposes UndoManager. */
+/** Immediate render deltas in the same order as the single writer. */
 class InkSession internal constructor(private val submit: (InkChange) -> Unit) {
-    private var localMasks by mutableIntStateOf(0)
-    val hasPreviewMasks get() = localMasks != 0
     internal val editing get() = active != null
     private val pages = mutableMapOf<String, InkPage>()
     private val past = ArrayDeque<InkEdit>()
@@ -37,26 +34,15 @@ class InkSession internal constructor(private val submit: (InkChange) -> Unit) {
         check(active === page)
         active = null
         if (edit != null) {
-            publish(edit, undo = false, initial = true)
+            if (edit.mask == "init") {
+                submit(InkChange.Append(page.unitId, page.strokes[edit.spans.keys.single()]))
+            } else {
+                submit(InkChange.Erase(page.unitId, edit.spans.mapKeys { page.strokes[it.key].objectId }))
+            }
             past.addLast(edit)
             future.clear()
         }
         updateActions()
-    }
-
-    // Never translate init into a deletion or a cut into a whole-stroke erase.
-    private fun publish(edit: InkEdit, undo: Boolean, initial: Boolean) {
-        val page = edit.page
-        when {
-            edit.mask == "init" -> {
-                if (initial) submit(InkChange.Append(page.unitId, page.strokes[edit.spans.keys.single()]))
-                else localMasks += if (undo) 1 else -1
-            }
-            edit.spans.any { (index, spans) -> spans.singleOrNull() != page.strokes[index].domain } ->
-                localMasks += if (undo) -1 else 1
-            undo -> submit(InkChange.Restore(page.unitId, edit.mask))
-            else -> submit(InkChange.Erase(page.unitId, edit.mask, edit.spans.keys.map { page.strokes[it].objectId }))
-        }
     }
 
     fun undo(): String? = move(past, future, undo = true)
@@ -65,7 +51,7 @@ class InkSession internal constructor(private val submit: (InkChange) -> Unit) {
     private fun move(from: ArrayDeque<InkEdit>, to: ArrayDeque<InkEdit>, undo: Boolean): String? {
         if (active != null) return null
         val edit = from.removeLastOrNull() ?: return null
-        publish(edit, undo, initial = false)
+        submit(if (undo) InkChange.Undo else InkChange.Redo)
         edit.apply(undo)
         to.addLast(edit)
         updateActions()
@@ -97,8 +83,8 @@ internal class InkEdit(val page: InkPage, val mask: String, val spans: Map<Int, 
 
 /** Immutable input for the single writer. Local IDs never cross the FFI boundary. */
 internal sealed interface InkChange {
-    val unitId: String
-    data class Append(override val unitId: String, val stroke: Stroke) : InkChange
-    data class Erase(override val unitId: String, val mask: String, val objects: List<String>) : InkChange
-    data class Restore(override val unitId: String, val mask: String) : InkChange
+    data class Append(val unitId: String, val stroke: Stroke) : InkChange
+    data class Erase(val unitId: String, val hits: Map<String, List<Span>>) : InkChange
+    data object Undo : InkChange
+    data object Redo : InkChange
 }

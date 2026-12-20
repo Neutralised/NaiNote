@@ -2,6 +2,7 @@ package app.nainote
 
 import app.nainote.core.CoreException
 import app.nainote.core.InkPen
+import app.nainote.core.InkRange
 import app.nainote.core.NoteSession
 import app.nainote.core.Paper
 import app.nainote.data.core.appendStroke
@@ -65,6 +66,31 @@ class CoreBindingsTest {
                 a.undoErase(page, gesture)
                 b.merge(a.updatesSince(b.version()))
                 assertEquals(2, b.view().pages.single().strokes.count { it.toStroke().visible.isNotEmpty() })
+            }
+        }
+    }
+
+    @Test fun rangeHistoryIsLocalAcrossPagesAndSurvivesRemoteEdits() {
+        NoteSession().use { note ->
+            val first = note.addPage(paper)
+            val second = note.addPage(paper)
+            val id = note.appendStroke(first, line)
+            note.clearHistory()
+            assertFalse(note.canUndo())
+            NoteSession.fromSnapshot(note.snapshot()).use { remote ->
+                val gesture = note.eraseRanges(first, mapOf(id to listOf(InkRange(.25, .5))))
+                note.appendStroke(second, line)
+                val other = remote.eraseRanges(first, mapOf(id to listOf(InkRange(.4, .75))))
+                note.merge(remote.updatesSince(note.version()))
+                assertTrue(note.undo())
+                assertTrue(note.view().pages.last().strokes.single().creationUndone)
+                assertTrue(note.undo())
+                assertEquals(setOf(other), note.view().pages.first().strokes.single().partialErases.keys)
+                assertFalse(note.canUndo())
+                assertTrue(note.canRedo() && note.redo())
+                val restored = note.view().pages.first().strokes.single()
+                assertEquals(setOf(other, gesture), restored.partialErases.keys)
+                assertEquals(listOf(Span(0f, .25f), Span(.75f, 1f)), restored.toStroke().visible.map { it.span })
             }
         }
     }

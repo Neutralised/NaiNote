@@ -5,6 +5,7 @@ use shared_core::{
     Canvas, Error, NoteDoc, PageKind, PdfSource, Pen, Points, Rotation, Uuid, VersionVector,
     WriterState,
 };
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 uniffi::setup_scaffolding!();
@@ -121,12 +122,18 @@ pub struct InkPen {
     pub thinning: f32,
 }
 #[derive(uniffi::Record)]
+pub struct InkRange {
+    pub start: f64,
+    pub end: f64,
+}
+#[derive(uniffi::Record)]
 pub struct InkStroke {
     pub object_id: String,
     pub points_bin: Vec<u8>,
     pub pen: InkPen,
     pub creation_undone: bool,
     pub erased_by: Vec<String>,
+    pub partial_erases: HashMap<String, Vec<InkRange>>,
 }
 #[derive(uniffi::Record)]
 pub struct Sheet {
@@ -174,6 +181,22 @@ impl From<shared_core::Page> for Sheet {
                         thinning: s.pen.thinning(),
                     },
                     creation_undone: s.creation_undone,
+                    partial_erases: s
+                        .partial_erases
+                        .into_iter()
+                        .map(|(key, ranges)| {
+                            (
+                                key.to_string(),
+                                ranges
+                                    .into_iter()
+                                    .map(|r| InkRange {
+                                        start: r.start,
+                                        end: r.end,
+                                    })
+                                    .collect(),
+                            )
+                        })
+                        .collect(),
                     erased_by: s.erased_by.into_iter().map(|v| v.to_string()).collect(),
                 })
                 .collect(),
@@ -301,6 +324,46 @@ impl NoteSession {
     pub fn erase_strokes(&self, page: String, objects: Vec<String>) -> Result<String> {
         let ids = objects.iter().map(|s| id(s)).collect::<Result<Vec<_>>>()?;
         Ok(self.doc()?.erase_strokes(id(&page)?, &ids)?.to_string())
+    }
+
+    pub fn erase_ranges(
+        &self,
+        page: String,
+        hits: HashMap<String, Vec<InkRange>>,
+    ) -> Result<String> {
+        let mut targets = BTreeMap::new();
+        for (key, ranges) in hits {
+            let spans = ranges
+                .into_iter()
+                .map(|r| shared_core::InkRange {
+                    start: r.start,
+                    end: r.end,
+                })
+                .collect();
+            if targets.insert(id(&key)?, spans).is_some() {
+                return Err(CoreError::Invalid {
+                    reason: "duplicate stroke".into(),
+                });
+            }
+        }
+        Ok(self.doc()?.erase_ranges(id(&page)?, targets)?.to_string())
+    }
+
+    pub fn can_undo(&self) -> Result<bool> {
+        Ok(self.doc()?.can_undo())
+    }
+    pub fn can_redo(&self) -> Result<bool> {
+        Ok(self.doc()?.can_redo())
+    }
+    pub fn undo(&self) -> Result<bool> {
+        Ok(self.doc()?.undo()?)
+    }
+    pub fn redo(&self) -> Result<bool> {
+        Ok(self.doc()?.redo()?)
+    }
+    pub fn clear_history(&self) -> Result<()> {
+        self.doc()?.clear_history();
+        Ok(())
     }
 
     pub fn undo_erase(&self, page: String, gesture: String) -> Result<()> {

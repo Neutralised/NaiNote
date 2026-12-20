@@ -1,6 +1,7 @@
 package app.nainote.data.core
 
 import app.nainote.core.CoreException
+import app.nainote.core.InkRange
 import app.nainote.core.NoteSession
 import app.nainote.core.Paper
 import app.nainote.feature.ink.InkChange
@@ -32,7 +33,7 @@ internal class ReaderSession {
     /** Main-thread barrier for PDF and ink only. Markdown is a separate fixture overlay. */
     fun pdfSnapshot(): Deferred<ByteArray> {
         check(opened) { "PDF session is not ready" }
-        check(!ink.editing && !ink.hasPreviewMasks) { "Uncommitted or preview-only ink" }
+        check(!ink.editing) { "Unfinished ink gesture" }
         val result = CompletableDeferred<ByteArray>()
         commands.trySend(Command.Snapshot(result)).getOrThrow()
         return result
@@ -42,21 +43,23 @@ internal class ReaderSession {
         try {
             NoteSession().use { core ->
                 val projection = core.importPages(template)
+                core.clearHistory()
                 withContext(Dispatchers.Main) {
                     opened = true
                     ready(projection)
                 }
                 // IDs stay local to this writer. Subsequent gestures can be queued before
-                // their preceding addStroke/eraseStrokes has returned its canonical ID.
+                // their preceding addStroke has returned its canonical ID.
                 val objects = mutableMapOf<String, String>()
-                val gestures = mutableMapOf<String, String>()
                 for (command in commands) when (command) {
                     is Command.Edit -> when (val change = command.change) {
                         is InkChange.Append -> objects[change.stroke.objectId] =
                             core.appendStroke(change.unitId, change.stroke)
-                        is InkChange.Erase -> gestures[change.mask] =
-                            core.eraseStrokes(change.unitId, change.objects.map(objects::getValue))
-                        is InkChange.Restore -> core.undoErase(change.unitId, checkNotNull(gestures.remove(change.mask)))
+                        is InkChange.Erase -> core.eraseRanges(change.unitId, change.hits.entries.associate { (id, spans) ->
+                            objects.getValue(id) to spans.map { InkRange(it.start.toDouble(), it.end.toDouble()) }
+                        })
+                        InkChange.Undo -> check(core.undo()) { "Missing core undo step" }
+                        InkChange.Redo -> check(core.redo()) { "Missing core redo step" }
                     }
                     is Command.Snapshot -> try {
                         command.result.complete(core.snapshot())

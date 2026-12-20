@@ -15,7 +15,6 @@ import app.nainote.data.core.toStroke
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -61,21 +60,41 @@ class StylusTest {
     private fun firstStroke() = NoteSession.fromSnapshot(snapshot()).use { it.view().pages.first().strokes.single() }
     private fun click(text: String) = ui.onNodeWithText(text).performScrollTo().performClick()
 
-    @Test fun partialEraseCannotPublishAnIncompletePdfSnapshot() {
+    @Test fun partialEraseRoundTripsThroughReaderSnapshot() {
         write(MotionEvent.ACTION_UP, wide = true)
         val original = firstStroke()
         click("局部擦除")
         write(MotionEvent.ACTION_UP)
+        val cut = firstStroke()
+        assertEquals(1, cut.partialErases.size)
+        assertEquals(2, cut.toStroke().visible.size)
         val note = currentNote()
-        ui.onNodeWithText("部分笔迹变更仅在预览中生效").assertIsDisplayed()
-        ui.runOnIdle { assertThrows(IllegalStateException::class.java) { note.reader.pdfSnapshot() } }
+        val preview = ui.runOnIdle {
+            val page = checkNotNull(note.fixture).note.pages.first()
+            note.session.page(page.unitId).objects.single().visible.map { it.span }
+        }
+        assertEquals(preview, cut.toStroke().visible.map { it.span })
         click("撤销")
         val restored = firstStroke()
         assertEquals(original.objectId, restored.objectId)
-        assertTrue(restored.erasedBy.isEmpty())
+        assertTrue(restored.toStroke().erasedSpans.isEmpty())
         assertTrue(original.pointsBin.contentEquals(restored.pointsBin))
         click("重做")
-        ui.runOnIdle { assertThrows(IllegalStateException::class.java) { note.reader.pdfSnapshot() } }
+        assertEquals(cut.partialErases, firstStroke().partialErases)
+    }
+
+    @Test fun newStrokeAfterUndoKeepsOriginalHiddenInSnapshot() {
+        write(MotionEvent.ACTION_UP)
+        val id = firstStroke().objectId
+        click("撤销")
+        write(MotionEvent.ACTION_UP, wide = true)
+        NoteSession.fromSnapshot(snapshot()).use { core ->
+            val strokes = core.view().pages.first().strokes
+            assertEquals(2, strokes.size)
+            assertTrue(strokes.single { it.objectId == id }.creationUndone)
+            assertTrue(strokes.single { it.objectId != id }.toStroke().visible.isNotEmpty())
+            assertTrue(!core.canUndo() && !core.canRedo())
+        }
     }
 
     @Test fun readerCommitsOnlyCompletedGesturesAndReplaysWholeErases() {
@@ -98,11 +117,11 @@ class StylusTest {
         click("撤销")
         assertTrue(firstStroke().erasedBy.isEmpty())
         click("重做")
-        assertTrue(firstStroke().erasedBy.single() != firstErase)
+        assertEquals(firstErase, firstStroke().erasedBy.single())
         click("撤销")
         click("撤销")
-        ui.onNodeWithText("部分笔迹变更仅在预览中生效").assertIsDisplayed()
-        ui.runOnIdle { assertThrows(IllegalStateException::class.java) { note.reader.pdfSnapshot() } }
+        assertTrue(firstStroke().creationUndone)
+        assertTrue(firstStroke().toStroke().visible.isEmpty())
         click("重做")
         assertEquals(line.objectId, firstStroke().objectId)
         ui.activityRule.scenario.recreate()

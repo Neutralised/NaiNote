@@ -95,10 +95,6 @@ class ReaderPreviewActivity : ComponentActivity() {
                         }) { ink.tools = it }
                         Text(note.status, Modifier.padding(start = 18.dp, bottom = 8.dp),
                             style = MaterialTheme.typography.labelMedium)
-                        if (note.session.hasPreviewMasks) {
-                            Text("部分笔迹变更仅在预览中生效", Modifier.padding(start = 18.dp),
-                                style = MaterialTheme.typography.labelMedium)
-                        }
                         HorizontalDivider()
                         val document = fixture
                         if (document == null) LinearProgressIndicator(Modifier.fillMaxWidth())

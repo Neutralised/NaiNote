@@ -1,5 +1,6 @@
 package app.nainote.feature.ink
 
+import kotlin.math.hypot
 import kotlin.math.max
 
 enum class InkColor(val label: String, val argb: Int) {
@@ -114,19 +115,54 @@ class VisiblePart internal constructor(val span: Span, val points: List<InkPoint
 
     internal fun intersections(sweep: Sweep, mode: Eraser): List<Span> {
         if (!sweep.overlaps(left, top, right, bottom)) return emptyList()
+        // Only whole-stroke selection uses the outer edge of the ink for hit testing.
+        fun hitRadius(i: Int) = if (mode == Eraser.Whole) radii[i] else 0f
         // A stylus tap may include a second, zero-pressure lift sample at the same position.
         if (points.all { it.x == points.first().x && it.y == points.first().y }) {
-            return if (sweep.touches(points.first(), radii.first())) listOf(span) else emptyList()
+            return if (sweep.touches(points.first(), hitRadius(0))) listOf(span) else emptyList()
         }
         val ranges = mutableListOf<Span>()
         for (i in 1 until points.size) {
-            // Clipped endpoints can be fractional. Interior vertices retain the original sample index.
-            val end = if (i == points.lastIndex) span.end else (span.start.toInt() + i).toFloat()
-            val start = if (i == 1) span.start else (span.start.toInt() + i - 1).toFloat()
-            val cut = sweep.cut(points[i - 1], points[i], radii[i - 1], radii[i], start, end, mode) ?: continue
+            val cut = sweep.cut(points[i - 1], points[i], hitRadius(i - 1), hitRadius(i),
+                parameter(i - 1), parameter(i), mode) ?: continue
             if (mode == Eraser.Whole) return listOf(span)
             ranges.add(cut)
         }
-        return mergeSpans(ranges)
+        if (ranges.isEmpty()) return emptyList()
+        return mergeSpans(mergeSpans(ranges).map { Span(clearCap(it.start, -1), clearCap(it.end, 1)) })
+    }
+
+    // Clipped endpoints can be fractional. Interior vertices retain the original sample index.
+    private fun parameter(i: Int) = when (i) {
+        0 -> span.start
+        points.lastIndex -> span.end
+        else -> (span.start.toInt() + i).toFloat()
+    }
+
+    // After a centreline hit, walk outwards until the new round cap fits behind the cut.
+    // Distance along the polyline and pen radius are both linear within each segment.
+    private fun clearCap(boundary: Float, direction: Int): Float {
+        val limit = if (direction < 0) span.start else span.end
+        if (boundary == limit) return limit
+        var i = boundary.toInt() - span.start.toInt()
+        if (direction < 0 && boundary == parameter(i)) i--
+        var t = boundary
+        var walked = 0f
+        while (i in 0 until points.lastIndex) {
+            val a = points[i]
+            val b = points[i + 1]
+            val start = parameter(i)
+            val end = parameter(i + 1)
+            val next = if (direction < 0) i else i + 1
+            val fraction = (t - start) / (end - start)
+            val radius = radii[i] + fraction * (radii[i + 1] - radii[i])
+            val remaining = radius - walked
+            walked += hypot(b.x - a.x, b.y - a.y) * if (direction < 0) fraction else 1f - fraction
+            val spare = walked - radii[next]
+            if (spare >= 0f) return t + (parameter(next) - t) * (remaining / (remaining + spare))
+            t = parameter(next)
+            i += direction
+        }
+        return limit
     }
 }

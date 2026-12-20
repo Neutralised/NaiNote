@@ -49,6 +49,33 @@ class StrokeTest {
         assertEquals(Span(.7f, 1f), split.erase("other", listOf(Span(.2f, .7f))).restore("remote").visible.last().span)
     }
 
+    @Test fun sideContactDoesNotSplitThickInkUntilTheCentrelineIsReached() {
+        for (steps in listOf(1, 100)) {
+            val line = Stroke((0..steps).map { point(.5f, .4f + .2f * it / steps) }, width = .03f)
+            val part = line.visible.single()
+            val from = point(.6f, .45f)
+            val side = point(.52f, .5f)
+            assertTrue(part.hit(from, side, .015f))
+            assertTrue(part.cuts(from, side, .015f).isEmpty())
+            val cut = part.cuts(side, point(.48f, .5f), .005f).single()
+            val result = line.erase("cut", listOf(cut))
+            assertEquals(2, result.visible.size)
+            assertEquals(.48f, result.visible.first().points.last().y, .00001f)
+            assertEquals(.52f, result.visible.last().points.first().y, .00001f)
+        }
+    }
+
+    @Test fun nearMissOnCurveAndDotKeepsInk() {
+        val curve = Stroke(listOf(point(.46f, .46f), point(.5f, .5f), point(.49f, .55f)), width = .03f)
+        val dot = Stroke(listOf(point(.5f, .5f)), width = .03f)
+        for (part in listOf(curve, dot).map { it.visible.single() }) {
+            val from = point(.6f, .45f)
+            val side = point(.52f, .5f)
+            assertTrue(part.hit(from, side, .015f))
+            assertTrue(part.cuts(from, side, .015f).isEmpty())
+        }
+    }
+
     @Test fun partialSweepCutsSparseLineAtBothTipBoundaries() {
         val line = Stroke(listOf(point(0f, .5f), point(1f, .5f)), width = .02f)
         val part = line.visible.single()

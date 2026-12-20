@@ -187,6 +187,30 @@ class InkInputTest {
         assertTrue(Color.alpha(view.image().getPixel(500, 500)) > 0)
     }
 
+    @Test fun sideSweepKeepsThickInkAndRedoUntilTheCentrelineIsHit() {
+        val line = Stroke(listOf(InkPoint(.5f, .3f, .5f), InkPoint(.5f, .7f, .5f)), width = .03f)
+        withPage(mutableListOf(line)) { view ->
+            val session = view.page.session
+            view.tools = InkTools(eraser = Eraser.Partial, eraserDiameterDp = 4f)
+            fun sweepTo(x: Float) {
+                view.send(MotionEvent.ACTION_DOWN, 650f, 450f, .5f)
+                view.send(MotionEvent.ACTION_UP, x, 500f, .5f)
+            }
+            fun inkAtCentre() = Color.alpha(view.image().getPixel(500, 500)) > 0
+            val side = 500f + 2f * view.resources.displayMetrics.density + 5f
+            assertTrue(inkAtCentre())
+            sweepTo(side)
+            assertTrue(inkAtCentre() && !session.canUndo)
+            sweepTo(500f)
+            assertTrue(!inkAtCentre() && session.canUndo)
+            session.undo()
+            sweepTo(side)
+            assertTrue(inkAtCentre() && session.canRedo)
+            session.redo()
+            assertTrue(!inkAtCentre())
+        }
+    }
+
     @Test fun partialSweepRepairsZoomAndPreservesSeparateComponents() {
         val line = Stroke(listOf(InkPoint(.1f, .5f, .8f), InkPoint(.9f, .5f, .8f)))
         withPage(mutableListOf(line)) { view ->

@@ -9,17 +9,13 @@ import app.nainote.core.DirectoryCheckpoint
 import java.util.concurrent.Callable
 import app.nainote.data.core.ReaderSession
 import app.nainote.data.core.toPaper
-import app.nainote.feature.reader.MAX_PDF_BYTES
 import app.nainote.feature.reader.NoteView
 import app.nainote.feature.reader.withPdf
 import java.io.File
 import java.io.IOException
-import java.io.InputStream
-import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
-import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -143,20 +139,18 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
         }
     }
 
-    private suspend fun fingerprint(input: InputStream, copy: OutputStream? = null): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        val buffer = ByteArray(64 * 1024)
-        var length = 0L
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            val size = input.read(buffer)
-            if (size < 0) break
-            length += size
-            require(length <= MAX_PDF_BYTES) { "PDF 超过 200 MiB" }
-            digest.update(buffer, 0, size)
-            copy?.write(buffer, 0, size)
+    private fun PdfAsset.original(): File {
+        check(hash.matches(Regex("[0-9a-f]{64}")) && fileName == "$hash.pdf") { "PDF 原件记录无效" }
+        return File(app.filesDir, fileName).also {
+            check(it.isFile && it.length() == length) { "PDF 原件丢失或大小异常，请重新导入原文件" }
         }
-        return digest.digest().toHexString()
+    }
+
+    suspend fun verifyPdf(id: String) {
+        val asset = access { checkNotNull(it.journal().asset(id)) { "找不到 PDF 原件记录" } }
+        withContext(Dispatchers.IO) {
+            check(asset.original().matchesPdfHash(asset.hash)) { PDF_CHANGED }
+        }
     }
 
     internal suspend fun read(id: String, reader: ReaderSession, ready: (LibraryEntry, File?, NoteView) -> Unit) {
@@ -168,15 +162,7 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
                 val entry = checkNotNull(db.entries().find { it.docId == id && !it.trashed }) { "找不到这篇笔记" }
                 val asset = journal.asset(id)
                 check(entry.pdf == (asset != null) && journal.head(id)?.docId == id) { "笔记记录不完整" }
-                val file = asset?.let { pdf ->
-                    check(pdf.hash.matches(Regex("[0-9a-f]{64}")) && pdf.fileName == "${pdf.hash}.pdf")
-                    File(app.filesDir, pdf.fileName).also { original ->
-                        check(original.isFile && original.length() == pdf.length &&
-                            original.inputStream().use { fingerprint(it) } == pdf.hash) {
-                            "PDF 原件丢失或损坏，请重新导入原文件"
-                        }
-                    }
-                }
+                val file = asset?.original()
                 reader.run(LocalNote(db, id, asset)) { note ->
                     check(note.sheets.size == entry.pages && if (asset == null) note.pages.isEmpty() else
                         note.pages.size == entry.pages && note.pages.all { it.source.hash == asset.hash }) { "笔记页面与目录不符" }

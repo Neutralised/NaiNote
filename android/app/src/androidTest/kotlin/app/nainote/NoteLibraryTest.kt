@@ -1,5 +1,6 @@
 package app.nainote
 
+import android.app.Application
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
 import android.net.Uri
@@ -7,7 +8,12 @@ import app.nainote.core.CoreException
 import app.nainote.data.local.NoteLibrary
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -45,6 +51,43 @@ class NoteLibraryTest {
             assertThrows(IOException::class.java) { runBlocking { library().importPdf(uri) } }
             assertEquals(setOf(a.docId, b.docId), library().list().map { it.docId }.toSet())
         } finally { file.delete() }
+    }
+
+    @Test fun normalOpenChecksSizeWhileExplicitVerificationDetectsSameSizeChanges() = runBlocking {
+        val source = File.createTempFile("integrity", ".pdf", storage.context.cacheDir)
+        val bytes = storage.context.assets.open("reader.pdf").use { it.readBytes() } +
+            "\n% ${source.name} A\n".toByteArray()
+        val hash = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
+        val original = File(storage.context.filesDir, "$hash.pdf")
+        try {
+            source.writeBytes(bytes)
+            val entry = library().importPdf(Uri.fromFile(source))
+            library().verifyPdf(entry.docId)
+            bytes[bytes.lastIndex - 1] = 'B'.code.toByte()
+            original.writeBytes(bytes)
+            withContext(Dispatchers.Main) {
+                val model = LibraryModel(storage.context.applicationContext as Application, library())
+                suspend fun idle() = withTimeout(10000) { while (model.busy) delay(10) }
+                idle()
+                model.open(entry)
+                idle()
+                try { assertNull(model.error) } finally { model.close(); idle() }
+                model.verify(entry)
+                idle()
+                assertTrue(model.error.orEmpty().contains("原件与导入时不一致"))
+            }
+            original.writeText("truncated")
+            assertThrows(IllegalStateException::class.java) { runBlocking { library().verifyPdf(entry.docId) } }
+            assertTrue(original.delete())
+            assertThrows(IllegalStateException::class.java) { runBlocking { library().verifyPdf(entry.docId) } }
+            library().importPdf(Uri.fromFile(source))
+            library().verifyPdf(entry.docId)
+            assertTrue(entry in library().list())
+        } finally {
+            original.delete()
+            source.delete()
+        }
+        Unit
     }
 
     @Test fun upgradePreservesExistingPreviewJournal() = runBlocking {

@@ -4,6 +4,10 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.widget.Toast
 import androidx.compose.ui.platform.LocalContext
+import app.nainote.data.local.PDF_CHANGED
+import app.nainote.data.local.matchesPdfHash
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -49,8 +53,11 @@ fun Reader(
     key(file) {
         var pdf by remember { mutableStateOf<OpenPdf?>(null) }
         var error by remember { mutableStateOf<String?>(null) }
-        LaunchedEffect(file) {
-            readPdf({ error = it }) {
+        val scope = rememberCoroutineScope()
+        val hash = note.pages.firstOrNull()?.source?.hash
+        val reads = remember(hash) { PdfReads(scope, file, hash) }
+        LaunchedEffect(file, reads) {
+            reads.run({ error = it }) {
                 file.withPdf { opened ->
                     if (opened.count == 0) throw IOException("Empty PDF")
                     withContext(Dispatchers.Main) { pdf = opened }
@@ -62,23 +69,41 @@ fun Reader(
         when {
             error != null -> Text(error!!)
             document == null -> CircularProgressIndicator()
-            else -> Pages(document, note, modifier, overlay)
+            else -> Pages(document, note, modifier, overlay, reads)
         }
     }
 }
 
-private suspend fun readPdf(failed: (String) -> Unit, read: suspend () -> Unit) {
-    try {
-        read()
-    } catch (_: SecurityException) {
-        failed("PDF 受密码保护或无权读取")
-    } catch (_: IOException) {
-        failed("无法读取 PDF，请检查文件是否完整、大小及页面尺寸是否受支持")
+private class PdfReads(scope: CoroutineScope, file: File, hash: String?) {
+    // Share one diagnostic scan across failed pages, outside PDFium's lock.
+    private val diagnosis by lazy {
+        scope.async(Dispatchers.IO) {
+            try {
+                if (hash != null && !file.matchesPdfHash(hash)) "无法读取 PDF。$PDF_CHANGED" else null
+            } catch (_: IOException) {
+                "无法读取 PDF 原件，请检查文件是否存在及存储是否可用"
+            } catch (_: SecurityException) {
+                "无权读取 PDF 原件"
+            }
+        }
+    }
+
+    suspend fun run(failed: (String) -> Unit, read: suspend () -> Unit) {
+        val message = try {
+            read()
+            return
+        } catch (_: SecurityException) {
+            "PDF 受密码保护或无权读取"
+        } catch (_: IOException) {
+            "无法读取 PDF，请检查文件是否完整、大小及页面尺寸是否受支持"
+        }
+        failed(diagnosis.await() ?: message)
     }
 }
 
 @Composable
-private fun Pages(pdf: OpenPdf?, note: NoteView, modifier: Modifier, overlay: @Composable (WritingPage, Int, PageZoom) -> Unit) {
+private fun Pages(pdf: OpenPdf?, note: NoteView, modifier: Modifier,
+                  overlay: @Composable (WritingPage, Int, PageZoom) -> Unit, reads: PdfReads? = null) {
     val state = rememberLazyListState()
     LazyColumn(
         modifier, state = state, horizontalAlignment = Alignment.CenterHorizontally,
@@ -109,7 +134,7 @@ private fun Pages(pdf: OpenPdf?, note: NoteView, modifier: Modifier, overlay: @C
                             .semantics { contentDescription = "空白第 $ordinal 页" }) {
                             overlay(page, ordinal, zoom)
                         }
-                    } else if (page is Page) PageImage(requireNotNull(pdf), page, zoom, ordinal, overlay) { target ->
+                    } else if (page is Page) PageImage(requireNotNull(pdf), requireNotNull(reads), page, zoom, ordinal, overlay) { target ->
                         val index = note.visible.indexOfFirst {
                             it is Page && it.source.hash == page.source.hash && it.source.pageIndex == target
                         }
@@ -132,7 +157,7 @@ private data class Detail(val window: PdfWindow, val image: ImageBitmap)
 
 @OptIn(FlowPreview::class)
 @Composable
-private fun PageImage(pdf: OpenPdf, page: Page, zoom: PageZoom, ordinal: Int,
+private fun PageImage(pdf: OpenPdf, reads: PdfReads, page: Page, zoom: PageZoom, ordinal: Int,
                       overlay: @Composable (WritingPage, Int, PageZoom) -> Unit,
                       navigate: (Int) -> Unit) = key(pdf, page) {
     val context = LocalContext.current
@@ -141,7 +166,7 @@ private fun PageImage(pdf: OpenPdf, page: Page, zoom: PageZoom, ordinal: Int,
     var size by remember { mutableStateOf(IntSize.Zero) }
     var error by remember { mutableStateOf<String?>(null) }
     val image by produceState<RenderedPage?>(null, size.width) {
-        if (size.width > 0) readPdf({ error = it }) { value = pdf.renderPage(page, size.width) }
+        if (size.width > 0) reads.run({ error = it }) { value = pdf.renderPage(page, size.width) }
     }
     val base = image
     if (error != null) Text(error!!)
@@ -151,7 +176,7 @@ private fun PageImage(pdf: OpenPdf, page: Page, zoom: PageZoom, ordinal: Int,
         Box(Modifier.fillMaxWidth().aspectRatio(base?.ratio ?: (page.space.displayWidth / page.space.displayHeight)).background(Color.White)
             .pageGestures(zoom) { x, y ->
                 if (image?.aligned == true) scope.launch(Dispatchers.Main.immediate) {
-                    readPdf({ Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }) {
+                    reads.run({ Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }) {
                         when (val link = pdf.linkAt(page, x, y)) {
                             is PdfLink.Destination -> onNavigate(link.index)
                             is PdfLink.Web -> try {
@@ -171,7 +196,7 @@ private fun PageImage(pdf: OpenPdf, page: Page, zoom: PageZoom, ordinal: Int,
                     if (size.width <= 0 || size.height <= 0) return@produceState
                     snapshotFlow { zoom.window() }.debounce { if (it.scale > 1f) 120L else 0L }.collectLatest { window ->
                         if (window.scale <= 1f) value = null
-                        else readPdf({ error = it }) {
+                        else reads.run({ error = it }) {
                             val crop = pdf.renderWindow(page, size.width, size.height, window)
                             if (window == zoom.window()) value = Detail(window, crop.asImageBitmap())
                         }

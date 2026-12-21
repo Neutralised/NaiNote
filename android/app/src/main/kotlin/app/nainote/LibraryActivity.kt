@@ -87,6 +87,7 @@ private fun Library(model: LibraryModel, samples: (() -> Unit)?) {
         OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("搜索笔记") })
         Spacer(Modifier.height(12.dp))
         if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        model.verifiedName?.let { Text("《$it》的 PDF 原件与导入时一致") }
         model.error?.let {
             Text(it, color = MaterialTheme.colorScheme.error)
             TextButton(onClick = model::refresh) { Text("刷新笔记库") }
@@ -102,7 +103,8 @@ private fun Library(model: LibraryModel, samples: (() -> Unit)?) {
         }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 10.dp)) {
             items(entries, key = { it.docId }) { entry ->
-                NoteRow(entry, !model.busy, { model.open(entry) }, { dialog = entry.docId }, { model.trash(entry) })
+                NoteRow(entry, !model.busy, { model.open(entry) }, { dialog = entry.docId }, { model.trash(entry) },
+                    { model.verify(entry) })
             }
         }
     }
@@ -117,7 +119,8 @@ private fun Library(model: LibraryModel, samples: (() -> Unit)?) {
 }
 
 @Composable
-private fun NoteRow(entry: LibraryEntry, enabled: Boolean, open: () -> Unit, rename: () -> Unit, trash: () -> Unit) {
+private fun NoteRow(entry: LibraryEntry, enabled: Boolean, open: () -> Unit, rename: () -> Unit, trash: () -> Unit,
+                    verify: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     val modified = remember(entry.modified) { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(entry.modified)) }
     Surface(shape = MaterialTheme.shapes.medium) {
@@ -133,6 +136,7 @@ private fun NoteRow(entry: LibraryEntry, enabled: Boolean, open: () -> Unit, ren
                 TextButton({ menu = true }, enabled = enabled) { Text("更多") }
                 DropdownMenu(menu, { menu = false }) {
                     DropdownMenuItem({ Text("重命名") }, { menu = false; rename() })
+                    if (entry.pdf) DropdownMenuItem({ Text("检查原件") }, { menu = false; verify() })
                     DropdownMenuItem({ Text("移入回收站") }, { menu = false; trash() })
                 }
             }

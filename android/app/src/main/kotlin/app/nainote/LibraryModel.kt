@@ -23,8 +23,9 @@ internal class OpenNote(val entry: LibraryEntry, val file: File?, val document: 
     var status by mutableStateOf("手写笔书写 · 手指滚动")
 }
 
-class LibraryModel(app: Application) : AndroidViewModel(app) {
-    private val library = NoteLibrary(app)
+class LibraryModel @JvmOverloads constructor(
+    app: Application, private val library: NoteLibrary = NoteLibrary(app)
+) : AndroidViewModel(app) {
     private var current: ReaderSession? = null
     internal var editor by mutableStateOf<OpenNote?>(null)
         private set
@@ -34,6 +35,9 @@ class LibraryModel(app: Application) : AndroidViewModel(app) {
     var busy by mutableStateOf(false)
         private set
     var error by mutableStateOf<String?>(null)
+        private set
+
+    var verifiedName by mutableStateOf<String?>(null)
         private set
 
     init { refresh() }
@@ -49,21 +53,31 @@ class LibraryModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun change(block: suspend () -> LibraryEntry?) {
+    private fun operation(block: suspend () -> Unit) {
         if (busy || current != null) return
         busy = true
         error = null
+        verifiedName = null
         viewModelScope.launch {
             try {
-                val created = block()
-                entries = library.list()
-                if (created != null) open(created)
+                block()
             } catch (e: Exception) {
                 failed(e)
             } finally {
                 if (current == null) busy = false
             }
         }
+    }
+
+    private fun change(block: suspend () -> LibraryEntry?) = operation {
+        val created = block()
+        entries = library.list()
+        if (created != null) open(created)
+    }
+
+    fun verify(entry: LibraryEntry) = operation {
+        library.verifyPdf(entry.docId)
+        verifiedName = entry.name
     }
 
     fun refresh() = change { null }
@@ -76,6 +90,7 @@ class LibraryModel(app: Application) : AndroidViewModel(app) {
         if (current != null) return
         busy = true
         error = null
+        verifiedName = null
         val reader = ReaderSession()
         current = reader
         // Appending already accepted edits must survive the ViewModel being cleared.

@@ -10,7 +10,7 @@ enum class ColorSlot(val label: String, val argb: Int) {
     Orange("橙黄", 0xFFF58B19.toInt()), Purple("紫罗兰", 0xFF8047CA.toInt())
 }
 
-data class Brush(val slot: ColorSlot = ColorSlot.Blue, val width: Float = 1f, val color: Int = slot.argb) {
+data class Brush(val slot: ColorSlot = ColorSlot.Blue, val width: Float = 1f) {
     init { require(width in WIDTHS) }
     val baseWidth = width * .0045f
     val preset = Freehand()

@@ -23,10 +23,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?, d
                         tools: InkTools, select: (InkTools) -> Unit, status: String, report: (String) -> Unit) {
     val session = reader.ink
     val palette = rememberInkPalette()
-    val brush = tools.brush
-    val color = palette[brush.slot]
-    val active = if (brush.color == color) tools else tools.copy(brush = brush.copy(color = color))
-    InkToolbar(active, palette, session, { id, action ->
+    InkToolbar(tools, palette, session, { id, action ->
         val index = document?.sheets?.indexOfFirst { it.unitId == id } ?: -1
         report(if (index >= 0) "第 ${index + 1} 页 · $action" else action)
     }, select)
@@ -50,7 +47,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?, d
     HorizontalDivider()
     if (document == null) LinearProgressIndicator(Modifier.fillMaxWidth())
     else Reader(file, document, Modifier.fillMaxSize()) { page, ordinal, zoom ->
-        InkOverlay(router, page.space, zoom, session.page(page.unitId), active) {
+        InkOverlay(router, page.space, zoom, session.page(page.unitId), tools, palette[tools.brush.slot]) {
             report("第 ${ordinal} 页 · $it")
         }
     }

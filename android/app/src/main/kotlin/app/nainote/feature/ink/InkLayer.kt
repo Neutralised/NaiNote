@@ -1,5 +1,6 @@
 package app.nainote.feature.ink
 
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.RectF
 import android.graphics.PorterDuff
@@ -9,9 +10,10 @@ import app.nainote.feature.reader.PdfWindow
 import kotlin.math.roundToInt
 
 /** Rasterize in display coordinates. Memory depends on view size, not magnification. */
-internal class InkLayer(private val width: Int, private val height: Int, val window: PdfWindow, private val space: PageSpace) {
+internal class InkLayer(private val width: Int, private val height: Int, val window: PdfWindow, private val space: PageSpace,
+                        config: Bitmap.Config = Bitmap.Config.ARGB_8888) {
     private val factor = minOf(1f, 2048f / maxOf(width, height))
-    val bitmap = createBitmap(maxOf(1, (width * factor).roundToInt()), maxOf(1, (height * factor).roundToInt()))
+    val bitmap = createBitmap(maxOf(1, (width * factor).roundToInt()), maxOf(1, (height * factor).roundToInt()), config)
     private val canvas = Canvas(bitmap).apply {
         scale(bitmap.width.toFloat() / this@InkLayer.width, bitmap.height.toFloat() / this@InkLayer.height)
         translate(window.x * this@InkLayer.width, window.y * this@InkLayer.height)
@@ -20,6 +22,12 @@ internal class InkLayer(private val width: Int, private val height: Int, val win
     }
     private val pen = InkPen()
     private var count = 0
+
+    // Extend an opaque coverage mask. Apply the brush color once at composition time.
+    fun extendMask(points: List<InkPoint>, brush: Brush) {
+        pen.preview(canvas, points, brush, android.graphics.Color.WHITE, count)
+        count = points.size
+    }
 
     fun append(stroke: Stroke) {
         draw(stroke)

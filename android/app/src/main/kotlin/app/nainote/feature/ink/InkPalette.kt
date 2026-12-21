@@ -9,6 +9,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -23,7 +24,11 @@ import androidx.core.content.edit
 /** Slots are device preferences. Strokes keep the resolved ARGB value at pen-down. */
 internal class InkPalette(private val prefs: SharedPreferences) {
     private var colors by mutableStateOf(load())
-    private fun load() = ColorSlot.entries.associateWith { prefs.getInt(it.name, it.argb) }
+    private fun load() = ColorSlot.entries.associateWith { slot ->
+        // Versions before the 1% floor allowed invisible presets. Keep their RGB visible.
+        val color = prefs.getInt(slot.name, slot.argb)
+        if (color ushr 24 == 0) color or 0xff000000.toInt() else color
+    }
     operator fun get(slot: ColorSlot) = colors.getValue(slot)
     fun save(slot: ColorSlot, color: Int) = prefs.edit { putInt(slot.name, color) }
     val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> colors = load() }
@@ -42,8 +47,8 @@ internal fun rememberInkPalette(): InkPalette {
 }
 
 @Composable
-internal fun ColorSlots(palette: InkPalette, selected: ColorSlot?, select: (ColorSlot, Int) -> Unit) {
-    var editing by remember { mutableStateOf<ColorSlot?>(null) }
+internal fun ColorSlots(palette: InkPalette, selected: ColorSlot?, select: (ColorSlot) -> Unit) {
+    var editing by rememberSaveable { mutableStateOf<ColorSlot?>(null) }
     val shape = RoundedCornerShape(7.dp)
     for (slot in ColorSlot.entries) {
         val value = palette[slot]
@@ -53,7 +58,7 @@ internal fun ColorSlots(palette: InkPalette, selected: ColorSlot?, select: (Colo
             contentDescription = name
             if (active) stateDescription = "再次点击调色"
         }.selectable(active, role = Role.RadioButton) {
-            if (active) editing = slot else select(slot, value)
+            if (active) editing = slot else select(slot)
         }, contentAlignment = Alignment.Center) {
             Canvas(Modifier.size(28.dp).clip(shape).border(1.dp, Color(0x24000000), shape)) {
                 if (value ushr 24 < 255) checkerboard()

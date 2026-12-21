@@ -91,6 +91,27 @@ class NoteLibraryTest {
         Unit
     }
 
+    @Test fun excessivePageCountRejectsSmallPdfBeforePublishing() = runBlocking {
+        val source = File.createTempFile("pages", ".pdf", storage.context.cacheDir)
+        try {
+            val pdf = android.graphics.pdf.PdfDocument()
+            try {
+                repeat(2001) { index ->
+                    val info = android.graphics.pdf.PdfDocument.PageInfo.Builder(10, 10, index).create()
+                    pdf.finishPage(pdf.startPage(info))
+                }
+                source.outputStream().use(pdf::writeTo)
+            } finally { pdf.close() }
+            val before = storage.context.filesDir.list()!!.toSet()
+            val error = assertThrows(IllegalArgumentException::class.java) {
+                runBlocking { library().importPdf(Uri.fromFile(source)) }
+            }
+            assertTrue(error.message.orEmpty().contains("2000"))
+            assertEquals(before, storage.context.filesDir.list()!!.toSet())
+            assertTrue(library().list().isEmpty())
+        } finally { source.delete() }
+    }
+
     @Test fun failedImportRemovesOnlyNewUnreferencedOriginals() = runBlocking {
         val source = File.createTempFile("rollback", ".pdf", storage.context.cacheDir)
         val bytes = storage.context.assets.open("reader.pdf").use { it.readBytes() } +

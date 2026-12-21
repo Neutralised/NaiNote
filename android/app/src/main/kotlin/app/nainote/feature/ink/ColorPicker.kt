@@ -9,6 +9,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -32,17 +33,17 @@ private val spectrum = Gradient.horizontalGradient((0..6).map { Color.hsv(it * 6
 @Composable
 internal fun ColorPicker(initial: Int, cancel: () -> Unit, confirm: (Int) -> Unit) {
     val start = remember { hsv(initial) }
-    var hue by remember { mutableFloatStateOf(start[0]) }
-    var saturation by remember { mutableFloatStateOf(start[1]) }
-    var brightness by remember { mutableFloatStateOf(start[2]) }
-    var alpha by remember { mutableIntStateOf(AndroidColor.alpha(initial)) }
-    var rgb by remember { mutableStateOf(hex(initial)) }
-    var percent by remember { mutableStateOf((alpha * 100f / 255).roundToInt().toString()) }
+    var hue by rememberSaveable { mutableFloatStateOf(start[0]) }
+    var saturation by rememberSaveable { mutableFloatStateOf(start[1]) }
+    var brightness by rememberSaveable { mutableFloatStateOf(start[2]) }
+    var alpha by rememberSaveable { mutableIntStateOf(AndroidColor.alpha(initial)) }
+    var rgb by rememberSaveable { mutableStateOf(hex(initial)) }
+    var percent by rememberSaveable { mutableStateOf((alpha * 100f / 255).roundToInt().toString()) }
     fun updateOpacity(input: String) {
         percent = input
-        input.toIntOrNull()?.takeIf { it in 0..100 }?.let { alpha = (it * 255 + 50) / 100 }
+        input.toIntOrNull()?.takeIf { it in 1..100 }?.let { alpha = (it * 255 + 50) / 100 }
     }
-    val validAlpha = percent.toIntOrNull() in 0..100
+    val validAlpha = percent.toIntOrNull() in 1..100
     val validRgb = rgb.length == 6
     fun updateHex() { rgb = hex(AndroidColor.HSVToColor(floatArrayOf(hue, saturation, brightness))) }
     val value = (alpha shl 24) or (if (validRgb) rgb.toInt(16) else AndroidColor.HSVToColor(
@@ -66,11 +67,11 @@ internal fun ColorPicker(initial: Int, cancel: () -> Unit, confirm: (Int) -> Uni
         Spacer(Modifier.height(6.dp))
         ColorTrack("色相", hue / 360f, spectrum) { hue = it * 360f; updateHex() }
         ColorTrack("不透明度", alpha / 255f, Gradient.horizontalGradient(listOf(opaque.copy(alpha = 0f), opaque)), true) {
-            updateOpacity((it * 100).roundToInt().toString())
+            updateOpacity((it * 100).roundToInt().coerceAtLeast(1).toString())
         }
         Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedTextField(rgb, { input ->
-                val text = input.removePrefix("#")
+                val text = input.trim().removePrefix("#")
                 if (text.length <= 6 && text.all { it in "0123456789abcdefABCDEF" }) {
                     rgb = text.uppercase()
                     if (rgb.length == 6) {
@@ -86,7 +87,7 @@ internal fun ColorPicker(initial: Int, cancel: () -> Unit, confirm: (Int) -> Uni
                 if (input.length <= 3 && input.all { it in '0'..'9' }) {
                     updateOpacity(input)
                 }
-            }, Modifier.weight(1f), label = { Text("Alpha") }, suffix = { Text("%") },
+            }, Modifier.weight(1f), label = { Text(if (validAlpha) "Alpha" else "1–100") }, suffix = { Text("%") },
                 singleLine = true, isError = !validAlpha, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
         }
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.End) {
@@ -109,7 +110,8 @@ private fun ColorTrack(label: String, position: Float, gradient: Gradient, alpha
 }
 
 private fun DrawScope.marker(at: Offset) {
-    val r = 8.dp.toPx()
+    if (size.isEmpty()) return
+    val r = minOf(8.dp.toPx(), size.minDimension / 2f)
     val point = Offset(at.x.coerceIn(r, size.width - r), at.y.coerceIn(r, size.height - r))
     drawCircle(Color(0x88000000), r * .75f, point, style = Ring(4.dp.toPx()))
     drawCircle(Color.White, r * .75f, point, style = Ring(2.dp.toPx()))
@@ -131,8 +133,10 @@ private fun Modifier.pick(label: String, change: (Float, Float) -> Unit): Modifi
             var event = awaitFirstDown()
             val id = event.id
             while (event.pressed) {
+                val (x, y) = event.position
+                if (size.width <= 0 || size.height <= 0 || !x.isFinite() || !y.isFinite()) break
                 event.consume()
-                latest((event.position.x / size.width).coerceIn(0f, 1f), (event.position.y / size.height).coerceIn(0f, 1f))
+                latest((x / size.width).coerceIn(0f, 1f), (y / size.height).coerceIn(0f, 1f))
                 event = awaitPointerEvent().changes.firstOrNull { it.id == id } ?: break
             }
         }

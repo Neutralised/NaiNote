@@ -125,6 +125,8 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
             NoteSession().use { core ->
                 val count = temp.withPdf { pdf ->
                     require(pdf.count > 0) { "PDF 没有可阅读的页面" }
+                    // Each page is materialized in the local editor, regardless of compressed file size.
+                    require(pdf.count <= 2000) { "本机单次最多导入 2000 页，请拆分 PDF 后重试" }
                     for (index in 0 until pdf.count) {
                         currentCoroutineContext().ensureActive()
                         core.addPage(pdf.source(hash, index).toPaper())

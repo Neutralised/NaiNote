@@ -17,6 +17,34 @@ import org.junit.Test
 
 class InkDetailTest {
     @get:Rule(order = 0) val storage = PreviewStorage()
+    @Test fun longPreviewKeepsItsColorAcrossZoomAndClearsOnCancel(): Unit = NoteSession().use { note ->
+        val page = note.testPage()
+        val pixels = createBitmap(800, 800)
+        ActivityScenario.launch(ReaderPreviewActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val view = InkView(activity, page) {}
+                activity.setContentView(view, android.view.ViewGroup.LayoutParams(800, 800))
+                view.layout(0, 0, 800, 800)
+                view.inkColor = 0x80ff0000.toInt()
+                fun sample(x: Int): Int {
+                    pixels.eraseColor(Color.TRANSPARENT)
+                    view.draw(Canvas(pixels))
+                    return pixels.getPixel(x, 400)
+                }
+                view.send(MotionEvent.ACTION_DOWN, 200f, 400f, .9f)
+                view.send(MotionEvent.ACTION_MOVE, 400f, 400f, .9f, extra = 70)
+                assertTrue(sample(300) == 0x80ff0000.toInt())
+                view.inkColor = Color.BLUE
+                view.send(MotionEvent.ACTION_MOVE, 600f, 400f, .9f)
+                assertTrue(sample(500) == 0x80ff0000.toInt())
+                view.setViewport(2f, -.5f, -.5f)
+                assertTrue(sample(700) == 0x80ff0000.toInt())
+                view.send(MotionEvent.ACTION_CANCEL, 600f, 400f, .9f)
+                assertTrue(sample(300) == Color.TRANSPARENT && page.objects.isEmpty())
+            }
+        }
+    }
+
     @Test fun translucentStrokeBlendsOnlyOnceWhenItDoublesBack(): Unit = NoteSession().use { note ->
         val a = InkPoint(.2f, .5f, .5f)
         val b = InkPoint(.8f, .5f, .5f)

@@ -5,6 +5,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke as Outline
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -21,6 +23,7 @@ import androidx.compose.ui.unit.dp
 internal fun InkToolbar(tools: InkTools, palette: InkPalette, session: InkSession,
                         onHistory: (String, String) -> Unit, select: (InkTools) -> Unit) {
     val brush = tools.brush
+    val color = Color(palette[brush.slot])
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         // Match the unzoomed reader column, including its horizontal page margins.
         val pageWidth = (maxWidth - 32.dp).coerceIn(1.dp, 760.dp)
@@ -36,12 +39,14 @@ internal fun InkToolbar(tools: InkTools, palette: InkPalette, session: InkSessio
             ToolChip("压感笔", !tools.erasing, { select(tools.copy(eraser = null)) }) {
                 SizeControl("笔刷粗细", brush.width, Brush.WIDTHS, "%.2f×".format(brush.width),
                     { select(tools.copy(brush = brush.copy(width = it))) }) {
-                    Canvas(Modifier.fillMaxSize().alpha(Color(brush.color).alpha).semantics { contentDescription = "原比例压感预览" }) {
+                    val contrast = color.alpha < 1f || color.luminance() > .75f
+                    Canvas(Modifier.fillMaxSize().drawBehind { if (contrast) checkerboard() }
+                        .alpha(color.alpha).semantics { contentDescription = "原比例压感预览" }) {
                         val count = 96
                         for (i in 1..count) {
                             val t = i.toFloat() / count
                             val pressure = 1f - kotlin.math.abs(2f * t - 1f)
-                            drawLine(Color(brush.color).copy(alpha = 1f), Offset(size.width * (i - 1) / count, center.y),
+                            drawLine(color.copy(alpha = 1f), Offset(size.width * (i - 1) / count, center.y),
                                 Offset(size.width * t, center.y), pageWidth.toPx() * brush.diameter(pressure), StrokeCap.Round)
                         }
                     }
@@ -61,8 +66,8 @@ internal fun InkToolbar(tools: InkTools, palette: InkPalette, session: InkSessio
                 }
             }
             DividerMark()
-            ColorSlots(palette, if (tools.erasing) null else brush.slot) { slot, argb ->
-                select(tools.copy(brush = brush.copy(slot = slot, color = argb), eraser = null))
+            ColorSlots(palette, if (tools.erasing) null else brush.slot) { slot ->
+                select(tools.copy(brush = brush.copy(slot = slot), eraser = null))
             }
         }
     }

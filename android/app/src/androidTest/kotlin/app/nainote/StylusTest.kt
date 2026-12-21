@@ -451,14 +451,20 @@ class StylusTest {
             ui.onNodeWithContentDescription("不透明度").performTouchInput { click(center) }
             field(0).performTextReplacement("FF00")
             ui.onNodeWithText("确定").assertIsNotEnabled()
-            field(0).performTextReplacement("#FF0000")
+            field(0).performTextReplacement(" #00ffaa ")
+            field(1).performTextReplacement("0")
+            ui.onNodeWithText("确定").assertIsNotEnabled()
             field(1).performTextReplacement("50")
+            ui.activityRule.scenario.recreate()
+            ui.waitUntil(5000) { ui.onAllNodesWithText("调色板").fetchSemanticsNodes().isNotEmpty() }
+            field(0).assertTextContains("00FFAA")
+            field(1).assertTextContains("50")
             ui.onNodeWithText("确定").performClick()
-            val custom = ui.onNodeWithContentDescription("色位 5 · #80FF0000")
+            val custom = ui.onNodeWithContentDescription("色位 5 · #8000FFAA")
             custom.assertIsSelected()
             write(MotionEvent.ACTION_UP)
             NoteSession.fromSnapshot(snapshot()).use { core ->
-                assertEquals(listOf(original, 0x80ff0000u), core.view().pages.first().strokes.map { it.pen.color })
+                assertEquals(listOf(original, 0x8000ffaau), core.view().pages.first().strokes.map { it.pen.color })
             }
             ui.onNodeWithText("PDF 组件").performClick()
             ui.activityRule.scenario.recreate()

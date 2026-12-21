@@ -17,7 +17,8 @@ import app.nainote.feature.reader.PageZoom
 import app.nainote.feature.reader.PageSpace
 
 @Composable
-fun InkOverlay(router: PenRouter, space: PageSpace, zoom: PageZoom, ink: InkPage, tools: InkTools, report: (String) -> Unit) {
+fun InkOverlay(router: PenRouter, space: PageSpace, zoom: PageZoom, ink: InkPage, tools: InkTools,
+               color: Int, report: (String) -> Unit) {
     val page = remember { PenPage() }
     DisposableEffect(router, page) {
         router.pages.add(page)
@@ -30,6 +31,7 @@ fun InkOverlay(router: PenRouter, space: PageSpace, zoom: PageZoom, ink: InkPage
         update = {
             page.view = it
             it.tools = tools
+            it.inkColor = color
             it.setPageSpace(space)
             it.setViewport(zoom.scale, zoom.x, zoom.y)
         }

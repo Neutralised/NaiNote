@@ -28,13 +28,15 @@ internal class InkPen {
     // A single nonzero-winding fill blends translucent ink once, even across erased parts.
     private val outline by lazy { Path() }
 
-    fun preview(canvas: Canvas, points: List<InkPoint>, brush: Brush) {
-        if (points.isEmpty()) return
-        paintStroke(canvas, brush.color) { draw(canvas, points, it) { i -> brush.diameter(points[i].pressure) / 2 } }
+    fun preview(canvas: Canvas, points: List<InkPoint>, brush: Brush, color: Int, start: Int = 0) {
+        if (points.size <= start) return
+        paintStroke(canvas, color) { path ->
+            draw(canvas, points, path, start) { brush.diameter(points[it].pressure) / 2 }
+        }
     }
 
     fun draw(canvas: Canvas, stroke: Stroke) = paintStroke(canvas, stroke.color) { path ->
-        for (part in stroke.visible) draw(canvas, part.points, path, part::radius)
+        for (part in stroke.visible) draw(canvas, part.points, path, 0, part::radius)
     }
 
     private inline fun paintStroke(canvas: Canvas, color: Int, build: (Path?) -> Unit) {
@@ -51,11 +53,11 @@ internal class InkPen {
         else path.addCircle(point.x, point.y, radius, Path.Direction.CCW)
     }
 
-    private inline fun draw(canvas: Canvas, points: List<InkPoint>, path: Path?, radius: (Int) -> Float) {
-        val first = points.firstOrNull() ?: return
-        var previousRadius = radius(0)
-        disk(canvas, path, first, previousRadius)
-        for (i in 1 until points.size) {
+    private inline fun draw(canvas: Canvas, points: List<InkPoint>, path: Path?, start: Int, radius: (Int) -> Float) {
+        val next = maxOf(1, start)
+        var previousRadius = radius(next - 1)
+        if (start == 0) disk(canvas, path, points.first(), previousRadius)
+        for (i in next until points.size) {
             val a = points[i - 1]
             val b = points[i]
             val dx = b.x - a.x

@@ -328,6 +328,13 @@ impl NoteSession {
         })
     }
 
+    pub fn add_blank_page(&self) -> Result<String> {
+        Ok(self
+            .doc()?
+            .add_page(PageKind::Canvas(Canvas::A4))?
+            .to_string())
+    }
+
     pub fn add_page(&self, paper: Paper) -> Result<String> {
         Ok(self.doc()?.add_page(paper.try_into()?)?.to_string())
     }
@@ -459,4 +466,90 @@ fn append(doc: &mut NoteDoc, page: String, points_bin: Vec<u8>, pen: InkPen) -> 
     let points = Points::from_bytes(points_bin)?;
     let pen = Pen::new(pen.color, pen.width, pen.thinning)?;
     Ok(doc.add_stroke(id(&page)?, points, pen)?.to_string())
+}
+
+#[derive(uniffi::Record)]
+pub struct DirectoryEntry {
+    pub doc_id: String,
+    pub name: String,
+    pub trashed: bool,
+}
+
+#[derive(uniffi::Record)]
+pub struct DirectoryCheckpoint {
+    pub snapshot: Vec<u8>,
+    pub version: Vec<u8>,
+    pub peer_id: u64,
+    pub next_counter: i32,
+}
+
+#[derive(uniffi::Object)]
+pub struct WorkspaceSession(Mutex<shared_core::WorkspaceDoc>);
+
+impl WorkspaceSession {
+    fn doc(&self) -> Result<MutexGuard<'_, shared_core::WorkspaceDoc>> {
+        self.0.lock().map_err(|_| CoreError::Failure {
+            reason: "workspace poisoned".into(),
+        })
+    }
+}
+
+#[uniffi::export]
+impl WorkspaceSession {
+    #[uniffi::constructor]
+    pub fn new() -> Result<Arc<Self>> {
+        Ok(Arc::new(Self(
+            Mutex::new(shared_core::WorkspaceDoc::new()?),
+        )))
+    }
+
+    #[uniffi::constructor]
+    pub fn recover(checkpoint: DirectoryCheckpoint) -> Result<Arc<Self>> {
+        let doc = shared_core::WorkspaceDoc::recover(
+            &checkpoint.snapshot,
+            checkpoint.peer_id,
+            checkpoint.next_counter,
+        )?;
+        if VersionVector::decode(&checkpoint.version)
+            .map_err(|_| Error::Invalid("workspace version"))?
+            != doc.version()
+        {
+            return Err(Error::Invalid("workspace version").into());
+        }
+        Ok(Arc::new(Self(Mutex::new(doc))))
+    }
+
+    pub fn checkpoint(&self) -> Result<DirectoryCheckpoint> {
+        let doc = self.doc()?;
+        let (peer_id, next_counter) = doc.writer();
+        Ok(DirectoryCheckpoint {
+            snapshot: doc.snapshot()?,
+            version: doc.version().encode(),
+            peer_id,
+            next_counter,
+        })
+    }
+
+    pub fn entries(&self) -> Result<Vec<DirectoryEntry>> {
+        Ok(self
+            .doc()?
+            .entries()?
+            .into_iter()
+            .map(|entry| DirectoryEntry {
+                doc_id: entry.doc_id.to_string(),
+                name: entry.name,
+                trashed: entry.trashed,
+            })
+            .collect())
+    }
+
+    pub fn add_note(&self, doc_id: String, name: String) -> Result<()> {
+        Ok(self.doc()?.add_note(id(&doc_id)?, &name)?)
+    }
+    pub fn rename(&self, doc_id: String, name: String) -> Result<()> {
+        Ok(self.doc()?.rename(id(&doc_id)?, &name)?)
+    }
+    pub fn set_trashed(&self, doc_id: String, trashed: bool) -> Result<()> {
+        Ok(self.doc()?.set_trashed(id(&doc_id)?, trashed)?)
+    }
 }

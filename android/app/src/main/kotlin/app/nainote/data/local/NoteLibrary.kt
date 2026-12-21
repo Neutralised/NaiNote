@@ -3,6 +3,7 @@ package app.nainote.data.local
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import app.nainote.core.validNoteTitle
 import app.nainote.core.NoteSession
 import app.nainote.core.WorkspaceSession
 import app.nainote.core.DirectoryCheckpoint
@@ -16,6 +17,7 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -32,8 +34,7 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
     private val resolver = app.contentResolver
 
     private suspend fun <T> access(block: suspend (NoteDatabase) -> T): T = withContext(Dispatchers.IO) {
-        val db = NoteDatabase.open(app, database)
-        try { block(db) } finally { db.close() }
+        block(NoteDatabase.shared(app, database))
     }
 
     // Load, edit and checkpoint under the same database transaction. A failed write
@@ -109,7 +110,7 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
             val column = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             if (column >= 0 && it.moveToFirst()) it.getString(column) else null
         }
-        val name = display?.substringBeforeLast('.')?.trim().orEmpty().ifEmpty { "导入的 PDF" }
+        val name = display?.substringBeforeLast('.')?.trim()?.takeIf(::validNoteTitle) ?: "导入的 PDF"
         val temp = File.createTempFile("import-", ".tmp", app.filesDir)
         try {
             val input = resolver.openInputStream(uri) ?: throw IOException("无法打开文件")
@@ -125,14 +126,28 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
                 val count = temp.withPdf { pdf ->
                     require(pdf.count > 0) { "PDF 没有可阅读的页面" }
                     for (index in 0 until pdf.count) {
+                        currentCoroutineContext().ensureActive()
                         core.addPage(pdf.source(hash, index).toPaper())
                     }
                     pdf.count
                 }
-                currentCoroutineContext().ensureActive()
-                // Publish verified bytes first. Concurrent readers keep their original file descriptor.
-                Files.move(temp.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
-                save(db, core, name, count, PdfAsset(hash, target.name, target.length(), count))
+                val context = currentCoroutineContext()
+                // Serialize only publication and rollback, never copy or parse under this lock.
+                synchronized(publication) {
+                    context.ensureActive()
+                    val fresh = !target.exists() && !db.journal().referenced(hash)
+                    Files.move(temp.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+                    try {
+                        save(db, core, name, count, PdfAsset(hash, target.name, target.length(), count))
+                    } catch (failure: Exception) {
+                        try {
+                            if (fresh && !db.journal().referenced(hash)) Files.deleteIfExists(target.toPath())
+                        } catch (cleanup: Exception) {
+                            failure.addSuppressed(cleanup)
+                        }
+                        throw failure
+                    }
+                }
             }
         } finally {
             temp.delete()
@@ -155,7 +170,13 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
 
     internal suspend fun read(id: String, reader: ReaderSession, ready: (LibraryEntry, File?, NoteView) -> Unit) {
         // The editor drains accepted gestures before releasing the writer on close.
-        synchronized(writers) { check(writers.add(id)) { "笔记正在其他窗口中编辑，请稍后重试" } }
+        val key = database to id
+        val owner = WriterLease(reader)
+        while (true) {
+            val previous = synchronized(writers) { writers.putIfAbsent(key, owner) } ?: break
+            check(previous.reader.closing) { "笔记正在其他窗口中编辑，请稍后重试" }
+            previous.released.await()
+        }
         try {
             access { db ->
                 val journal = db.journal()
@@ -170,9 +191,17 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
                 }
             }
         } finally {
-            synchronized(writers) { writers.remove(id) }
+            synchronized(writers) { writers.remove(key) }
+            owner.released.complete(Unit)
         }
     }
 
-    private companion object { val writers = mutableSetOf<String>() }
+    private class WriterLease(val reader: ReaderSession) {
+        val released = CompletableDeferred<Unit>()
+    }
+
+    private companion object {
+        val writers = mutableMapOf<Pair<String, String>, WriterLease>()
+        val publication = Any()
+    }
 }

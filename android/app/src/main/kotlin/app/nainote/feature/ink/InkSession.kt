@@ -17,7 +17,13 @@ class InkSession internal constructor(private val submit: (InkChange, (InkDelta)
     private var pending by mutableIntStateOf(0)
     private var undoAvailable by mutableStateOf(false)
     private var redoAvailable by mutableStateOf(false)
+    @Volatile internal var closed = false
+        private set
     internal var paused by mutableStateOf(false)
+    internal fun close() {
+        closed = true
+        paused = true
+    }
     internal val busy get() = pending > 0
     val canUndo get() = !paused && !editing && !busy && undoAvailable
     val canRedo get() = !paused && !editing && !busy && redoAvailable
@@ -33,6 +39,7 @@ class InkSession internal constructor(private val submit: (InkChange, (InkDelta)
     internal fun finish() { editing = false }
 
     internal fun send(change: InkChange, accept: (InkDelta) -> Unit = {}) {
+        if (closed) return
         pending++
         submit(change) { delta ->
             delta.updates.groupBy { it.unitId }.forEach { (id, updates) -> pages.getValue(id).applyUpdates(updates) }
@@ -63,6 +70,7 @@ class InkPage internal constructor(internal val session: InkSession, val unitId:
     private val slots = mutableMapOf<String, Int>()
 
     internal fun add(stroke: Stroke) {
+        if (session.closed) return
         val index = strokes.size
         strokes.add(stroke)
         val id = stroke.objectId

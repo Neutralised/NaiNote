@@ -7,6 +7,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import app.nainote.core.NoteSession
 import app.nainote.core.Writer
 import java.security.MessageDigest
+import java.util.concurrent.Callable
 
 internal class Payload(val bytes: ByteArray, val length: Int, val digest: ByteArray) {
     fun read(): ByteArray {
@@ -44,17 +45,25 @@ internal data class NoteStats(@PrimaryKey val docId: String, val modified: Long,
 @Entity(tableName = "asset_refs")
 internal class PdfRef(@PrimaryKey val replica: String, val hash: String)
 
+internal class UpdateChunk(@Embedded val update: UpdateRecord, val actualSize: Int)
 internal class SnapshotChunk(@Embedded val checkpoint: Checkpoint, val actualSize: Int)
 
 @Dao
 internal interface Journal {
-    // Read large PDF snapshots in slices smaller than Android's SQLite CursorWindow.
+    // Read snapshots and deltas in slices smaller than Android's SQLite CursorWindow.
     @Query("SELECT replica, position, version, length, digest, length(bytes) AS actualSize, substr(bytes, 1, 1048576) AS bytes FROM checkpoints WHERE replica = :id")
     fun firstChunk(id: String): SnapshotChunk?
     @Query("SELECT substr(bytes, :offset, 1048576) FROM checkpoints WHERE replica = :id")
     fun chunk(id: String, offset: Int): ByteArray
     @Query("SELECT * FROM writers WHERE replica = :id") fun head(id: String): Head?
-    @Query("SELECT * FROM updates WHERE replica = :id ORDER BY position") fun updates(id: String): List<UpdateRecord>
+    @Query("SELECT replica, position, length, digest, length(bytes) AS actualSize, substr(bytes, 1, 1048576) AS bytes FROM updates WHERE replica = :id ORDER BY position")
+    fun updates(id: String): List<UpdateChunk>
+    @Query("SELECT substr(bytes, :offset, 1048576) FROM updates WHERE replica = :id AND position = :position")
+    fun updateChunk(id: String, position: Long, offset: Int): ByteArray
+    @Query("DELETE FROM updates WHERE replica = :id AND position <= :position")
+    fun prune(id: String, position: Long)
+    @Query("SELECT EXISTS(SELECT 1 FROM asset_refs WHERE hash = :hash)") fun referenced(hash: String): Boolean
+    @Update fun replaceCheckpoint(checkpoint: Checkpoint): Int
     @Query("SELECT assets.* FROM assets JOIN asset_refs USING(hash) WHERE replica = :id") fun asset(id: String): PdfAsset?
 
     @Query("SELECT * FROM note_stats ORDER BY modified DESC, docId DESC") fun stats(): List<NoteStats>
@@ -74,6 +83,15 @@ internal abstract class NoteDatabase : RoomDatabase() {
     abstract fun journal(): Journal
 
     companion object {
+        private val instances = mutableMapOf<String, NoteDatabase>()
+
+        @Synchronized fun shared(context: Context, name: String): NoteDatabase =
+            instances.getOrPut(context.getDatabasePath(name).path) { open(context.applicationContext, name) }
+
+        @Synchronized fun release(context: Context, name: String) {
+            instances.remove(context.getDatabasePath(name).path)?.close()
+        }
+
         private val library = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("""CREATE TABLE note_stats (docId TEXT NOT NULL PRIMARY KEY,
@@ -85,27 +103,33 @@ internal abstract class NoteDatabase : RoomDatabase() {
     }
 }
 
+private inline fun Payload.complete(actualSize: Int, chunk: (Int) -> ByteArray): Payload {
+    check(length == actualSize) { "本地记录长度不符" }
+    if (bytes.size == length) return this
+    val result = bytes.copyOf(length)
+    var offset = bytes.size
+    while (offset < result.size) {
+        val next = chunk(offset + 1)
+        check(next.isNotEmpty()) { "本地记录不完整" }
+        next.copyInto(result, offset)
+        offset += next.size
+    }
+    return Payload(result, length, digest)
+}
+
 internal fun Journal.checkpoint(id: String): Checkpoint? {
     val first = firstChunk(id) ?: return null
     val record = first.checkpoint
-    val payload = record.snapshot
-    check(payload.length == first.actualSize) { "本地快照长度不符" }
-    if (payload.bytes.size == payload.length) return record
-    val bytes = payload.bytes.copyOf(payload.length)
-    var offset = payload.bytes.size
-    while (offset < bytes.size) {
-        val next = chunk(id, offset + 1)
-        check(next.isNotEmpty()) { "本地快照不完整" }
-        next.copyInto(bytes, offset)
-        offset += next.size
-    }
-    return Checkpoint(id, record.position, record.version, Payload(bytes, bytes.size, payload.digest))
+    return Checkpoint(id, record.position, record.version,
+        record.snapshot.complete(first.actualSize) { chunk(id, it) })
 }
 
 /** Used only by the serial worker holding the replica's write lock. */
 internal class LocalNote(private val db: NoteDatabase, private val id: String, private val asset: PdfAsset?) {
     private val journal = db.journal()
     private var position = 0L
+    private var checkpointPosition = 0L
+    private var logBytes = 0L
     private lateinit var version: ByteArray
 
     fun create(core: NoteSession, stats: NoteStats? = null) {
@@ -123,23 +147,32 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
     }
 
     fun open(initialize: NoteSession.() -> Unit): NoteSession {
-        val checkpoint = journal.checkpoint(id)
-        val head = journal.head(id)
-        val updates = journal.updates(id)
-        val pdf = journal.asset(id)
-        val core = if (checkpoint == null) {
-            check(head == null && updates.isEmpty() && pdf == null) { "本地快照缺失" }
-            NoteSession()
-        } else {
-            check(head != null && pdf == asset) { "本地笔记记录不完整" }
+        // Read a consistent cut, including all slices. Replay outside the SQLite transaction.
+        val (checkpoint, head, updates) = db.runInTransaction(Callable {
+            val checkpoint = journal.checkpoint(id)
+            val head = journal.head(id)
+            val pdf = journal.asset(id)
+            val updates = journal.updates(id).map { first ->
+                val record = first.update
+                UpdateRecord(id, record.position, record.delta.complete(first.actualSize) {
+                    journal.updateChunk(id, record.position, it)
+                })
+            }
+            if (checkpoint == null) check(head == null && updates.isEmpty() && pdf == null) { "本地快照缺失" }
+            else check(head != null && pdf == asset) { "本地笔记记录不完整" }
+            Triple(checkpoint, head, updates)
+        })
+        val core = if (checkpoint == null) NoteSession() else {
+            checkpointPosition = checkpoint.position
             position = checkpoint.position
+            logBytes = updates.sumOf { it.delta.length.toLong() }
             val snapshot = checkpoint.snapshot.read()
             val deltas = updates.map {
                 position++
                 check(it.position == position) { "本地更新日志不连续" }
                 it.delta.read()
             }
-            check(position == head.position) { "本地更新日志缺失" }
+            check(position == checkNotNull(head).position) { "本地更新日志缺失" }
             NoteSession.recover(snapshot, deltas, head.writer())
         }
         try {
@@ -165,15 +198,27 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
     fun prepare(core: NoteSession): (() -> Unit)? {
         val next = core.version()
         if (next.contentEquals(version)) return null
-        val update = UpdateRecord(id, position + 1, Payload.of(core.updatesSince(version)))
-        val head = core.writerState().head(update.position)
+        val at = position + 1
+        val head = core.writerState().head(at)
+        val delta = if (at - checkpointPosition >= 128) null else {
+            core.updatesSince(version).takeIf { logBytes + it.size < 2L * 1024 * 1024 }
+        }
+        // A full Loro snapshot retains operation history for future delta sync.
+        val payload = Payload.of(delta ?: core.snapshot())
         return {
             db.runInTransaction {
-                journal.append(update)
+                if (delta == null) {
+                    check(journal.replaceCheckpoint(Checkpoint(id, at, next, payload)) == 1)
+                    journal.prune(id, at)
+                } else journal.append(UpdateRecord(id, at, payload))
                 if (head.docId == id) journal.touch(id, System.currentTimeMillis())
                 check(journal.advance(head) == 1) { "本地写入者记录缺失" }
             }
-            position = update.position
+            if (delta == null) {
+                checkpointPosition = at
+                logBytes = 0
+            } else logBytes += payload.length
+            position = at
             version = next
         }
     }

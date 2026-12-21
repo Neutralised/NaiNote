@@ -483,6 +483,11 @@ pub struct DirectoryCheckpoint {
     pub next_counter: i32,
 }
 
+#[uniffi::export]
+pub fn valid_note_title(name: String) -> bool {
+    shared_core::WorkspaceDoc::parse_title(&name).is_ok()
+}
+
 #[derive(uniffi::Object)]
 pub struct WorkspaceSession(Mutex<shared_core::WorkspaceDoc>);
 

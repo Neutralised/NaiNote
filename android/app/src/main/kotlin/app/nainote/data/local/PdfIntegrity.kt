@@ -1,6 +1,7 @@
 package app.nainote.data.local
 
 import app.nainote.feature.reader.MAX_PDF_BYTES
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
@@ -22,7 +23,10 @@ internal suspend fun fingerprint(input: InputStream, copy: OutputStream? = null)
         val size = input.read(buffer)
         if (size < 0) break
         length += size
-        require(length <= MAX_PDF_BYTES) { "PDF 超过 200 MiB" }
+        if (length > MAX_PDF_BYTES) {
+            if (copy == null) throw IOException("PDF 校验期间大小超限")
+            throw IllegalArgumentException("PDF 超过 200 MiB")
+        }
         digest.update(buffer, 0, size)
         copy?.write(buffer, 0, size)
     }

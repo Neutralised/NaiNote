@@ -1,5 +1,6 @@
 package app.nainote
 
+import app.nainote.data.local.NoteDatabase
 import android.app.Application
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
@@ -90,10 +91,73 @@ class NoteLibraryTest {
         Unit
     }
 
+    @Test fun failedImportRemovesOnlyNewUnreferencedOriginals() = runBlocking {
+        val source = File.createTempFile("rollback", ".pdf", storage.context.cacheDir)
+        val bytes = storage.context.assets.open("reader.pdf").use { it.readBytes() } +
+            "\n% ${source.name}\n".toByteArray()
+        val hash = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
+        val original = File(storage.context.filesDir, "$hash.pdf")
+        try {
+            source.writeBytes(bytes)
+            val uri = Uri.fromFile(source)
+            library().list()
+            SQLiteDatabase.openDatabase(storage.context.getDatabasePath(storage.name).path, null,
+                SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING).use { db ->
+                fun failImport() {
+                    db.execSQL("CREATE TRIGGER fail BEFORE INSERT ON note_stats BEGIN SELECT RAISE(ABORT, 'test'); END")
+                    assertThrows(SQLiteException::class.java) { runBlocking { library().importPdf(uri) } }
+                    db.execSQL("DROP TRIGGER fail")
+                }
+                failImport()
+                assertFalse(original.exists())
+                val saved = library().importPdf(uri)
+                failImport()
+                library().verifyPdf(saved.docId)
+                assertTrue(original.delete())
+                failImport()
+                library().verifyPdf(saved.docId)
+                assertEquals(listOf(saved), library().list())
+            }
+        } finally {
+            original.delete()
+            source.delete()
+        }
+    }
+
+    @Test fun activeWriterIsExclusiveAndClosingWriterCanHandOffImmediately() = runBlocking {
+        val entry = library().create("handoff")
+        withContext(Dispatchers.Main) {
+            val app = storage.context.applicationContext as Application
+            val first = LibraryModel(app, library())
+            val second = LibraryModel(app, library())
+            suspend fun idle() = withTimeout(10000) { while (first.busy || second.busy) delay(10) }
+            idle()
+            first.open(entry)
+            idle()
+            try {
+                second.open(entry)
+                idle()
+                assertTrue(second.error.orEmpty().contains("其他窗口"))
+                first.close()
+                second.open(entry)
+                idle()
+                assertNull(second.error)
+                first.open(entry)
+                idle()
+                assertTrue(first.error.orEmpty().contains("其他窗口"))
+            } finally {
+                first.close()
+                second.close()
+                idle()
+            }
+        }
+    }
+
     @Test fun upgradePreservesExistingPreviewJournal() = runBlocking {
         val path = storage.context.getDatabasePath(storage.name)
         // v1 consisted of the five journal tables. Recreate it with a known sample row.
         library().list()
+        NoteDatabase.release(storage.context, storage.name)
         SQLiteDatabase.openDatabase(path.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
             db.execSQL("DROP TABLE note_stats")
             db.execSQL("INSERT INTO writers VALUES ('reader-old', 1, 'sample', 23, 40, 1)")

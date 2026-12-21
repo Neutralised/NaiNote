@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.nainote.core.validNoteTitle
 import app.nainote.data.local.LibraryEntry
 import app.nainote.feature.ink.PenRouter
 import java.text.DateFormat
@@ -40,25 +41,40 @@ class LibraryActivity : ComponentActivity() {
         enableEdgeToEdge()
         val samples = Intent("app.nainote.SAMPLES").setPackage(packageName)
             .takeIf { applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0 }
-        setContent {
-            MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFF00685C), surface = Color.White)) {
-                Surface(color = Color(0xFFF0F4F3)) {
-                    Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-                        val note = model.editor
-                        if (note == null) Library(model, samples?.let { { startActivity(it) } })
-                        else key(note.entry.docId) {
-                            BackHandler { model.close() }
-                            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                TextButton(onClick = model::close, enabled = !note.reader.ink.busy && !note.reader.ink.editing) {
-                                    Text("返回笔记库")
-                                }
-                                Text(note.entry.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.titleMedium)
-                            }
-                            NoteEditor(router, note.reader, note.file, note.document, model.tools,
-                                { model.tools = it }, note.status) { note.status = it }
+        setContent { LibraryScreen(model, router, samples?.let { { startActivity(it) } }) }
+    }
+}
+
+@Composable
+fun LibraryScreen(model: LibraryModel, router: PenRouter, samples: (() -> Unit)? = null) {
+    MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFF00685C), surface = Color.White)) {
+        Surface(color = Color(0xFFF0F4F3)) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+                val note = model.editor
+                if (note == null) Library(model, samples)
+                else key(note.entry.docId) {
+                    val failed = note.reader.saveError != null
+                    var confirm by rememberSaveable { mutableStateOf(false) }
+                    val leave = { if (failed) confirm = true else model.close() }
+                    BackHandler(onBack = leave)
+                    if (confirm && failed) AlertDialog(
+                        onDismissRequest = { confirm = false },
+                        title = { Text("放弃未保存的更改？") },
+                        text = { Text("返回后将丢失尚未保存的笔迹和操作。已保存的内容会保留。") },
+                        confirmButton = {
+                            TextButton({ model.close(discardUnsaved = true) }) { Text("放弃并返回") }
+                        },
+                        dismissButton = { TextButton({ confirm = false }) { Text("继续编辑") } }
+                    )
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = leave, enabled = failed || (!note.reader.ink.busy && !note.reader.ink.editing)) {
+                            Text("返回笔记库")
                         }
+                        Text(note.entry.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.titleMedium)
                     }
+                    NoteEditor(router, note.reader, note.file, note.document, model.tools,
+                        { model.tools = it }, note.status) { note.status = it }
                 }
             }
         }
@@ -149,15 +165,18 @@ private fun NameDialog(entry: LibraryEntry?, dismiss: () -> Unit, confirm: (Stri
     var name by rememberSaveable { mutableStateOf(entry?.name.orEmpty()) }
     var pages by rememberSaveable { mutableStateOf("1") }
     val count = pages.toIntOrNull() ?: 0
+    val valid = remember(name) { validNoteTitle(name) }
     AlertDialog(onDismissRequest = dismiss, title = { Text(if (entry == null) "新建空白笔记" else "重命名") }, text = {
         Column {
-            OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("笔记名称") })
+            OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("笔记名称") },
+                isError = name.isNotEmpty() && !valid,
+                supportingText = { Text("1–255 个字符，不能包含换行或控制字符") })
             if (entry == null) OutlinedTextField(pages, { pages = it }, singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), isError = count !in 1..100,
                 label = { Text("A4 空白页数（1–100）") })
         }
     }, confirmButton = {
-        TextButton({ confirm(name, count) }, enabled = name.isNotBlank() && count in 1..100) {
+        TextButton({ confirm(name, count) }, enabled = valid && count in 1..100) {
             Text(if (entry == null) "创建" else "保存")
         }
     }, dismissButton = { TextButton(dismiss) { Text("取消") } })

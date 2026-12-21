@@ -18,6 +18,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 
 internal class OpenNote(val entry: LibraryEntry, val file: File?, val document: NoteView, val reader: ReaderSession) {
     var status by mutableStateOf("手写笔书写 · 手指滚动")
@@ -54,7 +55,7 @@ class LibraryModel @JvmOverloads constructor(
     }
 
     private fun operation(block: suspend () -> Unit) {
-        if (busy || current != null) return
+        if (!viewModelScope.isActive || busy || current != null) return
         busy = true
         error = null
         verifiedName = null
@@ -72,7 +73,7 @@ class LibraryModel @JvmOverloads constructor(
     private fun change(block: suspend () -> LibraryEntry?) = operation {
         val created = block()
         entries = library.list()
-        if (created != null) open(created)
+        if (created != null) startEditor(created)
     }
 
     fun verify(entry: LibraryEntry) = operation {
@@ -86,17 +87,16 @@ class LibraryModel @JvmOverloads constructor(
     fun rename(id: String, name: String) = change { library.rename(id, name); null }
     fun trash(entry: LibraryEntry) = change { library.trash(entry.docId, !entry.trashed); null }
 
-    fun open(entry: LibraryEntry) {
-        if (current != null) return
-        busy = true
-        error = null
-        verifiedName = null
+    fun open(entry: LibraryEntry) = operation { startEditor(entry) }
+
+    private fun startEditor(entry: LibraryEntry) {
         val reader = ReaderSession()
         current = reader
         // Appending already accepted edits must survive the ViewModel being cleared.
         CoroutineScope(Dispatchers.Main.immediate).launch {
             try {
                 library.read(entry.docId, reader) { stored, file, document ->
+                    if (!viewModelScope.isActive) return@read
                     editor = OpenNote(stored, file, document, reader)
                     busy = false
                 }
@@ -106,14 +106,16 @@ class LibraryModel @JvmOverloads constructor(
                 editor = null
                 current = null
                 busy = false
-                if (error == null) refresh()
+                if (viewModelScope.isActive && error == null) refresh()
             }
         }
     }
 
-    fun close() {
+    fun close(discardUnsaved: Boolean = false) {
         val note = editor ?: return
-        if (note.reader.ink.busy || note.reader.ink.editing) return
+        if (note.reader.saveError != null) {
+            if (!discardUnsaved) return
+        } else if (note.reader.ink.busy || note.reader.ink.editing) return
         busy = true
         editor = null
         note.reader.close()

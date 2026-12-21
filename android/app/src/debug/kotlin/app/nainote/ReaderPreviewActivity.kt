@@ -53,13 +53,8 @@ class PreviewInk : ViewModel() {
                     val key = if (reference) "reference" else "reader"
                     withContext(Dispatchers.IO) {
                         val asset = PdfAsset(hash, fixture.file.name, fixture.file.length(), fixture.note.pages.size)
-                        val db = NoteDatabase.open(app, name)
-                        try {
-                            val local = LocalNote(db, "$key-$hash", asset)
-                            note.reader.run(local, fixture.note) { note.fixture = fixture.copy(note = it) }
-                        } finally {
-                            db.close()
-                        }
+                        val local = LocalNote(NoteDatabase.shared(app, name), "$key-$hash", asset)
+                        note.reader.run(local, fixture.note) { note.fixture = fixture.copy(note = it) }
                     }
                 }
             } catch (error: Exception) {

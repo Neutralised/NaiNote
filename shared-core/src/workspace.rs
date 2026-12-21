@@ -76,7 +76,8 @@ impl WorkspaceDoc {
                 if !ids.insert(doc_id) {
                     return Err(Error::Invalid("duplicate note"));
                 }
-                let name = title(schema::string(&fields["name"])?)?.to_owned();
+                // Older clients allowed longer names. Keep them readable and renameable.
+                let name = stored_title(schema::string(&fields["name"])?)?.to_owned();
                 let LoroValue::Bool(trashed) = fields["trashed"] else {
                     return Err(Error::Invalid("trashed"));
                 };
@@ -100,40 +101,61 @@ impl WorkspaceDoc {
         Ok(None)
     }
 
+    /// Input policy for new titles only. Existing schema-v1 names remain readable.
+    pub fn parse_title(value: &str) -> Result<&str> {
+        let name = stored_title(value)?;
+        if name.chars().nth(255).is_some()
+            || value
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
+            return Err(Error::Invalid("note name"));
+        }
+        Ok(name)
+    }
+
+    fn edit(&mut self, action: impl FnOnce(&LoroDoc) -> Result<()>) -> Result<()> {
+        let before = self.0.oplog_frontiers();
+        let result = action(&self.0);
+        self.0.commit();
+        if result.is_err() && self.0.oplog_frontiers() != before {
+            let restored = self.0.fork_at(&before)?;
+            restored.set_peer_id(self.0.peer_id())?;
+            self.0 = restored;
+        }
+        result
+    }
+
     pub fn add_note(&mut self, id: Uuid, name: &str) -> Result<()> {
         schema::require_v7(id)?;
-        let name = title(name)?;
+        let name = Self::parse_title(name)?;
         if self.find(id)?.is_some() {
             return Err(Error::Invalid("duplicate note"));
         }
-        let tree = self.0.get_tree("entries");
-        let map = tree.get_meta(tree.create(None)?)?;
-        map.insert("kind", "note")?;
-        map.insert("docId", id.to_string())?;
-        map.insert("name", name)?;
-        map.insert("trashed", false)?;
-        self.0.commit();
-        Ok(())
+        self.edit(|doc| {
+            let tree = doc.get_tree("entries");
+            let map = tree.get_meta(tree.create(None)?)?;
+            map.insert("kind", "note")?;
+            map.insert("docId", id.to_string())?;
+            map.insert("name", name)?;
+            map.insert("trashed", false)?;
+            Ok(())
+        })
     }
 
     pub fn rename(&mut self, id: Uuid, name: &str) -> Result<()> {
-        self.find(id)?
-            .ok_or(Error::Invalid("missing note"))?
-            .insert("name", title(name)?)?;
-        self.0.commit();
-        Ok(())
+        let name = Self::parse_title(name)?;
+        let map = self.find(id)?.ok_or(Error::Invalid("missing note"))?;
+        self.edit(|_| Ok(map.insert("name", name)?))
     }
 
     pub fn set_trashed(&mut self, id: Uuid, trashed: bool) -> Result<()> {
-        self.find(id)?
-            .ok_or(Error::Invalid("missing note"))?
-            .insert("trashed", trashed)?;
-        self.0.commit();
-        Ok(())
+        let map = self.find(id)?.ok_or(Error::Invalid("missing note"))?;
+        self.edit(|_| Ok(map.insert("trashed", trashed)?))
     }
 }
 
-fn title(value: &str) -> Result<&str> {
+fn stored_title(value: &str) -> Result<&str> {
     let name = value.trim();
     if name.is_empty() {
         return Err(Error::Invalid("empty note name"));

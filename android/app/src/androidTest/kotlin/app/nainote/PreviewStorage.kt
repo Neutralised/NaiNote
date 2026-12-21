@@ -1,5 +1,6 @@
 package app.nainote
 
+import app.nainote.data.local.NoteDatabase
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.withLock
@@ -21,6 +22,7 @@ class PreviewStorage : ExternalResource() {
                 for (lock in PreviewInk.locks.values) lock.withLock { /* wait for the last commit */ }
             }
         }
+        NoteDatabase.release(context, name)
         context.deleteDatabase(name)
     }
 }

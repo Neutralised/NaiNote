@@ -36,6 +36,7 @@ internal class ReaderSession {
     })
     private val retry = Channel<Unit>(Channel.CONFLATED)
     private var opened = false
+    val closing get() = ink.closed
     var saveError by mutableStateOf<SQLiteException?>(null)
         private set
 
@@ -45,14 +46,15 @@ internal class ReaderSession {
 
     // Drain accepted pen-up events on normal close. Never retain a failed worker waiting for UI.
     fun close() {
+        ink.close()
         commands.close()
         retry.close()
     }
 
     val ink = InkSession { change, accept ->
+        // A detached view may deliver a final gesture after the worker stops.
         val result = commands.trySend(Command.Edit(change, accept))
-        // Detaching a view can cancel a preview after its native session has closed.
-        if (change != InkChange.Cancel || !result.isClosed) result.getOrThrow()
+        if (!result.isClosed) result.getOrThrow()
     }
 
     /** Main-thread barrier for PDF and ink only. Markdown is a separate fixture overlay. */
@@ -60,7 +62,7 @@ internal class ReaderSession {
         check(opened && saveError == null) { "PDF session is not ready" }
         check(!ink.editing) { "Unfinished ink gesture" }
         val result = CompletableDeferred<ByteArray>()
-        commands.trySend(Command.Snapshot(result)).getOrThrow()
+        if (commands.trySend(Command.Snapshot(result)).isClosed) result.cancel()
         return result
     }
 
@@ -81,7 +83,7 @@ internal class ReaderSession {
                             if (commit != null && !save(commit)) return@withContext
                         }
                         withContext(Dispatchers.Main) {
-                            ink.paused = false
+                            if (!closing) ink.paused = false
                             command.accept(delta)
                         }
                     }
@@ -95,6 +97,7 @@ internal class ReaderSession {
                 }
             }
         } finally {
+            ink.close()
             commands.cancel()
         }
     }

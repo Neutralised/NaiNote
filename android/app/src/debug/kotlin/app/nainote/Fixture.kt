@@ -66,11 +66,14 @@ suspend fun Context.loadFixture(reference: Boolean = false): Fixture = withConte
         require(hash == json.getString("sha256")) { "PDF fixture checksum mismatch" }
         NoteView(json.getJSONArray("units").objects { parseUnit(it, hash) })
     }
-    val file = File(cacheDir, "$hash.pdf")
+    val file = File(filesDir, "$hash.pdf")
     if (!file.isFile || file.length() != bytes.size.toLong() || !file.readBytes().contentEquals(bytes)) {
-        val temp = File.createTempFile("reader", ".tmp", cacheDir)
+        val temp = File.createTempFile("reader", ".tmp", filesDir)
         try {
-            temp.writeBytes(bytes)
+            temp.outputStream().use {
+                it.write(bytes)
+                it.fd.sync()
+            }
             try {
                 Files.move(temp.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
             } catch (_: AtomicMoveNotSupportedException) {

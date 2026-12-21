@@ -18,7 +18,8 @@ import org.junit.Rule
 import org.junit.Test
 
 class ReaderTest {
-    @get:Rule val ui = createAndroidComposeRule<ReaderPreviewActivity>()
+    @get:Rule(order = 0) val storage = PreviewStorage()
+    @get:Rule(order = 1) val ui = createAndroidComposeRule<ReaderPreviewActivity>()
 
     private fun scrollTo(text: String) {
         ui.waitUntil(10_000) { ui.onAllNodes(hasScrollToIndexAction()).fetchSemanticsNodes().isNotEmpty() }

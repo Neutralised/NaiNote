@@ -1,5 +1,6 @@
 package app.nainote
 
+import org.junit.Rule
 import android.graphics.Canvas
 import android.graphics.Color
 import android.view.MotionEvent
@@ -22,6 +23,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InkInputTest {
+    @get:Rule(order = 0) val storage = PreviewStorage()
     private fun withPage(strokes: List<Stroke> = emptyList(), gap: InkRange? = null, test: (InkView) -> Unit) {
         NoteSession().use { withPage(it.testPage(strokes, gap), test) }
     }

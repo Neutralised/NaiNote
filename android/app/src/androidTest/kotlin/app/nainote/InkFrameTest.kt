@@ -1,5 +1,6 @@
 package app.nainote
 
+import org.junit.Rule
 import android.os.SystemClock
 import android.os.Bundle
 import androidx.test.platform.app.InstrumentationRegistry
@@ -19,6 +20,7 @@ import org.junit.Assert.assertTrue
 
 /** Replay the same pen motion over a light and a dense page. Run on an unlocked device. */
 class InkFrameTest {
+    @get:Rule(order = 0) val storage = PreviewStorage()
     @Test fun replay() {
         ActivityScenario.launch(ReaderPreviewActivity::class.java).use { scenario ->
             for ((count, scale) in listOf(10 to 1f, 100 to 1f, 400 to 1f, 400 to 4f)) NoteSession().use { note ->

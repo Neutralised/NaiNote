@@ -17,14 +17,15 @@ class InkSession internal constructor(private val submit: (InkChange, (InkDelta)
     private var pending by mutableIntStateOf(0)
     private var undoAvailable by mutableStateOf(false)
     private var redoAvailable by mutableStateOf(false)
+    internal var paused by mutableStateOf(false)
     internal val busy get() = pending > 0
-    val canUndo get() = !editing && !busy && undoAvailable
-    val canRedo get() = !editing && !busy && redoAvailable
+    val canUndo get() = !paused && !editing && !busy && undoAvailable
+    val canRedo get() = !paused && !editing && !busy && redoAvailable
 
     fun page(unitId: String) = pages.getOrPut(unitId) { InkPage(this, unitId) }
 
     internal fun begin(): Boolean {
-        if (editing) return false
+        if (paused || editing) return false
         editing = true
         return true
     }

@@ -1,5 +1,6 @@
 package app.nainote
 
+import org.junit.Rule
 import android.graphics.Canvas
 import android.graphics.Color
 import android.os.Bundle
@@ -15,6 +16,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InkDetailTest {
+    @get:Rule(order = 0) val storage = PreviewStorage()
     @Test fun zoomSharpensEdgesAndKeepsNewInkAligned(): Unit = NoteSession().use { note ->
         val device = InstrumentationRegistry.getInstrumentation()
         val pixels = createBitmap(800, 800)

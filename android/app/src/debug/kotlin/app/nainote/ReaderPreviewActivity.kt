@@ -8,7 +8,9 @@ import app.nainote.feature.ink.InkOverlay
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -19,9 +21,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.activity.viewModels
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
+import app.nainote.data.local.LocalNote
+import app.nainote.data.local.NoteDatabase
+import app.nainote.data.local.PdfAsset
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import android.content.Context
-import app.nainote.core.CoreException
 import app.nainote.data.core.ReaderSession
 import kotlinx.coroutines.launch
 import app.nainote.feature.ink.InkTools
@@ -29,32 +37,61 @@ import app.nainote.feature.ink.InkToolbar
 import app.nainote.feature.reader.Reader
 
 class PreviewInk : ViewModel() {
+    // One app process, two built-in notes. A reopened Activity waits for the old FIFO to drain.
+    internal companion object {
+        var databaseName = "preview.db"
+        val locks = mapOf(false to Mutex(), true to Mutex())
+    }
+
     private val notes = mutableMapOf<Boolean, PreviewNote>()
 
     fun open(context: Context, reference: Boolean): PreviewNote = notes.getOrPut(reference) {
         val note = PreviewNote()
         val app = context.applicationContext
-        viewModelScope.launch {
-            val fixture = app.loadFixture(reference)
+        val name = databaseName
+        // onCleared closes the queue instead of cancelling a transaction at a suspension point.
+        CoroutineScope(Dispatchers.Main.immediate).launch {
             try {
-                note.reader.run(fixture.note) { note.fixture = fixture.copy(note = it) }
-            } catch (error: CoreException) {
-                // Stop editing this document. Keep other open notes usable.
-                note.failure = error
+                locks.getValue(reference).withLock {
+                    val fixture = app.loadFixture(reference)
+                    val hash = fixture.note.pages.first().source.hash
+                    val key = if (reference) "reference" else "reader"
+                    withContext(Dispatchers.IO) {
+                        val asset = PdfAsset(hash, fixture.file.name, fixture.file.length(), fixture.note.pages.size)
+                        val db = NoteDatabase.open(app, name)
+                        try {
+                            val local = LocalNote(db, "$key-$hash", asset)
+                            note.reader.run(local, fixture.note) { note.fixture = fixture.copy(note = it) }
+                        } finally {
+                            db.close()
+                        }
+                    }
+                }
+            } catch (error: Exception) {
+                android.util.Log.e("PreviewInk", "Document session stopped", error)
+                withContext(Dispatchers.Main) {
+                    note.session.paused = true
+                    note.failure = error
+                }
             }
         }
         note
     }
+
+    override fun onCleared() {
+        notes.values.forEach { it.reader.close() }
+    }
+
     var tools by mutableStateOf(InkTools())
 }
 
 class PreviewNote {
     internal val reader = ReaderSession()
-    var failure by mutableStateOf<CoreException?>(null)
+    var failure by mutableStateOf<Exception?>(null)
     val session get() = reader.ink
     fun pdfSnapshot() = reader.pdfSnapshot()
     var fixture by mutableStateOf<Fixture?>(null)
-    var status by mutableStateOf("手写笔书写 · 手指滚动 · 笔迹仅本次预览有效")
+    var status by mutableStateOf("手写笔书写 · 手指滚动")
 }
 
 class ReaderPreviewActivity : ComponentActivity() {
@@ -87,15 +124,30 @@ class ReaderPreviewActivity : ComponentActivity() {
                         }
                         val failure = note.failure
                         if (failure != null) {
-                            Text("文档会话已停止，变更未保存。${failure.message}")
+                            Text("文档会话已停止，请保留本地数据。${failure.message}")
                             return@Column
                         }
                         InkToolbar(ink.tools, note.session, { id, action ->
                             val index = fixture?.note?.pages?.indexOfFirst { it.unitId == id } ?: -1
                             note.status = if (index >= 0) "第 ${index + 1} 页 · $action" else action
                         }) { ink.tools = it }
-                        Text(note.status, Modifier.padding(start = 18.dp, bottom = 8.dp),
-                            style = MaterialTheme.typography.labelMedium)
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text(note.status, Modifier.weight(1f).padding(end = 8.dp)
+                                .horizontalScroll(rememberScrollState()), maxLines = 1,
+                                style = MaterialTheme.typography.labelMedium)
+                            when {
+                                note.reader.saveError != null -> TextButton(onClick = note.reader::retrySave) {
+                                    Text("保存失败，点击重试", color = MaterialTheme.colorScheme.error)
+                                }
+                                fixture != null -> Text(when {
+                                    note.session.editing -> "编辑中"
+                                    note.session.busy -> "保存中"
+                                    else -> "已保存到本机"
+                                },
+                                    style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
                         HorizontalDivider()
                         val document = fixture
                         if (document == null) LinearProgressIndicator(Modifier.fillMaxWidth())

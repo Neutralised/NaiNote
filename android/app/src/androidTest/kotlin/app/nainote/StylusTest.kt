@@ -1,5 +1,6 @@
 package app.nainote
 
+import android.database.sqlite.SQLiteDatabase
 import android.os.SystemClock
 import androidx.compose.ui.semantics.SemanticsActions
 import android.view.InputDevice
@@ -20,7 +21,8 @@ import org.junit.Rule
 import org.junit.Test
 
 class StylusTest {
-    @get:Rule val ui = createAndroidComposeRule<ReaderPreviewActivity>()
+    @get:Rule(order = 0) val storage = PreviewStorage()
+    @get:Rule(order = 1) val ui = createAndroidComposeRule<ReaderPreviewActivity>()
 
     private fun write(end: Int, number: Int = 1, wide: Boolean = false, beforeLift: (() -> Unit)? = null) {
         val page = hasContentDescription("课件第 $number 页")
@@ -62,6 +64,63 @@ class StylusTest {
     private fun click(text: String) {
         ui.waitUntil(5000) { ui.onAllNodes(hasText(text) and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
         ui.onNodeWithText(text).performScrollTo().performClick()
+    }
+
+    @Test fun failedTransactionRollsBackAndRetriesOriginalStroke() {
+        ui.waitUntil(10000) { ui.onAllNodesWithText("已保存到本机").fetchSemanticsNodes().isNotEmpty() }
+        SQLiteDatabase.openDatabase(storage.context.getDatabasePath(storage.name).path, null,
+            SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING).use { db ->
+            fun count() = android.database.DatabaseUtils.longForQuery(db, "SELECT COUNT(*) FROM updates", null)
+            db.execSQL("CREATE TRIGGER fail BEFORE UPDATE ON writers BEGIN SELECT RAISE(ABORT, 'test'); END")
+            write(MotionEvent.ACTION_UP)
+            ui.waitUntil(5000) { ui.onAllNodesWithText("保存失败，点击重试").fetchSemanticsNodes().isNotEmpty() }
+            assertEquals(0L, count())
+            ui.onNodeWithText("撤销").assertIsNotEnabled()
+            write(MotionEvent.ACTION_UP)
+            db.execSQL("DROP TRIGGER fail")
+            ui.onNodeWithText("保存失败，点击重试").performClick()
+            val id = firstStroke().objectId
+            assertEquals(1L, count())
+            ui.onNodeWithText("已保存到本机").assertIsDisplayed()
+            click("整笔擦除")
+            write(MotionEvent.ACTION_CANCEL)
+            assertEquals(id, firstStroke().objectId)
+            assertEquals(1L, count())
+            write(MotionEvent.ACTION_UP)
+            assertTrue(firstStroke().erasedBy.isNotEmpty())
+            write(MotionEvent.ACTION_UP)
+            assertEquals(id, firstStroke().objectId)
+            assertEquals(2L, count())
+        }
+    }
+
+    @Test fun newSessionRestoresPartialEraseAndDrainsQueuedRedo() {
+        write(MotionEvent.ACTION_UP, wide = true)
+        click("局部擦除")
+        write(MotionEvent.ACTION_UP)
+        val cut = firstStroke()
+        val note = currentNote()
+        val id = ui.runOnIdle { note.fixture!!.note.pages.first().unitId }
+        click("撤销")
+        assertTrue(firstStroke().partialErases.isEmpty())
+        val reopened = ui.runOnIdle {
+            assertTrue(note.session.redo())
+            note.reader.close()
+            PreviewInk().open(storage.context, false)
+        }
+        try {
+            ui.waitUntil(10000) { reopened.fixture != null || reopened.failure != null }
+            ui.runOnIdle {
+                reopened.failure?.let { throw it }
+                assertEquals(id, reopened.fixture!!.note.pages.first().unitId)
+                val stroke = reopened.session.page(id).objects.single()
+                assertEquals(cut.objectId, stroke.objectId)
+                assertEquals(cut.toStroke().visible.map { it.span }, stroke.visible.map { it.span })
+                assertTrue(!reopened.session.canUndo && !reopened.session.canRedo)
+            }
+        } finally {
+            ui.runOnIdle { reopened.reader.close() }
+        }
     }
 
     @Test fun partialEraseRoundTripsThroughReaderSnapshot() {

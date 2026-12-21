@@ -92,4 +92,4 @@ NoteSession.fromSnapshot(snapshot).use { copy ->
 
 `pdfSnapshot()` 等待先前的写入完成，手势未结束时拒绝生成快照。快照包含 PDF 页面描述、原始笔迹和遮挡，不包含 PDF 原件、Markdown 或本地撤销栈。当前没有自动保存或网络同步。
 
-运行 `CoreBindingsTest.readerHistoryStopsAtCoreLimitAndRestoresCanonicalIds` 检查 101 笔下的撤销上限和重做。`InkInputTest.fractionalCapPixelsMatchCoreHitTesting` 比较变压断口像素与核心命中结果。`StylusTest.partialEraseRoundTripsThroughReaderSnapshot` 比较即时预览与重开快照的可见区间。`CoreBindingsTest.rangeHistoryIsLocalAcrossPagesAndSurvivesRemoteEdits` 检查跨页撤销和远端擦除的保留。
+运行 `InkInputTest.readerHistoryStopsAtCoreLimitAndRestoresCanonicalIds` 检查 101 笔下的撤销上限和重做。`InkInputTest.fractionalCapPixelsMatchCoreHitTesting` 比较变压断口像素与核心命中结果。`StylusTest.partialEraseRoundTripsThroughReaderSnapshot` 比较即时预览与重开快照的可见区间。`CoreBindingsTest.rangeHistoryIsLocalAcrossPagesAndSurvivesRemoteEdits` 检查跨页撤销和远端擦除的保留。

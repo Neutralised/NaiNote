@@ -5,6 +5,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke as Outline
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.foundation.horizontalScroll
@@ -40,7 +41,7 @@ internal fun InkToolbar(tools: InkTools, palette: InkPalette, session: InkSessio
                 SizeControl("笔刷粗细", brush.width, Brush.WIDTHS, "%.2f×".format(brush.width),
                     { select(tools.copy(brush = brush.copy(width = it))) }) {
                     val contrast = color.alpha < 1f || color.luminance() > .75f
-                    Canvas(Modifier.fillMaxSize().drawBehind { if (contrast) checkerboard() }
+                    Canvas(Modifier.fillMaxSize().clipToBounds().drawBehind { if (contrast) checkerboard() }
                         .alpha(color.alpha).semantics { contentDescription = "原比例压感预览" }) {
                         val count = 96
                         for (i in 1..count) {

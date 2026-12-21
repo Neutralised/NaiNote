@@ -38,7 +38,7 @@ internal fun ColorPicker(initial: Int, cancel: () -> Unit, confirm: (Int) -> Uni
     var brightness by rememberSaveable { mutableFloatStateOf(start[2]) }
     var alpha by rememberSaveable { mutableIntStateOf(AndroidColor.alpha(initial)) }
     var rgb by rememberSaveable { mutableStateOf(hex(initial)) }
-    var percent by rememberSaveable { mutableStateOf((alpha * 100f / 255).roundToInt().toString()) }
+    var percent by rememberSaveable { mutableStateOf((alpha * 100f / 255).roundToInt().coerceAtLeast(1).toString()) }
     fun updateOpacity(input: String) {
         percent = input
         input.toIntOrNull()?.takeIf { it in 1..100 }?.let { alpha = (it * 255 + 50) / 100 }

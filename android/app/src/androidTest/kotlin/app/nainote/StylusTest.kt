@@ -472,6 +472,12 @@ class StylusTest {
             field(0).performTextReplacement("FFFFFF")
             ui.onNodeWithText("取消").performClick()
             custom.assertIsSelected()
+            // A nonzero legacy alpha can round down to 0% in the picker.
+            prefs.edit().putInt("Orange", 0x0100FFAA).apply()
+            ui.onNodeWithContentDescription("色位 5 · #0100FFAA").performScrollTo().performClick()
+            field(1).assertTextContains("1")
+            ui.onNodeWithText("确定").assertIsEnabled().performClick()
+            assertEquals(0x0100FFAA, prefs.getInt("Orange", 0))
         } finally {
             if (previous == null) prefs.edit().remove("Orange").apply()
             else prefs.edit().putInt("Orange", previous).apply()

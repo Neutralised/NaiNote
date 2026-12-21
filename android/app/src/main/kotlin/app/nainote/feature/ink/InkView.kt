@@ -1,11 +1,11 @@
 package app.nainote.feature.ink
 
-import android.graphics.RectF
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Paint
 import android.os.Build
 import android.view.InputDevice
@@ -31,10 +31,9 @@ class InkView(
 ) : View(context) {
     private val strokes get() = page.objects
     private val refresh: (RectF) -> Unit = { dirty ->
-        // More than one edit may arrive before onDraw catches up with new strokes.
-        history?.catchUp(strokes)
-        detail?.catchUp(strokes)
-        repair(dirty)
+        history?.markDirty(dirty)
+        detail?.markDirty(dirty)
+        requestDetail()
         invalidate()
     }
     private var space = PageSpace(1f)
@@ -154,12 +153,6 @@ class InkView(
         (x - zoom.x) * space.displayWidth / zoom.scale,
         (y - zoom.y) * space.displayHeight / zoom.scale)
 
-    private fun repair(changed: RectF) {
-        history?.repair(changed, strokes)
-        detail?.repair(changed, strokes)
-        requestDetail()
-    }
-
     private fun cancel(message: String): Boolean {
         eraser?.cancel()
         return finish(message)
@@ -192,7 +185,8 @@ class InkView(
         removeCallbacks(renderDetail)
         redraw?.cancel()
         if (zoom.scale <= 1f) detail = null
-        if (!isAttachedToWindow || zoom.scale <= 1f || detail?.window == zoom || strokes.isEmpty() || width == 0 || height == 0) return
+        if (!isAttachedToWindow || zoom.scale <= 1f || detail?.window == zoom || width == 0 || height == 0) return
+        if (strokes.none { it.visible.isNotEmpty() }) return
         postDelayed(renderDetail, 120)
     }
 

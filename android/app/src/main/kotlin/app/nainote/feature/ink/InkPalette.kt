@@ -30,7 +30,10 @@ internal class InkPalette(private val prefs: SharedPreferences) {
         if (color ushr 24 == 0) color or 0xff000000.toInt() else color
     }
     operator fun get(slot: ColorSlot) = colors.getValue(slot)
-    fun save(slot: ColorSlot, color: Int) = prefs.edit { putInt(slot.name, color) }
+    fun save(slot: ColorSlot, color: Int) {
+        require(color ushr 24 != 0)
+        prefs.edit { putInt(slot.name, color) }
+    }
     val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> colors = load() }
 }
 

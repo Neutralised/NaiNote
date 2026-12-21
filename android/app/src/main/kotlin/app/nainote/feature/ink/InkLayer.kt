@@ -34,9 +34,15 @@ internal class InkLayer(private val width: Int, private val height: Int, val win
         count++
     }
 
-    fun repair(changed: RectF, strokes: List<Stroke>) {
+    // A hidden layer can accumulate several edits before the next pan or zoom.
+    private val pending = RectF()
+    fun markDirty(changed: RectF) = pending.union(changed)
+
+    fun catchUp(strokes: List<Stroke>) {
+        while (count < strokes.size) append(strokes[count])
+        if (pending.isEmpty) return
         val pixel = space.displayWidth / (width * factor * window.scale)
-        val dirty = RectF(changed).apply { inset(-3 * pixel, -3 * pixel) }
+        val dirty = pending.apply { inset(-3 * pixel, -3 * pixel) }
         canvas.save()
         if (canvas.clipRect(dirty)) {
             canvas.drawColor(0, PorterDuff.Mode.CLEAR)
@@ -49,10 +55,6 @@ internal class InkLayer(private val width: Int, private val height: Int, val win
             }
         }
         canvas.restore()
-        count = strokes.size
-    }
-
-    fun catchUp(strokes: List<Stroke>) {
-        while (count < strokes.size) append(strokes[count])
+        pending.setEmpty()
     }
 }

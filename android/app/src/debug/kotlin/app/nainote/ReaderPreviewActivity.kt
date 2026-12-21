@@ -19,18 +19,41 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.activity.viewModels
 import androidx.lifecycle.ViewModel
-import app.nainote.feature.ink.InkSession
+import androidx.lifecycle.viewModelScope
+import android.content.Context
+import app.nainote.core.CoreException
+import app.nainote.data.core.ReaderSession
+import kotlinx.coroutines.launch
 import app.nainote.feature.ink.InkTools
 import app.nainote.feature.ink.InkToolbar
 import app.nainote.feature.reader.Reader
 
 class PreviewInk : ViewModel() {
-    val notes = mutableMapOf<Boolean, PreviewNote>()
+    private val notes = mutableMapOf<Boolean, PreviewNote>()
+
+    fun open(context: Context, reference: Boolean): PreviewNote = notes.getOrPut(reference) {
+        val note = PreviewNote()
+        val app = context.applicationContext
+        viewModelScope.launch {
+            val fixture = app.loadFixture(reference)
+            try {
+                note.reader.run(fixture.note) { note.fixture = fixture.copy(note = it) }
+            } catch (error: CoreException) {
+                // Stop editing this document. Keep other open notes usable.
+                note.failure = error
+            }
+        }
+        note
+    }
     var tools by mutableStateOf(InkTools())
 }
 
 class PreviewNote {
-    val session = InkSession()
+    internal val reader = ReaderSession()
+    var failure by mutableStateOf<CoreException?>(null)
+    val session get() = reader.ink
+    fun pdfSnapshot() = reader.pdfSnapshot()
+    var fixture by mutableStateOf<Fixture?>(null)
     var status by mutableStateOf("手写笔书写 · 手指滚动 · 笔迹仅本次预览有效")
 }
 
@@ -47,10 +70,8 @@ class ReaderPreviewActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFF00685C), surface = Color.White)) {
                 var reference by rememberSaveable { mutableStateOf(false) }
-                val note = ink.notes.getOrPut(reference) { PreviewNote() }
-                val fixture by key(reference) {
-                    produceState<Fixture?>(null) { value = loadFixture(reference) }
-                }
+                val note = remember(reference) { ink.open(this@ReaderPreviewActivity, reference) }
+                val fixture = note.fixture
                 Surface(color = Color(0xFFF0F4F3)) {
                     Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                         Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
@@ -63,6 +84,11 @@ class ReaderPreviewActivity : ComponentActivity() {
                             }
                             Text("API ${Build.VERSION.SDK_INT}  ·  ${Build.SUPPORTED_ABIS.joinToString()}",
                                 style = MaterialTheme.typography.labelMedium)
+                        }
+                        val failure = note.failure
+                        if (failure != null) {
+                            Text("文档会话已停止，变更未保存。${failure.message}")
+                            return@Column
                         }
                         InkToolbar(ink.tools, note.session, { id, action ->
                             val index = fixture?.note?.pages?.indexOfFirst { it.unitId == id } ?: -1

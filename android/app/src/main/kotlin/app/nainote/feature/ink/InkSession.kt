@@ -1,76 +1,96 @@
 package app.nainote.feature.ink
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import app.nainote.core.InkDelta
+import app.nainote.core.InkUpdate
+import app.nainote.core.InkWindow
 
-/** Main-thread preview session for one note. Replace the history with the core's
- * UndoManager when the document binding is available. No bitmap or point snapshots. */
-class InkSession {
+/** Main-thread render cache. History availability comes from the same native
+ * call that applied the edit. Never speculate about which step Loro will undo. */
+class InkSession internal constructor(private val submit: (InkChange, (InkDelta) -> Unit) -> Unit) {
     private val pages = mutableMapOf<String, InkPage>()
-    private val past = ArrayDeque<InkEdit>()
-    private val future = ArrayDeque<InkEdit>()
-    private var active: InkPage? = null
-    var canUndo by mutableStateOf(false)
+    internal var editing by mutableStateOf(false)
         private set
-    var canRedo by mutableStateOf(false)
-        private set
+    private var pending by mutableIntStateOf(0)
+    private var undoAvailable by mutableStateOf(false)
+    private var redoAvailable by mutableStateOf(false)
+    internal val busy get() = pending > 0
+    val canUndo get() = !editing && !busy && undoAvailable
+    val canRedo get() = !editing && !busy && redoAvailable
 
     fun page(unitId: String) = pages.getOrPut(unitId) { InkPage(this, unitId) }
 
-    private fun updateActions() {
-        canUndo = active == null && past.isNotEmpty()
-        canRedo = active == null && future.isNotEmpty()
-    }
-
-    internal fun begin(page: InkPage): Boolean {
-        if (active != null) return false
-        active = page
-        updateActions()
+    internal fun begin(): Boolean {
+        if (editing) return false
+        editing = true
         return true
     }
 
-    internal fun finish(page: InkPage, edit: InkEdit?) {
-        check(active === page)
-        active = null
-        if (edit != null) {
-            past.addLast(edit)
-            future.clear()
+    internal fun finish() { editing = false }
+
+    internal fun send(change: InkChange, accept: (InkDelta) -> Unit = {}) {
+        pending++
+        submit(change) { delta ->
+            delta.updates.groupBy { it.unitId }.forEach { (id, updates) -> pages.getValue(id).applyUpdates(updates) }
+            undoAvailable = delta.canUndo
+            redoAvailable = delta.canRedo
+            pending--
+            accept(delta)
         }
-        updateActions()
     }
 
-    fun undo(): String? = move(past, future, undo = true)
-    fun redo(): String? = move(future, past, undo = false)
+    fun undo(onPage: (String) -> Unit = {}) = move(false, onPage)
+    fun redo(onPage: (String) -> Unit = {}) = move(true, onPage)
 
-    private fun move(from: ArrayDeque<InkEdit>, to: ArrayDeque<InkEdit>, undo: Boolean): String? {
-        if (active != null) return null
-        val edit = from.removeLastOrNull() ?: return null
-        edit.apply(undo)
-        to.addLast(edit)
-        updateActions()
-        return edit.page.unitId
+    private fun move(redo: Boolean, onPage: (String) -> Unit): Boolean {
+        val available = if (redo) canRedo else canUndo
+        if (!available) return false
+        send(InkChange.History(redo)) { it.updates.firstOrNull()?.let { change -> onPage(change.unitId) } }
+        return true
     }
 }
 
-/** The preview list is append-only. Masks never remove or reorder its slots. */
+/** Slots are stable in the append-only reader. A pending stroke can be drawn
+ * immediately. FIFO delivery binds its core ID before any later edit arrives. */
 class InkPage internal constructor(internal val session: InkSession, val unitId: String) {
-    internal val strokes = mutableListOf<Stroke>()
+    private val strokes = mutableListOf<Stroke>()
     val objects: List<Stroke> get() = strokes
     internal val listeners = mutableSetOf<(Collection<Stroke>) -> Unit>()
+    private val slots = mutableMapOf<String, Int>()
+
+    internal fun add(stroke: Stroke) {
+        val index = strokes.size
+        strokes.add(stroke)
+        val id = stroke.objectId
+        if (id != null) slots[id] = index
+        else session.send(InkChange.Append(unitId, stroke)) { delta ->
+            val assigned = checkNotNull(delta.appendedId)
+            slots[assigned] = index
+            stroke.objectId = assigned
+        }
+    }
+
+    internal fun applyUpdates(updates: List<InkUpdate>) {
+        val dirty = ArrayList<Stroke>(updates.size * 2)
+        for (update in updates) {
+            val index = slots.getValue(update.objectId)
+            val old = strokes[index]
+            val new = old.projected(update.visible)
+            strokes[index] = new
+            dirty.add(old)
+            dirty.add(new)
+        }
+        listeners.forEach { it(dirty) }
+    }
 }
 
-/** Creation is undone by adding init. Erasure is undone by removing only that gesture's mask. */
-internal class InkEdit(val page: InkPage, private val mask: String, private val spans: Map<Int, List<Span>>) {
-    fun apply(undo: Boolean) {
-        val hide = undo == (mask == "init")
-        val dirty = mutableListOf<Stroke>()
-        for ((index, ranges) in spans) {
-            val before = page.strokes[index]
-            val after = if (hide) before.erase(mask, ranges) else before.restore(mask)
-            page.strokes[index] = after
-            dirty.add(if (hide) before else after)
-        }
-        page.listeners.forEach { it(dirty) }
-    }
+internal sealed interface InkChange {
+    class Append(val unitId: String, val stroke: Stroke) : InkChange
+    class Erase(val unitId: String, val mode: Eraser, val radius: Float, val window: InkWindow,
+                val samples: List<InkPoint>, val finish: Boolean) : InkChange
+    data object Cancel : InkChange
+    class History(val redo: Boolean) : InkChange
 }

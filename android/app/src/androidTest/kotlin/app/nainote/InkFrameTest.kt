@@ -9,7 +9,7 @@ import android.view.ViewGroup
 import androidx.test.core.app.ActivityScenario
 import app.nainote.feature.ink.InkPoint
 import app.nainote.feature.ink.InkView
-import app.nainote.feature.ink.InkSession
+import app.nainote.core.NoteSession
 import app.nainote.feature.ink.Stroke
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -21,17 +21,18 @@ import org.junit.Assert.assertTrue
 class InkFrameTest {
     @Test fun replay() {
         ActivityScenario.launch(ReaderPreviewActivity::class.java).use { scenario ->
-            for ((count, scale) in listOf(10 to 1f, 100 to 1f, 400 to 1f, 400 to 4f)) {
-                val strokes = MutableList(count) { i ->
+            for ((count, scale) in listOf(10 to 1f, 100 to 1f, 400 to 1f, 400 to 4f)) NoteSession().use { note ->
+                val strokes = List(count) { i ->
                     Stroke(List(100) { j -> InkPoint(
                         .01f + (i % 10) * .098f + j * .00085f,
                         .02f + (i / 10) * .024f + .009f * sin(j * .15f), j / 100f
                     ) })
                 }
+                val layer = note.testPage(strokes)
                 val done = CountDownLatch(1)
                 val times = LongArray(41)
                 scenario.onActivity { activity ->
-                    val view = InkView(activity, InkSession().page("test").also { layer -> layer.strokes.addAll(strokes) }) {}
+                    val view = InkView(activity, layer) {}
                     activity.setContentView(view, ViewGroup.LayoutParams(-1, -1))
                     view.setViewport(scale, (1f - scale) / 2, (1f - scale) / 2)
                     val pen = MotionEvent.PointerProperties().apply { toolType = MotionEvent.TOOL_TYPE_STYLUS; id = 0 }

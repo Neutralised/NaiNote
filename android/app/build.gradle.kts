@@ -13,12 +13,13 @@ plugins {
 
 android {
     namespace = "app.nainote"
-    compileSdk = 36
-    ndkVersion = "28.2.13676358"
+    compileSdk { version = release(37) { minorApiLevel = 2 } }
+    ndkVersion = "30.0.16248370"
     defaultConfig {
         applicationId = "app.nainote"
+        ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
         minSdk = 26
-        targetSdk = 36
+        targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -33,6 +34,8 @@ android {
 }
 
 dependencies {
+    implementation(libs.jna) { artifact { type = "aar" } }
+    implementation(platform(libs.compose.bom))
     implementation(libs.activity.compose)
     implementation(libs.material3)
     implementation(libs.room)
@@ -41,6 +44,7 @@ dependencies {
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.runner)
+    androidTestImplementation(platform(libs.compose.bom))
     androidTestImplementation(libs.compose.test)
 }
 
@@ -104,8 +108,6 @@ abstract class BuildPdfium : DefaultTask() {
         }
         compile("arm64-v8a", "aarch64-linux-android", "arm64", 857447272, "d8112248d71d55a8a6d95377ae3fb9a683fdc795f29577d41c11fc6d9646ff9f")
         compile("x86_64", "x86_64-linux-android", "x64", 857447276, "19d6d72a623590912d43ffddbdc07fc34904d91932c143f2b7829b182a2b9ce0")
-        compile("armeabi-v7a", "armv7a-linux-androideabi", "arm", 857447269, "eaa5d74d15dd9f23c9b3cff1e143bfb4b408b89dde93e7287d962dd02a83dbe8")
-        compile("x86", "i686-linux-android", "x86", 857447281, "90b18e06b72da48b1e34c7229dda849a48808825dd0e53317cdd6e264ba4a86a")
     }
 }
 
@@ -120,4 +122,67 @@ val buildPdfium = tasks.register<BuildPdfium>("buildPdfium") {
 androidComponents.onVariants { variant ->
     variant.sources.jniLibs!!.addGeneratedSourceDirectory(buildPdfium, BuildPdfium::libs)
     variant.sources.assets!!.addGeneratedSourceDirectory(buildPdfium, BuildPdfium::notices)
+}
+
+// Generate Kotlin from the same unstripped library metadata that ships on both ABIs.
+abstract class BuildSharedCore : DefaultTask() {
+    @get:Inject abstract val processes: ExecOperations
+    @get:InputFiles @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sources: ConfigurableFileCollection
+    @get:Input abstract val ndkVersion: Property<String>
+    @get:Internal abstract val ndk: DirectoryProperty
+    @get:Internal abstract val workspace: DirectoryProperty
+    @get:Internal abstract val offline: Property<Boolean>
+    @get:OutputDirectory abstract val libs: DirectoryProperty
+    @get:OutputDirectory abstract val bindings: DirectoryProperty
+
+    @TaskAction fun build() {
+        val host = when {
+            System.getProperty("os.name").startsWith("Windows") -> "windows-x86_64/bin/clang.exe"
+            System.getProperty("os.name").startsWith("Mac") -> "darwin-x86_64/bin/clang"
+            else -> "linux-x86_64/bin/clang"
+        }
+        val clang = ndk.file("toolchains/llvm/prebuilt/$host").get().asFile
+        val root = workspace.get().asFile
+        val target = root.resolve("target")
+        val triples = mapOf("aarch64-linux-android" to "arm64-v8a", "x86_64-linux-android" to "x86_64")
+        fun cargo(vararg args: String) {
+            processes.exec {
+                workingDir(root)
+                environment("CARGO_TARGET_DIR", target)
+                if (offline.get()) environment("CARGO_NET_OFFLINE", "true")
+                for (triple in triples.keys) {
+                    val prefix = "CARGO_TARGET_${triple.uppercase().replace('-', '_')}"
+                    environment("${prefix}_LINKER", clang)
+                    environment("${prefix}_RUSTFLAGS", "-C link-arg=--target=${triple}26 -C link-arg=-Wl,-z,max-page-size=16384")
+                }
+                commandLine("cargo", *args)
+            }
+        }
+        cargo("build", "--locked", "--release", "-p", "shared-core-ffi", "--lib",
+            *triples.keys.flatMap { listOf("--target", it) }.toTypedArray())
+        fun library(triple: String) = target.resolve("$triple/release/libnainote_core.so")
+        cargo("run", "--locked", "-p", "shared-core-ffi", "--features", "bindgen", "--bin", "nainote-bindgen",
+            "--", "generate", library(triples.keys.first()).absolutePath, "--language", "kotlin",
+            "--no-format", "--out-dir", bindings.get().asFile.absolutePath)
+        for ((triple, abi) in triples) {
+            library(triple).copyTo(libs.file("$abi/libnainote_core.so").get().asFile, overwrite = true)
+        }
+    }
+}
+
+val buildSharedCore = tasks.register<BuildSharedCore>("buildSharedCore") {
+    val root = rootProject.layout.projectDirectory.dir("..")
+    workspace.set(root)
+    sources.from(root.file("Cargo.lock"), root.file("Cargo.toml"))
+    for (crate in listOf("shared-core", "shared-core-ffi")) {
+        sources.from(root.dir(crate).asFileTree.matching { include("*.toml", "src/**/*.rs") })
+    }
+    ndkVersion.set(android.ndkVersion)
+    ndk.set(androidComponents.sdkComponents.ndkDirectory)
+    offline.set(gradle.startParameter.isOffline)
+}
+androidComponents.onVariants { variant ->
+    variant.sources.jniLibs!!.addGeneratedSourceDirectory(buildSharedCore, BuildSharedCore::libs)
+    variant.sources.kotlin!!.addGeneratedSourceDirectory(buildSharedCore, BuildSharedCore::bindings)
 }

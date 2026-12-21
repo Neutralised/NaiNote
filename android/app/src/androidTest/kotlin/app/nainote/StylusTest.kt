@@ -7,7 +7,14 @@ import android.view.MotionEvent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.lifecycle.ViewModelProvider
+import app.nainote.core.NoteSession
+import app.nainote.data.core.toPaper
+import app.nainote.data.core.toStroke
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -15,29 +22,119 @@ import org.junit.Test
 class StylusTest {
     @get:Rule val ui = createAndroidComposeRule<ReaderPreviewActivity>()
 
-    private fun write(end: Int, number: Int = 1) {
+    private fun write(end: Int, number: Int = 1, wide: Boolean = false, beforeLift: (() -> Unit)? = null) {
         val page = hasContentDescription("课件第 $number 页")
         ui.waitUntil(10000) { ui.onAllNodes(page).fetchSemanticsNodes().isNotEmpty() }
         val bounds = ui.onNode(page).fetchSemanticsNode().boundsInRoot
         val start = SystemClock.uptimeMillis()
-        ui.runOnIdle {
-            val pen = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_STYLUS }
-            val coords = MotionEvent.PointerCoords().apply {
-                x = bounds.center.x
-                y = bounds.center.y
-                pressure = .5f
-            }
-            for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, end)) {
+        val pen = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_STYLUS }
+        val coords = MotionEvent.PointerCoords().apply {
+            x = if (wide) bounds.center.x - bounds.width / 3 else bounds.center.x
+            y = bounds.center.y
+            pressure = .5f
+        }
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, end)) {
+            if (action == end) beforeLift?.invoke()
+            ui.runOnUiThread {
                 val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, 1, arrayOf(pen),
                     arrayOf(coords), 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_STYLUS, 0)
                 if (action == MotionEvent.ACTION_MOVE) {
-                    coords.x += 60f
+                    coords.x += if (wide) bounds.width * 2 / 3 else 60f
                     event.addBatch(SystemClock.uptimeMillis(), arrayOf(coords), 0)
                 }
                 ui.activity.dispatchTouchEvent(event)
                 event.recycle()
             }
         }
+    }
+
+    private fun currentNote() = ui.runOnIdle {
+        ViewModelProvider(ui.activity)[PreviewInk::class.java].open(ui.activity, false)
+    }
+
+    private fun snapshot(): ByteArray {
+        val note = currentNote()
+        val result = ui.runOnIdle { note.pdfSnapshot() }
+        return runBlocking { withTimeout(10000) { result.await() } }
+    }
+
+    private fun firstStroke() = NoteSession.fromSnapshot(snapshot()).use { it.view().pages.first().strokes.single() }
+    private fun click(text: String) {
+        ui.waitUntil(5000) { ui.onAllNodes(hasText(text) and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithText(text).performScrollTo().performClick()
+    }
+
+    @Test fun partialEraseRoundTripsThroughReaderSnapshot() {
+        write(MotionEvent.ACTION_UP, wide = true)
+        val original = firstStroke()
+        click("局部擦除")
+        write(MotionEvent.ACTION_UP)
+        val cut = firstStroke()
+        assertEquals(1, cut.partialErases.size)
+        assertEquals(2, cut.toStroke().visible.size)
+        val note = currentNote()
+        val preview = ui.runOnIdle {
+            val page = checkNotNull(note.fixture).note.pages.first()
+            note.session.page(page.unitId).objects.single().visible.map { it.span }
+        }
+        assertEquals(preview, cut.toStroke().visible.map { it.span })
+        click("撤销")
+        val restored = firstStroke()
+        assertEquals(original.objectId, restored.objectId)
+        assertTrue(restored.partialErases.isEmpty() && restored.erasedBy.isEmpty())
+        assertTrue(original.pointsBin.contentEquals(restored.pointsBin))
+        click("重做")
+        assertEquals(cut.partialErases, firstStroke().partialErases)
+    }
+
+    @Test fun newStrokeAfterUndoKeepsOriginalHiddenInSnapshot() {
+        write(MotionEvent.ACTION_UP)
+        val id = firstStroke().objectId
+        click("撤销")
+        write(MotionEvent.ACTION_UP, wide = true)
+        NoteSession.fromSnapshot(snapshot()).use { core ->
+            val strokes = core.view().pages.first().strokes
+            assertEquals(2, strokes.size)
+            assertTrue(strokes.single { it.objectId == id }.creationUndone)
+            assertTrue(strokes.single { it.objectId != id }.toStroke().visible.isNotEmpty())
+            assertTrue(!core.canUndo() && !core.canRedo())
+        }
+    }
+
+    @Test fun readerCommitsOnlyCompletedGesturesAndReplaysWholeErases() {
+        val note = currentNote()
+        write(MotionEvent.ACTION_CANCEL)
+        val original = NoteSession.fromSnapshot(snapshot()).use { it.view() }
+        val pages = ui.runOnIdle { checkNotNull(note.fixture).note.pages }
+        assertEquals(4, original.pages.size)
+        assertEquals(pages.map { it.unitId }, original.pages.map { it.unitId })
+        assertEquals(pages.map { it.source.toPaper() }, original.pages.map { it.paper })
+        assertTrue(original.pages.all { it.strokes.isEmpty() })
+        write(MotionEvent.ACTION_UP)
+        val line = firstStroke()
+        assertEquals(4, line.toStroke().points.size)
+        click("整笔擦除")
+        val layer = ui.runOnIdle { note.session.page(pages.first().unitId) }
+        write(MotionEvent.ACTION_CANCEL) {
+            // Wait for at least one real frame and native preview before cancelling.
+            ui.waitUntil(5000) { ui.runOnUiThread { layer.objects.single().visible.isEmpty() } }
+        }
+        assertTrue(firstStroke().erasedBy.isEmpty())
+        assertTrue(ui.runOnIdle { layer.objects.single().visible.isNotEmpty() })
+        write(MotionEvent.ACTION_UP)
+        val firstErase = firstStroke().erasedBy.single()
+        click("撤销")
+        assertTrue(firstStroke().erasedBy.isEmpty())
+        click("重做")
+        assertEquals(firstErase, firstStroke().erasedBy.single())
+        click("撤销")
+        click("撤销")
+        assertTrue(firstStroke().creationUndone)
+        assertTrue(firstStroke().toStroke().visible.isEmpty())
+        click("重做")
+        assertEquals(line.objectId, firstStroke().objectId)
+        ui.activityRule.scenario.recreate()
+        NoteSession.fromSnapshot(snapshot()).use { assertEquals(original.docId, it.view().docId) }
     }
 
     @Test fun cancelDiscardsPreviewAndPenCapturesHistory() {
@@ -133,6 +230,43 @@ class StylusTest {
         ui.onNodeWithContentDescription("课件第 2 页").assertIsDisplayed()
     }
 
+    @Test fun batchedExcursionsReturnToOriginalPageAndUndoTogether() {
+        val page = hasContentDescription("课件第 1 页")
+        ui.waitUntil(10000) { ui.onAllNodes(page).fetchSemanticsNodes().isNotEmpty() }
+        val bounds = ui.onNode(page).fetchSemanticsNode().boundsInRoot
+        ui.runOnIdle {
+            val start = SystemClock.uptimeMillis()
+            val pen = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_STYLUS }
+            val tip = MotionEvent.PointerCoords().apply { x = bounds.center.x; y = bounds.center.y; pressure = .5f }
+            fun send(action: Int, vararg xs: Float) {
+                val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, 1, arrayOf(pen),
+                    arrayOf(tip), 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_STYLUS, 0)
+                try {
+                    for (x in xs) {
+                        tip.x = x
+                        event.addBatch(SystemClock.uptimeMillis(), arrayOf(tip), 0)
+                    }
+                    ui.activity.dispatchTouchEvent(event)
+                } finally {
+                    event.recycle()
+                }
+            }
+            send(MotionEvent.ACTION_DOWN)
+            send(MotionEvent.ACTION_MOVE, bounds.right + 50f, bounds.center.x, bounds.left - 50f, bounds.center.x)
+            send(MotionEvent.ACTION_UP)
+        }
+        val doc = NoteSession.fromSnapshot(snapshot()).use { it.view() }
+        assertTrue(doc.pages.drop(1).all { it.strokes.isEmpty() })
+        val stroke = doc.pages.first().strokes.single()
+        val points = stroke.toStroke().points
+        assertEquals(7, points.size)
+        assertTrue(points[2].x > 1f && points[4].x < 0f && points.last().x in 0f..1f)
+        click("撤销")
+        assertTrue(firstStroke().creationUndone)
+        click("重做")
+        assertTrue(firstStroke().pointsBin.contentEquals(stroke.pointsBin))
+    }
+
     @Test fun palmBeforeAndDuringWritingAndPenLeavingPageKeepInk() {
         val page = hasContentDescription("课件第 1 页")
         ui.waitUntil(10000) { ui.onAllNodes(page).fetchSemanticsNodes().isNotEmpty() }
@@ -184,7 +318,7 @@ class StylusTest {
     @Test fun toolbarStyleSurvivesZoomAndCancelledErase() {
         ui.onNodeWithContentDescription("朱红").performScrollTo().performClick()
         ui.onNodeWithText("压感笔").performClick()
-        ui.onNodeWithContentDescription("笔刷粗细").performSemanticsAction(SemanticsActions.SetProgress) { it(1.8f) }
+        ui.onNodeWithContentDescription("笔刷粗细").performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(1.8f)) }
         ui.onNodeWithText("完成").performClick()
         write(MotionEvent.ACTION_UP)
         val page = ui.onNodeWithContentDescription("课件第 1 页")
@@ -245,7 +379,9 @@ class StylusTest {
         action("重做").assertIsNotEnabled()
         write(MotionEvent.ACTION_UP)
         ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("第 2 页   /   4"))
+        ui.onNodeWithContentDescription("课件第 2 页").performScrollTo().assertIsDisplayed()
         write(MotionEvent.ACTION_UP, 2)
+        ui.onNodeWithText("第 2 页 · 本页 1 笔", substring = true).assertIsDisplayed()
         action("撤销").performClick()
         ui.onNodeWithText("第 2 页 · 已撤销").assertIsDisplayed()
         ui.activityRule.scenario.recreate()
@@ -276,7 +412,7 @@ class StylusTest {
             val initial = thickness()
             slider.performTouchInput { swipe(centerLeft + Offset(width * .25f, 0f), centerRight - Offset(8f, 0f), 400) }
             assertTrue("$label preview did not grow", thickness() > initial)
-            slider.performSemanticsAction(SemanticsActions.SetProgress) { it(value) }
+            slider.performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(value)) }
             ui.onNodeWithText("完成").performClick()
         }
         ui.onNodeWithText("压感笔").performClick()
@@ -289,7 +425,7 @@ class StylusTest {
         ui.onNodeWithText("压感笔").performScrollTo().performClick()
         ui.onNodeWithText("%.2f×".format(1.37f)).assertIsDisplayed()
         ui.onNodeWithText("完成").performClick()
-        ui.onNodeWithText("整笔擦除").performClick().performClick()
+        ui.onNodeWithText("局部擦除").performScrollTo().performClick().performClick()
         ui.onNodeWithText("%.1f dp".format(31.5f)).assertIsDisplayed()
     }
 }

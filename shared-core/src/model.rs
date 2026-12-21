@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use loro::LoroBinaryValue;
 
@@ -169,16 +169,26 @@ impl Points {
         Ok(points)
     }
 
+    pub fn is_dot(&self) -> bool {
+        let mut samples = self.iter();
+        let first = samples.next().unwrap(); // Points is nonempty.
+        samples.all(|p| p.u == first.u && p.v == first.v)
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = InkPoint> + '_ {
-        self.0.chunks_exact(Self::STRIDE).map(|bytes| InkPoint {
-            u: f32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-            v: f32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            pressure: f32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-        })
+        self.0
+            .as_chunks::<{ Self::STRIDE }>()
+            .0
+            .iter()
+            .map(|bytes| InkPoint {
+                u: f32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+                v: f32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+                pressure: f32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            })
     }
 }
 
@@ -250,9 +260,7 @@ pub struct Page {
 
 impl Page {
     pub fn visible_strokes(&self) -> impl Iterator<Item = &Stroke> {
-        self.strokes
-            .iter()
-            .filter(|stroke| !stroke.creation_undone && stroke.erased_by.is_empty())
+        self.strokes.iter().filter(|stroke| stroke.is_visible())
     }
 }
 
@@ -262,6 +270,83 @@ pub struct Stroke {
     pub points: Points,
     pub pen: Pen,
     pub creation_undone: bool,
-    /// Every erasure in this schema covers the entire stroke.
+    /// Gestures covering the entire stroke.
     pub erased_by: BTreeSet<Uuid>,
+    /// Remaining gestures, in original sample coordinates, grouped by gesture ID.
+    pub partial_erases: BTreeMap<Uuid, Vec<InkRange>>,
+}
+
+/// Interval on the original stroke, before any erasures.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InkRange {
+    pub start: f64,
+    pub end: f64,
+}
+
+impl InkRange {
+    /// Both inputs are sorted, disjoint intervals in original sample coordinates.
+    pub(crate) fn subtract(visible: &[Self], cuts: &[Self]) -> Vec<Self> {
+        let mut result = Vec::new();
+        let mut cuts = cuts.iter().peekable();
+        for &Self { mut start, end } in visible {
+            while let Some(cut) = cuts.peek() {
+                if cut.start >= end {
+                    break;
+                }
+                if start < cut.start {
+                    result.push(Self {
+                        start,
+                        end: cut.start,
+                    });
+                }
+                start = start.max(cut.end);
+                if cut.end > end {
+                    break;
+                }
+                cuts.next();
+            }
+            if start < end {
+                result.push(Self { start, end });
+            }
+        }
+        result
+    }
+
+    pub(crate) fn union(mut ranges: Vec<Self>) -> Vec<Self> {
+        ranges.sort_unstable_by(|a, b| a.start.total_cmp(&b.start));
+        let mut merged: Vec<Self> = Vec::new();
+        for range in ranges {
+            if let Some(last) = merged.last_mut()
+                && last.end >= range.start
+            {
+                last.end = last.end.max(range.end);
+            } else {
+                merged.push(range);
+            }
+        }
+        merged
+    }
+}
+
+impl Stroke {
+    pub fn visible_ranges(&self) -> Vec<InkRange> {
+        if self.creation_undone || !self.erased_by.is_empty() {
+            return Vec::new();
+        }
+        visible_ranges(
+            &self.partial_erases,
+            crate::schema::domain_end(&self.points),
+        )
+    }
+
+    pub fn is_visible(&self) -> bool {
+        !self.creation_undone
+            && self.erased_by.is_empty()
+            && (self.partial_erases.len() < 2 || !self.visible_ranges().is_empty())
+    }
+}
+
+pub(crate) fn visible_ranges(masks: &BTreeMap<Uuid, Vec<InkRange>>, end: f64) -> Vec<InkRange> {
+    let cuts = InkRange::union(masks.values().flatten().copied().collect());
+    InkRange::subtract(&[InkRange { start: 0., end }], &cuts)
 }

@@ -3,16 +3,13 @@ package app.nainote.feature.ink
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.RectF
-import android.graphics.PorterDuff
 import android.graphics.Rect
-import androidx.core.graphics.createBitmap
-import kotlin.math.roundToInt
 import android.graphics.Paint
 import android.os.Build
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
+import app.nainote.core.InkWindow
 import app.nainote.feature.reader.PdfWindow
 import app.nainote.feature.reader.PageSpace
 import androidx.lifecycle.findViewTreeLifecycleOwner
@@ -30,7 +27,7 @@ class InkView(
     val page: InkPage,
     private val report: (String) -> Unit
 ) : View(context) {
-    private val strokes get() = page.strokes
+    private val strokes get() = page.objects
     private val refresh: (Collection<Stroke>) -> Unit = { dirty ->
         // More than one edit may arrive before onDraw catches up with new strokes.
         history?.catchUp(strokes)
@@ -57,10 +54,7 @@ class InkView(
         strokeWidth = 2f * resources.displayMetrics.density
         color = 0xFF00685C.toInt()
     }
-    private var eraseId = ""
-    private val originals = mutableMapOf<Int, Stroke>()
-    private var lastX = 0f
-    private var lastY = 0f
+    private var eraser: EraserInput? = null
     private val visibleCount get() = strokes.count { it.visible.isNotEmpty() }
     private val original = PdfWindow(1f, 0f, 0f)
     private var zoom = original
@@ -71,7 +65,6 @@ class InkView(
     private val filter = Paint(Paint.FILTER_BITMAP_FLAG)
     private var active = MotionEvent.INVALID_POINTER_ID
     private var preview = mutableListOf<InkPoint>()
-    private var outside = false
     private var historical = 0
     private var pressureRange: InputDevice.MotionRange? = null
     private var defaultPressure = false
@@ -83,11 +76,17 @@ class InkView(
             if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_POINTER_DOWN) return false
             if (event.getToolType(changed) != MotionEvent.TOOL_TYPE_STYLUS ||
                 event.getX(changed) !in 0f..width.toFloat() || event.getY(changed) !in 0f..height.toFloat()) return false
-            if (!page.session.begin(page)) return false
+            if (!page.session.begin()) return false
             active = event.getPointerId(changed)
             current = tools
-            if (current.erasing) eraseId = newId()
-            outside = false
+            eraser = current.eraser?.let { mode ->
+                val (x0, y0) = intrinsic(0f, 0f)
+                val (x1, y1) = intrinsic(1f, 1f)
+                val window = InkWindow(minOf(x0, x1), minOf(y0, y1), maxOf(x0, x1), maxOf(y0, y1))
+                EraserInput(this, page, mode, radius * space.displayWidth / (width * zoom.scale), window) {
+                    report("已擦除 $it 笔 · 本页 ${visibleCount} 笔")
+                }
+            }
             historical = 0
             val device = event.device
             pressureRange = device?.getMotionRange(MotionEvent.AXIS_PRESSURE, event.source)?.takeIf { it.range > 0 }
@@ -95,40 +94,33 @@ class InkView(
             parent.requestDisallowInterceptTouchEvent(true)
         }
         val index = event.findPointerIndex(active)
-        if (action == MotionEvent.ACTION_CANCEL || index < 0) return finish("已取消 · 未落笔")
+        if (action == MotionEvent.ACTION_CANCEL || index < 0) return cancel("已取消 · 未落笔")
         if ((action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_POINTER_UP) && changed != index) return true
         val up = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP
         if (up && Build.VERSION.SDK_INT >= 33 && event.flags and MotionEvent.FLAG_CANCELED != 0) {
-            return finish("已取消 · 未落笔")
+            return cancel("已取消 · 未落笔")
         }
-        val first = preview.size
         for (i in 0 until event.historySize) {
-            if (outside) break
             if (!sample(event.getHistoricalX(index, i), event.getHistoricalY(index, i), event.getHistoricalPressure(index, i))) {
-                return finish("采样无效 · 已取消")
+                return cancel("采样无效 · 已取消")
             }
         }
         historical += event.historySize
-        if (!outside && !sample(event.getX(index), event.getY(index), event.getPressure(index))) return finish("采样无效 · 已取消")
-        if (current.erasing) {
-            if (first < preview.size) eraseSamples(first)
-            if (preview.size > 1) preview.subList(0, preview.lastIndex).clear()
-        } else if (preview.size > PointCodec.MAX_POINTS) return finish("笔迹过长 · 请分段书写")
-        if (up) {
-            if (current.erasing) {
-                val count = originals.size
-                val edit = if (count == 0) null else InkEdit(page, eraseId,
-                    originals.keys.associateWith { strokes[it].erasedSpans.getValue(eraseId) })
-                originals.clear()
-                return finish("已擦除 $count 笔 · 本页 ${visibleCount} 笔", edit)
+        if (!sample(event.getX(index), event.getY(index), event.getPressure(index))) return cancel("采样无效 · 已取消")
+        val input = eraser
+        if (input != null) {
+            if (up) {
+                input.commit()
+                return finish(null)
             }
+            input.schedulePreview()
+        } else if (preview.size > PointCodec.MAX_POINTS) return cancel("笔迹过长 · 请分段书写")
+        else if (up) {
             val brush = current.brush
-            val stroke = Stroke(preview, brush = brush.preset, width = brush.baseWidth, color = brush.color.argb)
-            strokes.add(stroke)
-            val edit = InkEdit(page, "init", mapOf(strokes.lastIndex to listOf(stroke.domain)))
+            page.add(Stroke(preview, brush = brush.preset, width = brush.baseWidth, color = brush.color.argb))
             if (visibleCount == 1 && zoom.scale > 1f) detail = InkLayer(width, height, zoom, space)
             val range = "%.2f–%.2f".format(preview.minOf { it.pressure }, preview.maxOf { it.pressure })
-            return finish("本页 ${visibleCount} 笔 · ${preview.size} 点（历史 $historical）· 压力 $range", edit)
+            return finish("本页 ${visibleCount} 笔 · ${preview.size} 点（历史 $historical）· 压力 $range")
         }
         invalidate()
         return true
@@ -138,52 +130,18 @@ class InkView(
         if (width == 0 || height == 0 || !x.isFinite() || !y.isFinite() ||
             !pressure.isFinite()) return false
         val normalized = pressureRange?.let { (pressure - it.min) / it.range } ?: if (defaultPressure) .5f else pressure
-        var sx = x / width
-        var sy = y / height
-        if (sx !in 0f..1f || sy !in 0f..1f) {
-            // Stop at the first exit, keeping the stroke pending until UP or CANCEL.
-            if (preview.isEmpty()) return false
-            val px = lastX
-            val py = lastY
-            fun fraction(start: Float, end: Float) = when {
-                end < 0f -> start / (start - end)
-                end > 1f -> (1f - start) / (end - start)
-                else -> 1f
-            }
-            val t = minOf(fraction(px, sx), fraction(py, sy)).coerceIn(0f, 1f)
-            sx = px + (sx - px) * t
-            sy = py + (sy - py) * t
-            outside = true
-        }
-        lastX = sx
-        lastY = sy
-        val (u, v) = space.inverse((sx - zoom.x) * space.displayWidth / zoom.scale,
-            (sy - zoom.y) * space.displayHeight / zoom.scale)
-        preview.add(InkPoint(u, v, normalized.coerceIn(0f, 1f)))
+        // Keep samples outside the viewport. The canvas clips the path, so a
+        // returning tip continues the original stroke without tracing the edge.
+        val (u, v) = intrinsic(x / width, y / height)
+        if (!u.isFinite() || !v.isFinite()) return false
+        val point = InkPoint(u, v, normalized.coerceIn(0f, 1f))
+        eraser?.add(point) ?: preview.add(point)
         return true
     }
 
-    private fun eraseSamples(first: Int) {
-        val reach = radius * space.displayWidth / (width * zoom.scale)
-        val changed = mutableListOf<Stroke>()
-        for (index in strokes.indices) {
-            val stroke = strokes[index]
-            val hits = stroke.visible.filter { part ->
-                (first..preview.lastIndex).any { i ->
-                    part.hit(preview[maxOf(0, i - 1)], preview[i], reach)
-                }
-            }
-            if (hits.isEmpty()) continue
-            if (originals.isEmpty()) {
-                history?.catchUp(strokes)
-                detail?.catchUp(strokes)
-            }
-            originals.putIfAbsent(index, stroke)
-            strokes[index] = stroke.erase(eraseId, hits.map { it.span })
-            changed.add(stroke)
-        }
-        if (changed.isNotEmpty()) repair(changed)
-    }
+    private fun intrinsic(x: Float, y: Float) = space.inverse(
+        (x - zoom.x) * space.displayWidth / zoom.scale,
+        (y - zoom.y) * space.displayHeight / zoom.scale)
 
     private fun repair(changed: Collection<Stroke>) {
         history?.repair(changed, strokes)
@@ -191,18 +149,19 @@ class InkView(
         requestDetail()
     }
 
-    private fun finish(message: String, edit: InkEdit? = null, detached: Boolean = false): Boolean {
-        if (originals.isNotEmpty()) {
-            originals.forEach { (index, stroke) -> strokes[index] = stroke }
-            if (!detached) repair(originals.values)
-            originals.clear()
-        }
+    private fun cancel(message: String): Boolean {
+        eraser?.cancel()
+        return finish(message)
+    }
+
+    private fun finish(message: String?): Boolean {
+        eraser = null
         active = MotionEvent.INVALID_POINTER_ID
-        page.session.finish(page, edit)
+        page.session.finish()
         preview = mutableListOf()
         parent?.requestDisallowInterceptTouchEvent(false)
         invalidate()
-        report(message)
+        message?.let(report)
         return true
     }
 
@@ -230,7 +189,7 @@ class InkView(
         val w = width
         val h = height
         redraw = findViewTreeLifecycleOwner()?.lifecycleScope?.launch {
-            // Finished strokes are immutable. The UI can append more while the worker draws.
+            // Rendering uses immutable samples and ranges while the UI accepts more edits.
             val snapshot = strokes.toList()
             detail = withContext(Dispatchers.Default) {
                 val layer = InkLayer(w, h, window, geometry)
@@ -245,7 +204,7 @@ class InkView(
     }
 
     override fun onDetachedFromWindow() {
-        if (active != MotionEvent.INVALID_POINTER_ID) finish("已取消 · 页面离开视口", detached = true)
+        if (active != MotionEvent.INVALID_POINTER_ID) cancel("已取消 · 页面离开视口")
         removeCallbacks(renderDetail)
         redraw?.cancel()
         detail = null
@@ -275,6 +234,7 @@ class InkView(
         // A translated crop covers only part of the page. Fill the exposed strips
         // from the base cache without blending the same ink twice.
         canvas.save()
+        canvas.clipRect(0, 0, width, height)
         if (sharp != null && sharp.window == zoom) {
             sharp.catchUp(strokes)
             canvas.drawBitmap(sharp.bitmap, null, destination, filter)
@@ -298,60 +258,18 @@ class InkView(
         }
         canvas.restore()
         canvas.save()
+        canvas.clipRect(0, 0, width, height)
         canvas.translate(zoom.x * width, zoom.y * height)
         canvas.scale(zoom.scale, zoom.scale)
         canvas.enterPage(space, width)
-        if (current.erasing) {
-            preview.lastOrNull()?.let {
+        val input = eraser
+        if (input != null) {
+            input.cursor?.let {
                 val unit = space.displayWidth / (width * zoom.scale)
                 cursor.strokeWidth = 2f * resources.displayMetrics.density * unit
-                canvas.drawCircle(it.x, it.y, radius * unit, cursor)
+                canvas.drawCircle(it.x, it.y, input.radius, cursor)
             }
-        } else with(current.brush) { pen.draw(canvas, preview, preset, baseWidth, color.argb) }
+        } else pen.preview(canvas, preview, current.brush)
         canvas.restore()
-    }
-}
-
-/** Rasterize in display coordinates. Memory depends on view size, not magnification. */
-private class InkLayer(private val width: Int, private val height: Int, val window: PdfWindow, private val space: PageSpace) {
-    private val factor = minOf(1f, 2048f / maxOf(width, height))
-    val bitmap = createBitmap(maxOf(1, (width * factor).roundToInt()), maxOf(1, (height * factor).roundToInt()))
-    private val canvas = Canvas(bitmap).apply {
-        scale(bitmap.width.toFloat() / this@InkLayer.width, bitmap.height.toFloat() / this@InkLayer.height)
-        translate(window.x * this@InkLayer.width, window.y * this@InkLayer.height)
-        scale(window.scale, window.scale)
-        enterPage(space, this@InkLayer.width)
-    }
-    private val pen = InkPen()
-    private var count = 0
-
-    fun append(stroke: Stroke) {
-        draw(stroke)
-        count++
-    }
-
-    private fun draw(stroke: Stroke) {
-        for (part in stroke.visible) pen.draw(canvas, part.points, stroke.brush, stroke.pageWidth, stroke.color)
-    }
-
-    fun repair(changed: Collection<Stroke>, strokes: List<Stroke>) {
-        val dirty = RectF()
-        val margin = 3f * space.displayWidth / (width * factor * window.scale)
-        for (stroke in changed) for (part in stroke.visible) {
-            dirty.union(part.left - margin, part.top - margin, part.right + margin, part.bottom + margin)
-        }
-        canvas.save()
-        if (canvas.clipRect(dirty)) {
-            canvas.drawColor(0, PorterDuff.Mode.CLEAR)
-            for (stroke in strokes) {
-                if (stroke.visible.any { dirty.intersects(it.left, it.top, it.right, it.bottom) }) draw(stroke)
-            }
-        }
-        canvas.restore()
-        count = strokes.size
-    }
-
-    fun catchUp(strokes: List<Stroke>) {
-        while (count < strokes.size) append(strokes[count])
     }
 }

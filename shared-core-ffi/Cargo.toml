@@ -1,0 +1,22 @@
+[package]
+name = "shared-core-ffi"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "nainote_core"
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+shared-core = { path = "../shared-core" }
+thiserror = "2"
+uniffi = { version = "=0.33.0", default-features = false, features = ["macro-scaffolding"] }
+
+[features]
+bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
+
+[[bin]]
+name = "nainote-bindgen"
+path = "src/bindgen.rs"
+required-features = ["bindgen"]

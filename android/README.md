@@ -1,20 +1,23 @@
 # NaiNote Android
 
-用 Android Studio 打开 `android/`，选择 `app` 的 debug 变体。使用 JDK 21、Android SDK 36，最低 API 26。工程固定 NDK 28.2.13676358，用于编译 PDFium 的 JNI 桥，后续 Rust 绑定共用此版本。配置 `JAVA_HOME` 和 `ANDROID_HOME` 后在本目录执行以下命令。
+用 Android Studio 打开 `android/`，选择 `app` 的 debug 变体。使用 JDK 21、Android SDK Platform 37.2、Build Tools 37.0.0，目标 API 37，最低 API 26。工程固定 NDK 30.0.16248370，用于编译 PDFium 的 JNI 桥和链接 Rust 核心。安装 Rust stable（含宿主链接器），确保 Android Studio 能从 PATH 调用 `cargo`。使用自定义 Rust 目录时，请先设置 `RUSTUP_HOME` 和 `CARGO_HOME` 并重启 IDE。配置 `JAVA_HOME` 和 `ANDROID_HOME` 后在本目录执行以下命令。
 
 ```powershell
+rustup target add aarch64-linux-android x86_64-linux-android
 .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
 .\gradlew.bat :app:connectedDebugAndroidTest
 .\gradlew.bat :app:installDebug
 ```
 
-后两条命令需要连接测试设备。调试包位于 `app/build/outputs/apk/debug/app-debug.apk`。启动后顶部显示系统报告的 API 和 ABI 列表。点击第 1 页下的批注卡，检查长正文和公式源码，收起后向下滚动。第 2 页有短批注，第 3 页没有批注卡，第 4 页可展开末页批注。
+后两条命令需要连接测试设备。至少在 API 37 模拟器上运行一次完整的仪器测试，检查 Espresso 能否正常初始化。Compose 运行库和 UI 测试由 `gradle/libs.versions.toml` 中的同一份 Compose BOM 管理。可用 `./gradlew :app:dependencyInsight --configuration debugAndroidTestRuntimeClasspath --dependency espresso-core` 检查实际解析版本。
+
+调试包位于 `app/build/outputs/apk/debug/app-debug.apk`。启动后顶部显示系统报告的 API 和 ABI 列表。点击第 1 页下的批注卡，检查长正文和公式源码，收起后向下滚动。第 2 页有短批注，第 3 页没有批注卡，第 4 页可展开末页批注。
 
 ## PDFium 构建与验证
 
-`app:buildPdfium` 从 [pdfium-binaries 的 chromium/8206 发布包](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium/8206) 获取未启用 V8 和 XFA 的 Android 库。首次构建需要能访问 GitHub API 和发布附件。Gradle 按 ABI 校验 SHA-256，然后用 NDK Clang 编译 `app/src/main/c/pdfium.c`。支持 `arm64-v8a`、`armeabi-v7a`、`x86_64` 和 `x86`。APK 的 `assets/pdfium/` 包含版本及许可证。
+`app:buildPdfium` 从 [pdfium-binaries 的 chromium/8206 发布包](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium/8206) 获取未启用 V8 和 XFA 的 Android 库。首次构建需要能访问 GitHub API 和发布附件。Gradle 按 ABI 校验 SHA-256，然后用 NDK Clang 编译 `app/src/main/c/pdfium.c`。应用仅支持 `arm64-v8a` 和 `x86_64`。APK 的 `assets/pdfium/` 包含版本及许可证。
 
-下载缓存为 `GRADLE_USER_HOME/caches/nainote-pdfium/8206/`。网络受限时可将上述发布中的 `pdfium-android-{arm64,arm,x64,x86}.tgz` 四份原始压缩包放入此目录。其余依赖已缓存时可用 `./gradlew --offline :app:assembleDebug`。升级时一并更新版本、发布附件 ID 和摘要，复测所有目标 ABI。生成的库和头文件留在构建目录。
+下载缓存为 `GRADLE_USER_HOME/caches/nainote-pdfium/8206/`。网络受限时可将上述发布中的 `pdfium-android-{arm64,x64}.tgz` 两份原始压缩包放入此目录。其余依赖已缓存时可用 `./gradlew --offline :app:assembleDebug`。升级时一并更新版本、发布附件 ID 和摘要，复测所有目标 ABI。生成的库和头文件留在构建目录。
 
 PDFium 调用在后台串行执行。只读文件描述符在文档关闭后释放，每次绘制或查找链接后释放页面。整页与高清局部按相同的视窗变换绘制，表单控件另绘一次。仅手指轻点触发链接，内部目标选择阅读顺序中的首个可见副本，HTTP 和 HTTPS 交给系统浏览器。未提供表单填写或原件编辑。
 
@@ -26,13 +29,15 @@ PDFium 调用在后台串行执行。只读文件描述符在文档关闭后释�
 - `app/src/debug` 提供启动入口，读取[本地样本](../tests/fixtures/v2/reader/reader.json)。`fixtureVersion` 只标识调试格式。样本的 `units` 和已排版的 `blocks` 是共享核心只读视图的本地投影，不编码 Loro 操作。当前预览绑定一份校验过摘要的 PDF，支持选页、重复引用、重排和独立折叠。Release 目前没有启动入口。
 - `app/src/test` 检查页面组合与无效输入。`app/src/androidTest` 检查可见交互，并从渲染位图读取四页共 20 个橙心。样本分别旋转 0°、90°、180°、270°，后三页带偏移裁剪。`targets` 使用旋转裁剪后左上角为原点的归一化坐标。
 
-Room 和 Ktor 已声明依赖。当前可预览本地 PDF、书写临时笔迹，尚未接入数据库、网络、公式排版或正式 Rust 绑定。
+Room 和 Ktor 已声明依赖。当前可预览本地 PDF，在内存中编辑笔迹并导出核心快照，尚未接入数据库、网络或公式排版。
 
 ## 手写预览
 
-工具栏的“撤销”和“重做”按当前笔记的编辑时间跨页执行，顶部提示受影响的页码。写一笔算一步，连续擦除多笔也只算一步。撤销后完成新的书写或有效擦除会清空重做记录，空擦、取消手势、缩放和切换工具不会。两个调试样本各自保留历史，旋屏后可继续操作。历史仅在本次预览会话中有效，尚未接入共享核心的 Loro `UndoManager`。
+在页内落笔后，手势始终属于起笔页。移出再返回时继续采样，跨过相邻页也不会在该页落笔。笔迹保留完整的 `pointsBin`，显示时按页裁剪，离开和返回的位置之间不会沿边补线。放大时，超出当前视窗但仍在原页内的轨迹可在缩小后看到。两种橡皮擦都逐段裁剪笔尖轨迹，跳过完全在视窗外的移动。一次手势多次进出仍只需撤销一次。
 
-在调试包中用笔在第 2 页橙心上画圈，抬笔后查看顶部页号、点数、历史采样数和归一化压力范围。用手指向上或向下滚动，展开第 1 页长批注，再回到第 2 页，旋屏后检查笔迹与橙心是否仍重合。系统取消时丢弃当前预览。已完成的笔迹按 `unitId` 存在内存中，退出或进程终止后丢失。
+工具栏的“撤销”和“重做”按当前笔记的编辑时间跨页执行，顶部提示受影响的页码。写一笔算一步，连续擦除多笔也只算一步。撤销后完成新的书写或有效擦除会清空重做记录，空擦、取消手势、缩放和切换工具不会。两个调试样本各自保留历史，旋屏后可继续操作。每个会话使用独立的 Loro `UndoManager`，导入样本页后清空初始化历史。工具栏根据核心返回的历史状态启用按钮，当前 Loro 默认最多保留 100 步。
+
+在调试包中用笔在第 2 页橙心上画圈，抬笔后查看顶部页号、点数、历史采样数和归一化压力范围。用手指向上或向下滚动，展开第 1 页长批注，再回到第 2 页，旋屏后检查笔迹与橙心是否仍重合。原地加压会扩大已有墨点，抬笔时的零压力不会让墨点缩小。系统取消时丢弃当前预览。已完成的笔迹按 `unitId` 存在内存中，退出或进程终止后丢失。
 
 `feature/ink` 的 `PointCodec` 每点编码三个小端 Float32。两个坐标轴均以固有页宽为单位，竖页纵坐标可超过 1。PDF 源旋转由渲染器处理，`extraRotation` 仅作用于显示与输入逆映射。协议样本 `(0.25, 0.75, 0.5)` 应得到 `0000803e0000403f0000003f`。模拟输入仅验证事件处理，真实压力、拒掌和采样率需用目标设备检查。
 
@@ -50,8 +55,41 @@ MatePad 11.5''S（TGR-W00，8 GB）报告 API 31、arm64-v8a、1840 × 2800。�
 
 每个页面保留原始采样点，已完成的笔迹增量绘入透明位图，当前笔迹单独绘制。单页位图长边上限 2048 像素，尺寸改变后重建，视图脱离窗口后释放引用。放大后，视窗稳定 120 ms 再重绘局部高清笔迹。擦除同步修复基础和高清缓存的受影响区域。
 
-再次点击已选中的笔或橡皮擦可连续调节粗细并预览。每次擦除手势用独立 ID 记录 `erasedSpans`，保留原始采样、对象 ID 和顺序。完整笔迹命中后整笔隐藏，已有缺口时只隐藏触及的连续部分。系统取消手势会恢复原状。当前仅预览实色压感自由笔。
+再次点击已选中的笔或橡皮擦可连续调节粗细并预览。每次擦除手势用独立 ID 记录 `erasedSpans`，保留原始采样、对象 ID 和顺序。“整笔擦除”命中完整笔迹后整笔隐藏，已有缺口时只隐藏触及的连续部分。“局部擦除”扫到笔画中心线才切断，轻擦边缘保留原笔画，不支持单侧削薄。断口沿笔画补偿圆头半径，避免细橡皮切过粗笔画后缺口被盖住。单点笔迹在橡皮覆盖其中心时完全隐藏。两种模式共用橡皮擦直径，连续擦过多个位置仍可一步撤销。系统取消手势会恢复原状。当前仅预览实色压感自由笔。
 
-## 待联调
+## UniFFI 与文档会话
 
-本地已验证 ARM64 和 x86_64 原生库编译，以及模拟器上临时 JNI 桥的采样点往返。待共享核心绑定就绪，用 Web 生成的 Loro 快照验证 Android 通过 UniFFI 读取中文、公式和手写层，追加一笔后由 Web 重开，核对块和图层 ID、公式源码与笔迹点数据。正式绑定和跨端样本尚未接入。
+`:app:buildSharedCore` 使用仓库根目录的 `Cargo.lock` 编译 [shared-core-ffi](../shared-core-ffi/)，为两种 ABI 生成 `libnainote_core.so`。Gradle 再运行同版本的宿主绑定生成器，生成 `app.nainote.core` Kotlin 接口，通过 JNA 调用。无需全局安装 `uniffi-bindgen` 或 `cargo-ndk`。首次构建需要访问 crates.io 和 Maven Central。生成文件位于 `target/`、`app/build/`，不提交。Web 端继续依赖 `shared-core`，不使用 Android 绑定。
+
+```kotlin
+val snapshot = NoteSession().use { note ->
+    val page = note.addPage(Paper.Blank(note.view().defaultHeight))
+    note.appendStroke(page, stroke) // app.nainote.data.core.appendStroke
+    note.snapshot()
+}
+NoteSession.fromSnapshot(snapshot).use { copy ->
+    val restored = copy.view().pages.single().strokes.single().toStroke()
+}
+```
+
+- 在后台串行调用同步接口。用 `use` 或 `close()` 释放会话。`view()` 会复制整篇笔记，勿在每个采样点调用。新笔迹采用核心返回的对象 ID。`CoreException` 区分格式、功能、依赖、文档身份和对象错误。
+- `fromSnapshot` 创建独立写入者。仅在持有独占存储锁且确认本地历史连续时，向 `recover` 传入原 `Writer`。本地保存需要在同一事务中持久化更新和写入者记录。`version()` 的字节只用于 `updatesSince`，传 `null` 表示从头导出。`merge` 仅用于内存合并，持久化同步仍需对接 `merge_with`。
+- 运行 `CoreBindingsTest` 检查 PDF 和画布、整笔擦除、双副本增量、错误与日志恢复。`InkInputTest.stylusInputSurvivesCoreSnapshotAndRedraw` 检查触控笔输入经 Rust 快照重开后可重新绘制。
+
+### 阅读器接入范围
+
+`PreviewInk` 为每份调试样本保留一个 `ReaderSession`。首次打开时，后台将可见 PDF 页面按阅读顺序加入 Rust `NoteSession`，从 `view()` 读取核心分配的 `unitId`、源页和旋转。重复引用同一 PDF 页会得到不同的单元 ID。只读 Markdown 章节仍由样本提供，按原位置插入。切换样本或重建 Activity 时复用原会话，释放 ViewModel 时关闭原生对象。
+
+| 操作 | 阅读器与 `shared-core` 的分工 |
+| --- | --- |
+| 落笔 | Android 本地绘制预览，抬笔时用 `appendInk` 一次提交点列与笔刷。核心返回对象 ID 和历史状态 |
+| 整笔和局部擦除 | Android 按帧合并新采样，抬笔时发送最后一批。`eraseBatch` 在核心内累计命中并预览，结束时一次写入同一手势的所有遮挡。`cancelErase` 恢复手势前的可见区间 |
+| 撤销与重做 | `inkHistory` 通过 Loro 生成补偿操作，返回受影响的页面、对象 ID 和可见区间。撤销创建会恢复 `init`，撤销擦除保留其他手势的遮挡 |
+
+`ReaderSession` 在后台按顺序调用 UniFFI。`InkView` 采集平台输入并绘制，`EraserInput` 按手势调度预览、提交和取消，`InkLayer` 管理位图与脏区修复。`InkSession` 按核心 ID 更新显示缓存，撤销和重做均使用核心返回的变化。阅读器当前只接受本机笔迹编辑，在线合并尚未接入。
+
+每个采样点只保存坐标和压力。Android 绘制与 Rust 命中检测都先按原始采样压力计算笔尖半径，再在两个采样点之间线性插值断口半径。这样在最小笔宽限制生效时，两端仍能得到一致的断口。UniFFI 无需传输半径数组。
+
+`pdfSnapshot()` 等待先前的写入完成，手势未结束时拒绝生成快照。快照包含 PDF 页面描述、原始笔迹和遮挡，不包含 PDF 原件、Markdown 或本地撤销栈。当前没有自动保存或网络同步。
+
+运行 `InkInputTest.readerHistoryStopsAtCoreLimitAndRestoresCanonicalIds` 检查 101 笔下的撤销上限和重做。`InkInputTest.fractionalCapPixelsMatchCoreHitTesting` 比较变压断口像素与核心命中结果。`StylusTest.partialEraseRoundTripsThroughReaderSnapshot` 比较即时预览与重开快照的可见区间。`CoreBindingsTest.rangeHistoryIsLocalAcrossPagesAndSurvivesRemoteEdits` 检查跨页撤销和远端擦除的保留。

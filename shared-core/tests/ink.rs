@@ -223,3 +223,76 @@ fn cutting_inside_a_fractional_component_keeps_original_sample_indices() -> Resu
     assert!(doc.can_redo());
     Ok(())
 }
+
+#[test]
+fn rendering_and_hit_testing_interpolate_the_same_clamped_radii() -> Result<()> {
+    let mut doc = NoteDoc::new()?;
+    let page = doc.add_page(PageKind::default())?;
+    let points = Points::new(&[
+        InkPoint {
+            pressure: 0.,
+            ..point(0., 0.5)
+        },
+        InkPoint {
+            pressure: 1.,
+            ..point(1., 0.5)
+        },
+    ])?;
+    let brush = Pen::new(0xff000000, 0.1, 1.)?;
+    let radii = brush.radii(&points).collect::<Vec<_>>();
+    assert!((radii[0] - 0.004).abs() < 1e-7 && (radii[1] - 0.1).abs() < 1e-7);
+    let id = doc.add_stroke(page, points, brush)?;
+    doc.erase_ranges(page, [(id, vec![range(0.5, 1.)])].into())?;
+    // Radius at t=0.5 is 0.052, while evaluating the brush at mean pressure gives 0.05.
+    for (v, expected) in [(0.553, 0), (0.551, 1)] {
+        let tap = Points::new(&[point(0.5, v)])?;
+        assert_eq!(
+            doc.erase_batch(page, Eraser::Whole, 0.0001, None, &tap, true)?
+                .1,
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn repeating_a_committed_sweep_preserves_redo_across_all_batch_splits() -> Result<()> {
+    let mut doc = NoteDoc::new()?;
+    let page = doc.add_page(PageKind::default())?;
+    doc.add_stroke(page, line(), pen(0.02))?;
+    let path = [0.22, 0.29, 0.25, 0.25, 0.32];
+    let baseline = doc.snapshot()?;
+    let (expected, _) = doc.erase_batch(page, Eraser::Partial, 0.01, None, &sweep(&path), true)?;
+    for split in 1..path.len() {
+        let mut copy = NoteDoc::from_snapshot(&baseline)?;
+        let (mut actual, _) = copy.erase_batch(
+            page,
+            Eraser::Partial,
+            0.01,
+            None,
+            &sweep(&path[..split]),
+            false,
+        )?;
+        let (last, count) = copy.erase_batch(
+            page,
+            Eraser::Partial,
+            0.01,
+            None,
+            &sweep(&path[split..]),
+            true,
+        )?;
+        if !last.is_empty() {
+            actual = last;
+        }
+        assert_eq!(count, 1);
+        assert_eq!(actual, expected);
+        copy.add_stroke(page, line(), pen(0.01))?;
+        assert!(copy.undo()?);
+        let before = copy.version();
+        let result = copy.erase_batch(page, Eraser::Partial, 0.01, None, &sweep(&path), true)?;
+        assert_eq!(result, (vec![], 0));
+        assert_eq!(before, copy.version());
+        assert!(copy.redo()?);
+    }
+    Ok(())
+}

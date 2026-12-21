@@ -25,14 +25,26 @@ struct Vertex {
     t: f64,
 }
 
+impl Pen {
+    /// Radius at a recorded sample, in intrinsic page units. Interpolate these
+    /// radii (not pressure) at fractional cuts, including the minimum tip size.
+    pub fn radii(self, points: &Points) -> impl ExactSizeIterator<Item = f32> + '_ {
+        points.iter().map(move |p| self.radius(p))
+    }
+
+    fn radius(self, p: InkPoint) -> f32 {
+        self.width().clamp(0.00001, 1.)
+            * (1. + self.thinning() * (2. * p.pressure - 1.)).clamp(0.08, 2.)
+            / 2.
+    }
+}
+
 impl Vertex {
     fn sample(p: InkPoint, t: usize, pen: Pen) -> Self {
-        let d = pen.width().clamp(0.00001, 1.)
-            * (1. + pen.thinning() * (2. * p.pressure - 1.)).clamp(0.08, 2.);
         Self {
             x: p.u.into(),
             y: p.v.into(),
-            r: f64::from(d) / 2.,
+            r: pen.radius(p).into(),
             t: t as f64,
         }
     }
@@ -61,14 +73,23 @@ impl Part {
     fn new(stroke: &Stroke, span: InkRange) -> Self {
         let first = span.start.floor() as usize;
         let last = span.end.ceil() as usize;
-        let mut path: Vec<_> = stroke
+        let vertices = stroke
             .points
             .iter()
             .enumerate()
             .skip(first)
             .take(last - first + 1)
-            .map(|(i, p)| Vertex::sample(p, i, stroke.pen))
-            .collect();
+            .map(|(i, p)| Vertex::sample(p, i, stroke.pen));
+        // Keep the original parameter domain for masks, but test a stationary
+        // press as one disk even when the device delivered many pressure samples.
+        let mut path: Vec<_> = if span.start == 0. && stroke.points.is_dot() {
+            vertices
+                .max_by(|a, b| a.r.total_cmp(&b.r))
+                .into_iter()
+                .collect()
+        } else {
+            vertices.collect()
+        };
         if path.len() > 1 {
             let n = path.len() - 1;
             // Compute both endpoints before replacing either one. The entire

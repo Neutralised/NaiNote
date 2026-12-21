@@ -67,9 +67,11 @@ class InkPage internal constructor(internal val session: InkSession, val unitId:
         val id = stroke.objectId
         if (id != null) slots[id] = index
         else session.send(InkChange.Append(unitId, stroke)) { delta ->
-            val assigned = checkNotNull(delta.appendedId)
-            slots[assigned] = index
-            stroke.objectId = assigned
+            val assigned = checkNotNull(delta.appended)
+            slots[assigned.objectId] = index
+            val confirmed = stroke.confirmed(assigned.objectId, assigned.radii)
+            strokes[index] = confirmed
+            if (!stroke.sameRadii(confirmed)) listeners.forEach { it(listOf(stroke, confirmed)) }
         }
     }
 

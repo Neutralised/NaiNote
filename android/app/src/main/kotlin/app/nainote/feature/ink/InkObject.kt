@@ -25,19 +25,23 @@ internal class InkPen {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val strip = Path()
 
-    fun draw(canvas: Canvas, points: List<InkPoint>, brush: Freehand, width: Float, color: Int) {
+    fun preview(canvas: Canvas, points: List<InkPoint>, brush: Brush) =
+        draw(canvas, points, brush.color.argb) { brush.diameter(points[it].pressure) / 2 }
+
+    fun draw(canvas: Canvas, part: VisiblePart, color: Int) = draw(canvas, part.points, color, part::radius)
+
+    private inline fun draw(canvas: Canvas, points: List<InkPoint>, color: Int, radius: (Int) -> Float) {
         val first = points.firstOrNull() ?: return
         paint.color = color
-        val base = width.coerceIn(.00001f, 1f)
-        canvas.drawCircle(first.x, first.y, brush.diameter(base, first.pressure) / 2, paint)
+        canvas.drawCircle(first.x, first.y, radius(0), paint)
         for (i in 1 until points.size) {
             val a = points[i - 1]
             val b = points[i]
             val dx = b.x - a.x
             val dy = b.y - a.y
             val length = sqrt(dx * dx + dy * dy)
-            val r0 = brush.diameter(base, a.pressure) / 2
-            val r1 = brush.diameter(base, b.pressure) / 2
+            val r0 = radius(i - 1)
+            val r1 = radius(i)
             if (length == 0f) {
                 // A stationary pen can deposit more ink as pressure increases.
                 if (r1 > r0) canvas.drawCircle(b.x, b.y, r1, paint)

@@ -148,7 +148,7 @@ pub struct InkUpdate {
 
 #[derive(uniffi::Record)]
 pub struct InkDelta {
-    pub appended_id: Option<String>,
+    pub appended: Option<AppendedInk>,
     pub updates: Vec<InkUpdate>,
     pub touched: u32,
     pub can_undo: bool,
@@ -158,7 +158,7 @@ pub struct InkDelta {
 impl InkDelta {
     fn new(doc: &NoteDoc, changes: Vec<shared_core::InkUpdate>, touched: usize) -> Self {
         Self {
-            appended_id: None,
+            appended: None,
             updates: changes
                 .into_iter()
                 .map(|c| InkUpdate {
@@ -174,8 +174,21 @@ impl InkDelta {
     }
 }
 
+// One little-endian f32 per original sample. Never repeat the buffer in
+// preview/history updates. This is render data, not a persisted field.
+fn radii(pen: Pen, points: &Points) -> Vec<u8> {
+    pen.radii(points).flat_map(f32::to_le_bytes).collect()
+}
+
+#[derive(uniffi::Record)]
+pub struct AppendedInk {
+    pub object_id: String,
+    pub radii: Vec<u8>,
+}
+
 #[derive(uniffi::Record)]
 pub struct InkStroke {
+    pub radii: Vec<u8>,
     pub visible: Vec<InkRange>,
     pub object_id: String,
     pub points_bin: Vec<u8>,
@@ -223,6 +236,7 @@ impl From<shared_core::Page> for Sheet {
                 .into_iter()
                 .map(|s| InkStroke {
                     visible: ranges(s.visible_ranges()),
+                    radii: radii(s.pen, &s.points),
                     object_id: s.object_id.to_string(),
                     points_bin: s.points.as_bytes().to_vec(),
                     pen: InkPen {
@@ -355,17 +369,19 @@ impl NoteSession {
     }
 
     pub fn add_stroke(&self, page: String, points_bin: Vec<u8>, pen: InkPen) -> Result<String> {
-        let mut doc = self.doc()?;
-        append(&mut doc, page, points_bin, pen)
+        let (points, pen) = parse_ink(points_bin, pen)?;
+        Ok(self.doc()?.add_stroke(id(&page)?, points, pen)?.to_string())
     }
 
     /// One crossing per completed pen gesture. Return the canonical ID and
     /// history flags without copying the points back out of the document.
     pub fn append_ink(&self, page: String, points_bin: Vec<u8>, pen: InkPen) -> Result<InkDelta> {
+        let (points, pen) = parse_ink(points_bin, pen)?;
+        let radii = radii(pen, &points);
         let mut doc = self.doc()?;
-        let appended_id = Some(append(&mut doc, page, points_bin, pen)?);
+        let object_id = doc.add_stroke(id(&page)?, points, pen)?.to_string();
         Ok(InkDelta {
-            appended_id,
+            appended: Some(AppendedInk { object_id, radii }),
             ..InkDelta::new(&doc, vec![], 1)
         })
     }
@@ -455,8 +471,8 @@ impl NoteSession {
     }
 }
 
-fn append(doc: &mut NoteDoc, page: String, points_bin: Vec<u8>, pen: InkPen) -> Result<String> {
+fn parse_ink(points_bin: Vec<u8>, pen: InkPen) -> Result<(Points, Pen)> {
     let points = Points::from_bytes(points_bin)?;
     let pen = Pen::new(pen.color, pen.width, pen.thinning)?;
-    Ok(doc.add_stroke(id(&page)?, points, pen)?.to_string())
+    Ok((points, pen))
 }

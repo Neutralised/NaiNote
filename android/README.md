@@ -82,12 +82,14 @@ NoteSession.fromSnapshot(snapshot).use { copy ->
 
 | 操作 | 阅读器与 `shared-core` 的分工 |
 | --- | --- |
-| 落笔 | Android 本地绘制预览，抬笔时用 `appendInk` 一次提交点列与笔刷。核心返回对象 ID 和历史状态 |
+| 落笔 | Android 本地绘制预览，抬笔时用 `appendInk` 一次提交点列与笔刷。核心返回对象 ID、各采样点半径和历史状态 |
 | 整笔和局部擦除 | Android 按帧合并新采样，抬笔时发送最后一批。`eraseBatch` 在核心内累计命中并预览，结束时一次写入同一手势的所有遮挡。`cancelErase` 恢复手势前的可见区间 |
 | 撤销与重做 | `inkHistory` 通过 Loro 生成补偿操作，返回受影响的页面、对象 ID 和可见区间。撤销创建会恢复 `init`，撤销擦除保留其他手势的遮挡 |
 
-`ReaderSession` 在后台按顺序调用 UniFFI。书写和擦除只向核心发送新点列，返回的增量不含采样点。`InkSession` 在主线程按对象 ID 更新显示缓存，沿用原始点列并插值断口，按需修复基础和高清位图。阅读器当前只接受本机笔迹编辑，在线合并尚未接入。
+`ReaderSession` 在后台按顺序调用 UniFFI。`InkView` 采集平台输入并绘制，`EraserInput` 按手势调度预览、提交和取消，`InkLayer` 管理位图与脏区修复。`InkSession` 按核心 ID 更新显示缓存，撤销和重做均使用核心返回的变化。阅读器当前只接受本机笔迹编辑，在线合并尚未接入。
+
+触笔预览和工具栏用本地压感估算，避免在输入线程逐点调用原生库。`appendInk` 的 `appended` 与 `view()` 的笔迹记录都携带 `radii`，每个原始点对应一个小端 Float32 半径，单位为固有页宽。该缓冲仅用于渲染，不写入文档。安卓沿用原始点列，在断口处线性插值核心给出的半径。擦除预览和历史增量只更新可见区间，同一笔迹复用半径缓冲。
 
 `pdfSnapshot()` 等待先前的写入完成，手势未结束时拒绝生成快照。快照包含 PDF 页面描述、原始笔迹和遮挡，不包含 PDF 原件、Markdown 或本地撤销栈。当前没有自动保存或网络同步。
 
-运行 `StylusTest.partialEraseRoundTripsThroughReaderSnapshot` 比较即时预览与重开快照的可见区间。`CoreBindingsTest.rangeHistoryIsLocalAcrossPagesAndSurvivesRemoteEdits` 检查跨页撤销和远端擦除的保留。
+运行 `CoreBindingsTest.readerHistoryStopsAtCoreLimitAndRestoresCanonicalIds` 检查 101 笔下的撤销上限和重做。`InkInputTest.fractionalCapUsesCoreRadiiAfterRestoringClampedPressure` 检查变压断口像素。`StylusTest.partialEraseRoundTripsThroughReaderSnapshot` 比较即时预览与重开快照的可见区间。`CoreBindingsTest.rangeHistoryIsLocalAcrossPagesAndSurvivesRemoteEdits` 检查跨页撤销和远端擦除的保留。

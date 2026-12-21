@@ -3,11 +3,7 @@ package app.nainote.feature.ink
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.RectF
-import android.graphics.PorterDuff
 import android.graphics.Rect
-import androidx.core.graphics.createBitmap
-import kotlin.math.roundToInt
 import android.graphics.Paint
 import android.os.Build
 import android.view.InputDevice
@@ -58,24 +54,7 @@ class InkView(
         strokeWidth = 2f * resources.displayMetrics.density
         color = 0xFF00685C.toInt()
     }
-    private var cursorPoint: InkPoint? = null
-    private var eraseRadius = 0f
-    private lateinit var eraseWindow: InkWindow
-    private var batchPosted = false
-    private var eraseStarted = false
-    private val flushErase = object : Runnable {
-        override fun run() {
-            // Coalesce into the next batch while the worker is still catching up.
-            // UP always sends the remaining samples, even with a preview in flight.
-            if (page.session.busy) {
-                postOnAnimation(this)
-                return
-            }
-            batchPosted = false
-            sendErase(finish = false)
-            eraseStarted = true
-        }
-    }
+    private var eraser: EraserInput? = null
     private val visibleCount get() = strokes.count { it.visible.isNotEmpty() }
     private val original = PdfWindow(1f, 0f, 0f)
     private var zoom = original
@@ -100,11 +79,13 @@ class InkView(
             if (!page.session.begin()) return false
             active = event.getPointerId(changed)
             current = tools
-            if (current.erasing) {
-                eraseRadius = radius * space.displayWidth / (width * zoom.scale)
+            eraser = current.eraser?.let { mode ->
                 val (x0, y0) = intrinsic(0f, 0f)
                 val (x1, y1) = intrinsic(1f, 1f)
-                eraseWindow = InkWindow(minOf(x0, x1), minOf(y0, y1), maxOf(x0, x1), maxOf(y0, y1))
+                val window = InkWindow(minOf(x0, x1), minOf(y0, y1), maxOf(x0, x1), maxOf(y0, y1))
+                EraserInput(this, page, mode, radius * space.displayWidth / (width * zoom.scale), window) {
+                    report("已擦除 $it 笔 · 本页 ${visibleCount} 笔")
+                }
             }
             historical = 0
             val device = event.device
@@ -126,16 +107,13 @@ class InkView(
         }
         historical += event.historySize
         if (!sample(event.getX(index), event.getY(index), event.getPressure(index))) return cancel("采样无效 · 已取消")
-        if (current.erasing) {
-            cursorPoint = preview.last()
+        val input = eraser
+        if (input != null) {
             if (up) {
-                sendErase(finish = true)
+                input.commit()
                 return finish(null)
             }
-            if (!batchPosted) {
-                batchPosted = true
-                postOnAnimation(flushErase)
-            }
+            input.schedulePreview()
         } else if (preview.size > PointCodec.MAX_POINTS) return cancel("笔迹过长 · 请分段书写")
         else if (up) {
             val brush = current.brush
@@ -156,24 +134,14 @@ class InkView(
         // returning tip continues the original stroke without tracing the edge.
         val (u, v) = intrinsic(x / width, y / height)
         if (!u.isFinite() || !v.isFinite()) return false
-        preview.add(InkPoint(u, v, normalized.coerceIn(0f, 1f)))
+        val point = InkPoint(u, v, normalized.coerceIn(0f, 1f))
+        eraser?.add(point) ?: preview.add(point)
         return true
     }
 
     private fun intrinsic(x: Float, y: Float) = space.inverse(
         (x - zoom.x) * space.displayWidth / zoom.scale,
         (y - zoom.y) * space.displayHeight / zoom.scale)
-
-    private fun sendErase(finish: Boolean) {
-        val batch = preview
-        preview = mutableListOf()
-        val change = InkChange.Erase(page.unitId, checkNotNull(current.eraser), eraseRadius, eraseWindow, batch, finish)
-        page.session.send(change) { delta ->
-            if (finish && !page.session.busy && !page.session.editing) {
-                report("已擦除 ${delta.touched} 笔 · 本页 ${visibleCount} 笔")
-            }
-        }
-    }
 
     private fun repair(changed: Collection<Stroke>) {
         history?.repair(changed, strokes)
@@ -182,19 +150,14 @@ class InkView(
     }
 
     private fun cancel(message: String): Boolean {
-        if (eraseStarted) page.session.send(InkChange.Cancel)
+        eraser?.cancel()
         return finish(message)
     }
 
     private fun finish(message: String?): Boolean {
-        if (batchPosted) {
-            removeCallbacks(flushErase)
-            batchPosted = false
-        }
-        eraseStarted = false
+        eraser = null
         active = MotionEvent.INVALID_POINTER_ID
         page.session.finish()
-        cursorPoint = null
         preview = mutableListOf()
         parent?.requestDisallowInterceptTouchEvent(false)
         invalidate()
@@ -299,57 +262,14 @@ class InkView(
         canvas.translate(zoom.x * width, zoom.y * height)
         canvas.scale(zoom.scale, zoom.scale)
         canvas.enterPage(space, width)
-        if (current.erasing) {
-            cursorPoint?.let {
+        val input = eraser
+        if (input != null) {
+            input.cursor?.let {
                 val unit = space.displayWidth / (width * zoom.scale)
                 cursor.strokeWidth = 2f * resources.displayMetrics.density * unit
-                canvas.drawCircle(it.x, it.y, radius * unit, cursor)
+                canvas.drawCircle(it.x, it.y, input.radius, cursor)
             }
-        } else with(current.brush) { pen.draw(canvas, preview, preset, baseWidth, color.argb) }
+        } else pen.preview(canvas, preview, current.brush)
         canvas.restore()
-    }
-}
-
-/** Rasterize in display coordinates. Memory depends on view size, not magnification. */
-private class InkLayer(private val width: Int, private val height: Int, val window: PdfWindow, private val space: PageSpace) {
-    private val factor = minOf(1f, 2048f / maxOf(width, height))
-    val bitmap = createBitmap(maxOf(1, (width * factor).roundToInt()), maxOf(1, (height * factor).roundToInt()))
-    private val canvas = Canvas(bitmap).apply {
-        scale(bitmap.width.toFloat() / this@InkLayer.width, bitmap.height.toFloat() / this@InkLayer.height)
-        translate(window.x * this@InkLayer.width, window.y * this@InkLayer.height)
-        scale(window.scale, window.scale)
-        enterPage(space, this@InkLayer.width)
-    }
-    private val pen = InkPen()
-    private var count = 0
-
-    fun append(stroke: Stroke) {
-        draw(stroke)
-        count++
-    }
-
-    private fun draw(stroke: Stroke) {
-        for (part in stroke.visible) pen.draw(canvas, part.points, stroke.brush, stroke.width, stroke.color)
-    }
-
-    fun repair(changed: Collection<Stroke>, strokes: List<Stroke>) {
-        val dirty = RectF()
-        val margin = 3f * space.displayWidth / (width * factor * window.scale)
-        for (stroke in changed) for (part in stroke.visible) {
-            dirty.union(part.left - margin, part.top - margin, part.right + margin, part.bottom + margin)
-        }
-        canvas.save()
-        if (canvas.clipRect(dirty)) {
-            canvas.drawColor(0, PorterDuff.Mode.CLEAR)
-            for (stroke in strokes) {
-                if (stroke.visible.any { dirty.intersects(it.left, it.top, it.right, it.bottom) }) draw(stroke)
-            }
-        }
-        canvas.restore()
-        count = strokes.size
-    }
-
-    fun catchUp(strokes: List<Stroke>) {
-        while (count < strokes.size) append(strokes[count])
     }
 }

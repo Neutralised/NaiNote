@@ -11,6 +11,7 @@ import androidx.test.core.app.ActivityScenario
 import app.nainote.core.NoteSession
 import app.nainote.core.InkRange
 import app.nainote.feature.ink.Eraser
+import app.nainote.feature.ink.Freehand
 import app.nainote.feature.ink.InkTools
 import app.nainote.feature.ink.InkPoint
 import app.nainote.feature.ink.InkPage
@@ -53,6 +54,39 @@ class InkInputTest {
     }
 
     private fun InkView.image() = createBitmap(width, height).also { draw(Canvas(it)) }
+
+    @Test fun fractionalCapUsesCoreRadiiAfterRestoringClampedPressure() {
+        val line = Stroke(listOf(InkPoint(0f, .5f, 0f), InkPoint(1f, .5f, 1f)),
+            brush = Freehand(1f), width = .2f)
+        withPage(listOf(line), InkRange(.5, 1.0)) { view ->
+            // The core interpolates radii 8 and 200 px. Evaluating mean pressure gives only 100 px.
+            val image = view.image()
+            assertTrue(Color.alpha(image.getPixel(500, 602)) > 100)
+            assertTrue(Color.alpha(image.getPixel(500, 606)) == 0)
+        }
+    }
+
+    @Test fun repeatedPartialGesturePreservesRedoAndTheOriginalGap() = withPage { view ->
+        view.send(MotionEvent.ACTION_DOWN, 100f, 500f, .5f)
+        view.send(MotionEvent.ACTION_UP, 900f, 500f, .5f)
+        fun cut() {
+            view.tools = InkTools(eraser = Eraser.Partial)
+            view.send(MotionEvent.ACTION_DOWN, 500f, 300f, .5f)
+            view.send(MotionEvent.ACTION_UP, 500f, 700f, .5f)
+        }
+        cut()
+        val gap = view.page.objects.first().visible.map { it.span }
+        assertTrue(gap.size == 2)
+        view.tools = InkTools()
+        view.send(MotionEvent.ACTION_DOWN, 500f, 500f, .5f)
+        view.send(MotionEvent.ACTION_UP, 500f, 500f, .5f)
+        val session = view.page.session
+        assertTrue(session.undo())
+        cut()
+        assertTrue(gap == view.page.objects.first().visible.map { it.span })
+        assertTrue(session.canRedo && session.redo())
+        assertTrue(Color.alpha(view.image().getPixel(500, 500)) > 0)
+    }
 
     @Test fun stylusInputSurvivesCoreSnapshotAndRedraw() {
         val (bytes, original) = NoteSession().use { note ->

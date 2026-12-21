@@ -54,7 +54,7 @@ class StylusTest {
 
     private fun snapshot(): ByteArray {
         val note = currentNote()
-        val result = ui.runOnIdle { note.reader.pdfSnapshot() }
+        val result = ui.runOnIdle { note.pdfSnapshot() }
         return runBlocking { withTimeout(10000) { result.await() } }
     }
 

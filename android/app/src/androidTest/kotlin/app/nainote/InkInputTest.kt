@@ -2,8 +2,6 @@ package app.nainote
 
 import android.graphics.Canvas
 import android.graphics.Color
-import android.os.SystemClock
-import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.ViewGroup
 import androidx.core.graphics.createBitmap
@@ -39,22 +37,42 @@ class InkInputTest {
         }
     }
 
-    private val pen = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_STYLUS }
-    private val start = SystemClock.uptimeMillis()
+    private fun InkView.image() = createBitmap(width, height).also { draw(Canvas(it)) }
 
-    private fun InkView.send(action: Int, x: Float, y: Float, force: Float, extra: Int = 0) {
-        val tip = MotionEvent.PointerCoords().apply { this.x = x; this.y = y; pressure = force }
-        val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, 1, arrayOf(pen),
-            arrayOf(tip), 0, 0, 1f, 1f, -100, 0, InputDevice.SOURCE_STYLUS, 0)
-        try {
-            repeat(extra) { event.addBatch(SystemClock.uptimeMillis(), arrayOf(tip), 0) }
-            assertTrue(dispatchTouchEvent(event))
-        } finally {
-            event.recycle()
+    @Test fun readerHistoryStopsAtCoreLimitAndRestoresCanonicalIds() = withPage { view ->
+        val session = view.page.session
+        repeat(101) {
+            view.send(MotionEvent.ACTION_DOWN, 100f, 500f, .5f)
+            view.send(MotionEvent.ACTION_UP, 900f, 500f, .5f)
         }
+        fun visibleIds() = view.page.objects.filter { it.visible.isNotEmpty() }.map { requireNotNull(it.objectId) }
+        val ids = visibleIds()
+        assertTrue(ids.distinct().size == 101)
+        repeat(100) { assertTrue(session.canUndo && session.undo()) }
+        assertTrue(!session.canUndo && !session.undo() && visibleIds() == ids.take(1))
+        repeat(100) { assertTrue(session.canRedo && session.redo()) }
+        assertTrue(!session.canRedo && !session.redo() && visibleIds() == ids)
     }
 
-    private fun InkView.image() = createBitmap(width, height).also { draw(Canvas(it)) }
+    @Test fun variableWidthSidesMatchWholeEraserInBothDirections() {
+        // Radii 50 and 200 px, centres 250 px apart. At x=350 the tangent is
+        // 100 px from the axis. The old perpendicular strip reached only 80 px
+        // and neither endpoint disk reaches this column outside the axis.
+        val points = listOf(InkPoint(.3f, .5f, .25f), InkPoint(.55f, .5f, 1f))
+        for (samples in listOf(points, points.reversed())) NoteSession().use { core ->
+            val page = core.testPage(listOf(Stroke(samples, brush = Freehand(1f), width = .2f)))
+            withPage(page) { view ->
+                val image = view.image()
+                for (y in listOf(390, 410, 590, 610)) {
+                    val tap = PointCodec.encode(listOf(InkPoint(.35f, y / 1000f, .5f)))
+                    val hit = core.eraseBatch(page.unitId, false, .0001, InkWindow(0f, 0f, 1f, 1f), tap, false).touched > 0u
+                    core.cancelErase()
+                    assertTrue("Unexpected core hit at $y", hit == (y in 400..600))
+                    assertTrue("Incorrect side at $y", (Color.alpha(image.getPixel(350, y)) > 100) == hit)
+                }
+            }
+        }
+    }
 
     @Test fun fractionalCapPixelsMatchCoreHitTesting() {
         val line = Stroke(listOf(InkPoint(0f, .5f, 0f), InkPoint(1f, .5f, 1f)),

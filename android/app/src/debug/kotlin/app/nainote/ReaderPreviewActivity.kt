@@ -52,6 +52,7 @@ class PreviewNote {
     internal val reader = ReaderSession()
     var failure by mutableStateOf<CoreException?>(null)
     val session get() = reader.ink
+    fun pdfSnapshot() = reader.pdfSnapshot()
     var fixture by mutableStateOf<Fixture?>(null)
     var status by mutableStateOf("手写笔书写 · 手指滚动 · 笔迹仅本次预览有效")
 }

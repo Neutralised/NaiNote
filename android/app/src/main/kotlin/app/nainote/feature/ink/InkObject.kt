@@ -20,7 +20,7 @@ internal fun Canvas.enterPage(space: PageSpace, widthPx: Int) {
     scale(units, units)
 }
 
-/** Opaque round freehand. Connect normal offsets at the two endpoint radii. */
+/** The sweep of linearly interpolated disks is the convex hull of the endpoint disks. */
 internal class InkPen {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val strip = Path()
@@ -40,22 +40,29 @@ internal class InkPen {
             val b = points[i]
             val dx = b.x - a.x
             val dy = b.y - a.y
-            val length = sqrt(dx * dx + dy * dy)
+            val distance2 = dx * dx + dy * dy
             val r0 = previousRadius
             val r1 = radius(i)
             previousRadius = r1
-            if (length == 0f) {
-                // A stationary pen can deposit more ink as pressure increases.
+            val dr = r0 - r1
+            if (distance2 <= dr * dr) {
+                // Containment includes stationary pressure changes. The start disk is already drawn.
                 if (r1 > r0) canvas.drawCircle(b.x, b.y, r1, paint)
                 continue
             }
-            val nx = -dy / length
-            val ny = dx / length
+            // A common tangent's unit normal n satisfies n · (b - a) = r0 - r1.
+            // Resolve both normals along the edge and its perpendicular, without angles.
+            val along = dr / distance2
+            val across = sqrt(distance2 - dr * dr) / distance2
+            val x1 = dx * along - dy * across
+            val y1 = dy * along + dx * across
+            val x2 = dx * along + dy * across
+            val y2 = dy * along - dx * across
             strip.rewind()
-            strip.moveTo(a.x + nx * r0, a.y + ny * r0)
-            strip.lineTo(b.x + nx * r1, b.y + ny * r1)
-            strip.lineTo(b.x - nx * r1, b.y - ny * r1)
-            strip.lineTo(a.x - nx * r0, a.y - ny * r0)
+            strip.moveTo(a.x + x1 * r0, a.y + y1 * r0)
+            strip.lineTo(b.x + x1 * r1, b.y + y1 * r1)
+            strip.lineTo(b.x + x2 * r1, b.y + y2 * r1)
+            strip.lineTo(a.x + x2 * r0, a.y + y2 * r0)
             strip.close()
             canvas.drawPath(strip, paint)
             canvas.drawCircle(b.x, b.y, r1, paint)

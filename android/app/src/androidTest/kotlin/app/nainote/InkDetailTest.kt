@@ -3,6 +3,7 @@ package app.nainote
 import android.graphics.Canvas
 import android.graphics.Color
 import android.os.Bundle
+import android.view.MotionEvent
 import androidx.core.graphics.createBitmap
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
@@ -35,7 +36,8 @@ class InkDetailTest {
                 view.layout(0, 0, 800, 800)
                 view.setViewport(4f, -1.5f, -1.5f)
                 scaled = draw()
-                view.page.add(line(.5625f))
+                view.send(MotionEvent.ACTION_DOWN, 80f, 600f, .6f)
+                view.send(MotionEvent.ACTION_UP, 720f, 600f, .6f)
             }
             val deadline = android.os.SystemClock.elapsedRealtime() + 5000
             var sharp = scaled

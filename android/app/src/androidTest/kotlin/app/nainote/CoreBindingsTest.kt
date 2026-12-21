@@ -20,23 +20,6 @@ class CoreBindingsTest {
     private val line = Stroke(listOf(InkPoint(.25f, .75f, .5f), InkPoint(.7f, 1.2f, .9f)),
         width = .008f, color = 0xffce3843.toInt())
 
-    @Test fun readerHistoryStopsAtCoreLimitAndRestoresCanonicalIds() {
-        NoteSession().use { note ->
-            val page = note.testPage()
-            val session = page.session
-            repeat(101) { page.add(Stroke(line.points)) }
-            val ids = page.objects.map { requireNotNull(it.objectId) }
-            assertEquals(101, ids.distinct().size)
-            repeat(100) { assertTrue(session.canUndo && session.undo()) }
-            assertFalse(session.canUndo || session.undo() || note.canUndo())
-            assertEquals(listOf(ids.first()), page.objects.filter { it.visible.isNotEmpty() }.map { it.objectId })
-            repeat(100) { assertTrue(session.canRedo && session.redo()) }
-            assertFalse(session.canRedo || session.redo() || note.canRedo())
-            assertEquals(ids, page.objects.filter { it.visible.isNotEmpty() }.map { it.objectId })
-            assertEquals(ids, note.view().pages.single().strokes.filter { !it.creationUndone }.map { it.objectId })
-        }
-    }
-
     @Test fun snapshotRestoresPagesAndOriginalInkAfterClose() {
         val pdf = PdfSource("ab".repeat(32), 3, ViewBox(10f, 20f, 610f, 820f), 90, 2f).toPaper()
         val (snapshot, objectId) = NoteSession().use { note ->

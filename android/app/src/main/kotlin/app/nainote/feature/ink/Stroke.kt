@@ -1,8 +1,6 @@
 package app.nainote.feature.ink
 
 import app.nainote.core.InkRange
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import kotlin.math.ceil
 import kotlin.math.max
 
@@ -32,70 +30,64 @@ data class InkTools(val brush: Brush = Brush(), val eraser: Eraser? = null, val 
 /** Read-only drawing data. The core owns masks and returns the visible ranges.
  * Pending pen input can be drawn immediately, before its canonical ID arrives. */
 class Stroke private constructor(val points: List<InkPoint>, val brush: Freehand, val width: Float,
-                                 val color: Int, val objectId: String?, ranges: List<InkRange>,
-                                 private val radii: FloatArray) {
-    constructor(samples: List<InkPoint>, brush: Freehand = Freehand(), width: Float = .0045f,
-                color: Int = 0xFF3553CD.toInt()) : this(samples.toList(), brush, width, color, null,
-        full(samples), FloatArray(samples.size) { brush.diameter(width, samples[it].pressure) / 2 })
+                                 val color: Int, objectId: String?, ranges: List<InkRange>) {
+    constructor(samples: List<InkPoint>, objectId: String? = null, brush: Freehand = Freehand(),
+                width: Float = .0045f, color: Int = 0xFF3553CD.toInt(),
+                ranges: List<InkRange> = listOf(InkRange(0.0, max(1, samples.lastIndex).toDouble()))) :
+        this(samples.toList(), brush, width, color, objectId, ranges)
 
-    init { require(points.isNotEmpty() && width.isFinite() && width > 0 && radii.size == points.size) }
+    init { require(points.isNotEmpty() && width.isFinite() && width > 0) }
 
+    // Only the main-thread ID binding changes. The drawing data stays immutable.
+    var objectId = objectId
+        internal set
     val pointsBin get() = PointCodec.encode(points)
-    val visible = ranges.map { VisiblePart(it, points, radii) }
+    val visible = ranges.map { VisiblePart(it, path(it), points, brush, width) }
 
-    internal fun projected(ranges: List<InkRange>) = Stroke(points, brush, width, color, objectId, ranges, radii)
+    internal fun projected(ranges: List<InkRange>) = Stroke(points, brush, width, color, objectId, ranges)
 
-    internal fun confirmed(id: String, bytes: ByteArray) =
-        committed(points, brush, width, color, id, full(points), bytes)
-
-    internal fun sameRadii(other: Stroke) = radii.contentEquals(other.radii)
-
-    companion object {
-        private fun full(points: List<InkPoint>) = listOf(InkRange(0.0, max(1, points.lastIndex).toDouble()))
-
-        internal fun committed(points: List<InkPoint>, brush: Freehand, width: Float, color: Int,
-                               id: String, ranges: List<InkRange>, bytes: ByteArray): Stroke {
-            require(bytes.size == points.size * Float.SIZE_BYTES)
-            val radii = FloatArray(points.size)
-            ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(radii)
-            return Stroke(points, brush, width, color, id, ranges, radii)
+    // Reuse the original samples and interpolate only the two cut endpoints.
+    private fun path(span: InkRange): List<InkPoint> {
+        if (points.size == 1 || (span.start == 0.0 && span.end == points.lastIndex.toDouble())) return points
+        fun at(t: Double): InkPoint {
+            val i = t.toInt()
+            val a = points[i]
+            if (t == i.toDouble()) return a
+            val b = points[i + 1]
+            fun mix(x: Float, y: Float) = (x + (y.toDouble() - x) * (t - i)).toFloat()
+            return InkPoint(mix(a.x, b.x), mix(a.y, b.y), mix(a.pressure, b.pressure))
+        }
+        val offset = span.start.toInt()
+        val first = at(span.start)
+        val last = at(span.end)
+        return object : AbstractList<InkPoint>() {
+            override val size = ceil(span.end).toInt() - offset + 1
+            override fun get(index: Int) = when (index) {
+                0 -> first
+                lastIndex -> last
+                else -> points[offset + index]
+            }
         }
     }
 }
 
-/** Reuse original samples and radii. Only the two cut endpoints can be fractional. */
-class VisiblePart internal constructor(val span: InkRange, samples: List<InkPoint>, private val radii: FloatArray) {
-    private val offset = span.start.toInt()
-    private fun interpolate(t: Double, values: (Int) -> Float): Float {
-        val i = t.toInt()
-        val a = values(i)
-        return if (t == i.toDouble()) a else (a + (values(i + 1).toDouble() - a) * (t - i)).toFloat()
-    }
+/** The renderer uses the same linear interpolation of tip radii as the core. */
+class VisiblePart internal constructor(val span: InkRange, val points: List<InkPoint>,
+                                       private val samples: List<InkPoint>, private val brush: Freehand, width: Float) {
+    private val base = width.coerceIn(.00001f, 1f)
+    private fun tip(point: InkPoint) = brush.diameter(base, point.pressure) / 2
 
-    private fun at(samples: List<InkPoint>, t: Double): InkPoint {
-        if (t == t.toInt().toDouble()) return samples[t.toInt()]
-        return InkPoint(interpolate(t) { samples[it].x }, interpolate(t) { samples[it].y },
-            interpolate(t) { samples[it].pressure })
-    }
-
-    val points = if (samples.size == 1 || (span.start == 0.0 && span.end == samples.lastIndex.toDouble())) samples
-    else object : AbstractList<InkPoint>() {
-        private val first = at(samples, span.start)
-        private val last = at(samples, span.end)
-        override val size = ceil(span.end).toInt() - offset + 1
-        override fun get(index: Int) = when (index) {
-            0 -> first
-            lastIndex -> last
-            else -> samples[offset + index]
+    internal fun radius(index: Int): Float {
+        val t = when (index) {
+            0 -> span.start
+            points.lastIndex -> span.end
+            else -> return tip(points[index])
         }
-    }
-
-    private val firstRadius = interpolate(span.start, radii::get)
-    private val lastRadius = if (samples.size == 1) firstRadius else interpolate(span.end, radii::get)
-    internal fun radius(index: Int) = when (index) {
-        0 -> firstRadius
-        points.lastIndex -> lastRadius
-        else -> radii[offset + index]
+        val i = t.toInt()
+        if (t == i.toDouble()) return tip(points[index])
+        // Apply the brush limits at both original samples before interpolating a cut.
+        val a = tip(samples[i])
+        return (a + (tip(samples[i + 1]).toDouble() - a) * (t - i)).toFloat()
     }
 
     private val pad = points.indices.maxOf(::radius)

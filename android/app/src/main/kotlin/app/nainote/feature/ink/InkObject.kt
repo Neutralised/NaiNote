@@ -33,15 +33,17 @@ internal class InkPen {
     private inline fun draw(canvas: Canvas, points: List<InkPoint>, color: Int, radius: (Int) -> Float) {
         val first = points.firstOrNull() ?: return
         paint.color = color
-        canvas.drawCircle(first.x, first.y, radius(0), paint)
+        var previousRadius = radius(0)
+        canvas.drawCircle(first.x, first.y, previousRadius, paint)
         for (i in 1 until points.size) {
             val a = points[i - 1]
             val b = points[i]
             val dx = b.x - a.x
             val dy = b.y - a.y
             val length = sqrt(dx * dx + dy * dy)
-            val r0 = radius(i - 1)
+            val r0 = previousRadius
             val r1 = radius(i)
+            previousRadius = r1
             if (length == 0f) {
                 // A stationary pen can deposit more ink as pressure increases.
                 if (r1 > r0) canvas.drawCircle(b.x, b.y, r1, paint)

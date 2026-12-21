@@ -10,6 +10,7 @@ import androidx.core.graphics.createBitmap
 import androidx.test.core.app.ActivityScenario
 import app.nainote.core.NoteSession
 import app.nainote.core.InkRange
+import app.nainote.core.InkWindow
 import app.nainote.feature.ink.Eraser
 import app.nainote.feature.ink.Freehand
 import app.nainote.feature.ink.InkTools
@@ -55,14 +56,23 @@ class InkInputTest {
 
     private fun InkView.image() = createBitmap(width, height).also { draw(Canvas(it)) }
 
-    @Test fun fractionalCapUsesCoreRadiiAfterRestoringClampedPressure() {
+    @Test fun fractionalCapPixelsMatchCoreHitTesting() {
         val line = Stroke(listOf(InkPoint(0f, .5f, 0f), InkPoint(1f, .5f, 1f)),
             brush = Freehand(1f), width = .2f)
-        withPage(listOf(line), InkRange(.5, 1.0)) { view ->
-            // The core interpolates radii 8 and 200 px. Evaluating mean pressure gives only 100 px.
-            val image = view.image()
-            assertTrue(Color.alpha(image.getPixel(500, 602)) > 100)
-            assertTrue(Color.alpha(image.getPixel(500, 606)) == 0)
+        NoteSession().use { core ->
+            val page = core.testPage(listOf(line), InkRange(.5, 1.0))
+            val window = InkWindow(0f, 0f, 1f, 1f)
+            withPage(page) { view ->
+                // The midpoint radius is (8 + 200) / 2 = 104 px. Mean pressure would give 100 px.
+                val image = view.image()
+                for (y in listOf(602, 606)) {
+                    val tap = PointCodec.encode(listOf(InkPoint(.5f, y / 1000f, .5f)))
+                    val hit = core.eraseBatch(page.unitId, false, .0001, window, tap, false).touched > 0u
+                    core.cancelErase()
+                    assertTrue(hit == (y == 602))
+                    assertTrue((Color.alpha(image.getPixel(500, y)) > 100) == hit)
+                }
+            }
         }
     }
 

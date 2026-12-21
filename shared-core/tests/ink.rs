@@ -239,8 +239,6 @@ fn rendering_and_hit_testing_interpolate_the_same_clamped_radii() -> Result<()> 
         },
     ])?;
     let brush = Pen::new(0xff000000, 0.1, 1.)?;
-    let radii = brush.radii(&points).collect::<Vec<_>>();
-    assert!((radii[0] - 0.004).abs() < 1e-7 && (radii[1] - 0.1).abs() < 1e-7);
     let id = doc.add_stroke(page, points, brush)?;
     doc.erase_ranges(page, [(id, vec![range(0.5, 1.)])].into())?;
     // Radius at t=0.5 is 0.052, while evaluating the brush at mean pressure gives 0.05.

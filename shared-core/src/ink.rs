@@ -25,26 +25,14 @@ struct Vertex {
     t: f64,
 }
 
-impl Pen {
-    /// Radius at a recorded sample, in intrinsic page units. Interpolate these
-    /// radii (not pressure) at fractional cuts, including the minimum tip size.
-    pub fn radii(self, points: &Points) -> impl ExactSizeIterator<Item = f32> + '_ {
-        points.iter().map(move |p| self.radius(p))
-    }
-
-    fn radius(self, p: InkPoint) -> f32 {
-        self.width().clamp(0.00001, 1.)
-            * (1. + self.thinning() * (2. * p.pressure - 1.)).clamp(0.08, 2.)
-            / 2.
-    }
-}
-
 impl Vertex {
     fn sample(p: InkPoint, t: usize, pen: Pen) -> Self {
+        let d = pen.width().clamp(0.00001, 1.)
+            * (1. + pen.thinning() * (2. * p.pressure - 1.)).clamp(0.08, 2.);
         Self {
             x: p.u.into(),
             y: p.v.into(),
-            r: pen.radius(p).into(),
+            r: f64::from(d) / 2.,
             t: t as f64,
         }
     }

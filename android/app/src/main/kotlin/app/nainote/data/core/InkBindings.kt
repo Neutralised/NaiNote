@@ -22,8 +22,8 @@ fun NoteSession.appendStroke(unitId: String, stroke: Stroke): String {
     return addStroke(unitId, stroke.pointsBin, stroke.pen())
 }
 
-fun InkStroke.toStroke() = Stroke.committed(PointCodec.decode(pointsBin), Freehand(pen.thinning),
-    pen.width, pen.color.toInt(), objectId, visible, radii)
+fun InkStroke.toStroke() = Stroke(PointCodec.decode(pointsBin), objectId, Freehand(pen.thinning),
+    pen.width, pen.color.toInt(), visible)
 
 internal fun NoteSession.execute(change: InkChange) = when (change) {
     is InkChange.Append -> appendInk(change.unitId, change.stroke.pointsBin, change.stroke.pen())

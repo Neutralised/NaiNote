@@ -1,5 +1,6 @@
 package app.nainote.feature.ink
 
+import android.graphics.RectF
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -66,7 +67,7 @@ class InkSession internal constructor(private val submit: (InkChange, (InkDelta)
 class InkPage internal constructor(internal val session: InkSession, val unitId: String) {
     private val strokes = mutableListOf<Stroke>()
     val objects: List<Stroke> get() = strokes
-    internal val listeners = mutableSetOf<(Collection<Stroke>) -> Unit>()
+    internal val listeners = mutableSetOf<(RectF) -> Unit>()
     private val slots = mutableMapOf<String, Int>()
 
     internal fun add(stroke: Stroke) {
@@ -83,16 +84,15 @@ class InkPage internal constructor(internal val session: InkSession, val unitId:
     }
 
     internal fun applyUpdates(updates: List<InkUpdate>) {
-        val dirty = ArrayList<Stroke>(updates.size * 2)
+        val dirty = RectF()
         for (update in updates) {
             val index = slots.getValue(update.objectId)
             val old = strokes[index]
             val new = old.projected(update.visible)
             strokes[index] = new
-            dirty.add(old)
-            dirty.add(new)
+            old.damage(new, dirty)
         }
-        listeners.forEach { it(dirty) }
+        if (!dirty.isEmpty) listeners.forEach { it(dirty) }
     }
 }
 

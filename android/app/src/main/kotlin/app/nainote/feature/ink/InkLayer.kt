@@ -30,25 +30,22 @@ internal class InkLayer(private val width: Int, private val height: Int, val win
     }
 
     fun append(stroke: Stroke) {
-        draw(stroke)
+        pen.draw(canvas, stroke)
         count++
     }
 
-    private fun draw(stroke: Stroke) {
-        pen.draw(canvas, stroke)
-    }
-
-    fun repair(changed: Collection<Stroke>, strokes: List<Stroke>) {
-        val dirty = RectF()
-        val margin = 3f * space.displayWidth / (width * factor * window.scale)
-        for (stroke in changed) for (part in stroke.visible) {
-            dirty.union(part.left - margin, part.top - margin, part.right + margin, part.bottom + margin)
-        }
+    fun repair(changed: RectF, strokes: List<Stroke>) {
+        val pixel = space.displayWidth / (width * factor * window.scale)
+        val dirty = RectF(changed).apply { inset(-3 * pixel, -3 * pixel) }
         canvas.save()
         if (canvas.clipRect(dirty)) {
             canvas.drawColor(0, PorterDuff.Mode.CLEAR)
+            // Keep an extra pixel of geometry for antialiasing at the rounded clip edge.
+            dirty.inset(-pixel, -pixel)
             for (stroke in strokes) {
-                if (stroke.visible.any { dirty.intersects(it.left, it.top, it.right, it.bottom) }) draw(stroke)
+                if (stroke.visible.any { dirty.intersects(it.left, it.top, it.right, it.bottom) }) {
+                    pen.draw(canvas, stroke, dirty)
+                }
             }
         }
         canvas.restore()

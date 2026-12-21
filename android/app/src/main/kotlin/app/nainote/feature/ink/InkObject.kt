@@ -1,5 +1,6 @@
 package app.nainote.feature.ink
 
+import android.graphics.RectF
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
@@ -31,12 +32,16 @@ internal class InkPen {
     fun preview(canvas: Canvas, points: List<InkPoint>, brush: Brush, color: Int, start: Int = 0) {
         if (points.size <= start) return
         paintStroke(canvas, color) { path ->
-            draw(canvas, points, path, start) { brush.diameter(points[it].pressure) / 2 }
+            draw(canvas, points, path, start, null) { brush.diameter(points[it].pressure) / 2 }
         }
     }
 
-    fun draw(canvas: Canvas, stroke: Stroke) = paintStroke(canvas, stroke.color) { path ->
-        for (part in stroke.visible) draw(canvas, part.points, path, 0, part::radius)
+    fun draw(canvas: Canvas, stroke: Stroke, clip: RectF? = null) = paintStroke(canvas, stroke.color) { path ->
+        for (part in stroke.visible) {
+            if (clip == null || clip.intersects(part.left, part.top, part.right, part.bottom)) {
+                draw(canvas, part.points, path, 0, clip, part::radius)
+            }
+        }
     }
 
     private inline fun paintStroke(canvas: Canvas, color: Int, build: (Path?) -> Unit) {
@@ -53,10 +58,12 @@ internal class InkPen {
         else path.addCircle(point.x, point.y, radius, Path.Direction.CCW)
     }
 
-    private inline fun draw(canvas: Canvas, points: List<InkPoint>, path: Path?, start: Int, radius: (Int) -> Float) {
+    private inline fun draw(canvas: Canvas, points: List<InkPoint>, path: Path?, start: Int, clip: RectF?, radius: (Int) -> Float) {
         val next = maxOf(1, start)
         var previousRadius = radius(next - 1)
-        if (start == 0) disk(canvas, path, points.first(), previousRadius)
+        val first = points.first()
+        if (start == 0 && (clip == null || clip.intersects(first.x - previousRadius, first.y - previousRadius,
+                first.x + previousRadius, first.y + previousRadius))) disk(canvas, path, first, previousRadius)
         for (i in next until points.size) {
             val a = points[i - 1]
             val b = points[i]
@@ -66,6 +73,11 @@ internal class InkPen {
             val r0 = previousRadius
             val r1 = radius(i)
             previousRadius = r1
+            // The swept tip lies inside the convex hull of the two endpoint disks.
+            if (clip != null && (a.x + r0 < clip.left && b.x + r1 < clip.left ||
+                    a.x - r0 > clip.right && b.x - r1 > clip.right ||
+                    a.y + r0 < clip.top && b.y + r1 < clip.top ||
+                    a.y - r0 > clip.bottom && b.y - r1 > clip.bottom)) continue
             val dr = r0 - r1
             if (distance2 <= dr * dr) {
                 // Containment includes stationary pressure changes. The start disk is already drawn.

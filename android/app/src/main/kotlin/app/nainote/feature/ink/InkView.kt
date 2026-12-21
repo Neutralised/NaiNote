@@ -1,5 +1,6 @@
 package app.nainote.feature.ink
 
+import android.graphics.RectF
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
@@ -29,7 +30,7 @@ class InkView(
     private val report: (String) -> Unit
 ) : View(context) {
     private val strokes get() = page.objects
-    private val refresh: (Collection<Stroke>) -> Unit = { dirty ->
+    private val refresh: (RectF) -> Unit = { dirty ->
         // More than one edit may arrive before onDraw catches up with new strokes.
         history?.catchUp(strokes)
         detail?.catchUp(strokes)
@@ -153,7 +154,7 @@ class InkView(
         (x - zoom.x) * space.displayWidth / zoom.scale,
         (y - zoom.y) * space.displayHeight / zoom.scale)
 
-    private fun repair(changed: Collection<Stroke>) {
+    private fun repair(changed: RectF) {
         history?.repair(changed, strokes)
         detail?.repair(changed, strokes)
         requestDetail()

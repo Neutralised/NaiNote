@@ -342,6 +342,25 @@ class InkInputTest {
         }
     }
 
+    @Test fun localRepairRestoresOverlappingInkInDrawingOrder() {
+        // Both long lines cross the dirty rectangle with their endpoints outside it.
+        val line = listOf(InkPoint(.1f, .516f, .5f), InkPoint(.9f, .516f, .5f))
+        val red = Stroke(line, width = .02f, color = 0xffff0000.toInt())
+        val blue = Stroke(line, width = .02f, color = 0x800000ff.toInt())
+        val dot = Stroke(listOf(InkPoint(.5f, .5f, .5f)), width = .02f)
+        withPage(listOf(red, blue, dot)) { view ->
+            val before = view.image()
+            val blend = before.getPixel(500, 516)
+            assertTrue(Color.blue(blend) > Color.red(blend) && Color.red(blend) > 0)
+            view.tools = InkTools(eraser = Eraser.Partial, eraserDiameterDp = 4f)
+            view.send(MotionEvent.ACTION_DOWN, 500f, 500f, .5f)
+            view.send(MotionEvent.ACTION_UP, 500f, 500f, .5f)
+            val after = view.image()
+            assertTrue(Color.alpha(after.getPixel(500, 500)) == 0)
+            for (x in 465..535) assertTrue(after.getPixel(x, 516) == blend)
+        }
+    }
+
     @Test fun partialSweepRepairsZoomAndPreservesSeparateComponents() {
         val line = Stroke(listOf(InkPoint(.1f, .5f, .8f), InkPoint(.9f, .5f, .8f)))
         withPage(listOf(line)) { view ->

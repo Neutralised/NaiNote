@@ -4,13 +4,10 @@ import android.os.Build
 import android.os.Bundle
 import android.view.MotionEvent
 import app.nainote.feature.ink.PenRouter
-import app.nainote.feature.ink.InkOverlay
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -33,8 +30,6 @@ import android.content.Context
 import app.nainote.data.core.ReaderSession
 import kotlinx.coroutines.launch
 import app.nainote.feature.ink.InkTools
-import app.nainote.feature.ink.InkToolbar
-import app.nainote.feature.reader.Reader
 
 class PreviewInk : ViewModel() {
     // One app process, two built-in notes. A reopened Activity waits for the old FIFO to drain.
@@ -127,35 +122,8 @@ class ReaderPreviewActivity : ComponentActivity() {
                             Text("文档会话已停止，请保留本地数据。${failure.message}")
                             return@Column
                         }
-                        InkToolbar(ink.tools, note.session, { id, action ->
-                            val index = fixture?.note?.pages?.indexOfFirst { it.unitId == id } ?: -1
-                            note.status = if (index >= 0) "第 ${index + 1} 页 · $action" else action
-                        }) { ink.tools = it }
-                        Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            Text(note.status, Modifier.weight(1f).padding(end = 8.dp)
-                                .horizontalScroll(rememberScrollState()), maxLines = 1,
-                                style = MaterialTheme.typography.labelMedium)
-                            when {
-                                note.reader.saveError != null -> TextButton(onClick = note.reader::retrySave) {
-                                    Text("保存失败，点击重试", color = MaterialTheme.colorScheme.error)
-                                }
-                                fixture != null -> Text(when {
-                                    note.session.editing -> "编辑中"
-                                    note.session.busy -> "保存中"
-                                    else -> "已保存到本机"
-                                },
-                                    style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                        HorizontalDivider()
-                        val document = fixture
-                        if (document == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-                        else Reader(document.file, document.note, Modifier.fillMaxSize()) { page, ordinal, zoom ->
-                            InkOverlay(router, page.space, zoom, note.session.page(page.unitId), ink.tools) {
-                                note.status = "第 ${ordinal} 页 · $it"
-                            }
-                        }
+                        NoteEditor(router, note.reader, fixture?.file, fixture?.note, ink.tools,
+                            { ink.tools = it }, note.status) { note.status = it }
                     }
                 }
             }

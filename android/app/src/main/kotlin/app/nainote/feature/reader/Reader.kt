@@ -17,6 +17,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.unit.IntSize
@@ -36,9 +38,14 @@ import kotlinx.coroutines.withContext
 
 @Composable
 fun Reader(
-    file: File, note: NoteView, modifier: Modifier = Modifier,
-    overlay: @Composable (Page, Int, PageZoom) -> Unit = { _, _, _ -> }
+    file: File?, note: NoteView, modifier: Modifier = Modifier,
+    overlay: @Composable (WritingPage, Int, PageZoom) -> Unit = { _, _, _ -> }
 ) {
+    if (file == null) {
+        require(note.pages.isEmpty())
+        Pages(null, note, modifier, overlay)
+        return
+    }
     key(file) {
         var pdf by remember { mutableStateOf<OpenPdf?>(null) }
         var error by remember { mutableStateOf<String?>(null) }
@@ -71,7 +78,7 @@ private suspend fun readPdf(failed: (String) -> Unit, read: suspend () -> Unit) 
 }
 
 @Composable
-private fun Pages(pdf: OpenPdf, note: NoteView, modifier: Modifier, overlay: @Composable (Page, Int, PageZoom) -> Unit) {
+private fun Pages(pdf: OpenPdf?, note: NoteView, modifier: Modifier, overlay: @Composable (WritingPage, Int, PageZoom) -> Unit) {
     val state = rememberLazyListState()
     LazyColumn(
         modifier, state = state, horizontalAlignment = Alignment.CenterHorizontally,
@@ -85,18 +92,24 @@ private fun Pages(pdf: OpenPdf, note: NoteView, modifier: Modifier, overlay: @Co
                 item(key = unit.unitId) { NoteCard(preceding, unit) }
                 return@forEach
             }
-            val page = unit as Page
+            val page = unit as WritingPage
             val ordinal = ++number
             item(key = page.unitId) {
                 Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
                     val zoom = rememberSaveable(page.unitId, saver = PageZoom.Saver) { PageZoom() }
                     Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("第 ${ordinal} 页   /   ${note.pages.size}", Modifier.padding(vertical = 8.dp),
+                        Text("第 ${ordinal} 页   /   ${note.sheets.size}", Modifier.padding(vertical = 8.dp),
                             style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.weight(1f))
                         ZoomReset(zoom)
                     }
-                    PageImage(pdf, page, zoom, ordinal, overlay) { target ->
+                    if (page is BlankPage) {
+                        Box(Modifier.fillMaxWidth().aspectRatio(page.space.displayWidth / page.space.displayHeight)
+                            .background(Color.White).pageGestures(zoom)
+                            .semantics { contentDescription = "空白第 $ordinal 页" }) {
+                            overlay(page, ordinal, zoom)
+                        }
+                    } else if (page is Page) PageImage(requireNotNull(pdf), page, zoom, ordinal, overlay) { target ->
                         val index = note.visible.indexOfFirst {
                             it is Page && it.source.hash == page.source.hash && it.source.pageIndex == target
                         }
@@ -120,7 +133,7 @@ private data class Detail(val window: PdfWindow, val image: ImageBitmap)
 @OptIn(FlowPreview::class)
 @Composable
 private fun PageImage(pdf: OpenPdf, page: Page, zoom: PageZoom, ordinal: Int,
-                      overlay: @Composable (Page, Int, PageZoom) -> Unit,
+                      overlay: @Composable (WritingPage, Int, PageZoom) -> Unit,
                       navigate: (Int) -> Unit) = key(pdf, page) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()

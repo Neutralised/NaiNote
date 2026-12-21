@@ -24,10 +24,18 @@ data class PdfSource(val hash: String, val pageIndex: Int, val viewBox: ViewBox,
     }
 }
 
+sealed interface WritingPage : NoteUnit {
+    val space: PageSpace
+}
+
+data class BlankPage(override val unitId: String, override val space: PageSpace) : WritingPage {
+    override val hiddenBy = emptySet<String>()
+}
+
 data class Page(override val unitId: String, val source: PdfSource, val extraRotation: Int = 0,
-                override val hiddenBy: Set<String> = emptySet()) : NoteUnit {
+                override val hiddenBy: Set<String> = emptySet()) : WritingPage {
     init { require(extraRotation in turns) }
-    val space = PageSpace(source.height / source.width, extraRotation)
+    override val space = PageSpace(source.height / source.width, extraRotation)
 }
 
 /** Width-based intrinsic coordinates. Source rotation is already applied by PDFium. */
@@ -64,5 +72,6 @@ class NoteView(val units: List<NoteUnit>) {
         require(ids.none { it.isBlank() } && ids.distinct().size == ids.size)
     }
     val visible = units.filter { it.hiddenBy.isEmpty() }
-    val pages = visible.filterIsInstance<Page>()
+    val sheets = visible.filterIsInstance<WritingPage>()
+    val pages = sheets.filterIsInstance<Page>()
 }

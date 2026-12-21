@@ -11,7 +11,7 @@ rustup target add aarch64-linux-android x86_64-linux-android
 
 后两条命令需要连接测试设备。至少在 API 37 模拟器上运行一次完整的仪器测试，检查 Espresso 能否正常初始化。Compose 运行库和 UI 测试由 `gradle/libs.versions.toml` 中的同一份 Compose BOM 管理。可用 `./gradlew :app:dependencyInsight --configuration debugAndroidTestRuntimeClasspath --dependency espresso-core` 检查实际解析版本。
 
-调试包位于 `app/build/outputs/apk/debug/app-debug.apk`。启动后顶部显示系统报告的 API 和 ABI 列表。点击第 1 页下的批注卡，检查长正文和公式源码，收起后向下滚动。第 2 页有短批注，第 3 页没有批注卡，第 4 页可展开末页批注。
+调试包位于 `app/build/outputs/apk/debug/app-debug.apk`。启动后进入本地笔记库。点击“样本”可查看系统报告的 API 和 ABI 列表。点击第 1 页下的批注卡，检查长正文和公式源码，收起后向下滚动。第 2 页有短批注，第 3 页没有批注卡，第 4 页可展开末页批注。
 
 ## PDFium 构建与验证
 
@@ -21,12 +21,12 @@ rustup target add aarch64-linux-android x86_64-linux-android
 
 PDFium 调用在后台串行执行。只读文件描述符在文档关闭后释放，每次绘制或查找链接后释放页面。整页与高清局部按相同的视窗变换绘制，表单控件另绘一次。仅手指轻点触发链接，内部目标选择阅读顺序中的首个可见副本，HTTP 和 HTTPS 交给系统浏览器。未提供表单填写或原件编辑。
 
-调试包默认打开四页定位样本。点击顶部“PDF 组件”切换至[双页参考样本](../docs/assets/pdf_reference.pdf)，点击“定位样本”返回。`PdfReferenceTest` 检查裁剪与旋转后的靶心、高清窗口、蓝框、表单区域字迹、缺失外观提示和重排后的链接跳转。原版样本第二页应显示一个蓝框和一份 `42`，没有保存外观的便签即使显示默认图标也应保留提示。像素测试不识别具体文本或重复叠绘，需目视核对。
+从笔记库进入“样本”后默认打开四页定位样本。点击顶部“PDF 组件”切换至[双页参考样本](../docs/assets/pdf_reference.pdf)，点击“定位样本”返回。`PdfReferenceTest` 检查裁剪与旋转后的靶心、高清窗口、蓝框、表单区域字迹、缺失外观提示和重排后的链接跳转。原版样本第二页应显示一个蓝框和一份 `42`，没有保存外观的便签即使显示默认图标也应保留提示。像素测试不识别具体文本或重复叠绘，需目视核对。
 
 ## 代码边界
 
 - `app/src/main/kotlin/app/nainote/feature/reader` 按 `NoteView` 的可见单元顺序组织页面和独立 Markdown 章节，负责底图对齐、PDF 后台渲染和连续阅读。位图长边最多 1800 像素。
-- `app/src/debug` 提供启动入口，读取[本地样本](../tests/fixtures/v2/reader/reader.json)。`fixtureVersion` 只标识调试格式。样本的 `units` 和已排版的 `blocks` 是共享核心只读视图的本地投影，不编码 Loro 操作。当前预览绑定一份校验过摘要的 PDF，支持选页、重复引用、重排和独立折叠。Release 目前没有启动入口。
+- `app/src/debug` 提供可选的样本入口，读取[本地样本](../tests/fixtures/v2/reader/reader.json)。`fixtureVersion` 只标识调试格式。样本的 `units` 和已排版的 `blocks` 是共享核心只读视图的本地投影，不编码 Loro 操作。当前预览绑定一份校验过摘要的 PDF，支持选页、重复引用、重排和独立折叠。Debug 与 Release 共用 `LibraryActivity`，Release 不打包样本。
 - `app/src/test` 检查页面组合与无效输入。`app/src/androidTest` 检查可见交互，并从渲染位图读取四页共 20 个橙心。样本分别旋转 0°、90°、180°、270°，后三页带偏移裁剪。`targets` 使用旋转裁剪后左上角为原点的归一化坐标。
 
 调试包使用 Room 保存两份内置样本的手写编辑，支持导出核心快照。Ktor 已声明依赖，尚未接入网络或公式排版。
@@ -92,15 +92,23 @@ NoteSession.fromSnapshot(snapshot).use { copy ->
 
 `pdfSnapshot()` 等待先前的写入完成，手势未结束时拒绝生成快照。快照包含 PDF 页面描述、原始笔迹和遮挡，不包含 PDF 原件、Markdown 或本地撤销栈。
 
-## 调试样本的本地保存
+## 离线笔记库与 PDF 导入
 
-`preview.db` 仅供单进程预览使用。样本名与 PDF 的 SHA-256 共同标识副本。替换内置 PDF 后将打开独立副本，旧数据保留。原件在 `filesDir` 中按摘要存放，可从 APK 重新生成。卸载应用或清除应用数据会删除笔记。自动化测试使用独立库，建议在模拟器运行，Gradle 设备测试可能卸载应用。
+- 点击“新建笔记”，填写标题和页数。默认一页，创建对话框允许一次创建 1 至 100 页，纸张比例由 `shared-core` 的 `Canvas::A4` 提供。空白页直接使用核心的 `Paper.Blank`，与 PDF 页面共用缩放、笔迹、擦除、历史和自动保存。
+- 点击“导入 PDF”，通过系统文件选择器授权单个文件。导入时按流复制和计算 SHA-256，单个文件最多 200 MiB。PDFium 逐页读取有效页框和源旋转，核心校验页面并分配 ID。当前 PDFium 桥没有单独读取自定义 `/UserUnit`，使用默认值 1。原件写入并同步后原子移入应用私有目录。导入完成后不再依赖原 URI。相同字节复用同一个私有文件路径，每次导入都会创建独立的正文和目录条目。数据库事务失败时可能留下未引用的私有原件。
+- 按最近修改时间展示本地笔记，支持按标题筛选、重命名、移入回收站和恢复。允许同名，使用 `docId` 区分。退出阅读器后当前会话的撤销栈清空。旋屏沿用原会话。
+- `WorkspaceDoc` 以 Loro `entries` 树管理根目录笔记的 `kind`、`docId`、`name` 和 `trashed`，通过 UniFFI `WorkspaceSession` 读写。`NoteDoc` 管理正文。新建时在同一 Room 事务内写入工作区、正文初始快照、写入者、待同步标记、本地列表信息和可选 PDF 引用。工作区每次目录修改保存完整快照，笔迹编辑仅追加正文增量和更新时间。`note_stats` 只保留文档 ID、时间、页数和是否为 PDF。
+- 当前只支持一个本机工作区，目录恢复接口仅接受连续的本地历史。文件夹、移动、永久删除、账号、远程工作区校验与同步尚未接入。请勿把本地工作区快照恢复接口用于接收外部数据。
+
+## 本地保存与升级
+
+沿用 `preview.db`，Room 从版本 1 升至 2 时增加 `note_stats` 并保留样本数据。调试样本独立于个人笔记库。样本名与 PDF 的 SHA-256 共同标识副本。替换内置 PDF 后将打开独立副本，旧数据保留。原件在 `filesDir` 中按摘要存放，仅调试样本可从 APK 重新生成。卸载应用或清除应用数据会删除笔记。自动化测试使用独立库，建议在模拟器运行，Gradle 设备测试可能卸载应用。
 
 - 首次打开时，在同一事务写入初始快照、版本向量、写入者和 PDF 引用。每份样本有独立的进程内写锁。正常退出后，后台队列完成已接收的动作并释放锁。
-- 完成书写、有效擦除、撤销或重做后，从上次落盘的版本导出一条 Loro 更新。日志、写入者计数、位置和待同步标记一起提交。样本原件引用固定。没有网络同步、账号或文件导入。
+- 完成书写、有效擦除、撤销或重做后，从上次落盘的版本导出一条 Loro 更新。日志、写入者计数、位置和待同步标记一起提交。样本原件引用固定。用户导入的 PDF 引用也在创建时登记。
 - 显示“已保存到本机”表示事务成功。保存失败时暂停新手势，在当前会话中释放空间后点击重试。重试复用原更新。强制停止进程或关闭失败的会话会丢失尚未提交的编辑。
 - 再次打开时检查记录长度、摘要与日志连续性，调用 `NoteSession.recover`，校验写入者、文档和页面后重建绘制缓存。记录损坏时停止打开，保留原记录。当前只生成初始快照，冷启动时回放全部增量，耗时和峰值内存会随编辑历史增长。
 
-`LocalNoteTest` 覆盖关闭重开、继续写入、副本隔离与损坏日志。`StylusTest` 使用 SQLite 触发器验证事务回滚和重试，并检查排队中的重做在重开后保留局部擦除。
+`NoteLibraryTest` 覆盖升级、同名笔记、回收恢复、重复导入、错误 PDF 与目录写入失败回滚。`LocalNoteTest` 覆盖关闭重开、继续写入、副本隔离与损坏日志。`StylusTest` 使用 SQLite 触发器验证事务回滚和重试，并检查排队中的重做在重开后保留局部擦除。
 
 运行 `InkInputTest.readerHistoryStopsAtCoreLimitAndRestoresCanonicalIds` 检查 101 笔下的撤销上限和重做。`InkInputTest.fractionalCapPixelsMatchCoreHitTesting` 比较变压断口像素与核心命中结果。`StylusTest.partialEraseRoundTripsThroughReaderSnapshot` 比较即时预览与重开快照的可见区间。`CoreBindingsTest.rangeHistoryIsLocalAcrossPagesAndSurvivesRemoteEdits` 检查跨页撤销和远端擦除的保留。

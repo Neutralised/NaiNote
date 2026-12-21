@@ -2,6 +2,8 @@ package app.nainote.data.local
 
 import android.content.Context
 import androidx.room.*
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import app.nainote.core.NoteSession
 import app.nainote.core.Writer
 import java.security.MessageDigest
@@ -33,40 +35,92 @@ internal class Head(@PrimaryKey val replica: String, val position: Long, val doc
 }
 
 @Entity(tableName = "assets")
-internal class PdfAsset(@PrimaryKey val hash: String, val fileName: String, val length: Long, val pageCount: Int)
+internal data class PdfAsset(@PrimaryKey val hash: String, val fileName: String, val length: Long, val pageCount: Int)
 
-// The preview has exactly one immutable PDF per note.
+@Entity(tableName = "note_stats")
+internal data class NoteStats(@PrimaryKey val docId: String, val modified: Long, val pages: Int, val pdf: Boolean)
+
+// An imported note references one immutable PDF. Blank notes have no reference.
 @Entity(tableName = "asset_refs")
 internal class PdfRef(@PrimaryKey val replica: String, val hash: String)
 
+internal class SnapshotChunk(@Embedded val checkpoint: Checkpoint, val actualSize: Int)
+
 @Dao
 internal interface Journal {
-    @Query("SELECT * FROM checkpoints WHERE replica = :id") fun checkpoint(id: String): Checkpoint?
+    // Read large PDF snapshots in slices smaller than Android's SQLite CursorWindow.
+    @Query("SELECT replica, position, version, length, digest, length(bytes) AS actualSize, substr(bytes, 1, 1048576) AS bytes FROM checkpoints WHERE replica = :id")
+    fun firstChunk(id: String): SnapshotChunk?
+    @Query("SELECT substr(bytes, :offset, 1048576) FROM checkpoints WHERE replica = :id")
+    fun chunk(id: String, offset: Int): ByteArray
     @Query("SELECT * FROM writers WHERE replica = :id") fun head(id: String): Head?
     @Query("SELECT * FROM updates WHERE replica = :id ORDER BY position") fun updates(id: String): List<UpdateRecord>
     @Query("SELECT assets.* FROM assets JOIN asset_refs USING(hash) WHERE replica = :id") fun asset(id: String): PdfAsset?
 
-    @Insert fun create(checkpoint: Checkpoint, head: Head, ref: PdfRef)
+    @Query("SELECT * FROM note_stats ORDER BY modified DESC, docId DESC") fun stats(): List<NoteStats>
+    @Query("UPDATE note_stats SET modified = :time WHERE docId = :id") fun touch(id: String, time: Long): Int
+    @Insert fun insert(stats: NoteStats)
+    @Upsert fun saveDirectory(checkpoint: Checkpoint, head: Head)
+    @Insert fun create(checkpoint: Checkpoint, head: Head)
+    @Insert fun reference(ref: PdfRef)
     @Insert(onConflict = OnConflictStrategy.IGNORE) fun register(asset: PdfAsset)
     @Insert fun append(record: UpdateRecord)
     @Update fun advance(head: Head): Int
 }
 
-@Database(entities = [Checkpoint::class, UpdateRecord::class, Head::class, PdfAsset::class, PdfRef::class],
-    version = 1, exportSchema = false)
+@Database(entities = [Checkpoint::class, UpdateRecord::class, Head::class, PdfAsset::class, PdfRef::class, NoteStats::class],
+    version = 2, exportSchema = false)
 internal abstract class NoteDatabase : RoomDatabase() {
     abstract fun journal(): Journal
 
     companion object {
-        fun open(context: Context, name: String) = Room.databaseBuilder(context, NoteDatabase::class.java, name).build()
+        private val library = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""CREATE TABLE note_stats (docId TEXT NOT NULL PRIMARY KEY,
+                    modified INTEGER NOT NULL, pages INTEGER NOT NULL, pdf INTEGER NOT NULL)""")
+            }
+        }
+        fun open(context: Context, name: String) = Room.databaseBuilder(context, NoteDatabase::class.java, name)
+            .addMigrations(library).build()
     }
 }
 
+internal fun Journal.checkpoint(id: String): Checkpoint? {
+    val first = firstChunk(id) ?: return null
+    val record = first.checkpoint
+    val payload = record.snapshot
+    check(payload.length == first.actualSize) { "本地快照长度不符" }
+    if (payload.bytes.size == payload.length) return record
+    val bytes = payload.bytes.copyOf(payload.length)
+    var offset = payload.bytes.size
+    while (offset < bytes.size) {
+        val next = chunk(id, offset + 1)
+        check(next.isNotEmpty()) { "本地快照不完整" }
+        next.copyInto(bytes, offset)
+        offset += next.size
+    }
+    return Checkpoint(id, record.position, record.version, Payload(bytes, bytes.size, payload.digest))
+}
+
 /** Used only by the serial worker holding the replica's write lock. */
-internal class LocalNote(private val db: NoteDatabase, private val id: String, private val asset: PdfAsset) {
+internal class LocalNote(private val db: NoteDatabase, private val id: String, private val asset: PdfAsset?) {
     private val journal = db.journal()
     private var position = 0L
     private lateinit var version: ByteArray
+
+    fun create(core: NoteSession, stats: NoteStats? = null) {
+        version = core.version()
+        val initial = Checkpoint(id, 0, version, Payload.of(core.snapshot()))
+        val first = core.writerState().head(0)
+        db.runInTransaction {
+            if (asset != null) {
+                journal.register(asset)
+                journal.reference(PdfRef(id, asset.hash))
+            }
+            journal.create(initial, first)
+            if (stats != null) journal.insert(stats)
+        }
+    }
 
     fun open(initialize: NoteSession.() -> Unit): NoteSession {
         val checkpoint = journal.checkpoint(id)
@@ -77,8 +131,7 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
             check(head == null && updates.isEmpty() && pdf == null) { "本地快照缺失" }
             NoteSession()
         } else {
-            check(head != null && pdf?.hash == asset.hash && pdf.length == asset.length &&
-                pdf.fileName == asset.fileName && pdf.pageCount == asset.pageCount) { "本地笔记记录不完整" }
+            check(head != null && pdf == asset) { "本地笔记记录不完整" }
             position = checkpoint.position
             val snapshot = checkpoint.snapshot.read()
             val deltas = updates.map {
@@ -92,13 +145,7 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
         try {
             if (checkpoint == null) {
                 core.initialize()
-                version = core.version()
-                val initial = Checkpoint(id, position, version, Payload.of(core.snapshot()))
-                val first = core.writerState().head(position)
-                db.runInTransaction {
-                    journal.register(asset)
-                    journal.create(initial, first, PdfRef(id, asset.hash))
-                }
+                create(core)
             } else {
                 check(core.writerState() == checkNotNull(head).writer()) { "本地写入历史不一致" }
                 version = core.version()
@@ -123,6 +170,7 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
         return {
             db.runInTransaction {
                 journal.append(update)
+                if (head.docId == id) journal.touch(id, System.currentTimeMillis())
                 check(journal.advance(head) == 1) { "本地写入者记录缺失" }
             }
             position = update.position

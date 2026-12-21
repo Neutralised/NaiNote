@@ -18,6 +18,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+internal const val MAX_PDF_BYTES = 200L * 1024 * 1024
+
 internal data class PdfWindow(val scale: Float, val x: Float, val y: Float) {
     fun relativeTo(previous: PdfWindow): PdfWindow {
         val factor = scale / previous.scale
@@ -49,7 +51,7 @@ private object Pdfium {
 internal suspend fun <T> File.withPdf(block: suspend (OpenPdf) -> T): T = withContext(Dispatchers.IO) {
     ParcelFileDescriptor.open(this@withPdf, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
         val length = fd.statSize
-        if (length !in 1L..200L * 1024 * 1024) throw IOException("Unsupported PDF size")
+        if (length !in 1L..MAX_PDF_BYTES) throw IOException("Unsupported PDF size")
         val pdf = engine.withLock { OpenPdf(Pdfium.open(fd.fd, length.toInt())) }
         try {
             block(pdf)
@@ -87,6 +89,10 @@ internal class OpenPdf(private val handle: Long) {
                 Pdfium.unload(handle)
             }
         }
+    }
+
+    suspend fun source(hash: String, index: Int): PdfSource = read(index) { g ->
+        PdfSource(hash, index, ViewBox(g[2], g[3], g[4], g[5]), g[6].toInt())
     }
 
     // Fractions of the displayed page after removing viewport translation and zoom.

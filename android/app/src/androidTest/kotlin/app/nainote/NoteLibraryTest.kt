@@ -1,0 +1,80 @@
+package app.nainote
+
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteException
+import android.net.Uri
+import app.nainote.core.CoreException
+import app.nainote.data.local.NoteLibrary
+import java.io.File
+import java.io.IOException
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+
+class NoteLibraryTest {
+    @get:Rule val storage = PreviewStorage()
+    private fun library() = NoteLibrary(storage.context, storage.name)
+
+    @Test fun offlineNotesRetainIdentityThroughRenameTrashAndRecovery() = runBlocking {
+        val first = library().create("  代数  ", 3)
+        val second = library().create("代数")
+        assertNotEquals(first.docId, second.docId)
+        assertEquals("代数", first.name)
+        assertEquals(3, first.pages)
+        library().trash(first.docId, true)
+        library().rename(second.docId, "分析")
+        val notes = library().list()
+        assertEquals(first.docId, notes.single { it.trashed }.docId)
+        assertEquals("分析", notes.single { !it.trashed }.name)
+        library().trash(first.docId, false)
+        assertTrue(library().list().all { !it.trashed })
+        assertThrows(CoreException.Invalid::class.java) { runBlocking { library().rename(first.docId, " ") } }
+        assertEquals("代数", library().list().single { it.docId == first.docId }.name)
+    }
+
+    @Test fun duplicateImportsHaveSeparateBodiesAndRejectInvalidPdf() = runBlocking {
+        val file = File.createTempFile("lecture", ".pdf", storage.context.cacheDir)
+        try {
+            storage.context.assets.open("reader.pdf").use { input -> file.outputStream().use { input.copyTo(it) } }
+            val uri = Uri.fromFile(file)
+            val a = library().importPdf(uri)
+            val b = library().importPdf(uri)
+            assertTrue(a.pdf && a.pages == 4 && b.docId != a.docId)
+            file.writeText("not a pdf")
+            assertThrows(IOException::class.java) { runBlocking { library().importPdf(uri) } }
+            assertEquals(setOf(a.docId, b.docId), library().list().map { it.docId }.toSet())
+        } finally { file.delete() }
+    }
+
+    @Test fun upgradePreservesExistingPreviewJournal() = runBlocking {
+        val path = storage.context.getDatabasePath(storage.name)
+        // v1 consisted of the five journal tables. Recreate it with a known sample row.
+        library().list()
+        SQLiteDatabase.openDatabase(path.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+            db.execSQL("DROP TABLE note_stats")
+            db.execSQL("INSERT INTO writers VALUES ('reader-old', 1, 'sample', 23, 40, 1)")
+            db.version = 1
+        }
+        assertTrue(library().list().isEmpty())
+        library().create("after upgrade")
+        SQLiteDatabase.openDatabase(path.path, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            assertEquals(40L, android.database.DatabaseUtils.longForQuery(db,
+                "SELECT nextCounter FROM writers WHERE replica='reader-old'", null))
+        }
+    }
+
+    @Test fun directoryWriteFailureRollsBackNoteAndAllowsRetry() = runBlocking {
+        val original = library().create("first")
+        SQLiteDatabase.openDatabase(storage.context.getDatabasePath(storage.name).path, null,
+            SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING).use { db ->
+            db.execSQL("CREATE TRIGGER fail BEFORE UPDATE ON checkpoints WHEN NEW.replica='workspace' BEGIN SELECT RAISE(ABORT, 'test'); END")
+            assertThrows(SQLiteException::class.java) { runBlocking { library().create("second") } }
+            assertEquals(listOf(original), library().list())
+            assertEquals(2L, android.database.DatabaseUtils.longForQuery(db, "SELECT COUNT(*) FROM writers", null))
+            db.execSQL("DROP TRIGGER fail")
+        }
+        library().create("second")
+        assertEquals(2, library().list().size)
+    }
+}

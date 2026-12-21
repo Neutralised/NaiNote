@@ -117,7 +117,7 @@ class InkView(
         } else if (preview.size > PointCodec.MAX_POINTS) return cancel("笔迹过长 · 请分段书写")
         else if (up) {
             val brush = current.brush
-            page.add(Stroke(preview, brush = brush.preset, width = brush.baseWidth, color = brush.color.argb))
+            page.add(Stroke(preview, brush = brush.preset, width = brush.baseWidth, color = brush.color))
             if (visibleCount == 1 && zoom.scale > 1f) detail = InkLayer(width, height, zoom, space)
             val range = "%.2f–%.2f".format(preview.minOf { it.pressure }, preview.maxOf { it.pressure })
             return finish("本页 ${visibleCount} 笔 · ${preview.size} 点（历史 $historical）· 压力 $range")

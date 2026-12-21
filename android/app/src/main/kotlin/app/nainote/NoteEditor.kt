@@ -11,6 +11,7 @@ import androidx.compose.ui.unit.dp
 import app.nainote.data.core.ReaderSession
 import app.nainote.feature.ink.InkOverlay
 import app.nainote.feature.ink.InkToolbar
+import app.nainote.feature.ink.rememberInkPalette
 import app.nainote.feature.ink.InkTools
 import app.nainote.feature.ink.PenRouter
 import app.nainote.feature.reader.NoteView
@@ -21,7 +22,11 @@ import java.io.File
 internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?, document: NoteView?,
                         tools: InkTools, select: (InkTools) -> Unit, status: String, report: (String) -> Unit) {
     val session = reader.ink
-    InkToolbar(tools, session, { id, action ->
+    val palette = rememberInkPalette()
+    val brush = tools.brush
+    val color = palette[brush.slot]
+    val active = if (brush.color == color) tools else tools.copy(brush = brush.copy(color = color))
+    InkToolbar(active, palette, session, { id, action ->
         val index = document?.sheets?.indexOfFirst { it.unitId == id } ?: -1
         report(if (index >= 0) "第 ${index + 1} 页 · $action" else action)
     }, select)
@@ -45,7 +50,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?, d
     HorizontalDivider()
     if (document == null) LinearProgressIndicator(Modifier.fillMaxWidth())
     else Reader(file, document, Modifier.fillMaxSize()) { page, ordinal, zoom ->
-        InkOverlay(router, page.space, zoom, session.page(page.unitId), tools) {
+        InkOverlay(router, page.space, zoom, session.page(page.unitId), active) {
             report("第 ${ordinal} 页 · $it")
         }
     }

@@ -4,25 +4,22 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke as Outline
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
 @Composable
-fun InkToolbar(tools: InkTools, session: InkSession, onHistory: (String, String) -> Unit, select: (InkTools) -> Unit) {
+internal fun InkToolbar(tools: InkTools, palette: InkPalette, session: InkSession,
+                        onHistory: (String, String) -> Unit, select: (InkTools) -> Unit) {
     val brush = tools.brush
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         // Match the unzoomed reader column, including its horizontal page margins.
@@ -39,12 +36,12 @@ fun InkToolbar(tools: InkTools, session: InkSession, onHistory: (String, String)
             ToolChip("压感笔", !tools.erasing, { select(tools.copy(eraser = null)) }) {
                 SizeControl("笔刷粗细", brush.width, Brush.WIDTHS, "%.2f×".format(brush.width),
                     { select(tools.copy(brush = brush.copy(width = it))) }) {
-                    Canvas(Modifier.fillMaxSize().semantics { contentDescription = "原比例压感预览" }) {
+                    Canvas(Modifier.fillMaxSize().alpha(Color(brush.color).alpha).semantics { contentDescription = "原比例压感预览" }) {
                         val count = 96
                         for (i in 1..count) {
                             val t = i.toFloat() / count
                             val pressure = 1f - kotlin.math.abs(2f * t - 1f)
-                            drawLine(Color(brush.color.argb), Offset(size.width * (i - 1) / count, center.y),
+                            drawLine(Color(brush.color).copy(alpha = 1f), Offset(size.width * (i - 1) / count, center.y),
                                 Offset(size.width * t, center.y), pageWidth.toPx() * brush.diameter(pressure), StrokeCap.Round)
                         }
                     }
@@ -64,14 +61,8 @@ fun InkToolbar(tools: InkTools, session: InkSession, onHistory: (String, String)
                 }
             }
             DividerMark()
-            for (color in InkColor.entries) {
-                val selected = color == brush.color
-                Box(Modifier.size(48.dp).semantics { contentDescription = color.label }
-                    .selectable(selected, role = Role.RadioButton) { select(tools.copy(brush = brush.copy(color = color), eraser = null)) },
-                    contentAlignment = Alignment.Center) {
-                    val ring = if (selected) Modifier.border(2.dp, Color(color.argb), CircleShape) else Modifier
-                    Box(ring.padding(5.dp).size(22.dp).background(Color(color.argb), CircleShape))
-                }
+            ColorSlots(palette, if (tools.erasing) null else brush.slot) { slot, argb ->
+                select(tools.copy(brush = brush.copy(slot = slot, color = argb), eraser = null))
             }
         }
     }

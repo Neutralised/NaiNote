@@ -434,6 +434,44 @@ class StylusTest {
         }
     }
 
+    @Test fun customColorIsSharedAndExistingInkKeepsItsOriginalArgb() {
+        val prefs = storage.context.getSharedPreferences("ink_palette", android.content.Context.MODE_PRIVATE)
+        val previous = prefs.all["Orange"] as? Int
+        fun field(index: Int) = ui.onAllNodes(hasSetTextAction())[index]
+        try {
+            prefs.edit().remove("Orange").apply()
+            val slot = ui.onNodeWithContentDescription("橙黄")
+            slot.performScrollTo().performClick().assertIsSelected()
+            ui.onNodeWithText("调色板").assertDoesNotExist()
+            write(MotionEvent.ACTION_UP)
+            val original = firstStroke().pen.color
+            slot.performClick()
+            ui.onNodeWithContentDescription("色相").performTouchInput { click(center) }
+            ui.onNodeWithContentDescription("饱和度与明度").performTouchInput { swipe(center, topRight) }
+            ui.onNodeWithContentDescription("不透明度").performTouchInput { click(center) }
+            field(0).performTextReplacement("FF00")
+            ui.onNodeWithText("确定").assertIsNotEnabled()
+            field(0).performTextReplacement("#FF0000")
+            field(1).performTextReplacement("50")
+            ui.onNodeWithText("确定").performClick()
+            val custom = ui.onNodeWithContentDescription("色位 5 · #80FF0000")
+            custom.assertIsSelected()
+            write(MotionEvent.ACTION_UP)
+            NoteSession.fromSnapshot(snapshot()).use { core ->
+                assertEquals(listOf(original, 0x80ff0000u), core.view().pages.first().strokes.map { it.pen.color })
+            }
+            ui.onNodeWithText("PDF 组件").performClick()
+            ui.activityRule.scenario.recreate()
+            custom.performScrollTo().assertIsSelected().performClick()
+            field(0).performTextReplacement("FFFFFF")
+            ui.onNodeWithText("取消").performClick()
+            custom.assertIsSelected()
+        } finally {
+            if (previous == null) prefs.edit().remove("Orange").apply()
+            else prefs.edit().putInt("Orange", previous).apply()
+        }
+    }
+
     @Test fun toolbarStyleSurvivesZoomAndCancelledErase() {
         ui.onNodeWithContentDescription("朱红").performScrollTo().performClick()
         ui.onNodeWithText("压感笔").performClick()

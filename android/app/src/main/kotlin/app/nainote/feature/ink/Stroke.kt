@@ -4,12 +4,13 @@ import app.nainote.core.InkRange
 import kotlin.math.ceil
 import kotlin.math.max
 
-enum class InkColor(val label: String, val argb: Int) {
+enum class ColorSlot(val label: String, val argb: Int) {
     Black("墨黑", 0xFF242B38.toInt()), Blue("靛蓝", 0xFF3553CD.toInt()),
-    Red("朱红", 0xFFCE3843.toInt()), Green("松绿", 0xFF007665.toInt())
+    Red("朱红", 0xFFCE3843.toInt()), Green("松绿", 0xFF007665.toInt()),
+    Orange("橙黄", 0xFFF58B19.toInt()), Purple("紫罗兰", 0xFF8047CA.toInt())
 }
 
-data class Brush(val color: InkColor = InkColor.Blue, val width: Float = 1f) {
+data class Brush(val slot: ColorSlot = ColorSlot.Blue, val width: Float = 1f, val color: Int = slot.argb) {
     init { require(width in WIDTHS) }
     val baseWidth = width * .0045f
     val preset = Freehand()

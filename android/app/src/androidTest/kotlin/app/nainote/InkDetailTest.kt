@@ -17,6 +17,24 @@ import org.junit.Test
 
 class InkDetailTest {
     @get:Rule(order = 0) val storage = PreviewStorage()
+    @Test fun translucentStrokeBlendsOnlyOnceWhenItDoublesBack(): Unit = NoteSession().use { note ->
+        val a = InkPoint(.2f, .5f, .5f)
+        val b = InkPoint(.8f, .5f, .5f)
+        val layer = note.testPage(listOf(Stroke(listOf(a, b, a), color = 0x80ff0000.toInt(), width = .05f)))
+        val pixels = createBitmap(400, 400)
+        ActivityScenario.launch(ReaderPreviewActivity::class.java).use { scenario ->
+            scenario.onActivity {
+                val view = InkView(it, layer) {}
+                view.layout(0, 0, 400, 400)
+                view.draw(Canvas(pixels))
+                for (x in 77..323) {
+                    val alpha = Color.alpha(pixels.getPixel(x, 200))
+                    assertTrue("Unexpected opacity $alpha at $x", alpha == 128)
+                }
+            }
+        }
+    }
+
     @Test fun zoomSharpensEdgesAndKeepsNewInkAligned(): Unit = NoteSession().use { note ->
         val device = InstrumentationRegistry.getInstrumentation()
         val pixels = createBitmap(800, 800)

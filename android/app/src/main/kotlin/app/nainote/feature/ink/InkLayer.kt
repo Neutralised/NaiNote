@@ -27,7 +27,7 @@ internal class InkLayer(private val width: Int, private val height: Int, val win
     }
 
     private fun draw(stroke: Stroke) {
-        for (part in stroke.visible) pen.draw(canvas, part, stroke.color)
+        pen.draw(canvas, stroke)
     }
 
     fun repair(changed: Collection<Stroke>, strokes: List<Stroke>) {

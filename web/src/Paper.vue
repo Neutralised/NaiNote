@@ -57,6 +57,7 @@ const hasInk = ref(false)
 const space = computed(() => pageSpace(props.page.height, props.page.rotation))
 
 type CropMetrics = {
+  rotation: number
   leftF: number
   topF: number
   rightF: number
@@ -169,6 +170,7 @@ function computeViewportCrop(rect: DOMRect, pad = 32, maxDim = 4096): CropMetric
   const cropH = Math.max(1, Math.ceil(rawCropH * cap))
 
   return {
+    rotation: space.value.rotation,
     leftF,
     topF,
     rightF,
@@ -239,7 +241,11 @@ watch(
     draw(ink.value, append ? renderedStrokes.slice(-1) : renderedStrokes, space.value, append)
     // Immediately keep detailInk in sync on stroke commit / undo / redo without waiting 120ms.
     if (detailActive.value && lastDetailCrop && needsHighResDetail(w)) {
-      paintDetailInk(lastDetailCrop)
+      if (lastDetailCrop.rotation === space.value.rotation) {
+        paintDetailInk(lastDetailCrop)
+      } else {
+        hideDetail()
+      }
     }
   },
   { flush: 'post' },

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { Ink } from './types'
-import { buildStroke, draw, pageSpace } from './ink'
+import { buildStroke, draw, pageSpace, type CachedStroke } from './ink'
 import type { Pdf } from './pdf'
 import { requestPdfThumb } from './thumbs'
 
@@ -34,6 +34,7 @@ const thumbStyle = computed(() => {
 let observer: IntersectionObserver | undefined
 let timer: number | undefined
 let abort: AbortController | undefined
+let strokeCache = new Map<string, CachedStroke>()
 
 function cancelPdf() {
   if (timer !== undefined) {
@@ -46,11 +47,13 @@ function cancelPdf() {
 
 onMounted(() => {
   if (!box.value) return
+  const root = props.rootEl ?? (box.value.closest('.panel-list') as HTMLElement | null)
   observer = new IntersectionObserver(
     ([entry]) => {
       near.value = entry.isIntersecting
+      if (!entry.isIntersecting) strokeCache.clear()
     },
-    { root: props.rootEl ?? null, rootMargin: '240px 0px' },
+    { root, rootMargin: '240px 0px' },
   )
   observer.observe(box.value)
 })
@@ -58,6 +61,7 @@ onMounted(() => {
 onUnmounted(() => {
   observer?.disconnect()
   cancelPdf()
+  strokeCache.clear()
 })
 
 function thumbPixels(): [number, number] {
@@ -66,7 +70,7 @@ function thumbPixels(): [number, number] {
   return [w, Math.max(1, Math.ceil(w * ratio))]
 }
 
-// Render ink strokes onto the thumbnail canvas (instant, cached Path2D).
+// Render ink strokes onto the thumbnail canvas (reusing unchanged CachedStroke Path2Ds).
 watch(
   [near, () => props.ink, () => props.rotation, () => props.height],
   ([isNear]) => {
@@ -77,7 +81,13 @@ watch(
       inkCanvas.value.width = cw
       inkCanvas.value.height = ch
     }
-    const strokes = list.map((s) => buildStroke(s))
+    const nextCache = new Map<string, CachedStroke>()
+    const strokes = list.map((s) => {
+      const built = buildStroke(s, strokeCache.get(s.id))
+      nextCache.set(s.id, built)
+      return built
+    })
+    strokeCache = nextCache
     draw(inkCanvas.value, strokes, space.value)
   },
   { flush: 'post' },
@@ -100,7 +110,7 @@ watch(
       abort = ctrl
       void requestPdfThumb(docId, pdf, pageIndex, cw, rotation, ctrl.signal)
         .then((src) => {
-          if (ctrl.signal.aborted || !backCanvas.value) return
+          if (ctrl.signal.aborted || !backCanvas.value || !src.width || !src.height) return
           backCanvas.value.width = src.width
           backCanvas.value.height = src.height
           const ctx = backCanvas.value.getContext('2d', { willReadFrequently: true })!

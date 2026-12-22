@@ -113,6 +113,7 @@ function onReaderScroll() {
 function onReaderWheel(e: WheelEvent) {
   if (!e.ctrlKey && !e.metaKey) return
   e.preventDefault()
+  if (writing.value || frozen.value) return
   const step = e.deltaY < 0 ? 25 : -25
   zoom.value = Math.min(400, Math.max(50, zoom.value + step))
 }
@@ -123,7 +124,6 @@ function rotateCurrent() {
 }
 function movePage(id: string, to: number) {
   edit({ type: 'move', page: id, to })
-  page.value = to
 }
 const trash = ref(false),
   renaming = ref('')
@@ -385,6 +385,7 @@ function edit(action: Edit) {
   void run(async () => {
     await applyEdit(await client.edit(action))
     if (action.type === 'add') go(current.value!.pages.length - 1)
+    else if (action.type === 'move') go(action.to)
   })
 }
 async function home() {

@@ -220,6 +220,18 @@ test('continuous scroll shows multiple pages and zoom renders high-res detail la
   for (let i = 0; i < 8; i++) await page.getByTitle('放大').click()
   await expect(page.locator('.pager')).toContainText('300%')
   await expect(page.locator('.detail-layer').first()).toBeVisible()
+  // Partial erase while zoomed must keep the high-res detail layer active during and after erase.
+  await page.getByTitle('局部擦除').click()
+  const box = (await page.getByLabel('手写画布').first().boundingBox())!
+  const ex = box.x + Math.min(box.width * 0.25, 200)
+  const ey = box.y + Math.min(box.height * 0.25, 200)
+  await page.mouse.move(ex, ey)
+  await page.mouse.down()
+  await page.mouse.move(ex + 40, ey + 40, { steps: 5 })
+  await expect(page.locator('.detail-layer').first()).toBeVisible()
+  await page.mouse.up()
+  await expect(page.getByText('已保存到本机')).toBeVisible()
+  await expect(page.locator('.detail-layer').first()).toBeVisible()
   // Zoom back to 100% clears detail layer.
   await page.getByTitle('恢复比例').click()
   await expect(page.locator('.detail-layer')).toHaveCount(0)

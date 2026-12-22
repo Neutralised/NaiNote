@@ -231,27 +231,7 @@ export function draw(canvas: HTMLCanvasElement, strokes: CachedStroke[]) {
 }
 
 export function repair(canvas: HTMLCanvasElement, strokes: CachedStroke[], dirty: Bounds) {
-  const ctx = ctx2d(canvas)
-  const pixel = 1 / Math.max(1, canvas.width)
-  const pad = 3 * pixel
-  const l = Math.max(0, dirty[0] - pad)
-  const t = Math.max(0, dirty[1] - pad)
-  const r = Math.min(1, dirty[2] + pad)
-  const b = Math.min(canvas.height / Math.max(1, canvas.width), dirty[3] + pad)
-  if (l >= r || t >= b) return
-  ctx.save()
-  ctx.setTransform(canvas.width, 0, 0, canvas.width, 0, 0)
-  ctx.beginPath()
-  ctx.rect(l, t, r - l, b - t)
-  ctx.clip()
-  ctx.clearRect(l, t, r - l, b - t)
-  const geoClip: Bounds = [l - pixel, t - pixel, r + pixel, b + pixel]
-  for (const stroke of strokes) {
-    if (stroke.bounds && intersectsBounds(stroke.bounds, geoClip)) {
-      drawCachedStroke(ctx, stroke, geoClip)
-    }
-  }
-  ctx.restore()
+  repairDetail(canvas, strokes, canvas.width, 0, 0, dirty)
 }
 
 export function drawDetail(
@@ -272,6 +252,44 @@ export function drawDetail(
       drawCachedStroke(ctx, stroke, viewBounds)
     }
   }
+}
+
+export function repairDetail(
+  canvas: HTMLCanvasElement,
+  strokes: CachedStroke[],
+  pagePxWidth: number,
+  cropX: number,
+  cropY: number,
+  dirty: Bounds,
+) {
+  const scale = Math.max(1, pagePxWidth)
+  // Snap clip and clearRect to exact integer device pixels in identity space so
+  // Skia uses an exact pixel scissor with zero anti-aliased 1px boundary seams.
+  const pxL = Math.max(0, Math.floor(dirty[0] * scale - cropX) - 3)
+  const pxT = Math.max(0, Math.floor(dirty[1] * scale - cropY) - 3)
+  const pxR = Math.min(canvas.width, Math.ceil(dirty[2] * scale - cropX) + 3)
+  const pxB = Math.min(canvas.height, Math.ceil(dirty[3] * scale - cropY) + 3)
+  if (pxL >= pxR || pxT >= pxB) return
+  const ctx = ctx2d(canvas)
+  ctx.save()
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
+  ctx.beginPath()
+  ctx.rect(pxL, pxT, pxR - pxL, pxB - pxT)
+  ctx.clip()
+  ctx.clearRect(pxL, pxT, pxR - pxL, pxB - pxT)
+  ctx.setTransform(scale, 0, 0, scale, -cropX, -cropY)
+  const geoClip: Bounds = [
+    (pxL + cropX - 1) / scale,
+    (pxT + cropY - 1) / scale,
+    (pxR + cropX + 1) / scale,
+    (pxB + cropY + 1) / scale,
+  ]
+  for (const stroke of strokes) {
+    if (stroke.bounds && intersectsBounds(stroke.bounds, geoClip)) {
+      drawCachedStroke(ctx, stroke, geoClip)
+    }
+  }
+  ctx.restore()
 }
 
 export function drawPreview(

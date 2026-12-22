@@ -9,6 +9,7 @@ import {
   drawEraserCursor,
   drawPreview,
   repair,
+  repairDetail,
   strokeDamage,
   unionBounds,
   type Bounds,
@@ -216,8 +217,18 @@ watch(
       paintDetailInk(lastDetailCrop)
     }
     if (holdingPreview && !gesture) {
-      clearPreview()
-      holdingPreview = false
+      if (needsHighResDetail(w) && !detailActive.value) {
+        // First stroke on a zoomed blank page: wait for detailInk before clearing crisp preview.
+        void renderDetail().finally(() => {
+          if (holdingPreview && !gesture) {
+            clearPreview()
+            holdingPreview = false
+          }
+        })
+      } else {
+        clearPreview()
+        holdingPreview = false
+      }
     }
   },
   { flush: 'post' },
@@ -399,6 +410,16 @@ function applyDeltas(deltas: InkDelta[], eraseHint?: { samples: Point[]; radius:
   if (dirty) {
     updateHasInk()
     repair(ink.value, renderedStrokes, dirty)
+    if (detailActive.value && lastDetailCrop && detailInk.value) {
+      repairDetail(
+        detailInk.value,
+        renderedStrokes,
+        lastDetailCrop.fullW,
+        lastDetailCrop.cropX,
+        lastDetailCrop.cropY,
+        dirty,
+      )
+    }
   }
 }
 
@@ -480,8 +501,7 @@ function start(e: PointerEvent) {
       samples: [],
     }
   } else {
-    // Hide detail overlay while actively erasing so live base-layer repairs show immediately.
-    hideDetail()
+    // Keep detail-layer active at 1:1 native DPR during erasing; applyDeltas repairs detailInk directly.
     gesture = {
       type: 'erase',
       pointer: e.pointerId,

@@ -12,7 +12,7 @@ writeFileSync(
   'dist/sw.js',
   `
 const version=${JSON.stringify(cache)},files=${JSON.stringify(files)}
-self.addEventListener('install',e=>e.waitUntil(caches.open(version).then(cache=>cache.addAll(files))))
+self.addEventListener('install',e=>{self.skipWaiting();e.waitUntil(caches.open(version).then(cache=>cache.addAll(files)))})
 self.addEventListener('activate',e=>e.waitUntil((async()=>{
  for(const name of await caches.keys())if(name.startsWith('nainote-ui-')&&name!==version)await caches.delete(name)
  await self.clients.claim()

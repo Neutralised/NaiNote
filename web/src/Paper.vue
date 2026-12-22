@@ -45,10 +45,23 @@ let renderedStrokes: Ink[] = []
 let strokeIndex = new Map<string, number>()
 let holdingPreview = false
 let committing = false
+let previewDirty = false
+const hasInk = ref(false)
+
+function updateHasInk() {
+  hasInk.value = renderedStrokes.some((s) => s.paths.length > 0)
+}
 
 function syncStrokes(list: Ink[]) {
   renderedStrokes = list.map((s) => ({ ...s }))
   strokeIndex = new Map(renderedStrokes.map((s, i) => [s.id, i]))
+  updateHasInk()
+}
+
+function clearPreview() {
+  if (!previewDirty || !preview.value) return
+  clearCanvas(preview.value)
+  previewDirty = false
 }
 
 function ensureSize(canvas: HTMLCanvasElement, w: number, h: number): boolean {
@@ -61,9 +74,13 @@ function ensureSize(canvas: HTMLCanvasElement, w: number, h: number): boolean {
 function pageSize(w: number): [number, number] {
   const size = Math.max(
     1,
-    Math.floor(Math.min(w * devicePixelRatio, 4096, 4096 / props.page.height)),
+    Math.floor(Math.min(w * devicePixelRatio, 2048, 2048 / props.page.height)),
   )
   return [size, Math.max(1, Math.ceil(size * props.page.height))]
+}
+
+function redrawInk() {
+  if (ink.value) draw(ink.value, renderedStrokes)
 }
 
 // Single watcher for ink canvas sizing + rendering (no double-draw).
@@ -75,11 +92,11 @@ watch(
     const [cw, ch] = pageSize(w)
     ensureSize(ink.value, cw, ch)
     if (ensureSize(preview.value, cw, ch)) {
-      clearCanvas(preview.value)
+      previewDirty = false
     }
     draw(ink.value, renderedStrokes)
     if (holdingPreview && !gesture) {
-      clearCanvas(preview.value)
+      clearPreview()
       holdingPreview = false
     }
   },
@@ -90,8 +107,8 @@ watch(
 watch(
   () => props.disabled,
   (disabled, wasDisabled) => {
-    if (wasDisabled && !disabled && holdingPreview && !gesture && preview.value) {
-      clearCanvas(preview.value)
+    if (wasDisabled && !disabled && holdingPreview && !gesture) {
+      clearPreview()
       holdingPreview = false
     }
   },
@@ -165,7 +182,10 @@ function applyDeltas(deltas: InkDelta[]) {
     if (b2) dirty = b2
     renderedStrokes[idx] = { ...prev, paths: d.paths }
   }
-  if (dirty) repair(ink.value, renderedStrokes, dirty)
+  if (dirty) {
+    updateHasInk()
+    repair(ink.value, renderedStrokes, dirty)
+  }
 }
 
 function scheduleEraseFlush(g: EraseGesture) {
@@ -262,6 +282,7 @@ function sample(e: PointerEvent) {
       const y = (p.clientY - rect.top) / rect.width
       gesture.samples.push([x, y, pressureOf(p)])
     }
+    previewDirty = true
     drawPreview(c, gesture.samples, gesture.width, gesture.color)
   } else {
     let lastX = 0,
@@ -275,6 +296,7 @@ function sample(e: PointerEvent) {
       lastX = x
       lastY = y
     }
+    previewDirty = true
     drawEraserCursor(c, lastX, lastY, gesture.radius, rect.width)
     scheduleEraseFlush(gesture)
   }
@@ -288,11 +310,8 @@ function cancel(e?: PointerEvent) {
     cancelAnimationFrame(g.raf)
     g.raf = 0
   }
-  const c = preview.value
-  if (c) {
-    clearCanvas(c)
-    if (surface.value) width.value = surface.value.getBoundingClientRect().width
-  }
+  clearPreview()
+  if (surface.value) width.value = surface.value.getBoundingClientRect().width
   if (g.type === 'erase' && (g.started || g.inflight)) {
     committing = true
     void (async () => {
@@ -331,7 +350,7 @@ function finish(e: PointerEvent) {
       cancelAnimationFrame(g.raf)
       g.raf = 0
     }
-    if (preview.value) clearCanvas(preview.value)
+    clearPreview()
     committing = true
     void (async () => {
       try {
@@ -359,7 +378,13 @@ function finish(e: PointerEvent) {
 <template>
   <div class="sheet" ref="surface" :style="{ aspectRatio: String(1 / page.height) }">
     <canvas v-if="page.pdf !== null" ref="back" />
-    <canvas ref="ink" aria-label="已保存笔迹" />
+    <canvas
+      ref="ink"
+      aria-label="已保存笔迹"
+      :style="{ visibility: hasInk ? 'visible' : 'hidden' }"
+      @contextlost.prevent
+      @contextrestored="redrawInk"
+    />
     <canvas
       ref="preview"
       aria-label="手写画布"

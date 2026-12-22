@@ -89,13 +89,19 @@ function component(path: Path2D, tips: Point[], clip?: Bounds) {
     const y1 = dy * along + dx * across
     const x2 = dx * along + dy * across
     const y2 = dy * along - dx * across
-    path.moveTo(ax + x1 * r0, ay + y1 * r0)
-    path.lineTo(bx + x1 * r1, by + y1 * r1)
+    // Order vertices clockwise in Y-down canvas coordinates to match arc(..., false)
+    // so overlapping disks and tangent quads never cancel under nonzero winding fill.
+    path.moveTo(ax + x2 * r0, ay + y2 * r0)
     path.lineTo(bx + x2 * r1, by + y2 * r1)
-    path.lineTo(ax + x2 * r0, ay + y2 * r0)
+    path.lineTo(bx + x1 * r1, by + y1 * r1)
+    path.lineTo(ax + x1 * r0, ay + y1 * r0)
     path.closePath()
     addDisk(path, bx, by, r1)
   }
+}
+
+function ctx2d(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
+  return canvas.getContext('2d', { willReadFrequently: true })!
 }
 
 function drawStroke(ctx: CanvasRenderingContext2D, stroke: Ink, clip?: Bounds) {
@@ -107,14 +113,16 @@ function drawStroke(ctx: CanvasRenderingContext2D, stroke: Ink, clip?: Bounds) {
 }
 
 export function draw(canvas: HTMLCanvasElement, strokes: Ink[]) {
-  const ctx = canvas.getContext('2d')!
+  const ctx = ctx2d(canvas)
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
+  ctx.clearRect(0, 0, canvas.width, canvas.height)
+  if (!strokes.length) return
   ctx.setTransform(canvas.width, 0, 0, canvas.width, 0, 0)
-  ctx.clearRect(0, 0, 1, canvas.height / canvas.width)
   for (const stroke of strokes) drawStroke(ctx, stroke)
 }
 
 export function repair(canvas: HTMLCanvasElement, strokes: Ink[], dirty: Bounds) {
-  const ctx = canvas.getContext('2d')!
+  const ctx = ctx2d(canvas)
   const pixel = 1 / Math.max(1, canvas.width)
   const pad = 3 * pixel
   const l = Math.max(0, dirty[0] - pad)
@@ -144,10 +152,11 @@ export function drawPreview(
   width: number,
   color: number,
 ) {
-  const ctx = canvas.getContext('2d')!
-  ctx.setTransform(canvas.width, 0, 0, canvas.width, 0, 0)
-  ctx.clearRect(0, 0, 1, canvas.height / canvas.width)
+  const ctx = ctx2d(canvas)
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
+  ctx.clearRect(0, 0, canvas.width, canvas.height)
   if (!samples.length || (color >>> 24) === 0) return
+  ctx.setTransform(canvas.width, 0, 0, canvas.width, 0, 0)
   const tips: Point[] = samples.map(([u, v, p]) => [u, v, tipRadius(width, p)])
   const path = new Path2D()
   component(path, tips)
@@ -162,9 +171,10 @@ export function drawEraserCursor(
   radius: number,
   rectWidth: number,
 ) {
-  const ctx = canvas.getContext('2d')!
+  const ctx = ctx2d(canvas)
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
+  ctx.clearRect(0, 0, canvas.width, canvas.height)
   ctx.setTransform(canvas.width, 0, 0, canvas.width, 0, 0)
-  ctx.clearRect(0, 0, 1, canvas.height / canvas.width)
   ctx.beginPath()
   ctx.strokeStyle = '#107b73'
   ctx.lineWidth = 1.5 / Math.max(1, rectWidth)
@@ -173,7 +183,7 @@ export function drawEraserCursor(
 }
 
 export function clearCanvas(canvas: HTMLCanvasElement) {
-  const ctx = canvas.getContext('2d')!
+  const ctx = ctx2d(canvas)
   ctx.setTransform(1, 0, 0, 1, 0, 0)
   ctx.clearRect(0, 0, canvas.width, canvas.height)
 }

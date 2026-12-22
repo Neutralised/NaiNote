@@ -31,6 +31,18 @@ test('ink, local erase, history, reload and tab handoff', async ({ page, context
   await blank(page)
   await stroke(page)
   await expect.poll(() => alpha(page)).toBe(255)
+  // Every sample along the stroke centerline must be solid (no nonzero-winding holes).
+  const minCenterAlpha = await page.getByLabel('已保存笔迹').evaluate((el: HTMLCanvasElement) => {
+    const ctx = el.getContext('2d')!
+    const y = Math.floor(el.width / 4)
+    const start = Math.floor(el.width / 2 - 80)
+    const end = Math.floor(el.width / 2 + 80)
+    const row = ctx.getImageData(start, y, end - start, 1).data
+    let min = 255
+    for (let i = 3; i < row.length; i += 4) if (row[i] < min) min = row[i]
+    return min
+  })
+  expect(minCenterAlpha).toBe(255)
   await page.getByTitle('局部擦除').click()
   await stroke(page, true)
   await expect.poll(() => alpha(page)).toBe(0)
@@ -165,6 +177,18 @@ test('live erase updates ink before pointerup and pointercancel restores it', as
   await blank(page)
   await stroke(page)
   await expect.poll(() => alpha(page)).toBe(255)
+  // Every sample along the stroke centerline must be solid (no nonzero-winding holes).
+  const minCenterAlpha = await page.getByLabel('已保存笔迹').evaluate((el: HTMLCanvasElement) => {
+    const ctx = el.getContext('2d')!
+    const y = Math.floor(el.width / 4)
+    const start = Math.floor(el.width / 2 - 80)
+    const end = Math.floor(el.width / 2 + 80)
+    const row = ctx.getImageData(start, y, end - start, 1).data
+    let min = 255
+    for (let i = 3; i < row.length; i += 4) if (row[i] < min) min = row[i]
+    return min
+  })
+  expect(minCenterAlpha).toBe(255)
   await page.getByTitle('局部擦除').click()
   const box = (await page.getByLabel('手写画布').boundingBox())!
   const x = box.x + box.width / 2,

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef, onMounted, onUnmounted } from 'vue'
+import { computed, nextTick, ref, shallowRef, onMounted, onUnmounted } from 'vue'
 import {
   Plus,
   FileUp,
@@ -52,7 +52,41 @@ const dialog = ref<HTMLDialogElement>(),
   file = ref<HTMLInputElement>(),
   title = ref(''),
   reader = ref<HTMLElement>()
-const sheet = computed(() => current.value?.pages[page.value])
+const scrollTick = ref(0)
+const pageEls: (HTMLElement | null)[] = []
+let scrollRaf = 0
+let manualNavUntil = 0
+function setPageEl(index: number, el: HTMLElement | null) {
+  pageEls[index] = el
+}
+function onReaderScroll() {
+  if (scrollRaf) return
+  scrollRaf = requestAnimationFrame(() => {
+    scrollRaf = 0
+    if (zoom.value > 100) scrollTick.value++
+    if (!reader.value || !current.value || performance.now() < manualNavUntil) return
+    const container = reader.value
+    const rect = container.getBoundingClientRect()
+    const focusY = rect.top + rect.height * 0.35
+    let best = page.value
+    let bestDist = Infinity
+    for (let i = 0; i < current.value.pages.length; i++) {
+      const el = pageEls[i]
+      if (!el) continue
+      const r = el.getBoundingClientRect()
+      if (r.top <= focusY && r.bottom >= focusY) {
+        best = i
+        break
+      }
+      const dist = Math.min(Math.abs(r.top - focusY), Math.abs(r.bottom - focusY))
+      if (dist < bestDist) {
+        bestDist = dist
+        best = i
+      }
+    }
+    if (best !== page.value) page.value = best
+  })
+}
 const frozen = computed(() => busy.value || retry.value || writing.value)
 const trash = ref(false),
   renaming = ref('')
@@ -82,6 +116,7 @@ async function list() {
 }
 async function show(view: View) {
   const changed = current.value?.entry.id !== view.entry.id
+  pageEls.length = view.pages.length
   current.value = view
   writable.value = client.writable
   if (changed) {
@@ -203,7 +238,13 @@ async function saveAgain() {
 function go(n: number) {
   if (writing.value || !current.value || n < 0 || n >= current.value.pages.length) return
   page.value = n
-  reader.value?.scrollTo(0, 0)
+  manualNavUntil = performance.now() + 200
+  void nextTick(() => {
+    const el = pageEls[n]
+    if (el && reader.value) {
+      reader.value.scrollTo({ top: Math.max(0, el.offsetTop - 26), behavior: 'instant' })
+    }
+  })
 }
 function edit(action: Edit) {
   if (!writable.value) return
@@ -280,6 +321,7 @@ onMounted(async () => {
   }
 })
 onUnmounted(() => {
+  if (scrollRaf) cancelAnimationFrame(scrollRaf)
   window.removeEventListener('keydown', key)
   window.removeEventListener('beforeunload', leave)
 })
@@ -475,22 +517,31 @@ onUnmounted(() => {
             <button title="追加空白页" @click="edit({ type: 'add' })"><FilePlus2 /></button>
           </fieldset>
         </div>
-        <div class="reader" ref="reader">
+        <div class="reader" ref="reader" @scroll="onReaderScroll">
           <div :style="{ width: zoom + '%' }" class="page-wrap">
-            <Paper
-              v-if="sheet"
-              :page="sheet"
-              :pdf="pdf"
-              :color="color"
-              :width="width"
-              :disabled="busy || retry || !writable"
-              :tool="tool"
-              :erase-preview="erasePreview"
-              :cancel-erase="cancelErase"
-              @drawing="writing = $event"
-              @edit="edit"
-              @jump="(i) => go(current!.pages.findIndex((p) => p.pdf === i))"
-            />
+            <div
+              v-for="(p, i) in current.pages"
+              :key="p.id"
+              :ref="(el) => setPageEl(i, el as HTMLElement | null)"
+              class="page-slot"
+            >
+              <Paper
+                :page="p"
+                :pdf="pdf"
+                :color="color"
+                :width="width"
+                :zoom="zoom"
+                :scroll-tick="scrollTick"
+                :reader-el="reader"
+                :disabled="busy || retry || !writable"
+                :tool="tool"
+                :erase-preview="erasePreview"
+                :cancel-erase="cancelErase"
+                @drawing="writing = $event"
+                @edit="edit"
+                @jump="(idx) => go(current!.pages.findIndex((s) => s.pdf === idx))"
+              />
+            </div>
           </div>
         </div>
         <fieldset class="pager" :disabled="frozen">

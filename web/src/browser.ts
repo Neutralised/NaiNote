@@ -9,6 +9,9 @@ import {
   type InkDelta,
   type View,
 } from './types'
+const COMPACT_EDITS = 128
+const COMPACT_BYTES = 2 * 1024 * 1024
+
 interface Local extends DBSchema {
   workspace: { key: string; value: { data: Uint8Array; pending: boolean } }
   notes: { key: string; value: Header & { pending: boolean } }
@@ -39,7 +42,8 @@ export async function connect(events: Events): Promise<Client> {
     release: (() => void) | undefined,
     pending: File | undefined,
     newTitle = '',
-    unsaved = false
+    unsaved = false,
+    logBytes = 0
   function unlock() {
     release?.()
     release = undefined
@@ -90,6 +94,7 @@ export async function connect(events: Events): Promise<Client> {
     active?.free()
     active = next
     id = key
+    logBytes = records.reduce((sum, r) => sum + r.length, 0)
     return JSON.parse(next.read()) as View
   }
   async function commit(): Promise<View> {
@@ -128,8 +133,28 @@ export async function connect(events: Events): Promise<Client> {
       }
       if (entry.position === 0) await navigator.locks.request('nainote:local:workspace', write)
       else await write()
+      logBytes = entry.position === 0 ? bytes.length : logBytes + bytes.length
       pending = undefined
       unsaved = false
+      if (entry.position >= COMPACT_EDITS || (entry.position > 0 && logBytes >= COMPACT_BYTES)) {
+        try {
+          const snap = new Uint8Array(active.export_snapshot())
+          const snapSha = await hash(snap.buffer)
+          const compacted = { ...entry, position: 0 }
+          const tx = db.transaction(['notes', 'records'], 'readwrite', { durability: 'strict' })
+          await Promise.all([
+            tx.objectStore('records').delete(IDBKeyRange.bound([id, 0], [id, Number.MAX_SAFE_INTEGER])),
+            tx.objectStore('records').add({ bytes: snap, length: snap.length, sha: snapSha }, [id, 0]),
+            tx.objectStore('notes').put({ ...compacted, pending: true }, id),
+            tx.done,
+          ])
+          active.finish_compaction()
+          logBytes = snap.length
+          view.entry.position = 0
+        } catch {
+          // The edit itself is already durably saved; skip failed background compaction.
+        }
+      }
       channel.postMessage({ type: 'changed', id })
       return view
     } catch (e) {

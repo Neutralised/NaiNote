@@ -354,6 +354,13 @@ impl Session {
     pub fn bytes(&self) -> &[u8] {
         &self.pending
     }
+    pub fn snapshot(&self) -> Result<Vec<u8>> {
+        Ok(self.doc.snapshot()?)
+    }
+    pub fn mark_compacted(&mut self) {
+        self.entry.position = 0;
+        self.pending.clear();
+    }
     pub fn view(&self) -> Result<String> {
         let note = self.doc.view()?;
         let pages = note
@@ -416,6 +423,12 @@ mod browser {
         }
         pub fn update(&self) -> Vec<u8> {
             self.bytes().to_vec()
+        }
+        pub fn export_snapshot(&self) -> std::result::Result<Vec<u8>, String> {
+            self.snapshot().map_err(|e| e.to_string())
+        }
+        pub fn finish_compaction(&mut self) {
+            self.mark_compacted();
         }
     }
 }

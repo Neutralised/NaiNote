@@ -436,6 +436,12 @@ input[type='range'] {
 .page-wrap {
   min-width: 120px;
   margin: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.page-slot {
+  width: 100%;
 }
 .sheet {
   background: #fff;
@@ -450,6 +456,11 @@ input[type='range'] {
   width: 100%;
   height: 100%;
   display: block;
+}
+.detail-layer {
+  position: absolute;
+  pointer-events: none;
+  overflow: hidden;
 }
 .active {
   cursor: crosshair;

@@ -5,6 +5,28 @@ const THINNING = 5 / 9
 
 export type Bounds = [number, number, number, number]
 
+export type CachedPart = {
+  tips: Point[]
+  bounds: Bounds
+  path: Path2D
+  maxRadius: number
+}
+
+export type CachedStroke = {
+  id: string
+  color: number
+  cssColor: string
+  opaque: boolean
+  parts: CachedPart[]
+  bounds: Bounds | null
+  maxRadius: number
+  combined: Path2D | null
+}
+
+function ctx2d(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
+  return canvas.getContext('2d', { willReadFrequently: true })!
+}
+
 export function tipRadius(width: number, pressure: number): number {
   const clamped = Math.min(1, Math.max(0.00001, width))
   const gain = Math.min(2, Math.max(0.08, 1 + THINNING * (2 * pressure - 1)))
@@ -21,60 +43,38 @@ function addDisk(path: Path2D, x: number, y: number, r: number) {
   path.arc(x, y, r, 0, 2 * Math.PI)
 }
 
-function intersectsDisk(clip: Bounds, x: number, y: number, r: number): boolean {
-  return x + r >= clip[0] && x - r <= clip[2] && y + r >= clip[1] && y - r <= clip[3]
-}
-
 export function intersectsBounds(a: Bounds, b: Bounds): boolean {
   return a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
 }
 
-export function pathsBounds(paths: Point[][], out?: Bounds): Bounds | null {
-  let l = out ? out[0] : Infinity
-  let t = out ? out[1] : Infinity
-  let r = out ? out[2] : -Infinity
-  let b = out ? out[3] : -Infinity
-  let found = !!out
-  for (const tips of paths) {
-    for (const [x, y, rad] of tips) {
-      if (x - rad < l) l = x - rad
-      if (y - rad < t) t = y - rad
-      if (x + rad > r) r = x + rad
-      if (y + rad > b) b = y + rad
-      found = true
-    }
-  }
-  if (!found || !Number.isFinite(l)) return null
-  if (out) {
-    out[0] = l
-    out[1] = t
-    out[2] = r
-    out[3] = b
-    return out
-  }
-  return [l, t, r, b]
+export function unionBounds(a: Bounds | undefined, b: Bounds | null): Bounds | undefined {
+  if (!b) return a
+  if (!a) return [b[0], b[1], b[2], b[3]]
+  return [
+    Math.min(a[0], b[0]),
+    Math.min(a[1], b[1]),
+    Math.max(a[2], b[2]),
+    Math.max(a[3], b[3]),
+  ]
+}
+
+function intersectBounds(a: Bounds, b: Bounds): Bounds | null {
+  const l = Math.max(a[0], b[0])
+  const t = Math.max(a[1], b[1])
+  const r = Math.min(a[2], b[2])
+  const bt = Math.min(a[3], b[3])
+  return l <= r && t <= bt ? [l, t, r, bt] : null
 }
 
 // The sweep of linearly interpolated disks is the convex hull of the endpoint disks.
 // Resolves both outer tangent normals algebraically without trigonometric calls.
-function component(path: Path2D, tips: Point[], clip?: Bounds) {
+function component(path: Path2D, tips: Point[]) {
   if (!tips.length) return
   const [x0, y0, r0Init] = tips[0]
-  if (!clip || intersectsDisk(clip, x0, y0, r0Init)) {
-    addDisk(path, x0, y0, r0Init)
-  }
+  addDisk(path, x0, y0, r0Init)
   for (let i = 1; i < tips.length; i++) {
     const [ax, ay, r0] = tips[i - 1]
     const [bx, by, r1] = tips[i]
-    if (
-      clip &&
-      ((ax + r0 < clip[0] && bx + r1 < clip[0]) ||
-        (ax - r0 > clip[2] && bx - r1 > clip[2]) ||
-        (ay + r0 < clip[1] && by + r1 < clip[1]) ||
-        (ay - r0 > clip[3] && by - r1 > clip[3]))
-    ) {
-      continue
-    }
     const dx = bx - ax
     const dy = by - ay
     const d2 = dx * dx + dy * dy
@@ -100,28 +100,137 @@ function component(path: Path2D, tips: Point[], clip?: Bounds) {
   }
 }
 
-function ctx2d(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
-  return canvas.getContext('2d', { willReadFrequently: true })!
+function sameTips(a: Point[], b: Point[]): boolean {
+  const n = a.length
+  if (n !== b.length) return false
+  if (n === 0) return true
+  const a0 = a[0],
+    b0 = b[0]
+  if (a0[0] !== b0[0] || a0[1] !== b0[1] || a0[2] !== b0[2]) return false
+  const al = a[n - 1],
+    bl = b[n - 1]
+  return al[0] === bl[0] && al[1] === bl[1] && al[2] === bl[2]
 }
 
-function drawStroke(ctx: CanvasRenderingContext2D, stroke: Ink, clip?: Bounds) {
-  if (!stroke.paths.length || (stroke.color >>> 24) === 0) return
+function buildPart(tips: Point[]): CachedPart | null {
+  if (!tips.length) return null
+  let l = Infinity,
+    t = Infinity,
+    r = -Infinity,
+    b = -Infinity,
+    maxRadius = 0
+  for (const [x, y, rad] of tips) {
+    if (x - rad < l) l = x - rad
+    if (y - rad < t) t = y - rad
+    if (x + rad > r) r = x + rad
+    if (y + rad > b) b = y + rad
+    if (rad > maxRadius) maxRadius = rad
+  }
   const path = new Path2D()
-  for (const tips of stroke.paths) component(path, tips, clip)
-  ctx.fillStyle = argbToCss(stroke.color)
-  ctx.fill(path)
+  component(path, tips)
+  return { tips, bounds: [l, t, r, b], path, maxRadius }
 }
 
-export function draw(canvas: HTMLCanvasElement, strokes: Ink[]) {
+export function buildStroke(ink: Ink, prev?: CachedStroke): CachedStroke {
+  const prevParts = prev?.parts ?? []
+  const parts: CachedPart[] = []
+  let bounds: Bounds | undefined
+  let maxRadius = 0
+  let cursor = 0
+  for (const tips of ink.paths) {
+    let reused: CachedPart | undefined
+    for (let j = cursor; j < prevParts.length; j++) {
+      if (sameTips(prevParts[j].tips, tips)) {
+        reused = prevParts[j]
+        cursor = j + 1
+        break
+      }
+    }
+    const part = reused ?? buildPart(tips)
+    if (!part) continue
+    parts.push(part)
+    bounds = unionBounds(bounds, part.bounds)
+    if (part.maxRadius > maxRadius) maxRadius = part.maxRadius
+  }
+  const cssColor = prev && prev.color === ink.color ? prev.cssColor : argbToCss(ink.color)
+  return {
+    id: ink.id,
+    color: ink.color,
+    cssColor,
+    opaque: (ink.color >>> 24) === 255,
+    parts,
+    bounds: bounds ?? null,
+    maxRadius,
+    combined: parts.length === 1 ? parts[0].path : null,
+  }
+}
+
+export function strokeDamage(
+  prev: CachedStroke,
+  next: CachedStroke,
+  eraseHint?: { samples: Point[]; radius: number },
+): Bounds | null {
+  if (eraseHint && eraseHint.samples.length && prev.bounds) {
+    let l = Infinity,
+      t = Infinity,
+      r = -Infinity,
+      b = -Infinity
+    for (const [x, y] of eraseHint.samples) {
+      if (x < l) l = x
+      if (y < t) t = y
+      if (x > r) r = x
+      if (y > b) b = y
+    }
+    // Pad by eraser radius plus round-cap compensation margin.
+    const pad = eraseHint.radius + Math.max(prev.maxRadius, next.maxRadius) * 3
+    const hintBox: Bounds = [l - pad, t - pad, r + pad, b + pad]
+    const clipped = intersectBounds(prev.bounds, hintBox)
+    if (clipped) return clipped
+  }
+  let dirty: Bounds | undefined
+  for (const p of prev.parts) {
+    if (!next.parts.some((q) => sameTips(p.tips, q.tips))) {
+      dirty = unionBounds(dirty, p.bounds)
+    }
+  }
+  for (const q of next.parts) {
+    if (!prev.parts.some((p) => sameTips(p.tips, q.tips))) {
+      dirty = unionBounds(dirty, q.bounds)
+    }
+  }
+  return dirty ?? null
+}
+
+function combinedPath(stroke: CachedStroke): Path2D {
+  if (stroke.combined) return stroke.combined
+  const path = new Path2D()
+  for (const part of stroke.parts) path.addPath(part.path)
+  stroke.combined = path
+  return path
+}
+
+function drawCachedStroke(ctx: CanvasRenderingContext2D, stroke: CachedStroke, clip?: Bounds) {
+  if (!stroke.parts.length || (stroke.color >>> 24) === 0) return
+  ctx.fillStyle = stroke.cssColor
+  if (stroke.opaque && stroke.parts.length > 1 && clip) {
+    for (const part of stroke.parts) {
+      if (intersectsBounds(part.bounds, clip)) ctx.fill(part.path)
+    }
+    return
+  }
+  ctx.fill(combinedPath(stroke))
+}
+
+export function draw(canvas: HTMLCanvasElement, strokes: CachedStroke[]) {
   const ctx = ctx2d(canvas)
   ctx.setTransform(1, 0, 0, 1, 0, 0)
   ctx.clearRect(0, 0, canvas.width, canvas.height)
   if (!strokes.length) return
   ctx.setTransform(canvas.width, 0, 0, canvas.width, 0, 0)
-  for (const stroke of strokes) drawStroke(ctx, stroke)
+  for (const stroke of strokes) drawCachedStroke(ctx, stroke)
 }
 
-export function repair(canvas: HTMLCanvasElement, strokes: Ink[], dirty: Bounds) {
+export function repair(canvas: HTMLCanvasElement, strokes: CachedStroke[], dirty: Bounds) {
   const ctx = ctx2d(canvas)
   const pixel = 1 / Math.max(1, canvas.width)
   const pad = 3 * pixel
@@ -138,12 +247,31 @@ export function repair(canvas: HTMLCanvasElement, strokes: Ink[], dirty: Bounds)
   ctx.clearRect(l, t, r - l, b - t)
   const geoClip: Bounds = [l - pixel, t - pixel, r + pixel, b + pixel]
   for (const stroke of strokes) {
-    const bounds = pathsBounds(stroke.paths)
-    if (bounds && intersectsBounds(bounds, geoClip)) {
-      drawStroke(ctx, stroke, geoClip)
+    if (stroke.bounds && intersectsBounds(stroke.bounds, geoClip)) {
+      drawCachedStroke(ctx, stroke, geoClip)
     }
   }
   ctx.restore()
+}
+
+export function drawDetail(
+  canvas: HTMLCanvasElement,
+  strokes: CachedStroke[],
+  pagePxWidth: number,
+  cropX: number,
+  cropY: number,
+  viewBounds: Bounds,
+) {
+  const ctx = ctx2d(canvas)
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
+  ctx.clearRect(0, 0, canvas.width, canvas.height)
+  if (!strokes.length) return
+  ctx.setTransform(pagePxWidth, 0, 0, pagePxWidth, -cropX, -cropY)
+  for (const stroke of strokes) {
+    if (stroke.bounds && intersectsBounds(stroke.bounds, viewBounds)) {
+      drawCachedStroke(ctx, stroke, viewBounds)
+    }
+  }
 }
 
 export function drawPreview(

@@ -1,16 +1,20 @@
 <script setup lang="ts">
-import { ref, watch, onMounted, onUnmounted } from 'vue'
-import type { Edit, EraseBatch, Ink, InkDelta, Point, Sheet } from './types'
+import { nextTick, ref, watch, onMounted, onUnmounted } from 'vue'
+import type { Edit, EraseBatch, InkDelta, Point, Sheet } from './types'
 import {
+  buildStroke,
   clearCanvas,
   draw,
+  drawDetail,
   drawEraserCursor,
   drawPreview,
-  pathsBounds,
   repair,
+  strokeDamage,
+  unionBounds,
   type Bounds,
+  type CachedStroke,
 } from './ink'
-import { render, type Link, type Pdf } from './pdf'
+import { render, renderCrop, type Link, type Pdf } from './pdf'
 
 const props = defineProps<{
   page: Sheet
@@ -18,6 +22,9 @@ const props = defineProps<{
   tool: string
   color: string
   width: number
+  zoom: number
+  scrollTick: number
+  readerEl?: HTMLElement
   disabled: boolean
   erasePreview: (batch: EraseBatch) => Promise<InkDelta[]>
   cancelErase: () => Promise<InkDelta[]>
@@ -27,33 +34,57 @@ const emit = defineEmits<{ edit: [Edit]; drawing: [boolean]; jump: [number] }>()
 const surface = ref<HTMLDivElement>(),
   back = ref<HTMLCanvasElement>(),
   ink = ref<HTMLCanvasElement>(),
-  preview = ref<HTMLCanvasElement>()
+  preview = ref<HTMLCanvasElement>(),
+  detailPdf = ref<HTMLCanvasElement>(),
+  detailInk = ref<HTMLCanvasElement>()
 const width = ref(0),
+  near = ref(true),
   warning = ref(''),
   links = ref<Link[]>([])
 
-const resize = new ResizeObserver(([box]) => {
-  if (!gesture && !committing) width.value = box.contentRect.width
-})
-onMounted(() => resize.observe(surface.value!))
-onUnmounted(() => {
-  resize.disconnect()
-  cancel()
-})
+const detailStyle = ref<Record<string, string> | null>(null)
+const detailActive = ref(false)
+const hasInk = ref(false)
 
-let renderedStrokes: Ink[] = []
+let renderedStrokes: CachedStroke[] = []
 let strokeIndex = new Map<string, number>()
 let holdingPreview = false
 let committing = false
 let previewDirty = false
-const hasInk = ref(false)
+let detailTimer: number | undefined
+let detailAbort: AbortController | undefined
+
+const resize = new ResizeObserver(([box]) => {
+  if (!gesture && !committing) width.value = box.contentRect.width
+})
+let visibilityObserver: IntersectionObserver | undefined
+
+onMounted(() => {
+  if (surface.value) {
+    resize.observe(surface.value)
+    visibilityObserver = new IntersectionObserver(
+      ([entry]) => {
+        near.value = entry.isIntersecting
+      },
+      { root: props.readerEl ?? null, rootMargin: '600px 0px' },
+    )
+    visibilityObserver.observe(surface.value)
+  }
+})
+onUnmounted(() => {
+  resize.disconnect()
+  visibilityObserver?.disconnect()
+  cancelDetail()
+  cancel()
+})
 
 function updateHasInk() {
-  hasInk.value = renderedStrokes.some((s) => s.paths.length > 0)
+  hasInk.value = renderedStrokes.some((s) => s.parts.length > 0)
 }
 
-function syncStrokes(list: Ink[]) {
-  renderedStrokes = list.map((s) => ({ ...s }))
+function syncStrokes(list: Sheet['ink']) {
+  const prevById = new Map(renderedStrokes.map((s) => [s.id, s]))
+  renderedStrokes = list.map((s) => buildStroke(s, prevById.get(s.id)))
   strokeIndex = new Map(renderedStrokes.map((s, i) => [s.id, i]))
   updateHasInk()
 }
@@ -80,15 +111,15 @@ function pageSize(w: number): [number, number] {
 }
 
 function redrawInk() {
-  if (ink.value) draw(ink.value, renderedStrokes)
+  if (ink.value && near.value) draw(ink.value, renderedStrokes)
 }
 
 // Single watcher for ink canvas sizing + rendering (no double-draw).
 watch(
-  [width, () => props.page],
-  ([w, page]) => {
+  [width, near, () => props.page],
+  ([w, isNear, page]) => {
     syncStrokes(page.ink)
-    if (!w || !ink.value || !preview.value) return
+    if (!isNear || !w || !ink.value || !preview.value) return
     const [cw, ch] = pageSize(w)
     ensureSize(ink.value, cw, ch)
     if (ensureSize(preview.value, cw, ch)) {
@@ -114,13 +145,13 @@ watch(
   },
 )
 
-// Dedicated watcher for PDF background rendering only.
+// Dedicated watcher for base PDF background rendering only.
 watch(
-  [width, () => props.page.id, () => props.page.pdf, () => props.pdf],
-  async ([w], _, onCleanup) => {
+  [width, near, () => props.page.id, () => props.page.pdf, () => props.pdf],
+  async ([w, isNear], _, onCleanup) => {
     links.value = []
     warning.value = ''
-    if (!w || props.page.pdf === null) return
+    if (!isNear || !w || props.page.pdf === null) return
     if (!props.pdf) {
       warning.value = 'PDF 原件暂不可用，仍可阅读笔迹'
       return
@@ -137,6 +168,134 @@ watch(
       }
     } catch (e) {
       if (!abort.signal.aborted) warning.value = '底图渲染失败 · ' + e
+    }
+  },
+  { flush: 'post' },
+)
+
+// Debounced viewport-cropped high-res detail rendering when zoomed > 100%.
+function cancelDetail() {
+  if (detailTimer !== undefined) {
+    clearTimeout(detailTimer)
+    detailTimer = undefined
+  }
+  detailAbort?.abort()
+  detailAbort = undefined
+}
+
+function hideDetail() {
+  cancelDetail()
+  detailActive.value = false
+  detailStyle.value = null
+}
+
+function scheduleDetail() {
+  cancelDetail()
+  if (!near.value || props.zoom <= 100 || !width.value || !surface.value || gesture) {
+    detailActive.value = false
+    detailStyle.value = null
+    return
+  }
+  const [baseW] = pageSize(width.value)
+  const targetFullW = width.value * devicePixelRatio
+  if (targetFullW <= baseW + 4) {
+    detailActive.value = false
+    detailStyle.value = null
+    return
+  }
+  detailTimer = window.setTimeout(() => {
+    detailTimer = undefined
+    void renderDetail()
+  }, 120)
+}
+
+async function renderDetail() {
+  if (!near.value || props.zoom <= 100 || !surface.value || gesture) return
+  const rect = surface.value.getBoundingClientRect()
+  if (!rect.width || !rect.height) return
+  const vp = props.readerEl?.getBoundingClientRect() ?? {
+    left: 0,
+    top: 0,
+    right: window.innerWidth,
+    bottom: window.innerHeight,
+  }
+  const pad = 32
+  const visL = Math.max(rect.left, vp.left - pad)
+  const visT = Math.max(rect.top, vp.top - pad)
+  const visR = Math.min(rect.right, vp.right + pad)
+  const visB = Math.min(rect.bottom, vp.bottom + pad)
+  if (visL >= visR || visT >= visB) {
+    detailActive.value = false
+    detailStyle.value = null
+    return
+  }
+  const leftF = (visL - rect.left) / rect.width
+  const topF = (visT - rect.top) / rect.height
+  const rightF = (visR - rect.left) / rect.width
+  const bottomF = (visB - rect.top) / rect.height
+
+  const rawFullW = rect.width * devicePixelRatio
+  const rawFullH = rect.height * devicePixelRatio
+  const rawCropW = (rightF - leftF) * rawFullW
+  const rawCropH = (bottomF - topF) * rawFullH
+  const cap = Math.min(1, 2048 / Math.max(1, rawCropW, rawCropH))
+  const fullW = rawFullW * cap
+  const cropX = Math.floor(leftF * fullW)
+  const cropY = Math.floor(topF * rawFullH * cap)
+  const cropW = Math.max(1, Math.ceil(rawCropW * cap))
+  const cropH = Math.max(1, Math.ceil(rawCropH * cap))
+
+  detailStyle.value = {
+    left: `${leftF * 100}%`,
+    top: `${topF * 100}%`,
+    width: `${(rightF - leftF) * 100}%`,
+    height: `${(bottomF - topF) * 100}%`,
+  }
+  detailActive.value = true
+  const abort = new AbortController()
+  detailAbort = abort
+
+  // Wait for v-if detail canvases to mount if newly activated.
+  await nextTick()
+  if (abort.signal.aborted) return
+
+  if (detailInk.value) {
+    ensureSize(detailInk.value, cropW, cropH)
+    const viewBounds: Bounds = [
+      leftF,
+      topF * props.page.height,
+      rightF,
+      bottomF * props.page.height,
+    ]
+    drawDetail(detailInk.value, renderedStrokes, fullW, cropX, cropY, viewBounds)
+  }
+  if (props.page.pdf !== null && props.pdf && detailPdf.value) {
+    try {
+      await renderCrop(
+        props.pdf,
+        props.page.pdf,
+        fullW,
+        cropX,
+        cropY,
+        cropW,
+        cropH,
+        detailPdf.value,
+        abort.signal,
+      )
+    } catch {
+      // Ignore cancelled crop renders; base PDF remains visible underneath.
+    }
+  }
+}
+
+watch(
+  [width, near, () => props.zoom, () => props.scrollTick, () => props.page, () => props.pdf],
+  ([, , , , nextPage], [, , , , prevPage]) => {
+    if (props.zoom <= 100 || !near.value) {
+      hideDetail()
+    } else {
+      if (nextPage !== prevPage) hideDetail()
+      scheduleDetail()
     }
   },
   { flush: 'post' },
@@ -160,6 +319,7 @@ type EraseGesture = {
   radius: number
   pending: Point[]
   last: Point | undefined
+  prevFlushed: Point | undefined
   raf: number
   inflight: Promise<void> | undefined
   started: boolean
@@ -168,7 +328,7 @@ type Gesture = PenGesture | EraseGesture
 
 let gesture: Gesture | undefined
 
-function applyDeltas(deltas: InkDelta[]) {
+function applyDeltas(deltas: InkDelta[], eraseHint?: { samples: Point[]; radius: number }) {
   if (!deltas.length || !ink.value) return
   let dirty: Bounds | undefined
   for (const d of deltas) {
@@ -176,11 +336,9 @@ function applyDeltas(deltas: InkDelta[]) {
     const idx = strokeIndex.get(d.id)
     if (idx === undefined) continue
     const prev = renderedStrokes[idx]
-    const b1 = pathsBounds(prev.paths, dirty)
-    if (b1) dirty = b1
-    const b2 = pathsBounds(d.paths, dirty)
-    if (b2) dirty = b2
-    renderedStrokes[idx] = { ...prev, paths: d.paths }
+    const next = buildStroke({ id: prev.id, color: prev.color, paths: d.paths }, prev)
+    dirty = unionBounds(dirty, strokeDamage(prev, next, eraseHint))
+    renderedStrokes[idx] = next
   }
   if (dirty) {
     updateHasInk()
@@ -199,6 +357,8 @@ function scheduleEraseFlush(g: EraseGesture) {
 async function flushErase(g: EraseGesture) {
   if (gesture !== g || !g.pending.length) return
   const samples = g.pending.splice(0, g.pending.length)
+  const hintSamples = g.prevFlushed ? [g.prevFlushed, ...samples] : samples
+  g.prevFlushed = samples[samples.length - 1]
   g.started = true
   const run = (async () => {
     const deltas = await props.erasePreview({
@@ -207,7 +367,7 @@ async function flushErase(g: EraseGesture) {
       partial: g.partial,
       radius: g.radius,
     })
-    applyDeltas(deltas)
+    applyDeltas(deltas, g.partial ? { samples: hintSamples, radius: g.radius } : undefined)
   })()
   g.inflight = run
   try {
@@ -247,6 +407,8 @@ function start(e: PointerEvent) {
       samples: [],
     }
   } else {
+    // Hide detail overlay while actively erasing so live base-layer repairs show immediately.
+    hideDetail()
     gesture = {
       type: 'erase',
       pointer: e.pointerId,
@@ -256,6 +418,7 @@ function start(e: PointerEvent) {
       radius: 12 / rect.width,
       pending: [],
       last: undefined,
+      prevFlushed: undefined,
       raf: 0,
       inflight: undefined,
       started: false,
@@ -322,10 +485,12 @@ function cancel(e?: PointerEvent) {
       } finally {
         committing = false
         emit('drawing', false)
+        scheduleDetail()
       }
     })()
   } else {
     emit('drawing', false)
+    scheduleDetail()
   }
 }
 
@@ -366,10 +531,13 @@ function finish(e: PointerEvent) {
             partial: g.partial,
             radius: g.radius,
           })
+        } else {
+          scheduleDetail()
         }
       } catch {
         committing = false
         emit('drawing', false)
+        scheduleDetail()
       }
     })()
   }
@@ -377,42 +545,48 @@ function finish(e: PointerEvent) {
 </script>
 <template>
   <div class="sheet" ref="surface" :style="{ aspectRatio: String(1 / page.height) }">
-    <canvas v-if="page.pdf !== null" ref="back" />
-    <canvas
-      ref="ink"
-      aria-label="已保存笔迹"
-      :style="{ visibility: hasInk ? 'visible' : 'hidden' }"
-      @contextlost.prevent
-      @contextrestored="redrawInk"
-    />
-    <canvas
-      ref="preview"
-      aria-label="手写画布"
-      :class="{ active: tool !== 'read' && !disabled }"
-      @pointerdown="start"
-      @pointermove="sample"
-      @pointerup="finish"
-      @lostpointercapture="cancel"
-      @pointercancel="cancel"
-    />
-    <template v-if="tool === 'read' || disabled">
-      <template v-for="(link, i) in links" :key="i">
-        <a
-          v-if="typeof link.target === 'string'"
-          :style="link.style"
-          :href="link.target"
-          target="_blank"
-          rel="noopener noreferrer"
-          aria-label="打开链接"
-        />
-        <button
-          v-else
-          :style="link.style"
-          @click="emit('jump', link.target)"
-          aria-label="跳转到原件页"
-        />
+    <template v-if="near">
+      <canvas v-if="page.pdf !== null" ref="back" />
+      <canvas
+        ref="ink"
+        aria-label="已保存笔迹"
+        :style="{ visibility: hasInk ? 'visible' : 'hidden' }"
+        @contextlost.prevent
+        @contextrestored="redrawInk"
+      />
+      <div v-if="detailActive && detailStyle" class="detail-layer" :style="detailStyle">
+        <canvas v-if="page.pdf !== null" ref="detailPdf" />
+        <canvas ref="detailInk" :style="{ visibility: hasInk ? 'visible' : 'hidden' }" />
+      </div>
+      <canvas
+        ref="preview"
+        aria-label="手写画布"
+        :class="{ active: tool !== 'read' && !disabled }"
+        @pointerdown="start"
+        @pointermove="sample"
+        @pointerup="finish"
+        @lostpointercapture="cancel"
+        @pointercancel="cancel"
+      />
+      <template v-if="tool === 'read' || disabled">
+        <template v-for="(link, i) in links" :key="i">
+          <a
+            v-if="typeof link.target === 'string'"
+            :style="link.style"
+            :href="link.target"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="打开链接"
+          />
+          <button
+            v-else
+            :style="link.style"
+            @click="emit('jump', link.target)"
+            aria-label="跳转到原件页"
+          />
+        </template>
       </template>
+      <span class="pdf-warning" v-if="warning">{{ warning }}</span>
     </template>
-    <span class="pdf-warning" v-if="warning">{{ warning }}</span>
   </div>
 </template>

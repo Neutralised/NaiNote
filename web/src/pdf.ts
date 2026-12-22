@@ -72,3 +72,29 @@ export async function render(
   }
   return { warning, links }
 }
+export async function renderCrop(
+  pdf: Pdf,
+  index: number,
+  pageWidthPx: number,
+  cropX: number,
+  cropY: number,
+  cropW: number,
+  cropH: number,
+  canvas: HTMLCanvasElement,
+  signal: AbortSignal,
+) {
+  const page = await pdf.getPage(index + 1)
+  const scale = pageWidthPx / page.getViewport({ scale: 1 }).width
+  const viewport = page.getViewport({ scale })
+  signal.throwIfAborted()
+  canvas.width = Math.max(1, Math.ceil(cropW))
+  canvas.height = Math.max(1, Math.ceil(cropH))
+  const task = page.render({
+    canvas,
+    viewport,
+    transform: [1, 0, 0, 1, -cropX, -cropY],
+    annotationMode: AnnotationMode.ENABLE,
+  })
+  signal.addEventListener('abort', () => task.cancel(), { once: true })
+  await task.promise
+}

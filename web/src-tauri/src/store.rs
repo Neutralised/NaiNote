@@ -8,6 +8,9 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+const COMPACT_EDITS: u32 = 128;
+const COMPACT_BYTES: usize = 2 * 1024 * 1024;
+
 pub struct Store {
     _lock: File,
     root: PathBuf,
@@ -180,8 +183,42 @@ impl Store {
             })();
             saved.map_err(|e| format!("SAVE: {e}"))?;
             self.pending = false;
+            self.maybe_compact()?;
         }
-        session.view()
+        self.session.as_ref().ok_or("open a note")?.view()
+    }
+    fn maybe_compact(&mut self) -> Result<()> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
+        let entry = session.entry().clone();
+        if entry.position == 0 {
+            return Ok(());
+        }
+        let total: usize = self.db.query_row(
+            "SELECT COALESCE(SUM(size), 0) FROM records WHERE id=?1",
+            [&entry.id],
+            |r| r.get(0),
+        )?;
+        if entry.position < COMPACT_EDITS && total < COMPACT_BYTES {
+            return Ok(());
+        }
+        let snap = session.snapshot()?;
+        let mut compacted = entry;
+        compacted.position = 0;
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM records WHERE id=?1", [&compacted.id])?;
+        tx.execute(
+            "INSERT INTO records VALUES(?1,0,?2,?3,?4)",
+            params![compacted.id, snap, snap.len(), hash(&snap)],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO notes VALUES(?1,?2,1)",
+            params![compacted.id, serde_json::to_string(&compacted)?],
+        )?;
+        tx.commit()?;
+        session.mark_compacted();
+        Ok(())
     }
 }
 
@@ -238,5 +275,42 @@ mod tests {
             host.execute("open", view["entry"]["id"].as_str().unwrap(), 2.)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn snapshot_compaction_triggers_at_threshold_and_preserves_ink() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let first: Value = serde_json::from_str(
+            &host
+                .execute("create", r#"{"title":"Compact","pages":[]}"#, 1.)
+                .unwrap(),
+        )
+        .unwrap();
+        let id = first["entry"]["id"].as_str().unwrap().to_owned();
+        let page = first["pages"][0]["id"].as_str().unwrap().to_owned();
+        let mut last = first;
+        for i in 1..=128 {
+            let y = 0.05 + (i as f64) * 0.005;
+            let pen = json!({
+                "type": "pen",
+                "page": page,
+                "samples": [[0.1, y, 0.5], [0.5, y, 0.5]],
+                "width": 0.004,
+                "color": 0xff305cb8u32
+            });
+            last = serde_json::from_str(
+                &host.execute("edit", &pen.to_string(), i as f64 + 1.).unwrap(),
+            )
+            .unwrap();
+        }
+        // Position resets to 0 after compaction into a single snapshot record.
+        assert_eq!(last["entry"]["position"], 0);
+        assert_eq!(last["pages"][0]["ink"].as_array().unwrap().len(), 128);
+        drop(host);
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let reopened: Value = serde_json::from_str(&host.execute("open", &id, 200.).unwrap()).unwrap();
+        assert_eq!(reopened["pages"], last["pages"]);
+        assert_eq!(reopened["entry"]["position"], 0);
     }
 }

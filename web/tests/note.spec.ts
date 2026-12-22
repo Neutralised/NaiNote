@@ -205,3 +205,22 @@ test('live erase updates ink before pointerup and pointercancel restores it', as
   await page.mouse.up()
   await expect.poll(() => alpha(page)).toBe(255)
 })
+
+test('continuous scroll shows multiple pages and zoom renders high-res detail layer', async ({
+  page,
+}) => {
+  await blank(page)
+  await stroke(page)
+  await page.getByTitle('追加空白页').click()
+  await expect(page.locator('.pager')).toContainText('2 / 2')
+  // Both pages are mounted in the continuous scroll container.
+  await expect(page.locator('.sheet')).toHaveCount(2)
+  // Zoom in to 300% and verify debounced high-res detail layer activates.
+  await page.getByTitle('上一页').click()
+  for (let i = 0; i < 8; i++) await page.getByTitle('放大').click()
+  await expect(page.locator('.pager')).toContainText('300%')
+  await expect(page.locator('.detail-layer').first()).toBeVisible()
+  // Zoom back to 100% clears detail layer.
+  await page.getByTitle('恢复比例').click()
+  await expect(page.locator('.detail-layer')).toHaveCount(0)
+})

@@ -13,9 +13,8 @@ sealed interface WritingPage : NoteUnit {
     val space: PageSpace
 }
 
-data class BlankPage(override val unitId: String, override val space: PageSpace) : WritingPage {
-    override val hiddenBy = emptySet<String>()
-}
+data class BlankPage(override val unitId: String, override val space: PageSpace,
+                     override val hiddenBy: Set<String> = emptySet()) : WritingPage
 
 data class Page(override val unitId: String, val source: PdfSource, val extraRotation: Int = 0,
                 override val hiddenBy: Set<String> = emptySet()) : WritingPage {
@@ -59,4 +58,6 @@ class NoteView(val units: List<NoteUnit>) {
     val visible = units.filter { it.hiddenBy.isEmpty() }
     val sheets = visible.filterIsInstance<WritingPage>()
     val pages = sheets.filterIsInstance<Page>()
+    val deleted = units.filterIsInstance<WritingPage>().filter { it.hiddenBy.isNotEmpty() }
+    val allPages = units.filterIsInstance<Page>()
 }

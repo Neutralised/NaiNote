@@ -39,6 +39,11 @@ class InkSession internal constructor(private val submit: (InkChange, (InkDelta)
 
     internal fun finish() { editing = false }
 
+    internal fun syncHistory(canUndo: Boolean, canRedo: Boolean) {
+        undoAvailable = canUndo
+        redoAvailable = canRedo
+    }
+
     internal fun send(change: InkChange, accept: (InkDelta) -> Unit = {}) {
         if (closed) return
         pending++

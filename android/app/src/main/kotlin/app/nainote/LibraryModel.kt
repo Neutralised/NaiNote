@@ -116,10 +116,14 @@ class LibraryModel @JvmOverloads constructor(
                 opened = handle
                 if (reader.closing) return@launch
                 reader.run(handle.local) { note ->
-                    check(note.sheets.size == handle.entry.pages && if (handle.pdfHash == null) note.pages.isEmpty() else
-                        note.pages.size == handle.entry.pages && note.pages.all { it.source.hash == handle.pdfHash }) { "笔记页面与目录不符" }
+                    // A PDF note may also contain appended blank pages or soft-deleted pages;
+                    // verify every PDF page belongs to the note's recorded asset hash.
+                    check(
+                        if (handle.pdfHash == null) note.allPages.isEmpty()
+                        else note.allPages.all { it.source.hash == handle.pdfHash }
+                    ) { "笔记页面与目录不符" }
                     if (!viewModelScope.isActive) return@run
-                    editor = OpenNote(handle.entry, handle.file, note, reader)
+                    editor = OpenNote(handle.entry.copy(pages = note.sheets.size), handle.file, note, reader)
                     busy = false
                 }
             } catch (e: Exception) {
@@ -138,7 +142,7 @@ class LibraryModel @JvmOverloads constructor(
         val note = editor ?: return
         if (note.reader.saveError != null) {
             if (!discardUnsaved) return
-        } else if (note.reader.ink.busy || note.reader.ink.editing) return
+        } else if (note.reader.ink.busy || note.reader.ink.editing || note.reader.pageBusy) return
         busy = true
         editor = null
         note.reader.close()

@@ -1,0 +1,201 @@
+import { openDB, type DBSchema } from 'idb'
+import init, { Session, directory, change_directory } from '../pkg/note_client'
+import { catalog, type Client, type Header, type Events, type View } from './types'
+interface Local extends DBSchema {
+  workspace: { key: string; value: { data: Uint8Array; pending: boolean } }
+  notes: { key: string; value: Header & { pending: boolean } }
+  records: {
+    key: [string, number]
+    value: { bytes: Uint8Array<ArrayBuffer>; length: number; sha: string }
+  }
+  assets: { key: string; value: File }
+}
+async function hash(data: ArrayBuffer) {
+  const digest = await crypto.subtle.digest('SHA-256', data)
+  return Array.from(new Uint8Array(digest), (v) => v.toString(16).padStart(2, '0')).join('')
+}
+export async function connect(events: Events): Promise<Client> {
+  if (!navigator.locks || !crypto.subtle) throw Error('请通过 HTTPS 或 localhost 使用本地笔记')
+  await init()
+  const db = await openDB<Local>('nainote:local', 1, {
+    upgrade(d) {
+      d.createObjectStore('workspace')
+      d.createObjectStore('notes')
+      d.createObjectStore('records')
+      d.createObjectStore('assets')
+    },
+  })
+  const channel = new BroadcastChannel('nainote:local')
+  let active: Session | undefined,
+    id = '',
+    release: (() => void) | undefined,
+    pending: File | undefined,
+    newTitle = '',
+    unsaved = false
+  function unlock() {
+    release?.()
+    release = undefined
+  }
+  async function lock(key: string) {
+    const acquired = Promise.withResolvers<void>()
+    void navigator.locks
+      .request('nainote:local:' + key, { ifAvailable: true }, async (token) => {
+        const hold = Promise.withResolvers<void>()
+        if (token) release = hold.resolve
+        acquired.resolve()
+        if (token) await hold.promise
+      })
+      .catch(acquired.reject)
+    await acquired.promise
+  }
+  channel.onmessage = ({ data }) => {
+    if (data.type === 'take' && data.id === id && release && !unsaved && events.canYield()) {
+      unlock()
+      events.readOnly()
+    } else if (data.type === 'changed' && (!release || id !== data.id)) events.refresh()
+  }
+  function close() {
+    if (unsaved) throw Error('请先重试保存')
+    unlock()
+    active?.free()
+    active = undefined
+    id = ''
+  }
+  // Read the writer and the entire log in one consistent IndexedDB transaction.
+  async function read(key: string) {
+    const tx = db.transaction(['notes', 'records'])
+    const range = IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER])
+    const [entry, records, keys] = await Promise.all([
+      tx.objectStore('notes').get(key),
+      tx.objectStore('records').getAll(range),
+      tx.objectStore('records').getAllKeys(range),
+    ])
+    if (!entry || entry.id !== key) throw Error('笔记不存在')
+    if (keys.some(([, position], i) => position !== i)) throw Error('本地日志不连续')
+    for (const row of records)
+      if (row.bytes.length !== row.length || (await hash(row.bytes.buffer)) !== row.sha)
+        throw Error('笔记校验失败，已保留本机数据')
+    const next = Session.open(
+      JSON.stringify(entry),
+      records.map((r) => r.bytes),
+    )
+    active?.free()
+    active = next
+    id = key
+    return JSON.parse(next.read()) as View
+  }
+  async function commit(): Promise<View> {
+    if (!active || !release) throw Error('本页只读')
+    unsaved = true
+    try {
+      const view: View = JSON.parse(active.read()),
+        entry = view.entry
+      const bytes = new Uint8Array(active.update()),
+        sha = await hash(bytes.buffer)
+      // No network or crypto awaits inside a transaction. Only creation mutates the directory.
+      const write = async () => {
+        const stores: ('notes' | 'records' | 'assets' | 'workspace')[] = ['notes', 'records']
+        if (entry.position === 0) stores.push('workspace')
+        if (pending) stores.push('assets')
+        const tx = db.transaction(stores, 'readwrite', {
+          durability: 'strict',
+        })
+        let data: Uint8Array | undefined
+        if (entry.position === 0) {
+          const row = await tx.objectStore('workspace').get('local')
+          if (!row?.data.length && (await tx.objectStore('notes').count())) throw Error('工作区快照缺失')
+          data = change_directory(
+            row?.data ?? new Uint8Array(),
+            JSON.stringify({ type: 'add', id, title: newTitle }),
+          )
+        }
+        const operations: Promise<unknown>[] = [
+          tx.objectStore('records').add({ bytes, length: bytes.length, sha }, [id, entry.position]),
+          tx.objectStore('notes').put({ ...entry, pending: true }, id),
+          tx.done,
+        ]
+        if (pending && entry.asset) operations.push(tx.objectStore('assets').put(pending, entry.asset))
+        if (data) operations.push(tx.objectStore('workspace').put({ data, pending: true }, 'local'))
+        await Promise.all(operations)
+      }
+      if (entry.position === 0) await navigator.locks.request('nainote:local:workspace', write)
+      else await write()
+      pending = undefined
+      unsaved = false
+      channel.postMessage({ type: 'changed', id })
+      return view
+    } catch (e) {
+      throw Error('SAVE: ' + e)
+    }
+  }
+  return {
+    close,
+    get writable() {
+      return !!release
+    },
+    async list() {
+      const tx = db.transaction(['notes', 'workspace'])
+      const [headers, row] = await Promise.all([
+        tx.objectStore('notes').getAll(),
+        tx.objectStore('workspace').get('local'),
+      ])
+      return catalog(headers, JSON.parse(directory(row?.data ?? new Uint8Array())))
+    },
+    async change(action) {
+      await navigator.locks.request('nainote:local:workspace', async () => {
+        const tx = db.transaction('workspace', 'readwrite', { durability: 'strict' })
+        const row = await tx.store.get('local')
+        if (!row?.data.length) throw Error('工作区快照缺失')
+        const data = change_directory(row.data, JSON.stringify(action))
+        await Promise.all([tx.store.put({ data, pending: true }, 'local'), tx.done])
+      })
+      channel.postMessage({ type: 'changed', id: 'workspace' })
+    },
+    async create(seed, file) {
+      if (file) seed.asset = await hash(await file.arrayBuffer())
+      const next = Session.new_note(JSON.stringify(seed), Date.now())
+      close()
+      active = next
+      id = JSON.parse(next.read()).entry.id
+      await lock(id)
+      pending = file
+      newTitle = seed.title
+      return commit()
+    },
+    async open(key) {
+      if (key === id && active && release) return JSON.parse(active.read())
+      if (key !== id) {
+        close()
+        id = key
+      }
+      if (!release) await lock(key)
+      try {
+        return await read(key)
+      } catch (e) {
+        close()
+        throw e
+      }
+    },
+    async takeover() {
+      if (release) return
+      for (let i = 0; i < 40 && !release; i++) {
+        if (i % 4 === 0) channel.postMessage({ type: 'take', id })
+        await new Promise((r) => setTimeout(r, 75))
+        await lock(id)
+      }
+      if (!release) throw Error('另一标签页正在编辑或尚未保存，请稍后重试')
+      active?.free()
+      active = undefined
+    },
+    async edit(action) {
+      if (!active || !release) throw Error('本页只读')
+      return active.apply(JSON.stringify(action), Date.now()) ? commit() : JSON.parse(active.read())
+    },
+    retry: commit,
+    async asset(key) {
+      const file = await db.get('assets', key)
+      if (!file || (await hash(await file.arrayBuffer())) !== key) throw Error('PDF 原件缺失或校验失败')
+      return file
+    },
+  }
+}

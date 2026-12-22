@@ -1,0 +1,232 @@
+use note_client::{Entry, Session, hash};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{
+    error::Error,
+    fs::{self, File},
+    io::Write,
+    path::PathBuf,
+};
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+pub struct Store {
+    _lock: File,
+    root: PathBuf,
+    db: Connection,
+    session: Option<Session>,
+    pending: bool,
+}
+impl Store {
+    pub fn open(root: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&root)?;
+        let lock = File::create(root.join("writer.lock"))?;
+        fs2::FileExt::try_lock_exclusive(&lock)?;
+        let db = Connection::open(root.join("notes.db"))?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY, entry TEXT NOT NULL, pending INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS records(id TEXT, pos INTEGER, data BLOB NOT NULL, size INTEGER NOT NULL, sha TEXT NOT NULL, PRIMARY KEY(id,pos));
+            CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY, data BLOB NOT NULL, pending INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS assets(hash TEXT PRIMARY KEY,size INTEGER NOT NULL);")?;
+        Ok(Self {
+            _lock: lock,
+            root,
+            db,
+            session: None,
+            pending: false,
+        })
+    }
+    pub fn import(&mut self, data: &[u8]) -> Result<String> {
+        let key = hash(data);
+        let target = self.root.join(&key);
+        if !target.exists() || hash(&fs::read(&target)?) != key {
+            let temp = self.root.join("import.tmp");
+            let mut file = File::create(&temp)?;
+            file.write_all(data)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(temp, target)?;
+        }
+        self.db.execute(
+            "INSERT OR REPLACE INTO assets VALUES(?1,?2)",
+            params![key, data.len()],
+        )?;
+        Ok(key)
+    }
+    fn size(&self, key: &str) -> Result<usize> {
+        Ok(self
+            .db
+            .query_row("SELECT size FROM assets WHERE hash=?1", [key], |r| r.get(0))?)
+    }
+    pub fn asset(&self) -> Result<Vec<u8>> {
+        let key = self
+            .session
+            .as_ref()
+            .and_then(|s| s.entry().asset.as_deref())
+            .ok_or("no asset")?;
+        let size = self.size(key)?;
+        let bytes = fs::read(self.root.join(key))?;
+        if bytes.len() != size || hash(&bytes) != key {
+            return Err("PDF integrity check failed".into());
+        }
+        Ok(bytes)
+    }
+    fn load(&self, id: &str) -> Result<Session> {
+        let header: String =
+            self.db
+                .query_row("SELECT entry FROM notes WHERE id=?1", [id], |r| r.get(0))?;
+        let entry: Entry = serde_json::from_str(&header)?;
+        if entry.id != id {
+            return Err("wrong note".into());
+        }
+        let mut stmt = self
+            .db
+            .prepare("SELECT pos,data,size,sha FROM records WHERE id=?1 ORDER BY pos")?;
+        let mut rows = stmt.query([id])?;
+        let mut logs = vec![];
+        while let Some(row) = rows.next()? {
+            let data: Vec<u8> = row.get(1)?;
+            if row.get::<_, usize>(0)? != logs.len()
+                || row.get::<_, usize>(2)? != data.len()
+                || row.get::<_, String>(3)? != hash(&data)
+            {
+                return Err("damaged log".into());
+            }
+            logs.push(data);
+        }
+        Session::recover(entry, logs)
+    }
+    fn directory(db: &Connection) -> Result<Vec<u8>> {
+        match db
+            .query_row("SELECT data FROM workspace WHERE id=1", [], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .optional()?
+        {
+            Some(data) if !data.is_empty() => Ok(data),
+            None if !db.query_row("SELECT EXISTS(SELECT 1 FROM notes)", [], |r| {
+                r.get::<_, bool>(0)
+            })? =>
+            {
+                Ok(vec![])
+            }
+            _ => Err("missing workspace".into()),
+        }
+    }
+    pub fn execute(&mut self, op: &str, arg: &str, now: f64) -> Result<String> {
+        if self.pending && op != "retry" {
+            return Err("retry save first".into());
+        }
+        match op {
+            "list" => {
+                let mut stmt = self.db.prepare("SELECT entry FROM notes")?;
+                let entries = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let directory = note_client::directory(&Self::directory(&self.db)?)?;
+                return Ok(format!("[[{}],{}]", entries.join(","), directory));
+            }
+            "directory" => {
+                let tx = self.db.transaction()?;
+                let data = note_client::change_directory(&Self::directory(&tx)?, arg)?;
+                tx.execute("INSERT OR REPLACE INTO workspace VALUES(1,?1,1)", [data])?;
+                tx.commit()?;
+                return Ok("null".into());
+            }
+            "create" => {
+                let session = Session::create(arg, now)?;
+                if let Some(key) = &session.entry().asset {
+                    self.size(key)?;
+                }
+                self.session = Some(session);
+                self.pending = true;
+            }
+            "close" => {
+                self.session = None;
+                return Ok("null".into());
+            }
+            "open" => self.session = Some(self.load(arg)?),
+            "edit" => self.pending = self.session.as_mut().ok_or("open a note")?.edit(arg, now)?,
+            "retry" => (),
+            _ => return Err("unknown operation".into()),
+        }
+        let session = self.session.as_ref().ok_or("open a note")?;
+        if self.pending {
+            let entry = session.entry();
+            let bytes = session.bytes();
+            let saved = (|| -> Result<()> {
+                let tx = self.db.transaction()?;
+                if entry.position == 0 {
+                    let data = session.add_to(&Self::directory(&tx)?)?;
+                    tx.execute("INSERT OR REPLACE INTO workspace VALUES(1,?1,1)", [data])?;
+                }
+                tx.execute(
+                    "INSERT INTO records VALUES(?1,?2,?3,?4,?5)",
+                    params![entry.id, entry.position, bytes, bytes.len(), hash(bytes)],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO notes VALUES(?1,?2,1)",
+                    params![entry.id, serde_json::to_string(entry)?],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })();
+            saved.map_err(|e| format!("SAVE: {e}"))?;
+            self.pending = false;
+        }
+        session.view()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Store;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn desktop_reopen_keeps_the_directory_and_original_ink() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut host = Store::open(folder.path().into()).unwrap();
+        assert!(Store::open(folder.path().into()).is_err());
+        let first: Value = serde_json::from_str(
+            &host
+                .execute("create", r#"{"title":"A","pages":[]}"#, 1.)
+                .unwrap(),
+        )
+        .unwrap();
+        let id = first["entry"]["id"].as_str().unwrap();
+        let pen = json!({"type":"pen","page":first["pages"][0]["id"],"samples":[[0.1,0.2,0.2],[0.6,0.2,0.8]],"width":0.01,"color":2147483648u32});
+        let drawn: Value =
+            serde_json::from_str(&host.execute("edit", &pen.to_string(), 2.).unwrap()).unwrap();
+        host.execute(
+            "directory",
+            &json!({"type":"rename","title":"B","id":id}).to_string(),
+            3.,
+        )
+        .unwrap();
+        drop(host);
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let list: Value = serde_json::from_str(&host.execute("list", "", 4.).unwrap()).unwrap();
+        assert_eq!(list[1][0]["title"], "B");
+        let reopened: Value = serde_json::from_str(&host.execute("open", id, 5.).unwrap()).unwrap();
+        assert_eq!(reopened["pages"], drawn["pages"]);
+        assert_eq!(reopened["entry"], drawn["entry"]);
+        assert_eq!(reopened["undo"], false);
+    }
+
+    #[test]
+    fn missing_or_damaged_original_does_not_destroy_the_note() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let pdf = include_bytes!("../../../docs/assets/pdf_reference.pdf");
+        let asset = host.import(pdf).unwrap();
+        let seed = json!({"title":"ref","asset":asset,"pages":[{"bounds":[10.,20.,610.,820.],"unit":1.,"rotation":90}]});
+        let view: Value =
+            serde_json::from_str(&host.execute("create", &seed.to_string(), 1.).unwrap()).unwrap();
+        assert_eq!(view["pages"][0]["height"], 0.75);
+        assert_eq!(host.asset().unwrap(), pdf);
+        std::fs::write(folder.path().join(asset), vec![0; pdf.len()]).unwrap();
+        assert!(host.asset().is_err());
+        assert!(
+            host.execute("open", view["entry"]["id"].as_str().unwrap(), 2.)
+                .is_ok()
+        );
+    }
+}

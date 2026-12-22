@@ -1,0 +1,24 @@
+import { invoke } from '@tauri-apps/api/core'
+import { catalog, type Client, type Header, type DirectoryItem, type View, type Events } from './types'
+async function call<T = View>(op: string, arg = ''): Promise<T> {
+  return JSON.parse(await invoke<string>('notes', { op, arg, now: Date.now() }))
+}
+export async function connect(_events: Events): Promise<Client> {
+  return {
+    writable: true,
+    list: async () => catalog(...(await call<[Header[], DirectoryItem[]]>('list'))),
+    change: (action) => call<void>('directory', JSON.stringify(action)),
+    open: (id) => call('open', id),
+    async create(seed, file) {
+      if (file) seed.asset = await invoke<string>('import_asset', await file.arrayBuffer())
+      return call('create', JSON.stringify(seed))
+    },
+    edit: (action) => call('edit', JSON.stringify(action)),
+    retry: () => call('retry'),
+    async asset() {
+      return new Blob([await invoke<ArrayBuffer>('asset')], { type: 'application/pdf' })
+    },
+    close: () => call<void>('close'),
+    async takeover() {},
+  }
+}

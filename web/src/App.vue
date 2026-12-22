@@ -1,0 +1,505 @@
+<script setup lang="ts">
+import { computed, ref, shallowRef, onMounted, onUnmounted } from 'vue'
+import {
+  Plus,
+  FileUp,
+  FileText,
+  Search,
+  PanelLeft,
+  Undo2,
+  Redo2,
+  PenLine,
+  Eraser,
+  MousePointer2,
+  ChevronLeft,
+  ChevronRight,
+  Minus,
+  HardDrive,
+  Check,
+  NotebookPen,
+  BookOpen,
+  ArrowUpRight,
+  Files,
+  X,
+  FilePlus2,
+  Trash2,
+  RotateCcw,
+  Pencil,
+} from 'lucide-vue-next'
+import { connect } from '@host'
+import type { Client, Entry, View, Edit } from './types'
+import { loadPdf, inspect, type Pdf } from './pdf'
+import Paper from './Paper.vue'
+const desktop = import.meta.env.MODE === 'desktop'
+const entries = ref<Entry[]>([]),
+  current = shallowRef<View>(),
+  pdf = shallowRef<Pdf>(),
+  status = ref('准备本地存储…'),
+  error = ref('')
+const busy = ref(true),
+  retry = ref(false),
+  writing = ref(false),
+  writable = ref(false),
+  sidebar = ref(innerWidth > 850),
+  query = ref(''),
+  ready = ref(false)
+const page = ref(0),
+  zoom = ref(100),
+  tool = ref('pen'),
+  color = ref('#305cb8'),
+  width = ref(1)
+const dialog = ref<HTMLDialogElement>(),
+  file = ref<HTMLInputElement>(),
+  title = ref(''),
+  reader = ref<HTMLElement>()
+const sheet = computed(() => current.value?.pages[page.value])
+const frozen = computed(() => busy.value || retry.value || writing.value)
+const trash = ref(false),
+  renaming = ref('')
+const selected = computed(() => entries.value.find((n) => n.id === current.value?.entry.id))
+const live = computed(() => entries.value.filter((n) => !n.trashed))
+const filtered = computed(() =>
+  entries.value.filter(
+    (n) => n.trashed === trash.value && n.title.toLowerCase().includes(query.value.trim().toLowerCase()),
+  ),
+)
+const tools = [
+  ['read', '阅读与链接', MousePointer2],
+  ['pen', '压感笔', PenLine],
+  ['partial', '局部擦除', Eraser],
+  ['whole', '整笔擦除', Eraser],
+] as const
+const date = new Intl.DateTimeFormat('zh-CN', {
+  month: 'short',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+})
+let client: Client,
+  refreshPending = false
+async function list() {
+  entries.value = (await client.list()).sort((a, b) => b.modified - a.modified)
+}
+async function show(view: View) {
+  const changed = current.value?.entry.id !== view.entry.id
+  current.value = view
+  writable.value = client.writable
+  if (changed) {
+    page.value = 0
+    zoom.value = 100
+    tool.value = view.entry.asset ? 'read' : 'pen'
+    const old = pdf.value
+    pdf.value = undefined
+    await old?.destroy()
+    if (view.entry.asset)
+      try {
+        pdf.value = await loadPdf(await client.asset(view.entry.asset))
+      } catch (e) {
+        error.value = String(e)
+      }
+    if (innerWidth <= 850) sidebar.value = false
+    reader.value?.scrollTo(0, 0)
+  } else page.value = Math.min(page.value, view.pages.length - 1)
+  status.value = writable.value ? '已保存到本机' : '只读 · 其他标签页正在编辑'
+}
+async function run(work: () => Promise<void>) {
+  if (frozen.value) return
+  busy.value = true
+  error.value = ''
+  status.value = '正在处理…'
+  try {
+    await work()
+  } catch (e) {
+    error.value = String(e)
+    retry.value = error.value.includes('SAVE:')
+    status.value = retry.value ? '尚未保存' : '操作失败'
+  } finally {
+    busy.value = false
+    if (refreshPending && !retry.value) refresh()
+  }
+}
+function refresh() {
+  if (frozen.value) {
+    refreshPending = true
+    return
+  }
+  refreshPending = false
+  void run(async () => {
+    await list()
+    if (current.value && !client.writable) await show(await client.open(current.value.entry.id))
+    else status.value = current.value ? '已保存到本机' : '仅本机'
+  })
+}
+function open(id: string) {
+  if (id === current.value?.entry.id) return
+  void run(async () => {
+    try {
+      await show(await client.open(id))
+    } catch (e) {
+      await home()
+      throw e
+    }
+  })
+}
+function create(file?: File) {
+  void run(async () => {
+    const name = file ? file.name.replace(/\.pdf$/i, '') || '未命名笔记' : title.value || '未命名笔记'
+    const pages = file ? await inspect(file) : []
+    await show(await client.create({ title: name, pages, asset: null }, file))
+    query.value = ''
+    trash.value = false
+    await list()
+  })
+}
+function pick() {
+  const selected = file.value?.files?.[0]
+  if (selected) create(selected)
+  file.value!.value = ''
+}
+function newNote() {
+  renaming.value = ''
+  title.value = ''
+  dialog.value?.showModal()
+}
+function rename() {
+  renaming.value = selected.value!.id
+  title.value = selected.value!.title
+  dialog.value?.showModal()
+}
+function submit() {
+  dialog.value?.close()
+  if (!renaming.value) return create()
+  void run(async () => {
+    await client.change({ type: 'rename', id: renaming.value, title: title.value })
+    await list()
+    status.value = '已保存到本机'
+  })
+}
+function switchList() {
+  trash.value = !trash.value
+  query.value = ''
+}
+function takeover() {
+  void run(async () => {
+    await client.takeover()
+    await show(await client.open(current.value!.entry.id))
+  })
+}
+function toggleTrash(n: Entry) {
+  void run(async () => {
+    await client.change({ type: 'trash', id: n.id, trashed: !n.trashed })
+    await list()
+    if (n.id === current.value?.entry.id) await home()
+    status.value = '已保存到本机'
+  })
+}
+async function saveAgain() {
+  retry.value = false
+  await run(async () => {
+    await show(await client.retry())
+    await list()
+  })
+}
+function go(n: number) {
+  if (writing.value || !current.value || n < 0 || n >= current.value.pages.length) return
+  page.value = n
+  reader.value?.scrollTo(0, 0)
+}
+function edit(action: Edit) {
+  if (!writable.value) return
+  void run(async () => {
+    const view = await client.edit(action)
+    await show(view)
+    if (action.type === 'add') go(view.pages.length - 1)
+    entries.value = [
+      { ...selected.value!, ...view.entry },
+      ...entries.value.filter((n) => n.id !== view.entry.id),
+    ]
+  })
+}
+async function home() {
+  await client.close()
+  writable.value = false
+  current.value = undefined
+  void pdf.value?.destroy()
+  pdf.value = undefined
+  status.value = '仅本机'
+  sidebar.value = true
+}
+function key(e: KeyboardEvent) {
+  if (e.target instanceof HTMLInputElement || dialog.value?.open || frozen.value || !current.value)
+    return
+  if ((e.ctrlKey || e.metaKey) && ['z', 'y'].includes(e.key.toLowerCase())) {
+    e.preventDefault()
+    edit({ type: e.shiftKey || e.key === 'y' ? 'redo' : 'undo' })
+  } else if (e.key === 'PageDown' || e.key === 'PageUp') {
+    e.preventDefault()
+    go(page.value + (e.key === 'PageDown' ? 1 : -1))
+  }
+}
+function leave(e: BeforeUnloadEvent) {
+  if (writing.value || busy.value || retry.value) e.preventDefault()
+}
+onMounted(async () => {
+  window.addEventListener('keydown', key)
+  window.addEventListener('beforeunload', leave)
+  try {
+    client = await connect({
+      refresh,
+      canYield: () => !frozen.value,
+      readOnly: () => {
+        writable.value = false
+        status.value = '当前标签页只读'
+      },
+    })
+    await list()
+    ready.value = true
+    status.value = '仅本机'
+  } catch (e) {
+    error.value = String(e)
+    status.value = '本地存储不可用'
+  } finally {
+    busy.value = false
+  }
+})
+onUnmounted(() => {
+  window.removeEventListener('keydown', key)
+  window.removeEventListener('beforeunload', leave)
+})
+</script>
+<template>
+  <div class="app" :class="{ collapsed: !sidebar }">
+    <aside v-if="sidebar">
+      <button class="brand" @click="run(home)" :disabled="frozen || !ready">
+        <img src="../src-tauri/icons/icon.png" alt="" />
+        NaiNote
+      </button>
+      <div class="actions">
+        <button class="primary" @click="newNote" :disabled="frozen || !ready">
+          <Plus />
+          新建笔记
+        </button>
+        <button class="square" @click="file?.click()" :disabled="frozen || !ready" title="导入 PDF">
+          <FileUp />
+        </button>
+      </div>
+      <label class="search">
+        <Search />
+        <input placeholder="搜索本地笔记" v-model="query" />
+      </label>
+      <div class="label">
+        {{ trash ? '回收站' : '我的笔记' }}
+        <span>{{ filtered.length }}</span>
+      </div>
+      <nav>
+        <button
+          v-for="n in filtered"
+          :key="n.id"
+          :disabled="frozen"
+          @click="trash ? toggleTrash(n) : open(n.id)"
+          :class="{ selected: n.id === current?.entry.id }"
+        >
+          <component :is="trash ? RotateCcw : n.asset ? FileText : NotebookPen" />
+          <span>
+            {{ n.title }}
+            <small>
+              {{ trash ? '点击恢复 · ' : '' }}{{ n.pages }} 页 · {{ date.format(n.modified) }}
+            </small>
+          </span>
+        </button>
+        <p v-if="!filtered.length">
+          {{ query ? '没有匹配的笔记' : trash ? '回收站为空' : '新建的笔记会出现在这里' }}
+        </p>
+      </nav>
+      <button class="bin" :disabled="frozen" @click="switchList">
+        <Trash2 />
+        {{ trash ? '返回笔记列表' : '回收站' }}
+      </button>
+      <footer>
+        <HardDrive />
+        本地工作区
+        <span>{{ desktop ? 'Windows' : 'Web' }}</span>
+      </footer>
+    </aside>
+    <main>
+      <header>
+        <button :disabled="writing" title="切换侧栏" @click="sidebar = !sidebar"><PanelLeft /></button>
+        <strong>{{ selected?.title || '笔记库' }}</strong>
+        <template v-if="selected">
+          <button title="重命名" :disabled="frozen" @click="rename"><Pencil /></button>
+          <button
+            :title="selected.trashed ? '恢复笔记' : '移入回收站'"
+            :disabled="frozen"
+            @click="toggleTrash(selected)"
+          >
+            <RotateCcw v-if="selected.trashed" />
+            <Trash2 v-else />
+          </button>
+        </template>
+        <div class="status">
+          <Check v-if="current && writable && !busy && !retry && !error" />
+          {{ status }}
+        </div>
+        <button v-if="current && !writable" class="primary" :disabled="frozen" @click="takeover">
+          在此页编辑
+        </button>
+      </header>
+      <div role="alert" v-if="error">
+        {{ error }}
+        <button v-if="retry" @click="saveAgain">重试保存</button>
+        <button v-else @click="error = ''"><X /></button>
+      </div>
+      <div v-if="!current" class="library">
+        <section>
+          <div class="intro">
+            <div>
+              <div class="eyebrow">
+                <BookOpen />
+                本地笔记库
+              </div>
+              <h1>{{ live.length ? '继续上次的笔记' : '从一页空白开始' }}</h1>
+              <p>
+                {{
+                  live.length
+                    ? '选择一篇笔记继续书写，或导入新的课件。'
+                    : '手写一篇笔记，或在 PDF 课件上标注重点。'
+                }}
+              </p>
+            </div>
+            <div class="art" aria-hidden="true">
+              <div class="book"></div>
+              <div class="paper">
+                <svg viewBox="0 0 160 120">
+                  <path
+                    d="M16 79 Q42 14 54 39 T88 65 T111 51 T138 64 M22 96 Q71 85 129 95"
+                    fill="none"
+                    stroke="#305cb8"
+                    stroke-width="4"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </div>
+              <div class="pencil"></div>
+            </div>
+          </div>
+          <div class="choices">
+            <button :disabled="frozen || !ready" @click="newNote">
+              <span><FilePlus2 /></span>
+              <div>
+                新建空白笔记
+                <small>A4 空白画布</small>
+              </div>
+              <ArrowUpRight />
+            </button>
+            <button :disabled="frozen || !ready" @click="file?.click()">
+              <span><Files /></span>
+              <div>
+                导入 PDF
+                <small>保留原件，独立批注</small>
+              </div>
+              <ArrowUpRight />
+            </button>
+          </div>
+          <template v-if="live.length">
+            <h3>最近编辑</h3>
+            <button
+              class="recent"
+              v-for="n in live.slice(0, 5)"
+              :key="n.id"
+              :disabled="frozen"
+              @click="open(n.id)"
+            >
+              <component :is="n.asset ? FileText : NotebookPen" />
+              <strong>{{ n.title }}</strong>
+              <small>{{ n.pages }} 页</small>
+              <small>{{ date.format(n.modified) }}</small>
+              <ChevronRight />
+            </button>
+          </template>
+          <p class="hint">
+            <HardDrive />
+            内容仅保存在{{ desktop ? '此电脑' : '当前浏览器，清除站点数据将移除本地笔记' }}。
+          </p>
+        </section>
+      </div>
+      <template v-else>
+        <div class="bar">
+          <fieldset :disabled="frozen || !writable">
+            <button title="撤销" :disabled="!current.undo" @click="edit({ type: 'undo' })">
+              <Undo2 />
+            </button>
+            <button title="重做" :disabled="!current.redo" @click="edit({ type: 'redo' })">
+              <Redo2 />
+            </button>
+            <i />
+            <button
+              v-for="[id, label, icon] in tools"
+              :key="id"
+              :class="{ on: tool === id }"
+              :title="label"
+              @click="tool = id"
+            >
+              <component :is="icon" />
+              <span>{{ label }}</span>
+            </button>
+            <template v-if="tool === 'pen'">
+              <i />
+              <input type="color" title="笔刷颜色" v-model="color" />
+              <input
+                type="range"
+                title="笔刷粗细"
+                min="0.25"
+                max="4"
+                step="0.05"
+                v-model.number="width"
+              />
+            </template>
+            <i />
+            <button title="追加空白页" @click="edit({ type: 'add' })"><FilePlus2 /></button>
+          </fieldset>
+        </div>
+        <div class="reader" ref="reader">
+          <div :style="{ width: zoom + '%' }" class="page-wrap">
+            <Paper
+              v-if="sheet"
+              :page="sheet"
+              :pdf="pdf"
+              :color="color"
+              :width="width"
+              :disabled="busy || retry || !writable"
+              :tool="tool"
+              @drawing="writing = $event"
+              @edit="edit"
+              @jump="(i) => go(current!.pages.findIndex((p) => p.pdf === i))"
+            />
+          </div>
+        </div>
+        <fieldset class="pager" :disabled="frozen">
+          <button title="上一页" :disabled="!page" @click="go(page - 1)"><ChevronLeft /></button>
+          {{ page + 1 }} / {{ current.pages.length }}
+          <button title="下一页" :disabled="page === current.pages.length - 1" @click="go(page + 1)">
+            <ChevronRight />
+          </button>
+          <i />
+          <button title="缩小" :disabled="zoom <= 50" @click="zoom -= 25"><Minus /></button>
+          <button title="恢复比例" @click="zoom = 100">{{ zoom }}%</button>
+          <button title="放大" :disabled="zoom >= 400" @click="zoom += 25"><Plus /></button>
+        </fieldset>
+      </template>
+    </main>
+    <input hidden type="file" accept="application/pdf,.pdf" ref="file" @change="pick" />
+    <dialog ref="dialog">
+      <form @submit.prevent="submit">
+        <h2>{{ renaming ? '重命名' : '新建笔记' }}</h2>
+        <label>
+          笔记名称
+          <input autofocus v-model="title" placeholder="未命名笔记" />
+        </label>
+        <div>
+          <button type="button" @click="dialog?.close()">取消</button>
+          <button class="primary">{{ renaming ? '保存' : '创建' }}</button>
+        </div>
+      </form>
+    </dialog>
+  </div>
+</template>

@@ -1,0 +1,18 @@
+{
+  "productName": "NaiNote",
+  "identifier": "app.nainote.desktop",
+  "version": "0.1.0",
+  "build": {
+    "devUrl": "http://localhost:5173",
+    "beforeDevCommand": "npm run desktop:ui",
+    "beforeBuildCommand": "npm run desktop:ui:build",
+    "frontendDist": "../dist-desktop"
+  },
+  "app": {
+    "windows": [{ "title": "NaiNote", "width": 1240, "height": 820, "minWidth": 760, "minHeight": 540 }],
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; font-src 'self' data: blob:"
+    }
+  },
+  "bundle": { "active": false }
+}

@@ -70,3 +70,9 @@ Desktop.ini
 
 # Local CodeGraph index
 /.codegraph/
+
+/web/src-tauri/gen/
+/web/test-results/
+/web/playwright-report/
+/web/public/pdf/
+/web/dist-desktop/

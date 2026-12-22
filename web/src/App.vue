@@ -63,7 +63,7 @@ function onReaderScroll() {
   if (scrollRaf) return
   scrollRaf = requestAnimationFrame(() => {
     scrollRaf = 0
-    if (zoom.value > 100) scrollTick.value++
+    scrollTick.value++
     if (!reader.value || !current.value || performance.now() < manualNavUntil) return
     const container = reader.value
     const rect = container.getBoundingClientRect()

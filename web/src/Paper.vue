@@ -44,7 +44,21 @@ const width = ref(0),
 
 const detailStyle = ref<Record<string, string> | null>(null)
 const detailActive = ref(false)
+const previewStyle = ref<Record<string, string> | null>(null)
 const hasInk = ref(false)
+
+type CropMetrics = {
+  leftF: number
+  topF: number
+  rightF: number
+  bottomF: number
+  fullW: number
+  cropX: number
+  cropY: number
+  cropW: number
+  cropH: number
+  style: Record<string, string>
+}
 
 let renderedStrokes: CachedStroke[] = []
 let strokeIndex = new Map<string, number>()
@@ -53,6 +67,7 @@ let committing = false
 let previewDirty = false
 let detailTimer: number | undefined
 let detailAbort: AbortController | undefined
+let lastDetailCrop: CropMetrics | null = null
 
 const resize = new ResizeObserver(([box]) => {
   if (!gesture && !committing) width.value = box.contentRect.width
@@ -90,9 +105,11 @@ function syncStrokes(list: Sheet['ink']) {
 }
 
 function clearPreview() {
-  if (!previewDirty || !preview.value) return
-  clearCanvas(preview.value)
-  previewDirty = false
+  if (previewDirty && preview.value) {
+    clearCanvas(preview.value)
+    previewDirty = false
+  }
+  previewStyle.value = null
 }
 
 function ensureSize(canvas: HTMLCanvasElement, w: number, h: number): boolean {
@@ -110,6 +127,74 @@ function pageSize(w: number): [number, number] {
   return [size, Math.max(1, Math.ceil(size * props.page.height))]
 }
 
+function computeViewportCrop(rect: DOMRect, pad = 32, maxDim = 4096): CropMetrics | null {
+  if (!rect.width || !rect.height) return null
+  const vp = props.readerEl?.getBoundingClientRect() ?? {
+    left: 0,
+    top: 0,
+    right: window.innerWidth,
+    bottom: window.innerHeight,
+  }
+  const visL = Math.max(rect.left, vp.left - pad)
+  const visT = Math.max(rect.top, vp.top - pad)
+  const visR = Math.min(rect.right, vp.right + pad)
+  const visB = Math.min(rect.bottom, vp.bottom + pad)
+  if (visL >= visR || visT >= visB) return null
+
+  const leftF = (visL - rect.left) / rect.width
+  const topF = (visT - rect.top) / rect.height
+  const rightF = (visR - rect.left) / rect.width
+  const bottomF = (visB - rect.top) / rect.height
+
+  const rawFullW = rect.width * devicePixelRatio
+  const rawFullH = rect.height * devicePixelRatio
+  const rawCropW = (rightF - leftF) * rawFullW
+  const rawCropH = (bottomF - topF) * rawFullH
+  const cap = Math.min(1, maxDim / Math.max(1, rawCropW, rawCropH))
+  const fullW = rawFullW * cap
+  const cropX = Math.floor(leftF * fullW)
+  const cropY = Math.floor(topF * rawFullH * cap)
+  const cropW = Math.max(1, Math.ceil(rawCropW * cap))
+  const cropH = Math.max(1, Math.ceil(rawCropH * cap))
+
+  return {
+    leftF,
+    topF,
+    rightF,
+    bottomF,
+    fullW,
+    cropX,
+    cropY,
+    cropW,
+    cropH,
+    style: {
+      left: `${leftF * 100}%`,
+      top: `${topF * 100}%`,
+      width: `${(rightF - leftF) * 100}%`,
+      height: `${(bottomF - topF) * 100}%`,
+    },
+  }
+}
+
+function needsHighResDetail(w: number): boolean {
+  if (!near.value || !w) return false
+  if (props.page.pdf === null && !hasInk.value) return false
+  const [baseW] = pageSize(w)
+  return w * devicePixelRatio > baseW + 2
+}
+
+function paintDetailInk(crop: CropMetrics) {
+  if (!detailInk.value) return
+  ensureSize(detailInk.value, crop.cropW, crop.cropH)
+  const viewBounds: Bounds = [
+    crop.leftF,
+    crop.topF * props.page.height,
+    crop.rightF,
+    crop.bottomF * props.page.height,
+  ]
+  drawDetail(detailInk.value, renderedStrokes, crop.fullW, crop.cropX, crop.cropY, viewBounds)
+}
+
 function redrawInk() {
   if (ink.value && near.value) draw(ink.value, renderedStrokes)
 }
@@ -122,10 +207,14 @@ watch(
     if (!isNear || !w || !ink.value || !preview.value) return
     const [cw, ch] = pageSize(w)
     ensureSize(ink.value, cw, ch)
-    if (ensureSize(preview.value, cw, ch)) {
+    if (!gesture && !holdingPreview && ensureSize(preview.value, cw, ch)) {
       previewDirty = false
     }
     draw(ink.value, renderedStrokes)
+    // Immediately keep detailInk in sync on stroke commit / undo / redo without waiting 120ms.
+    if (detailActive.value && lastDetailCrop && needsHighResDetail(w)) {
+      paintDetailInk(lastDetailCrop)
+    }
     if (holdingPreview && !gesture) {
       clearPreview()
       holdingPreview = false
@@ -173,7 +262,7 @@ watch(
   { flush: 'post' },
 )
 
-// Debounced viewport-cropped high-res detail rendering when zoomed > 100%.
+// Debounced viewport-cropped 1:1 physical-pixel detail rendering whenever display exceeds base size.
 function cancelDetail() {
   if (detailTimer !== undefined) {
     clearTimeout(detailTimer)
@@ -187,70 +276,34 @@ function hideDetail() {
   cancelDetail()
   detailActive.value = false
   detailStyle.value = null
+  lastDetailCrop = null
 }
 
-function scheduleDetail() {
+function scheduleDetail(delay = 120) {
   cancelDetail()
-  if (!near.value || props.zoom <= 100 || !width.value || !surface.value || gesture) {
-    detailActive.value = false
-    detailStyle.value = null
+  if (!needsHighResDetail(width.value) || !surface.value || gesture) {
+    if (!needsHighResDetail(width.value)) hideDetail()
     return
   }
-  const [baseW] = pageSize(width.value)
-  const targetFullW = width.value * devicePixelRatio
-  if (targetFullW <= baseW + 4) {
-    detailActive.value = false
-    detailStyle.value = null
+  if (delay <= 0) {
+    void renderDetail()
     return
   }
   detailTimer = window.setTimeout(() => {
     detailTimer = undefined
     void renderDetail()
-  }, 120)
+  }, delay)
 }
 
 async function renderDetail() {
-  if (!near.value || props.zoom <= 100 || !surface.value || gesture) return
-  const rect = surface.value.getBoundingClientRect()
-  if (!rect.width || !rect.height) return
-  const vp = props.readerEl?.getBoundingClientRect() ?? {
-    left: 0,
-    top: 0,
-    right: window.innerWidth,
-    bottom: window.innerHeight,
-  }
-  const pad = 32
-  const visL = Math.max(rect.left, vp.left - pad)
-  const visT = Math.max(rect.top, vp.top - pad)
-  const visR = Math.min(rect.right, vp.right + pad)
-  const visB = Math.min(rect.bottom, vp.bottom + pad)
-  if (visL >= visR || visT >= visB) {
-    detailActive.value = false
-    detailStyle.value = null
+  if (!needsHighResDetail(width.value) || !surface.value || gesture) return
+  const crop = computeViewportCrop(surface.value.getBoundingClientRect(), 32, 4096)
+  if (!crop) {
+    hideDetail()
     return
   }
-  const leftF = (visL - rect.left) / rect.width
-  const topF = (visT - rect.top) / rect.height
-  const rightF = (visR - rect.left) / rect.width
-  const bottomF = (visB - rect.top) / rect.height
-
-  const rawFullW = rect.width * devicePixelRatio
-  const rawFullH = rect.height * devicePixelRatio
-  const rawCropW = (rightF - leftF) * rawFullW
-  const rawCropH = (bottomF - topF) * rawFullH
-  const cap = Math.min(1, 2048 / Math.max(1, rawCropW, rawCropH))
-  const fullW = rawFullW * cap
-  const cropX = Math.floor(leftF * fullW)
-  const cropY = Math.floor(topF * rawFullH * cap)
-  const cropW = Math.max(1, Math.ceil(rawCropW * cap))
-  const cropH = Math.max(1, Math.ceil(rawCropH * cap))
-
-  detailStyle.value = {
-    left: `${leftF * 100}%`,
-    top: `${topF * 100}%`,
-    width: `${(rightF - leftF) * 100}%`,
-    height: `${(bottomF - topF) * 100}%`,
-  }
+  lastDetailCrop = crop
+  detailStyle.value = crop.style
   detailActive.value = true
   const abort = new AbortController()
   detailAbort = abort
@@ -259,26 +312,17 @@ async function renderDetail() {
   await nextTick()
   if (abort.signal.aborted) return
 
-  if (detailInk.value) {
-    ensureSize(detailInk.value, cropW, cropH)
-    const viewBounds: Bounds = [
-      leftF,
-      topF * props.page.height,
-      rightF,
-      bottomF * props.page.height,
-    ]
-    drawDetail(detailInk.value, renderedStrokes, fullW, cropX, cropY, viewBounds)
-  }
+  paintDetailInk(crop)
   if (props.page.pdf !== null && props.pdf && detailPdf.value) {
     try {
       await renderCrop(
         props.pdf,
         props.page.pdf,
-        fullW,
-        cropX,
-        cropY,
-        cropW,
-        cropH,
+        crop.fullW,
+        crop.cropX,
+        crop.cropY,
+        crop.cropW,
+        crop.cropH,
         detailPdf.value,
         abort.signal,
       )
@@ -289,22 +333,33 @@ async function renderDetail() {
 }
 
 watch(
-  [width, near, () => props.zoom, () => props.scrollTick, () => props.page, () => props.pdf],
-  ([, , , , nextPage], [, , , , prevPage]) => {
-    if (props.zoom <= 100 || !near.value) {
+  [width, near, hasInk, () => props.zoom, () => props.scrollTick, () => props.page.id, () => props.pdf],
+  ([w, isNear, inkNow], [, , prevInk, , , prevId]) => {
+    if (!isNear || !needsHighResDetail(w)) {
       hideDetail()
+    } else if (props.page.id !== prevId) {
+      hideDetail()
+      scheduleDetail(120)
+    } else if (inkNow && !prevInk && props.page.pdf === null) {
+      // First stroke on a blank page: activate high-res detail immediately without 120ms blur.
+      scheduleDetail(0)
     } else {
-      if (nextPage !== prevPage) hideDetail()
-      scheduleDetail()
+      scheduleDetail(120)
     }
   },
   { flush: 'post' },
 )
 
+type PreviewViewport = {
+  fullW: number
+  cropX: number
+  cropY: number
+}
 type PenGesture = {
   type: 'pen'
   pointer: number
   rect: DOMRect
+  vp: PreviewViewport
   page: string
   color: number
   width: number
@@ -314,6 +369,7 @@ type EraseGesture = {
   type: 'erase'
   pointer: number
   rect: DOMRect
+  vp: PreviewViewport
   page: string
   partial: boolean
   radius: number
@@ -380,6 +436,20 @@ async function flushErase(g: EraseGesture) {
   }
 }
 
+function preparePreviewViewport(rect: DOMRect): PreviewViewport {
+  const c = preview.value!
+  const crop = computeViewportCrop(rect, 64, 4096)
+  if (crop) {
+    previewStyle.value = crop.style
+    ensureSize(c, crop.cropW, crop.cropH)
+    return { fullW: crop.fullW, cropX: crop.cropX, cropY: crop.cropY }
+  }
+  previewStyle.value = null
+  const [cw, ch] = pageSize(rect.width)
+  ensureSize(c, cw, ch)
+  return { fullW: cw, cropX: 0, cropY: 0 }
+}
+
 function start(e: PointerEvent) {
   if (
     gesture ||
@@ -390,17 +460,20 @@ function start(e: PointerEvent) {
     props.tool === 'read'
   )
     return
-  const canvas = preview.value!
-  const rect = canvas.getBoundingClientRect()
+  const box = surface.value
+  if (!box || !preview.value) return
+  const rect = box.getBoundingClientRect()
   if (!rect.width) return
   const page = props.page.id
-  canvas.setPointerCapture(e.pointerId)
+  ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
   holdingPreview = false
+  const vp = preparePreviewViewport(rect)
   if (props.tool === 'pen') {
     gesture = {
       type: 'pen',
       pointer: e.pointerId,
       rect,
+      vp,
       page,
       color: (0xff000000 + parseInt(props.color.slice(1), 16)) >>> 0,
       width: props.width * 0.0045,
@@ -413,6 +486,7 @@ function start(e: PointerEvent) {
       type: 'erase',
       pointer: e.pointerId,
       rect,
+      vp,
       page,
       partial: props.tool === 'partial',
       radius: 12 / rect.width,
@@ -436,7 +510,7 @@ function pressureOf(e: PointerEvent): number {
 function sample(e: PointerEvent) {
   if (!gesture || gesture.pointer !== e.pointerId) return
   const c = preview.value!
-  const { rect } = gesture
+  const { rect, vp } = gesture
   const events = e.getCoalescedEvents?.()
   const list = events?.length ? events : [e]
   if (gesture.type === 'pen') {
@@ -446,7 +520,7 @@ function sample(e: PointerEvent) {
       gesture.samples.push([x, y, pressureOf(p)])
     }
     previewDirty = true
-    drawPreview(c, gesture.samples, gesture.width, gesture.color)
+    drawPreview(c, gesture.samples, gesture.width, gesture.color, vp.fullW, vp.cropX, vp.cropY)
   } else {
     let lastX = 0,
       lastY = 0
@@ -460,7 +534,7 @@ function sample(e: PointerEvent) {
       lastY = y
     }
     previewDirty = true
-    drawEraserCursor(c, lastX, lastY, gesture.radius, rect.width)
+    drawEraserCursor(c, lastX, lastY, gesture.radius, rect.width, vp.fullW, vp.cropX, vp.cropY)
     scheduleEraseFlush(gesture)
   }
 }
@@ -500,7 +574,7 @@ function finish(e: PointerEvent) {
   const g = gesture
   gesture = undefined
   if (g.type === 'pen') {
-    // Keep preview painted until props.page updates with the committed stroke.
+    // Keep crisp 1:1 preview painted until props.page updates with the committed stroke.
     holdingPreview = true
     emit('drawing', false)
     emit('edit', {
@@ -554,12 +628,22 @@ function finish(e: PointerEvent) {
         @contextlost.prevent
         @contextrestored="redrawInk"
       />
-      <div v-if="detailActive && detailStyle" class="detail-layer" :style="detailStyle">
+      <div
+        v-if="detailActive && detailStyle"
+        class="detail-layer"
+        :class="{ blank: page.pdf === null }"
+        :style="detailStyle"
+      >
         <canvas v-if="page.pdf !== null" ref="detailPdf" />
         <canvas ref="detailInk" :style="{ visibility: hasInk ? 'visible' : 'hidden' }" />
       </div>
       <canvas
         ref="preview"
+        class="preview-canvas"
+        :style="previewStyle ?? undefined"
+      />
+      <div
+        class="input-layer"
         aria-label="手写画布"
         :class="{ active: tool !== 'read' && !disabled }"
         @pointerdown="start"

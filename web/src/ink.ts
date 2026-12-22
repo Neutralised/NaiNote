@@ -279,12 +279,15 @@ export function drawPreview(
   samples: Point[],
   width: number,
   color: number,
+  pagePxWidth = canvas.width,
+  cropX = 0,
+  cropY = 0,
 ) {
   const ctx = ctx2d(canvas)
   ctx.setTransform(1, 0, 0, 1, 0, 0)
   ctx.clearRect(0, 0, canvas.width, canvas.height)
   if (!samples.length || (color >>> 24) === 0) return
-  ctx.setTransform(canvas.width, 0, 0, canvas.width, 0, 0)
+  ctx.setTransform(pagePxWidth, 0, 0, pagePxWidth, -cropX, -cropY)
   const tips: Point[] = samples.map(([u, v, p]) => [u, v, tipRadius(width, p)])
   const path = new Path2D()
   component(path, tips)
@@ -298,11 +301,14 @@ export function drawEraserCursor(
   y: number,
   radius: number,
   rectWidth: number,
+  pagePxWidth = canvas.width,
+  cropX = 0,
+  cropY = 0,
 ) {
   const ctx = ctx2d(canvas)
   ctx.setTransform(1, 0, 0, 1, 0, 0)
   ctx.clearRect(0, 0, canvas.width, canvas.height)
-  ctx.setTransform(canvas.width, 0, 0, canvas.width, 0, 0)
+  ctx.setTransform(pagePxWidth, 0, 0, pagePxWidth, -cropX, -cropY)
   ctx.beginPath()
   ctx.strokeStyle = '#107b73'
   ctx.lineWidth = 1.5 / Math.max(1, rectWidth)

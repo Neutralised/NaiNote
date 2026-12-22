@@ -22,7 +22,20 @@ export type Sheet = {
   height: number
   ink: Ink[]
 }
-export type View = { entry: Header; pages: Sheet[]; undo: boolean; redo: boolean }
+export type DeletedSheet = {
+  id: string
+  rotation: number
+  pdf: number | null
+  height: number
+  strokes: number
+}
+export type View = {
+  entry: Header
+  pages: Sheet[]
+  deleted: DeletedSheet[]
+  undo: boolean
+  redo: boolean
+}
 export type EditResult = View | (Pick<View, 'entry' | 'undo' | 'redo'> & (
   | { page: string; appended: Ink }
   | { changed: InkDelta[] }
@@ -32,6 +45,10 @@ export type Source = { bounds: number[]; unit: number; rotation: number }
 export type Seed = { title: string; pages: Source[]; blankPages?: number }
 export type Edit =
   | { type: 'add' | 'undo' | 'redo' }
+  | { type: 'rotate'; page: string; rotation: number }
+  | { type: 'move'; page: string; to: number }
+  | { type: 'deletePage'; page: string }
+  | { type: 'restorePage'; page: string }
   | { type: 'pen'; page: string; samples: Point[]; color: number; width: number }
   | ({ type: 'erase' } & EraseBatch)
 export type PenEdit = Extract<Edit, { type: 'pen' }>

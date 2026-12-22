@@ -5,6 +5,87 @@ const THINNING = 5 / 9
 
 export type Bounds = [number, number, number, number]
 
+export type PageSpace = {
+  height: number
+  rotation: number
+  displayWidth: number
+  displayHeight: number
+  originX: number
+  originY: number
+}
+
+// Width-based intrinsic coordinates with clockwise extraRotation (0/90/180/270),
+// matching docs/data_model.md and Android Document.kt PageSpace verbatim.
+export function pageSpace(height: number, rotation = 0): PageSpace {
+  const deg = ((rotation % 360) + 360) % 360
+  return {
+    height,
+    rotation: deg,
+    displayWidth: deg % 180 === 0 ? 1 : height,
+    displayHeight: deg % 180 === 0 ? height : 1,
+    originX: deg === 90 ? height : deg === 180 ? 1 : 0,
+    originY: deg === 180 ? height : deg === 270 ? 1 : 0,
+  }
+}
+
+export function toIntrinsic(space: PageSpace, i: number, j: number): [number, number] {
+  switch (space.rotation) {
+    case 90:
+      return [j, space.height - i]
+    case 180:
+      return [1 - i, space.height - j]
+    case 270:
+      return [1 - j, i]
+    default:
+      return [i, j]
+  }
+}
+
+export function toDisplay(space: PageSpace, u: number, v: number): [number, number] {
+  switch (space.rotation) {
+    case 90:
+      return [space.height - v, u]
+    case 180:
+      return [1 - u, space.height - v]
+    case 270:
+      return [v, 1 - u]
+    default:
+      return [u, v]
+  }
+}
+
+export function displayRectToIntrinsic(
+  space: PageSpace,
+  dl: number,
+  dt: number,
+  dr: number,
+  db: number,
+): Bounds {
+  const [u1, v1] = toIntrinsic(space, dl, dt)
+  const [u2, v2] = toIntrinsic(space, dr, db)
+  return [Math.min(u1, u2), Math.min(v1, v2), Math.max(u1, u2), Math.max(v1, v2)]
+}
+
+function intrinsicBoundsToDisplay(space: PageSpace, b: Bounds): Bounds {
+  const [x1, y1] = toDisplay(space, b[0], b[1])
+  const [x2, y2] = toDisplay(space, b[2], b[3])
+  return [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)]
+}
+
+function enterPage(
+  ctx: CanvasRenderingContext2D,
+  space: PageSpace,
+  dispPxWidth: number,
+  cropX = 0,
+  cropY = 0,
+) {
+  const units = Math.max(1, dispPxWidth) / space.displayWidth
+  ctx.setTransform(1, 0, 0, 1, -cropX, -cropY)
+  ctx.translate(space.originX * units, space.originY * units)
+  if (space.rotation) ctx.rotate((space.rotation * Math.PI) / 180)
+  ctx.scale(units, units)
+}
+
 export type CachedPart = {
   tips: Point[]
   bounds: Bounds
@@ -213,21 +294,27 @@ function drawCachedStroke(ctx: CanvasRenderingContext2D, stroke: CachedStroke, c
   ctx.fill(combinedPath(stroke))
 }
 
-export function draw(canvas: HTMLCanvasElement, strokes: CachedStroke[], append = false) {
+export function draw(canvas: HTMLCanvasElement, strokes: CachedStroke[], space: PageSpace, append = false) {
   const ctx = ctx2d(canvas)
   if (!append) clearCanvas(canvas)
   if (!strokes.length) return
-  ctx.setTransform(canvas.width, 0, 0, canvas.width, 0, 0)
+  enterPage(ctx, space, canvas.width, 0, 0)
   for (const stroke of strokes) drawCachedStroke(ctx, stroke)
 }
 
-export function repair(canvas: HTMLCanvasElement, strokes: CachedStroke[], dirty: Bounds) {
-  repairDetail(canvas, strokes, canvas.width, 0, 0, dirty)
+export function repair(
+  canvas: HTMLCanvasElement,
+  strokes: CachedStroke[],
+  space: PageSpace,
+  dirty: Bounds,
+) {
+  repairDetail(canvas, strokes, space, canvas.width, 0, 0, dirty)
 }
 
 export function drawDetail(
   canvas: HTMLCanvasElement,
   strokes: CachedStroke[],
+  space: PageSpace,
   pagePxWidth: number,
   cropX: number,
   cropY: number,
@@ -237,7 +324,7 @@ export function drawDetail(
   ctx.setTransform(1, 0, 0, 1, 0, 0)
   ctx.clearRect(0, 0, canvas.width, canvas.height)
   if (!strokes.length) return
-  ctx.setTransform(pagePxWidth, 0, 0, pagePxWidth, -cropX, -cropY)
+  enterPage(ctx, space, pagePxWidth, cropX, cropY)
   for (const stroke of strokes) {
     if (stroke.bounds && intersectsBounds(stroke.bounds, viewBounds)) {
       drawCachedStroke(ctx, stroke, viewBounds)
@@ -248,18 +335,20 @@ export function drawDetail(
 export function repairDetail(
   canvas: HTMLCanvasElement,
   strokes: CachedStroke[],
+  space: PageSpace,
   pagePxWidth: number,
   cropX: number,
   cropY: number,
   dirty: Bounds,
 ) {
-  const scale = Math.max(1, pagePxWidth)
+  const units = Math.max(1, pagePxWidth) / space.displayWidth
+  const dispDirty = intrinsicBoundsToDisplay(space, dirty)
   // Snap clip and clearRect to exact integer device pixels in identity space so
   // Skia uses an exact pixel scissor with zero anti-aliased 1px boundary seams.
-  const pxL = Math.max(0, Math.floor(dirty[0] * scale - cropX) - 3)
-  const pxT = Math.max(0, Math.floor(dirty[1] * scale - cropY) - 3)
-  const pxR = Math.min(canvas.width, Math.ceil(dirty[2] * scale - cropX) + 3)
-  const pxB = Math.min(canvas.height, Math.ceil(dirty[3] * scale - cropY) + 3)
+  const pxL = Math.max(0, Math.floor(dispDirty[0] * units - cropX) - 3)
+  const pxT = Math.max(0, Math.floor(dispDirty[1] * units - cropY) - 3)
+  const pxR = Math.min(canvas.width, Math.ceil(dispDirty[2] * units - cropX) + 3)
+  const pxB = Math.min(canvas.height, Math.ceil(dispDirty[3] * units - cropY) + 3)
   if (pxL >= pxR || pxT >= pxB) return
   const ctx = ctx2d(canvas)
   ctx.save()
@@ -268,13 +357,14 @@ export function repairDetail(
   ctx.rect(pxL, pxT, pxR - pxL, pxB - pxT)
   ctx.clip()
   ctx.clearRect(pxL, pxT, pxR - pxL, pxB - pxT)
-  ctx.setTransform(scale, 0, 0, scale, -cropX, -cropY)
-  const geoClip: Bounds = [
-    (pxL + cropX - 1) / scale,
-    (pxT + cropY - 1) / scale,
-    (pxR + cropX + 1) / scale,
-    (pxB + cropY + 1) / scale,
-  ]
+  enterPage(ctx, space, pagePxWidth, cropX, cropY)
+  const geoClip = displayRectToIntrinsic(
+    space,
+    (pxL + cropX - 1) / units,
+    (pxT + cropY - 1) / units,
+    (pxR + cropX + 1) / units,
+    (pxB + cropY + 1) / units,
+  )
   for (const stroke of strokes) {
     if (stroke.bounds && intersectsBounds(stroke.bounds, geoClip)) {
       drawCachedStroke(ctx, stroke, geoClip)
@@ -288,13 +378,14 @@ export function drawPreviewSegment(
   samples: Point[],
   width: number,
   color: number,
+  space: PageSpace,
   pagePxWidth = canvas.width,
   cropX = 0,
   cropY = 0,
 ) {
   if (!samples.length || (color >>> 24) === 0) return
   const ctx = ctx2d(canvas)
-  ctx.setTransform(pagePxWidth, 0, 0, pagePxWidth, -cropX, -cropY)
+  enterPage(ctx, space, pagePxWidth, cropX, cropY)
   const tips: Point[] = samples.map(([u, v, p]) => [u, v, tipRadius(width, p)])
   const path = new Path2D()
   component(path, tips)
@@ -308,6 +399,7 @@ export function drawEraserCursor(
   y: number,
   radius: number,
   rectWidth: number,
+  space: PageSpace,
   pagePxWidth = canvas.width,
   cropX = 0,
   cropY = 0,
@@ -315,10 +407,10 @@ export function drawEraserCursor(
   const ctx = ctx2d(canvas)
   ctx.setTransform(1, 0, 0, 1, 0, 0)
   ctx.clearRect(0, 0, canvas.width, canvas.height)
-  ctx.setTransform(pagePxWidth, 0, 0, pagePxWidth, -cropX, -cropY)
+  enterPage(ctx, space, pagePxWidth, cropX, cropY)
   ctx.beginPath()
   ctx.strokeStyle = '#107b73'
-  ctx.lineWidth = 1.5 / Math.max(1, rectWidth)
+  ctx.lineWidth = (1.5 / Math.max(1, rectWidth)) * space.displayWidth
   ctx.arc(x, y, radius, 0, 2 * Math.PI)
   ctx.stroke()
 }

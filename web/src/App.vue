@@ -24,10 +24,14 @@ import {
   FilePlus2,
   Trash2,
   RotateCcw,
+  RotateCw,
   Pencil,
+  Layers,
+  ArrowUp,
+  ArrowDown,
 } from 'lucide-vue-next'
 import { connect } from '@host'
-import type { Client, EditResult, Entry, View } from './types'
+import type { Client, Edit, EditResult, Entry, View } from './types'
 import { useEditor } from './useEditor'
 import { loadPdf, inspect, type Pdf } from './pdf'
 import { argbToCss } from './ink'
@@ -49,6 +53,7 @@ const {
 // Showing or clearing an inline error moves the paper and cancels pointer capture.
 const alertMessage = computed<string>((shown) => writing.value ? shown ?? '' : error.value)
 const sidebar = ref(innerWidth > 850),
+  pagePanel = ref(false),
   query = ref(''),
   ready = ref(false)
 const page = ref(0),
@@ -102,6 +107,21 @@ function onReaderScroll() {
     if (best !== page.value) page.value = best
   })
 }
+function onReaderWheel(e: WheelEvent) {
+  if (!e.ctrlKey && !e.metaKey) return
+  e.preventDefault()
+  const step = e.deltaY < 0 ? 25 : -25
+  zoom.value = Math.min(400, Math.max(50, zoom.value + step))
+}
+function rotateCurrent() {
+  const p = current.value?.pages[page.value]
+  if (!p) return
+  edit({ type: 'rotate', page: p.id, rotation: (p.rotation + 90) % 360 })
+}
+function movePage(id: string, to: number) {
+  edit({ type: 'move', page: id, to })
+  page.value = to
+}
 const trash = ref(false),
   renaming = ref('')
 const selected = computed(() => entries.value.find((n) => n.id === current.value?.entry.id))
@@ -149,6 +169,7 @@ async function show(view: View) {
   if (changed) {
     page.value = 0
     zoom.value = 100
+    pagePanel.value = false
     tool.value = view.entry.asset ? 'read' : 'pen'
     const old = pdf.value
     pdf.value = undefined
@@ -167,7 +188,7 @@ async function show(view: View) {
     if (innerWidth <= 850) sidebar.value = false
     navigationTop = undefined
     reader.value?.scrollTo(0, 0)
-  } else page.value = Math.min(page.value, view.pages.length - 1)
+  } else page.value = Math.max(0, Math.min(page.value, view.pages.length - 1))
   status.value = writable.value ? '已保存到本机' : '只读 · 其他标签页正在编辑'
 }
 let refreshPending = false
@@ -347,7 +368,7 @@ async function applyEdit(result: EditResult) {
       })
       pages[i] = { ...pages[i], ink }
     }
-    current.value = { pages, entry, undo, redo }
+    current.value = { ...current.value!, pages, entry, undo, redo }
   }
   entries.value = [
     { ...selected.value!, ...result.entry },
@@ -355,11 +376,11 @@ async function applyEdit(result: EditResult) {
   ]
   status.value = '已保存到本机'
 }
-function edit(type: 'undo' | 'redo' | 'add') {
+function edit(action: Edit) {
   if (!writable.value) return
   void run(async () => {
-    await applyEdit(await client.edit({ type }))
-    if (type === 'add') go(current.value!.pages.length - 1)
+    await applyEdit(await client.edit(action))
+    if (action.type === 'add') go(current.value!.pages.length - 1)
   })
 }
 async function home() {
@@ -380,7 +401,7 @@ function key(e: KeyboardEvent) {
     return
   if ((e.ctrlKey || e.metaKey) && ['z', 'y'].includes(e.key.toLowerCase())) {
     e.preventDefault()
-    edit(e.shiftKey || e.key === 'y' ? 'redo' : 'undo')
+    edit({ type: e.shiftKey || e.key === 'y' ? 'redo' : 'undo' })
   } else if (e.key === 'PageDown' || e.key === 'PageUp') {
     e.preventDefault()
     go(page.value + (e.key === 'PageDown' ? 1 : -1))
@@ -578,10 +599,10 @@ onUnmounted(() => {
       <template v-else>
         <div class="bar">
           <fieldset :disabled="frozen || !writable">
-            <button title="撤销" :disabled="!current.undo" @click="edit('undo')">
+            <button title="撤销" :disabled="!current.undo" @click="edit({ type: 'undo' })">
               <Undo2 />
             </button>
-            <button title="重做" :disabled="!current.redo" @click="edit('redo')">
+            <button title="重做" :disabled="!current.redo" @click="edit({ type: 'redo' })">
               <Redo2 />
             </button>
             <i />
@@ -643,7 +664,22 @@ onUnmounted(() => {
               </label>
             </template>
             <i />
-            <button title="追加空白页" @click="edit('add')"><FilePlus2 /></button>
+            <button title="追加空白页" @click="edit({ type: 'add' })"><FilePlus2 /></button>
+            <button
+              title="顺时针旋转当前页"
+              :disabled="!current.pages.length"
+              @click="rotateCurrent"
+            >
+              <RotateCw />
+            </button>
+            <button
+              title="页面管理"
+              :class="{ on: pagePanel }"
+              @click="pagePanel = !pagePanel"
+            >
+              <Layers />
+              <span>页面</span>
+            </button>
           </fieldset>
         </div>
         <div
@@ -659,39 +695,136 @@ onUnmounted(() => {
             />
           </div>
         </div>
-        <div class="reader" :class="{ writing }" ref="reader" @scroll="onReaderScroll">
-          <div :style="{ width: zoom + '%' }" class="page-wrap">
-            <div
-              v-for="(p, i) in current.pages"
-              :key="p.id"
-              :ref="(el) => setPageEl(i, el as HTMLElement | null)"
-              class="page-slot"
-            >
-              <Paper
-                :page="p"
-                :pdf="pdf"
-                :color="activeColor"
-                :width="width"
-                :eraser-diameter="eraserDiameter"
-                :zoom="zoom"
-                :reader-el="reader"
-                :disabled="disabled"
-                :can-start="canStart"
-                :pens="pensByPage.get(p.id)"
-                @pdf-error="verifyPdf()"
-                :tool="tool"
-                :begin-erase="beginErase"
-                @drawing="writing = $event"
-                @pen="pen"
-                @jump="(idx) => go(current!.pages.findIndex((s) => s.pdf === idx))"
-              />
+        <div class="workspace-body">
+          <div class="reader" :class="{ writing }" ref="reader" @scroll="onReaderScroll" @wheel="onReaderWheel">
+            <div v-if="!current.pages.length" class="empty-pages">
+              <p>当前没有可见页面</p>
+              <div>
+                <button class="primary" :disabled="frozen || !writable" @click="edit({ type: 'add' })">
+                  <FilePlus2 />
+                  追加空白页
+                </button>
+                <button
+                  v-if="current.deleted.length"
+                  @click="pagePanel = true"
+                >
+                  <RotateCcw />
+                  查看已删除页面（{{ current.deleted.length }}）
+                </button>
+              </div>
+            </div>
+            <div v-else :style="{ width: zoom + '%' }" class="page-wrap">
+              <div
+                v-for="(p, i) in current.pages"
+                :key="p.id"
+                :ref="(el) => setPageEl(i, el as HTMLElement | null)"
+                class="page-slot"
+              >
+                <Paper
+                  :page="p"
+                  :pdf="pdf"
+                  :color="activeColor"
+                  :width="width"
+                  :eraser-diameter="eraserDiameter"
+                  :zoom="zoom"
+                  :reader-el="reader"
+                  :disabled="disabled"
+                  :can-start="canStart"
+                  :pens="pensByPage.get(p.id)"
+                  @pdf-error="verifyPdf()"
+                  :tool="tool"
+                  :begin-erase="beginErase"
+                  @drawing="writing = $event"
+                  @pen="pen"
+                  @jump="(idx) => go(current!.pages.findIndex((s) => s.pdf === idx))"
+                />
+              </div>
             </div>
           </div>
+          <section v-if="pagePanel" class="page-panel" aria-label="页面管理">
+            <div class="panel-head">
+              <strong>页面管理（{{ current.pages.length }}）</strong>
+              <button title="关闭页面管理" @click="pagePanel = false"><X /></button>
+            </div>
+            <div class="panel-list">
+              <div
+                v-for="(p, i) in current.pages"
+                :key="p.id"
+                class="panel-item"
+                :class="{ current: i === page }"
+              >
+                <button class="panel-jump" @click="go(i)">
+                  <span>第 {{ i + 1 }} 页</span>
+                  <small>
+                    {{ p.pdf !== null ? `PDF P.${p.pdf + 1}` : '空白页' }}
+                    {{ p.rotation ? `· ${p.rotation}°` : '' }}
+                    {{ p.ink.length ? `· ${p.ink.length} 笔` : '' }}
+                  </small>
+                </button>
+                <div class="panel-ops">
+                  <button
+                    title="上移一页"
+                    :disabled="frozen || !writable || i === 0"
+                    @click="movePage(p.id, i - 1)"
+                  >
+                    <ArrowUp />
+                  </button>
+                  <button
+                    title="下移一页"
+                    :disabled="frozen || !writable || i === current.pages.length - 1"
+                    @click="movePage(p.id, i + 1)"
+                  >
+                    <ArrowDown />
+                  </button>
+                  <button
+                    title="顺时针旋转 90°"
+                    :disabled="frozen || !writable"
+                    @click="edit({ type: 'rotate', page: p.id, rotation: (p.rotation + 90) % 360 })"
+                  >
+                    <RotateCw />
+                  </button>
+                  <button
+                    title="删除此页"
+                    :disabled="frozen || !writable"
+                    @click="edit({ type: 'deletePage', page: p.id })"
+                  >
+                    <Trash2 />
+                  </button>
+                </div>
+              </div>
+              <template v-if="current.deleted.length">
+                <div class="panel-divider">已删除页面（{{ current.deleted.length }}）</div>
+                <div v-for="d in current.deleted" :key="d.id" class="panel-item deleted">
+                  <div class="panel-jump">
+                    <span>{{ d.pdf !== null ? `PDF 原件第 ${d.pdf + 1} 页` : '空白页' }}</span>
+                    <small>
+                      {{ d.rotation ? `${d.rotation}° · ` : '' }}{{ d.strokes }} 笔
+                    </small>
+                  </div>
+                  <button
+                    class="restore-btn"
+                    title="恢复此页"
+                    :disabled="frozen || !writable"
+                    @click="edit({ type: 'restorePage', page: d.id })"
+                  >
+                    <RotateCcw />
+                    恢复
+                  </button>
+                </div>
+              </template>
+            </div>
+          </section>
         </div>
         <fieldset class="pager" :disabled="frozen">
-          <button title="上一页" :disabled="!page" @click="go(page - 1)"><ChevronLeft /></button>
-          {{ page + 1 }} / {{ current.pages.length }}
-          <button title="下一页" :disabled="page === current.pages.length - 1" @click="go(page + 1)">
+          <button title="上一页" :disabled="!page || !current.pages.length" @click="go(page - 1)">
+            <ChevronLeft />
+          </button>
+          {{ current.pages.length ? `${page + 1} / ${current.pages.length}` : '0 / 0' }}
+          <button
+            title="下一页"
+            :disabled="!current.pages.length || page >= current.pages.length - 1"
+            @click="go(page + 1)"
+          >
             <ChevronRight />
           </button>
           <i />

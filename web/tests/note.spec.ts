@@ -498,3 +498,62 @@ test('pointer cancellation consumes deferred directory updates', async ({page, c
   await page.mouse.up()
   await expect(page.locator('header strong')).toHaveText('新标题')
 })
+
+test('page management rotates ink accurately, reorders, soft-deletes, and restores pages', async ({
+  page,
+}) => {
+  page.on('pageerror', (e) => console.error(e))
+  await page.goto('/')
+  await page.getByText('新建空白笔记').click()
+  await page.getByPlaceholder('未命名笔记').fill('页管理测试')
+  await page.getByLabel('空白页数').fill('2')
+  await page.getByText('创建', { exact: true }).click()
+  await expect(page.locator('.pager')).toContainText('1 / 2')
+
+  // Rotate page 1 clockwise 90° and verify landscape aspect ratio.
+  await page.getByTitle('顺时针旋转当前页').click()
+  await expect(page.getByText('已保存到本机')).toBeVisible()
+  const rotBox = (await page.locator('.sheet').first().boundingBox())!
+  expect(rotBox.width).toBeGreaterThan(rotBox.height)
+
+  // Draw and partially erase across the center of the rotated page.
+  const cx = rotBox.x + rotBox.width / 2
+  const cy = rotBox.y + rotBox.height / 2
+  await page.mouse.move(cx - 100, cy)
+  await page.mouse.down()
+  await page.mouse.move(cx + 100, cy, { steps: 10 })
+  await page.mouse.up()
+  await expect(page.getByText('已保存到本机')).toBeVisible()
+  const centerAlpha = () =>
+    page
+      .getByLabel('已保存笔迹')
+      .first()
+      .evaluate(
+        (el: HTMLCanvasElement) =>
+          el.getContext('2d')!.getImageData(Math.floor(el.width / 2), Math.floor(el.height / 2), 1, 1)
+            .data[3],
+      )
+  await expect.poll(centerAlpha).toBe(255)
+  await page.getByTitle('局部擦除').click()
+  await page.mouse.move(cx, cy - 40)
+  await page.mouse.down()
+  await page.mouse.move(cx, cy + 40, { steps: 8 })
+  await expect.poll(centerAlpha).toBe(0)
+  await page.mouse.up()
+  await expect(page.getByText('已保存到本机')).toBeVisible()
+  await page.getByTitle('撤销').click()
+  await expect.poll(centerAlpha).toBe(255)
+
+  // Open page management drawer: move page 1 down, delete it, then restore it.
+  await page.getByTitle('页面管理').click()
+  const panel = page.getByLabel('页面管理')
+  await expect(panel).toBeVisible()
+  await panel.locator('.panel-item').first().getByTitle('下移一页').click()
+  await expect(panel.locator('.panel-item').nth(1)).toContainText('90°')
+  await panel.locator('.panel-item').nth(1).getByTitle('删除此页').click()
+  await expect(page.locator('.pager')).toContainText('1 / 1')
+  await expect(panel).toContainText('已删除页面（1）')
+  await panel.getByTitle('恢复此页').click()
+  await expect(page.locator('.pager')).toContainText('1 / 2')
+  await expect(panel.locator('.panel-item').nth(1)).toContainText('90°')
+})

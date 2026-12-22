@@ -39,9 +39,12 @@ export async function render(
   width: number,
   canvas: HTMLCanvasElement,
   signal: AbortSignal,
+  extraRotation = 0,
 ) {
   const page = await pdf.getPage(index + 1)
-  const viewport = page.getViewport({ scale: width / page.getViewport({ scale: 1 }).width })
+  const rotation = (page.rotate + extraRotation) % 360
+  const base = page.getViewport({ scale: 1, rotation })
+  const viewport = page.getViewport({ scale: width / base.width, rotation })
   signal.throwIfAborted()
   canvas.width = Math.ceil(viewport.width)
   canvas.height = Math.ceil(viewport.height)
@@ -85,10 +88,12 @@ export async function renderCrop(
   cropH: number,
   canvas: HTMLCanvasElement,
   signal: AbortSignal,
+  extraRotation = 0,
 ) {
   const page = await pdf.getPage(index + 1)
-  const scale = pageWidthPx / page.getViewport({ scale: 1 }).width
-  const viewport = page.getViewport({ scale })
+  const rotation = (page.rotate + extraRotation) % 360
+  const scale = pageWidthPx / page.getViewport({ scale: 1, rotation }).width
+  const viewport = page.getViewport({ scale, rotation })
   signal.throwIfAborted()
   canvas.width = Math.max(1, Math.ceil(cropW))
   canvas.height = Math.max(1, Math.ceil(cropH))

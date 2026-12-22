@@ -47,6 +47,20 @@ enum Action {
     Add,
     Undo,
     Redo,
+    Rotate {
+        page: String,
+        rotation: i64,
+    },
+    Move {
+        page: String,
+        to: usize,
+    },
+    DeletePage {
+        page: String,
+    },
+    RestorePage {
+        page: String,
+    },
     Pen {
         page: String,
         samples: Vec<[f32; 3]>,
@@ -118,12 +132,30 @@ struct Sheet {
     ink: Vec<Ink>,
 }
 #[derive(Serialize)]
+struct DeletedSheet {
+    id: String,
+    height: f64,
+    pdf: Option<u32>,
+    rotation: u16,
+    strokes: usize,
+}
+#[derive(Serialize)]
 #[serde(untagged)]
 enum Change {
-    Append { page: String, appended: Ink },
-    Ink { changed: Vec<InkDelta> },
-    Add { added: Sheet },
-    Full { pages: Vec<Sheet> },
+    Append {
+        page: String,
+        appended: Ink,
+    },
+    Ink {
+        changed: Vec<InkDelta>,
+    },
+    Add {
+        added: Sheet,
+    },
+    Full {
+        pages: Vec<Sheet>,
+        deleted: Vec<DeletedSheet>,
+    },
 }
 #[derive(Serialize)]
 struct View<'a> {
@@ -305,9 +337,7 @@ impl Session {
             action @ (Action::Undo | Action::Redo) => {
                 let strokes = self.doc.stroke_history(matches!(action, Action::Redo))?;
                 if strokes.is_empty() && self.doc.version() != before {
-                    let pages = self.pages()?;
-                    self.entry.pages = pages.len();
-                    Change::Full { pages }
+                    self.page_change()?
                 } else {
                     Change::Ink {
                         changed: strokes
@@ -320,6 +350,23 @@ impl Session {
                             .collect(),
                     }
                 }
+            }
+            Action::Rotate { page, rotation } => {
+                self.doc
+                    .set_rotation(parse_id(&page)?, Rotation::try_from(rotation)?)?;
+                self.page_change()?
+            }
+            Action::Move { page, to } => {
+                self.doc.move_page(parse_id(&page)?, to)?;
+                self.page_change()?
+            }
+            Action::DeletePage { page } => {
+                self.doc.delete_page(parse_id(&page)?)?;
+                self.page_change()?
+            }
+            Action::RestorePage { page } => {
+                self.doc.restore_page(parse_id(&page)?)?;
+                self.page_change()?
             }
             Action::Pen {
                 page,
@@ -382,16 +429,21 @@ impl Session {
         }
     }
     pub fn view(&self) -> Result<String> {
-        self.serialize(Change::Full {
-            pages: self.pages()?,
-        })
+        self.serialize(self.full_view()?)
     }
-    fn pages(&self) -> Result<Vec<Sheet>> {
+    fn page_change(&mut self) -> Result<Change> {
+        let change = self.full_view()?;
+        if let Change::Full { pages, .. } = &change {
+            self.entry.pages = pages.len();
+        }
+        Ok(change)
+    }
+    fn full_view(&self) -> Result<Change> {
         let note = self.doc.view()?;
         // A retry or page history step can rebuild the view mid-session. Keep the
         // original drawing order for strokes that undo/redo can still reveal.
         let history = self.doc.can_undo() || self.doc.can_redo();
-        Ok(note
+        let pages = note
             .visible_pages()
             .map(|p| Sheet {
                 id: p.unit_id.to_string(),
@@ -408,7 +460,23 @@ impl Session {
                     .map(Ink::from)
                     .collect(),
             })
-            .collect())
+            .collect();
+        let deleted = note
+            .pages
+            .iter()
+            .filter(|p| !p.creation_undone && !p.hidden_by.is_empty())
+            .map(|p| DeletedSheet {
+                id: p.unit_id.to_string(),
+                height: p.kind.height(),
+                rotation: p.extra_rotation as u16,
+                pdf: match &p.kind {
+                    PageKind::Pdf(src) => Some(src.page_index),
+                    _ => None,
+                },
+                strokes: p.visible_strokes().count(),
+            })
+            .collect();
+        Ok(Change::Full { pages, deleted })
     }
     fn serialize(&self, change: Change) -> Result<String> {
         Ok(serde_json::to_string(&View {
@@ -617,5 +685,63 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn page_management_rotate_move_delete_and_restore() {
+        let mut session =
+            Session::create(r#"{"title":"Pages","pages":[],"blankPages":2}"#, 1., None).unwrap();
+        let v0: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
+        let p0 = v0["pages"][0]["id"].as_str().unwrap().to_owned();
+        let p1 = v0["pages"][1]["id"].as_str().unwrap().to_owned();
+        let pen = json!({
+            "type": "pen",
+            "page": p0,
+            "samples": [[0.2, 0.3, 0.5], [0.7, 0.3, 0.5]],
+            "width": 0.01,
+            "color": 0xff3553cdu32
+        });
+        assert!(session.edit(&pen.to_string(), 2.).unwrap());
+        assert!(
+            session
+                .edit(
+                    &json!({"type":"rotate","page":p0,"rotation":90}).to_string(),
+                    3.
+                )
+                .unwrap()
+        );
+        assert!(
+            session
+                .edit(&json!({"type":"move","page":p0,"to":1}).to_string(), 4.)
+                .unwrap()
+        );
+        let v1: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
+        assert_eq!(v1["pages"][0]["id"], p1);
+        assert_eq!(v1["pages"][1]["id"], p0);
+        assert_eq!(v1["pages"][1]["rotation"], 90);
+
+        assert!(
+            session
+                .edit(&json!({"type":"deletePage","page":p0}).to_string(), 5.)
+                .unwrap()
+        );
+        let v2: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
+        assert_eq!(v2["pages"].as_array().unwrap().len(), 1);
+        assert_eq!(v2["deleted"].as_array().unwrap().len(), 1);
+        assert_eq!(v2["deleted"][0]["id"], p0);
+        assert_eq!(v2["deleted"][0]["rotation"], 90);
+        assert_eq!(v2["deleted"][0]["strokes"], 1);
+
+        assert!(
+            session
+                .edit(&json!({"type":"restorePage","page":p0}).to_string(), 6.)
+                .unwrap()
+        );
+        let v3: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
+        assert_eq!(v3["pages"].as_array().unwrap().len(), 2);
+        assert_eq!(v3["deleted"].as_array().unwrap().len(), 0);
+        assert_eq!(v3["pages"][1]["id"], p0);
+        assert_eq!(v3["pages"][1]["rotation"], 90);
+        assert_eq!(v3["pages"][1]["ink"].as_array().unwrap().len(), 1);
     }
 }

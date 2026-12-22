@@ -6,12 +6,15 @@ export type Header = {
   asset: string | null
 }
 export type Point = [number, number, number]
+export type Ink = { id: string; color: number; paths: Point[][] }
+export type InkDelta = { page: string; id: string; paths: Point[][] }
+export type EraseBatch = { page: string; samples: Point[]; radius: number; partial: boolean }
 export type Sheet = {
   id: string
   rotation: number
   pdf: number | null
   height: number
-  ink: { color: number; paths: Point[][] }[]
+  ink: Ink[]
 }
 export type View = { entry: Header; pages: Sheet[]; undo: boolean; redo: boolean }
 export type Source = { bounds: number[]; unit: number; rotation: number }
@@ -39,6 +42,8 @@ export interface Client {
   create(seed: Seed, data?: File): Promise<View>
   open(id: string): Promise<View>
   edit(action: Edit): Promise<View>
+  erasePreview(batch: EraseBatch): Promise<InkDelta[]>
+  cancelErase(): Promise<InkDelta[]>
   retry(): Promise<View>
   asset(key: string): Promise<Blob>
   close(): void | Promise<void>

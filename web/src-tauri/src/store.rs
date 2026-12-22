@@ -143,6 +143,16 @@ impl Store {
                 return Ok("null".into());
             }
             "open" => self.session = Some(self.load(arg)?),
+            "erase_preview" => {
+                return self
+                    .session
+                    .as_mut()
+                    .ok_or("open a note")?
+                    .erase_preview(arg);
+            }
+            "cancel_erase" => {
+                return self.session.as_mut().ok_or("open a note")?.cancel_erase();
+            }
             "edit" => self.pending = self.session.as_mut().ok_or("open a note")?.edit(arg, now)?,
             "retry" => (),
             _ => return Err("unknown operation".into()),

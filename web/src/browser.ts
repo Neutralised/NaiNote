@@ -1,6 +1,14 @@
 import { openDB, type DBSchema } from 'idb'
 import init, { Session, directory, change_directory } from '../pkg/note_client'
-import { catalog, type Client, type Header, type Events, type View } from './types'
+import {
+  catalog,
+  type Client,
+  type EraseBatch,
+  type Header,
+  type Events,
+  type InkDelta,
+  type View,
+} from './types'
 interface Local extends DBSchema {
   workspace: { key: string; value: { data: Uint8Array; pending: boolean } }
   notes: { key: string; value: Header & { pending: boolean } }
@@ -190,6 +198,14 @@ export async function connect(events: Events): Promise<Client> {
     async edit(action) {
       if (!active || !release) throw Error('本页只读')
       return active.apply(JSON.stringify(action), Date.now()) ? commit() : JSON.parse(active.read())
+    },
+    async erasePreview(batch: EraseBatch) {
+      if (!active || !release) throw Error('本页只读')
+      return JSON.parse(active.preview_erase(JSON.stringify(batch))) as InkDelta[]
+    },
+    async cancelErase() {
+      if (!active) return []
+      return JSON.parse(active.abort_erase()) as InkDelta[]
     },
     retry: commit,
     async asset(key) {

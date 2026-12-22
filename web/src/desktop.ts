@@ -1,5 +1,13 @@
 import { invoke } from '@tauri-apps/api/core'
-import { catalog, type Client, type Header, type DirectoryItem, type View, type Events } from './types'
+import {
+  catalog,
+  type Client,
+  type Header,
+  type DirectoryItem,
+  type InkDelta,
+  type View,
+  type Events,
+} from './types'
 async function call<T = View>(op: string, arg = ''): Promise<T> {
   return JSON.parse(await invoke<string>('notes', { op, arg, now: Date.now() }))
 }
@@ -14,6 +22,8 @@ export async function connect(_events: Events): Promise<Client> {
       return call('create', JSON.stringify(seed))
     },
     edit: (action) => call('edit', JSON.stringify(action)),
+    erasePreview: (batch) => call<InkDelta[]>('erase_preview', JSON.stringify(batch)),
+    cancelErase: () => call<InkDelta[]>('cancel_erase'),
     retry: () => call('retry'),
     async asset() {
       return new Blob([await invoke<ArrayBuffer>('asset')], { type: 'application/pdf' })

@@ -122,3 +122,62 @@ test('installed Web client starts without the network', async ({ page, context }
   await stroke(page)
   await expect.poll(() => alpha(page)).toBe(255)
 })
+
+test('switching between new blank notes never renders a black canvas', async ({ page }) => {
+  page.on('pageerror', (e) => console.error(e))
+  await page.goto('/')
+  for (const name of ['空白甲', '空白乙']) {
+    await page.getByRole('button', { name: '新建笔记' }).click()
+    await page.getByPlaceholder('未命名笔记').fill(name)
+    await page.getByText('创建', { exact: true }).click()
+    await expect(page.getByText('已保存到本机')).toBeVisible()
+  }
+  for (let i = 0; i < 4; i++) {
+    await page.locator('nav button').nth(i % 2).click()
+    await expect(page.getByText('已保存到本机')).toBeVisible()
+    // Blank notes must not mount a PDF background canvas.
+    await expect(page.locator('.sheet canvas')).toHaveCount(2)
+    const maxAlpha = await page.locator('.sheet canvas').evaluateAll((canvases) => {
+      let max = 0
+      for (const el of canvases as HTMLCanvasElement[]) {
+        const ctx = el.getContext('2d')!
+        for (const [fx, fy] of [
+          [0.1, 0.1],
+          [0.5, 0.5],
+          [0.9, 0.9],
+        ]) {
+          const a = ctx.getImageData(
+            Math.floor(el.width * fx),
+            Math.floor(el.height * fy),
+            1,
+            1,
+          ).data[3]
+          if (a > max) max = a
+        }
+      }
+      return max
+    })
+    expect(maxAlpha).toBe(0)
+  }
+})
+
+test('live erase updates ink before pointerup and pointercancel restores it', async ({ page }) => {
+  await blank(page)
+  await stroke(page)
+  await expect.poll(() => alpha(page)).toBe(255)
+  await page.getByTitle('局部擦除').click()
+  const box = (await page.getByLabel('手写画布').boundingBox())!
+  const x = box.x + box.width / 2,
+    y = box.y + box.width / 4
+  await page.mouse.move(x, y - 60)
+  await page.mouse.down()
+  await page.mouse.move(x, y + 60, { steps: 10 })
+  // Must erase live BEFORE mouse.up()!
+  await expect.poll(() => alpha(page)).toBe(0)
+  // Cancelling the pointer gesture rolls back the previewed erasure.
+  await page.getByLabel('手写画布').evaluate((el) => {
+    el.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 1, bubbles: true }))
+  })
+  await page.mouse.up()
+  await expect.poll(() => alpha(page)).toBe(255)
+})

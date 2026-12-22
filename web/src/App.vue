@@ -27,7 +27,7 @@ import {
   Pencil,
 } from 'lucide-vue-next'
 import { connect } from '@host'
-import type { Client, Entry, View, Edit } from './types'
+import type { Client, Entry, EraseBatch, InkDelta, View, Edit } from './types'
 import { loadPdf, inspect, type Pdf } from './pdf'
 import Paper from './Paper.vue'
 const desktop = import.meta.env.MODE === 'desktop'
@@ -216,6 +216,23 @@ function edit(action: Edit) {
       ...entries.value.filter((n) => n.id !== view.entry.id),
     ]
   })
+}
+async function erasePreview(batch: EraseBatch): Promise<InkDelta[]> {
+  if (!writable.value || busy.value || retry.value) return []
+  try {
+    return await client.erasePreview(batch)
+  } catch (e) {
+    error.value = String(e)
+    return []
+  }
+}
+async function cancelErase(): Promise<InkDelta[]> {
+  try {
+    return await client.cancelErase()
+  } catch (e) {
+    error.value = String(e)
+    return []
+  }
 }
 async function home() {
   await client.close()
@@ -468,6 +485,8 @@ onUnmounted(() => {
               :width="width"
               :disabled="busy || retry || !writable"
               :tool="tool"
+              :erase-preview="erasePreview"
+              :cancel-erase="cancelErase"
               @drawing="writing = $event"
               @edit="edit"
               @jump="(i) => go(current!.pages.findIndex((p) => p.pdf === i))"

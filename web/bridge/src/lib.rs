@@ -4,9 +4,10 @@ pub use directory::{change_directory, directory};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use shared_core::{
-    Canvas, Eraser, InkPoint, NoteDoc, PageKind, PdfSource, Pen, Points, Rotation, WriterState,
-    parse_id,
+    Canvas, Eraser, InkPoint, InkRange, InkUpdate, NoteDoc, PageKind, PdfSource, Pen, Points,
+    Rotation, Stroke, Uuid, WriterState, parse_id,
 };
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -58,6 +59,19 @@ enum Action {
         radius: f64,
     },
 }
+#[derive(Deserialize)]
+struct EraseBatch {
+    page: String,
+    samples: Vec<[f32; 3]>,
+    partial: bool,
+    radius: f64,
+}
+#[derive(Serialize)]
+struct InkDelta {
+    page: String,
+    id: String,
+    paths: Vec<Vec<[f64; 3]>>,
+}
 fn points(raw: Vec<[f32; 3]>) -> shared_core::Result<Points> {
     Points::new(
         &raw.into_iter()
@@ -65,8 +79,42 @@ fn points(raw: Vec<[f32; 3]>) -> shared_core::Result<Points> {
             .collect::<Vec<_>>(),
     )
 }
+fn paths_for_visible(stroke: &Stroke, visible: &[InkRange]) -> Vec<Vec<[f64; 3]>> {
+    if visible.is_empty() {
+        return Vec::new();
+    }
+    let end = (stroke.points.iter().len().max(2) - 1) as f64;
+    let mut cuts = Vec::new();
+    let mut cursor = 0.0;
+    for span in visible {
+        if cursor < span.start {
+            cuts.push(InkRange {
+                start: cursor,
+                end: span.start,
+            });
+        }
+        cursor = span.end;
+    }
+    if cursor < end {
+        cuts.push(InkRange { start: cursor, end });
+    }
+    let mut partial_erases = BTreeMap::new();
+    if !cuts.is_empty() {
+        partial_erases.insert(Uuid::nil(), cuts);
+    }
+    let projected = Stroke {
+        object_id: stroke.object_id,
+        points: stroke.points.clone(),
+        pen: stroke.pen,
+        creation_undone: false,
+        erased_by: BTreeSet::new(),
+        partial_erases,
+    };
+    projected.visible_paths().collect()
+}
 #[derive(Serialize)]
 struct Ink {
+    id: String,
     color: u32,
     paths: Vec<Vec<[f64; 3]>>,
 }
@@ -92,6 +140,7 @@ pub struct Session {
     entry: Entry,
     pending: Vec<u8>,
     pub(crate) title: String,
+    erase_cache: Option<HashMap<Uuid, Stroke>>,
 }
 
 impl Session {
@@ -138,6 +187,7 @@ impl Session {
             entry,
             pending,
             title,
+            erase_cache: None,
         })
     }
     pub fn recover(entry: Entry, records: Vec<Vec<u8>>) -> Result<Self> {
@@ -165,7 +215,77 @@ impl Session {
             entry,
             pending: vec![],
             title: String::new(),
+            erase_cache: None,
         })
+    }
+    fn project_updates(cache: &HashMap<Uuid, Stroke>, updates: Vec<InkUpdate>) -> Vec<InkDelta> {
+        updates
+            .into_iter()
+            .filter_map(|u| {
+                let stroke = cache.get(&u.object_id)?;
+                Some(InkDelta {
+                    page: u.unit_id.to_string(),
+                    id: u.object_id.to_string(),
+                    paths: paths_for_visible(stroke, &u.visible),
+                })
+            })
+            .collect()
+    }
+    pub fn erase_preview(&mut self, batch: &str) -> Result<String> {
+        let EraseBatch {
+            page,
+            samples,
+            partial,
+            radius,
+        } = serde_json::from_str(batch)?;
+        let page_id = parse_id(&page)?;
+        let mode = if partial {
+            Eraser::Partial
+        } else {
+            Eraser::Whole
+        };
+        let pts = points(samples)?;
+        let fresh = self.erase_cache.is_none();
+        if fresh {
+            let note = self.doc.view()?;
+            let strokes = note
+                .visible_pages()
+                .find(|p| p.unit_id == page_id)
+                .map(|p| {
+                    p.visible_strokes()
+                        .map(|s| (s.object_id, s.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.erase_cache = Some(strokes);
+        }
+        let (updates, _) = match self
+            .doc
+            .erase_batch(page_id, mode, radius, None, &pts, false)
+        {
+            Ok(res) => res,
+            Err(e) => {
+                if fresh {
+                    self.erase_cache = None;
+                }
+                return Err(e.into());
+            }
+        };
+        let deltas = self
+            .erase_cache
+            .as_ref()
+            .map(|c| Self::project_updates(c, updates))
+            .unwrap_or_default();
+        Ok(serde_json::to_string(&deltas)?)
+    }
+    pub fn cancel_erase(&mut self) -> Result<String> {
+        let updates = self.doc.cancel_erase();
+        let deltas = self
+            .erase_cache
+            .take()
+            .map(|c| Self::project_updates(&c, updates))
+            .unwrap_or_default();
+        Ok(serde_json::to_string(&deltas)?)
     }
     pub fn edit(&mut self, action: &str, now: f64) -> Result<bool> {
         let before = self.doc.version();
@@ -208,6 +328,7 @@ impl Session {
                     &points(samples)?,
                     true,
                 )?;
+                self.erase_cache = None;
             }
         }
         if self.doc.version() == before {
@@ -248,6 +369,7 @@ impl Session {
                 ink: p
                     .visible_strokes()
                     .map(|s| Ink {
+                        id: s.object_id.to_string(),
                         color: s.pen.color,
                         paths: s.visible_paths().collect(),
                     })
@@ -283,11 +405,81 @@ mod browser {
         pub fn apply(&mut self, action: &str, now: f64) -> std::result::Result<bool, String> {
             self.edit(action, now).map_err(|e| e.to_string())
         }
+        pub fn preview_erase(&mut self, batch: &str) -> std::result::Result<String, String> {
+            self.erase_preview(batch).map_err(|e| e.to_string())
+        }
+        pub fn abort_erase(&mut self) -> std::result::Result<String, String> {
+            self.cancel_erase().map_err(|e| e.to_string())
+        }
         pub fn read(&self) -> std::result::Result<String, String> {
             self.view().map_err(|e| e.to_string())
         }
         pub fn update(&self) -> Vec<u8> {
             self.bytes().to_vec()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Session;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn erase_preview_updates_and_cancel_restores_without_saving() {
+        let mut session = Session::create(r#"{"title":"Ink","pages":[]}"#, 1.).unwrap();
+        let initial: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
+        let page = initial["pages"][0]["id"].as_str().unwrap().to_owned();
+        let pen = json!({
+            "type": "pen",
+            "page": page,
+            "samples": [[0.1, 0.5, 0.5], [0.9, 0.5, 0.5]],
+            "width": 0.01,
+            "color": 0xff305cb8u32
+        });
+        assert!(session.edit(&pen.to_string(), 2.).unwrap());
+        let pos_after_pen = session.entry().position;
+        let drawn: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
+        let stroke_id = drawn["pages"][0]["ink"][0]["id"].as_str().unwrap().to_owned();
+        let orig_paths = drawn["pages"][0]["ink"][0]["paths"].clone();
+
+        // Live partial erase across midpoint splits the stroke without mutating Loro or position.
+        let batch = json!({
+            "page": page,
+            "samples": [[0.5, 0.4, 0.5], [0.5, 0.6, 0.5]],
+            "partial": true,
+            "radius": 0.04
+        });
+        let deltas: Value =
+            serde_json::from_str(&session.erase_preview(&batch.to_string()).unwrap()).unwrap();
+        assert_eq!(deltas.as_array().unwrap().len(), 1);
+        assert_eq!(deltas[0]["id"], stroke_id);
+        assert_eq!(deltas[0]["paths"].as_array().unwrap().len(), 2);
+        assert_eq!(session.entry().position, pos_after_pen);
+
+        // Cancel restores the exact original visible paths.
+        let restored: Value = serde_json::from_str(&session.cancel_erase().unwrap()).unwrap();
+        assert_eq!(restored.as_array().unwrap().len(), 1);
+        assert_eq!(restored[0]["id"], stroke_id);
+        assert_eq!(restored[0]["paths"], orig_paths);
+        assert_eq!(session.entry().position, pos_after_pen);
+
+        // Preview followed by final commit persists the erasure in one edit.
+        let _: Value =
+            serde_json::from_str(&session.erase_preview(&batch.to_string()).unwrap()).unwrap();
+        let finish = json!({
+            "type": "erase",
+            "page": page,
+            "samples": [[0.5, 0.6, 0.5]],
+            "partial": true,
+            "radius": 0.04
+        });
+        assert!(session.edit(&finish.to_string(), 3.).unwrap());
+        assert_eq!(session.entry().position, pos_after_pen + 1);
+        let after: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
+        assert_eq!(
+            after["pages"][0]["ink"][0]["paths"].as_array().unwrap().len(),
+            2
+        );
     }
 }

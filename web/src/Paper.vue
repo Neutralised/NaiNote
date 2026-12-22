@@ -21,8 +21,9 @@ const props = defineProps<{
   page: Sheet
   pdf?: Pdf
   tool: string
-  color: string
+  color: number
   width: number
+  eraserDiameter: number
   zoom: number
   scrollTick: number
   readerEl?: HTMLElement
@@ -496,7 +497,7 @@ function start(e: PointerEvent) {
       rect,
       vp,
       page,
-      color: (0xff000000 + parseInt(props.color.slice(1), 16)) >>> 0,
+      color: props.color >>> 0,
       width: props.width * 0.0045,
       samples: [],
     }
@@ -509,7 +510,7 @@ function start(e: PointerEvent) {
       vp,
       page,
       partial: props.tool === 'partial',
-      radius: 12 / rect.width,
+      radius: props.eraserDiameter / 2 / rect.width,
       pending: [],
       last: undefined,
       prevFlushed: undefined,

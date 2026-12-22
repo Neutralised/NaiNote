@@ -236,3 +236,60 @@ test('continuous scroll shows multiple pages and zoom renders high-res detail la
   await page.getByTitle('恢复比例').click()
   await expect(page.locator('.detail-layer')).toHaveCount(0)
 })
+
+test('blank note page count, translucent color slot persistence, and eraser diameter', async ({
+  page,
+}) => {
+  page.on('pageerror', (e) => console.error(e))
+  await page.goto('/')
+  await page.getByText('新建空白笔记').click()
+  await page.getByPlaceholder('未命名笔记').fill('五页笔记')
+  await page.getByLabel('空白页数').fill('0')
+  await expect(page.getByText('创建', { exact: true })).toBeDisabled()
+  await page.getByLabel('空白页数').fill('5')
+  await expect(page.getByText('创建', { exact: true })).toBeEnabled()
+  await page.getByText('创建', { exact: true }).click()
+  await expect(page.getByText('已保存到本机')).toBeVisible()
+  await expect(page.locator('.pager')).toContainText('1 / 5')
+
+  // Click the already-selected Blue slot (index 1) to open the HSV/Hex/Alpha color picker.
+  await page.locator('.swatch-btn').nth(1).click()
+  await expect(page.getByRole('dialog', { name: '调色板' })).toBeVisible()
+  await page.getByLabel('Hex').fill(' #ff0000 ')
+  await page.getByLabel('不透明度百分比').fill('0')
+  await expect(page.getByRole('button', { name: '确定' })).toBeDisabled()
+  await page.getByLabel('不透明度百分比').fill('50')
+  await page.getByRole('button', { name: '确定' }).click()
+  await expect(page.getByRole('dialog', { name: '调色板' })).toHaveCount(0)
+
+  // Draw a translucent stroke on page 1 and verify alpha is ~128 (neither 0 nor 255).
+  const box = (await page.getByLabel('手写画布').first().boundingBox())!
+  const x = box.x + box.width / 2,
+    y = box.y + box.width / 4
+  await page.mouse.move(x - 100, y)
+  await page.mouse.down()
+  await page.mouse.move(x + 100, y, { steps: 10 })
+  await page.mouse.up()
+  await expect(page.getByText('已保存到本机')).toBeVisible()
+  const a = await page
+    .getByLabel('已保存笔迹')
+    .first()
+    .evaluate(
+      (el: HTMLCanvasElement) =>
+        el.getContext('2d')!.getImageData(Math.floor(el.width / 2), Math.floor(el.width / 4), 1, 1)
+          .data[3],
+    )
+  expect(a).toBeGreaterThan(100)
+  expect(a).toBeLessThan(160)
+
+  // Switch to partial eraser and adjust diameter slider.
+  await page.getByTitle('局部擦除').click()
+  await expect(page.getByLabel('橡皮擦直径')).toBeVisible()
+  await page.getByLabel('橡皮擦直径').fill('48')
+  await expect(page.locator('.size-chip')).toContainText('48 px')
+
+  // Reload and verify custom color slot persisted in localStorage.
+  await page.reload()
+  await page.locator('nav button').first().click()
+  await expect(page.locator('.swatch-btn').nth(1)).toHaveAttribute('title', /#80FF0000/)
+})

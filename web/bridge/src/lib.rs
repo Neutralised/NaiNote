@@ -39,6 +39,8 @@ struct Seed {
     title: String,
     asset: Option<String>,
     pages: Vec<Source>,
+    #[serde(rename = "blankPages", default)]
+    blank_pages: Option<usize>,
 }
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -149,6 +151,7 @@ impl Session {
             title,
             asset,
             pages,
+            blank_pages,
         } = serde_json::from_str(seed)?;
         let title = shared_core::WorkspaceDoc::parse_title(&title)?.to_owned();
         if pages.len() > 2000 || asset.is_some() == pages.is_empty() {
@@ -167,7 +170,13 @@ impl Session {
                 doc.add_page(PageKind::Pdf(src))?;
             }
         } else {
-            doc.add_page(PageKind::Canvas(Canvas::A4))?;
+            let count = blank_pages.unwrap_or(1);
+            if !(1..=100).contains(&count) {
+                return Err("blank pages must be between 1 and 100".into());
+            }
+            for _ in 0..count {
+                doc.add_page(PageKind::Canvas(Canvas::A4))?;
+            }
         }
         doc.clear_history();
         let pending = doc.snapshot()?;
@@ -494,5 +503,16 @@ mod tests {
             after["pages"][0]["ink"][0]["paths"].as_array().unwrap().len(),
             2
         );
+    }
+
+    #[test]
+    fn blank_note_respects_page_count_and_rejects_out_of_range() {
+        let session =
+            Session::create(r#"{"title":"Multi","pages":[],"blankPages":5}"#, 1.).unwrap();
+        let view: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
+        assert_eq!(view["pages"].as_array().unwrap().len(), 5);
+        assert_eq!(view["entry"]["pages"], 5);
+        assert!(Session::create(r#"{"title":"Zero","pages":[],"blankPages":0}"#, 1.).is_err());
+        assert!(Session::create(r#"{"title":"TooMany","pages":[],"blankPages":101}"#, 1.).is_err());
     }
 }

@@ -29,6 +29,9 @@ import {
 import { connect } from '@host'
 import type { Client, Entry, EraseBatch, InkDelta, View, Edit } from './types'
 import { loadPdf, inspect, type Pdf } from './pdf'
+import { argbToCss } from './ink'
+import { argbToHex8, COLOR_SLOTS, loadPalette, savePalette } from './palette'
+import ColorPicker from './ColorPicker.vue'
 import Paper from './Paper.vue'
 const desktop = import.meta.env.MODE === 'desktop'
 const entries = ref<Entry[]>([]),
@@ -46,12 +49,21 @@ const busy = ref(true),
 const page = ref(0),
   zoom = ref(100),
   tool = ref('pen'),
-  color = ref('#305cb8'),
-  width = ref(1)
+  width = ref(1),
+  eraserDiameter = ref(20),
+  palette = ref<number[]>(loadPalette()),
+  slot = ref(1),
+  editingSlot = ref<number | null>(null),
+  pickerPos = ref<{ left: string; top: string }>({ left: '16px', top: '120px' })
+const activeColor = computed(() => palette.value[slot.value] ?? COLOR_SLOTS[1].defaultArgb)
 const dialog = ref<HTMLDialogElement>(),
   file = ref<HTMLInputElement>(),
   title = ref(''),
+  blankPages = ref(1),
   reader = ref<HTMLElement>()
+const validBlankPages = computed(
+  () => Number.isInteger(blankPages.value) && blankPages.value >= 1 && blankPages.value <= 100,
+)
 const scrollTick = ref(0)
 const pageEls: (HTMLElement | null)[] = []
 let scrollRaf = 0
@@ -176,11 +188,56 @@ function open(id: string) {
     }
   })
 }
+function selectTool(id: string) {
+  tool.value = id
+  editingSlot.value = null
+}
+function clickSlot(index: number, e: MouseEvent) {
+  if (tool.value === 'pen' && slot.value === index) {
+    if (editingSlot.value === index) {
+      editingSlot.value = null
+      return
+    }
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+    const left = Math.max(12, Math.min(window.innerWidth - 320, rect.left - 120))
+    const top = Math.min(window.innerHeight - 360, rect.bottom + 8)
+    pickerPos.value = { left: `${left}px`, top: `${Math.max(64, top)}px` }
+    editingSlot.value = index
+  } else {
+    slot.value = index
+    tool.value = 'pen'
+    editingSlot.value = null
+  }
+}
+function updateSlotColor(color: number) {
+  if (editingSlot.value === null) return
+  const next = palette.value.slice()
+  next[editingSlot.value] = color >>> 0
+  palette.value = next
+  savePalette(next)
+  editingSlot.value = null
+}
+function slotTitle(index: number): string {
+  const def = COLOR_SLOTS[index]
+  const value = palette.value[index] ?? def.defaultArgb
+  const name = value === def.defaultArgb ? def.label : `色位 ${index + 1} · #${argbToHex8(value)}`
+  return tool.value === 'pen' && slot.value === index ? `${name}（再次点击调色）` : name
+}
 function create(file?: File) {
   void run(async () => {
-    const name = file ? file.name.replace(/\.pdf$/i, '') || '未命名笔记' : title.value || '未命名笔记'
+    const name = file ? file.name.replace(/\.pdf$/i, '') || '未命名笔记' : title.value.trim() || '未命名笔记'
     const pages = file ? await inspect(file) : []
-    await show(await client.create({ title: name, pages, asset: null }, file))
+    await show(
+      await client.create(
+        {
+          title: name,
+          pages,
+          asset: null,
+          blankPages: file ? undefined : blankPages.value,
+        },
+        file,
+      ),
+    )
     query.value = ''
     trash.value = false
     await list()
@@ -192,16 +249,20 @@ function pick() {
   file.value!.value = ''
 }
 function newNote() {
+  editingSlot.value = null
   renaming.value = ''
   title.value = ''
+  blankPages.value = 1
   dialog.value?.showModal()
 }
 function rename() {
+  editingSlot.value = null
   renaming.value = selected.value!.id
   title.value = selected.value!.title
   dialog.value?.showModal()
 }
 function submit() {
+  if (!renaming.value && !validBlankPages.value) return
   dialog.value?.close()
   if (!renaming.value) return create()
   void run(async () => {
@@ -285,6 +346,10 @@ async function home() {
   sidebar.value = true
 }
 function key(e: KeyboardEvent) {
+  if (e.key === 'Escape' && editingSlot.value !== null) {
+    editingSlot.value = null
+    return
+  }
   if (e.target instanceof HTMLInputElement || dialog.value?.open || frozen.value || !current.value)
     return
   if ((e.ctrlKey || e.metaKey) && ['z', 'y'].includes(e.key.toLowerCase())) {
@@ -496,26 +561,74 @@ onUnmounted(() => {
               :key="id"
               :class="{ on: tool === id }"
               :title="label"
-              @click="tool = id"
+              @click="selectTool(id)"
             >
               <component :is="icon" />
               <span>{{ label }}</span>
             </button>
             <template v-if="tool === 'pen'">
               <i />
-              <input type="color" title="笔刷颜色" v-model="color" />
-              <input
-                type="range"
-                title="笔刷粗细"
-                min="0.25"
-                max="4"
-                step="0.05"
-                v-model.number="width"
-              />
+              <div class="color-slots" role="radiogroup" aria-label="笔刷色位">
+                <button
+                  v-for="(def, idx) in COLOR_SLOTS"
+                  :key="def.key"
+                  type="button"
+                  class="swatch-btn"
+                  role="radio"
+                  :aria-checked="tool === 'pen' && slot === idx"
+                  :aria-label="slotTitle(idx)"
+                  :title="slotTitle(idx)"
+                  :class="{ selected: tool === 'pen' && slot === idx }"
+                  @click="clickSlot(idx, $event)"
+                >
+                  <span class="swatch checker">
+                    <span :style="{ background: argbToCss(palette[idx] ?? def.defaultArgb) }" />
+                  </span>
+                </button>
+              </div>
+              <i />
+              <label class="size-chip" title="笔刷粗细">
+                <input
+                  type="range"
+                  aria-label="笔刷粗细"
+                  min="0.25"
+                  max="4"
+                  step="0.05"
+                  v-model.number="width"
+                />
+                <span>{{ width.toFixed(2) }}×</span>
+              </label>
+            </template>
+            <template v-else-if="tool === 'partial' || tool === 'whole'">
+              <i />
+              <label class="size-chip" title="橡皮擦直径">
+                <input
+                  type="range"
+                  aria-label="橡皮擦直径"
+                  min="4"
+                  max="64"
+                  step="1"
+                  v-model.number="eraserDiameter"
+                />
+                <span>{{ eraserDiameter }} px</span>
+              </label>
             </template>
             <i />
             <button title="追加空白页" @click="edit({ type: 'add' })"><FilePlus2 /></button>
           </fieldset>
+        </div>
+        <div
+          v-if="editingSlot !== null"
+          class="picker-backdrop"
+          @pointerdown="editingSlot = null"
+        >
+          <div class="picker-anchor" :style="pickerPos">
+            <ColorPicker
+              :initial="palette[editingSlot] ?? COLOR_SLOTS[editingSlot].defaultArgb"
+              @confirm="updateSlotColor"
+              @cancel="editingSlot = null"
+            />
+          </div>
         </div>
         <div class="reader" ref="reader" @scroll="onReaderScroll">
           <div :style="{ width: zoom + '%' }" class="page-wrap">
@@ -528,8 +641,9 @@ onUnmounted(() => {
               <Paper
                 :page="p"
                 :pdf="pdf"
-                :color="color"
+                :color="activeColor"
                 :width="width"
+                :eraser-diameter="eraserDiameter"
                 :zoom="zoom"
                 :scroll-tick="scrollTick"
                 :reader-el="reader"
@@ -565,9 +679,22 @@ onUnmounted(() => {
           笔记名称
           <input autofocus v-model="title" placeholder="未命名笔记" />
         </label>
+        <label v-if="!renaming">
+          空白页数（1–100）
+          <input
+            type="number"
+            aria-label="空白页数"
+            min="1"
+            max="100"
+            step="1"
+            v-model.number="blankPages"
+          />
+        </label>
         <div>
           <button type="button" @click="dialog?.close()">取消</button>
-          <button class="primary">{{ renaming ? '保存' : '创建' }}</button>
+          <button class="primary" :disabled="!renaming && !validBlankPages">
+            {{ renaming ? '保存' : '创建' }}
+          </button>
         </div>
       </form>
     </dialog>

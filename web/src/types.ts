@@ -18,7 +18,7 @@ export type Sheet = {
 }
 export type View = { entry: Header; pages: Sheet[]; undo: boolean; redo: boolean }
 export type Source = { bounds: number[]; unit: number; rotation: number }
-export type Seed = { title: string; pages: Source[]; asset: string | null }
+export type Seed = { title: string; pages: Source[]; asset: string | null; blankPages?: number }
 export type Edit =
   | { type: 'add' | 'undo' | 'redo' }
   | { type: 'pen'; page: string; samples: Point[]; color: number; width: number }

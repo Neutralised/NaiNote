@@ -294,3 +294,42 @@ fn repeating_a_committed_sweep_preserves_redo_across_all_batch_splits() -> Resul
     }
     Ok(())
 }
+
+#[test]
+fn visible_paths_interpolate_clamped_radii_and_keep_one_disk_for_a_dot() -> Result<()> {
+    let mut doc = NoteDoc::new()?;
+    let page = doc.add_page(PageKind::default())?;
+    let pen = Pen::new(0x80000000, 0.125, 1.)?;
+    let a = InkPoint {
+        pressure: 0.,
+        ..point(0., 0.5)
+    };
+    let b = InkPoint {
+        pressure: 1.,
+        ..point(1., 0.5)
+    };
+    let line = doc.add_stroke(page, Points::new(&[a, b])?, pen)?;
+    doc.add_stroke(
+        page,
+        Points::new(&[a, InkPoint { pressure: 1., ..a }])?,
+        pen,
+    )?;
+    doc.erase_ranges(
+        page,
+        [(line, vec![range(0., 0.25), range(0.75, 1.)])].into(),
+    )?;
+    let view = doc.view()?;
+    let strokes = &view.pages[0].strokes;
+    let paths: Vec<_> = strokes[0].visible_paths().collect();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(paths[0].len(), 2);
+    for (tip, t) in paths[0].iter().zip([0.25, 0.75]) {
+        assert_eq!([tip[0], tip[1]], [t, 0.5]);
+        assert!((tip[2] - (0.005 + 0.12 * t)).abs() < 1e-8);
+    }
+    assert_eq!(
+        strokes[1].visible_paths().collect::<Vec<_>>(),
+        [vec![[0., 0.5, 0.125]]]
+    );
+    Ok(())
+}

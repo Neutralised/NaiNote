@@ -57,20 +57,20 @@ struct Part {
     raw: Vec<InkRange>,
 }
 
-impl Part {
-    fn new(stroke: &Stroke, span: InkRange) -> Self {
+impl Stroke {
+    fn path(&self, span: InkRange) -> Vec<Vertex> {
         let first = span.start.floor() as usize;
         let last = span.end.ceil() as usize;
-        let vertices = stroke
+        let vertices = self
             .points
             .iter()
             .enumerate()
             .skip(first)
             .take(last - first + 1)
-            .map(|(i, p)| Vertex::sample(p, i, stroke.pen));
+            .map(|(i, p)| Vertex::sample(p, i, self.pen));
         // Keep the original parameter domain for masks, but test a stationary
         // press as one disk even when the device delivered many pressure samples.
-        let mut path: Vec<_> = if span.start == 0. && stroke.points.is_dot() {
+        let mut path: Vec<_> = if span.start == 0. && self.points.is_dot() {
             vertices
                 .max_by(|a, b| a.r.total_cmp(&b.r))
                 .into_iter()
@@ -86,6 +86,24 @@ impl Part {
             path[n] = path[n - 1].at(path[n], span.end);
             path[0] = start;
         }
+        path
+    }
+
+    /// Each component is a sweep of round tips [u, v, radius] in page units.
+    /// Blend all components of the stroke in one nonzero-winding fill.
+    pub fn visible_paths(&self) -> impl Iterator<Item = Vec<[f64; 3]>> + '_ {
+        self.visible_ranges().into_iter().map(|span| {
+            self.path(span)
+                .into_iter()
+                .map(|p| [p.x, p.y, p.r])
+                .collect()
+        })
+    }
+}
+
+impl Part {
+    fn new(stroke: &Stroke, span: InkRange) -> Self {
+        let path = stroke.path(span);
         let mut bounds = [
             f64::INFINITY,
             f64::INFINITY,
@@ -320,9 +338,10 @@ pub(crate) struct Gesture {
     pub hits: BTreeMap<Uuid, Vec<InkRange>>,
 }
 
-impl Gesture {
-    pub fn new(page: Page, mode: Eraser, radius: f64) -> Self {
-        let height = match &page.kind {
+impl PageKind {
+    /// Intrinsic height in page widths after the source PDF rotation.
+    pub fn height(&self) -> f64 {
+        match self {
             PageKind::Canvas(c) => c.height(),
             PageKind::Pdf(s) => {
                 let [x0, y0, x1, y1] = s.view_box();
@@ -333,7 +352,13 @@ impl Gesture {
                     1. / ratio
                 }
             }
-        };
+        }
+    }
+}
+
+impl Gesture {
+    pub fn new(page: Page, mode: Eraser, radius: f64) -> Self {
+        let height = page.kind.height();
         let mut parts = Vec::new();
         let mut original = BTreeMap::new();
         for stroke in &page.strokes {

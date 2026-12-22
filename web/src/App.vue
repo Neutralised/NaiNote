@@ -36,7 +36,9 @@ import { useEditor } from './useEditor'
 import { loadPdf, inspect, type Pdf } from './pdf'
 import { argbToCss } from './ink'
 import { argbToHex8, COLOR_SLOTS, loadPalette, savePalette } from './palette'
+import { clearThumbCache } from './thumbs'
 import ColorPicker from './ColorPicker.vue'
+import PageThumb from './PageThumb.vue'
 import Paper from './Paper.vue'
 const desktop = import.meta.env.MODE === 'desktop'
 const entries = ref<Entry[]>([]),
@@ -70,7 +72,8 @@ const dialog = ref<HTMLDialogElement>(),
   file = ref<HTMLInputElement>(),
   title = ref(''),
   blankPages = ref(1),
-  reader = ref<HTMLElement>()
+  reader = ref<HTMLElement>(),
+  panelList = ref<HTMLElement>()
 const validBlankPages = computed(
   () => Number.isInteger(blankPages.value) && blankPages.value >= 1 && blankPages.value <= 100,
 )
@@ -167,6 +170,7 @@ async function show(view: View) {
   current.value = view
   writable.value = client.writable
   if (changed) {
+    clearThumbCache()
     page.value = 0
     zoom.value = 100
     pagePanel.value = false
@@ -384,6 +388,7 @@ function edit(action: Edit) {
   })
 }
 async function home() {
+  clearThumbCache()
   await client.close()
   writable.value = false
   current.value = undefined
@@ -746,7 +751,7 @@ onUnmounted(() => {
               <strong>页面管理（{{ current.pages.length }}）</strong>
               <button title="关闭页面管理" @click="pagePanel = false"><X /></button>
             </div>
-            <div class="panel-list">
+            <div class="panel-list" ref="panelList">
               <div
                 v-for="(p, i) in current.pages"
                 :key="p.id"
@@ -754,12 +759,23 @@ onUnmounted(() => {
                 :class="{ current: i === page }"
               >
                 <button class="panel-jump" @click="go(i)">
-                  <span>第 {{ i + 1 }} 页</span>
-                  <small>
-                    {{ p.pdf !== null ? `PDF P.${p.pdf + 1}` : '空白页' }}
-                    {{ p.rotation ? `· ${p.rotation}°` : '' }}
-                    {{ p.ink.length ? `· ${p.ink.length} 笔` : '' }}
-                  </small>
+                  <PageThumb
+                    :doc-id="current.entry.id"
+                    :height="p.height"
+                    :rotation="p.rotation"
+                    :pdf-index="p.pdf"
+                    :ink="p.ink"
+                    :pdf="pdf"
+                    :root-el="panelList"
+                  />
+                  <div class="panel-meta">
+                    <span>第 {{ i + 1 }} 页</span>
+                    <small>
+                      {{ p.pdf !== null ? `PDF P.${p.pdf + 1}` : '空白页' }}
+                      {{ p.rotation ? `· ${p.rotation}°` : '' }}
+                      {{ p.ink.length ? `· ${p.ink.length} 笔` : '' }}
+                    </small>
+                  </div>
                 </button>
                 <div class="panel-ops">
                   <button
@@ -796,10 +812,20 @@ onUnmounted(() => {
                 <div class="panel-divider">已删除页面（{{ current.deleted.length }}）</div>
                 <div v-for="d in current.deleted" :key="d.id" class="panel-item deleted">
                   <div class="panel-jump">
-                    <span>{{ d.pdf !== null ? `PDF 原件第 ${d.pdf + 1} 页` : '空白页' }}</span>
-                    <small>
-                      {{ d.rotation ? `${d.rotation}° · ` : '' }}{{ d.strokes }} 笔
-                    </small>
+                    <PageThumb
+                      :doc-id="current.entry.id"
+                      :height="d.height"
+                      :rotation="d.rotation"
+                      :pdf-index="d.pdf"
+                      :pdf="pdf"
+                      :root-el="panelList"
+                    />
+                    <div class="panel-meta">
+                      <span>{{ d.pdf !== null ? `PDF 原件第 ${d.pdf + 1} 页` : '空白页' }}</span>
+                      <small>
+                        {{ d.rotation ? `${d.rotation}° · ` : '' }}{{ d.strokes }} 笔
+                      </small>
+                    </div>
                   </div>
                   <button
                     class="restore-btn"

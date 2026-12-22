@@ -106,3 +106,22 @@ export async function renderCrop(
   signal.addEventListener('abort', () => task.cancel(), { once: true })
   await task.promise
 }
+export async function renderThumb(
+  pdf: Pdf,
+  index: number,
+  width: number,
+  canvas: HTMLCanvasElement,
+  signal: AbortSignal,
+  extraRotation = 0,
+) {
+  const page = await pdf.getPage(index + 1)
+  const rotation = (page.rotate + extraRotation) % 360
+  const base = page.getViewport({ scale: 1, rotation })
+  const viewport = page.getViewport({ scale: width / base.width, rotation })
+  signal.throwIfAborted()
+  canvas.width = Math.max(1, Math.ceil(viewport.width))
+  canvas.height = Math.max(1, Math.ceil(viewport.height))
+  const task = page.render({ canvas, viewport, annotationMode: AnnotationMode.ENABLE })
+  signal.addEventListener('abort', () => task.cancel(), { once: true })
+  await task.promise
+}

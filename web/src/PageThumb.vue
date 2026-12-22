@@ -1,0 +1,130 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import type { Ink } from './types'
+import { buildStroke, draw, pageSpace } from './ink'
+import type { Pdf } from './pdf'
+import { requestPdfThumb } from './thumbs'
+
+const props = defineProps<{
+  docId: string
+  height: number
+  rotation: number
+  pdfIndex: number | null
+  ink?: Ink[]
+  pdf?: Pdf
+  rootEl?: HTMLElement
+}>()
+
+const box = ref<HTMLDivElement>()
+const backCanvas = ref<HTMLCanvasElement>()
+const inkCanvas = ref<HTMLCanvasElement>()
+const near = ref(false)
+const space = computed(() => pageSpace(props.height, props.rotation))
+const aspect = computed(() => space.value.displayWidth / space.value.displayHeight)
+const thumbStyle = computed(() => {
+  const r = aspect.value
+  // Fit neatly inside a 64x84 thumbnail slot while preserving exact rotated aspect ratio.
+  const maxW = 64,
+    maxH = 84
+  const w = r >= maxW / maxH ? maxW : Math.max(28, Math.round(maxH * r))
+  const h = Math.max(28, Math.round(w / r))
+  return { width: `${w}px`, height: `${h}px` }
+})
+
+let observer: IntersectionObserver | undefined
+let timer: number | undefined
+let abort: AbortController | undefined
+
+function cancelPdf() {
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    timer = undefined
+  }
+  abort?.abort()
+  abort = undefined
+}
+
+onMounted(() => {
+  if (!box.value) return
+  observer = new IntersectionObserver(
+    ([entry]) => {
+      near.value = entry.isIntersecting
+    },
+    { root: props.rootEl ?? null, rootMargin: '240px 0px' },
+  )
+  observer.observe(box.value)
+})
+
+onUnmounted(() => {
+  observer?.disconnect()
+  cancelPdf()
+})
+
+function thumbPixels(): [number, number] {
+  const ratio = space.value.displayHeight / space.value.displayWidth
+  const w = Math.max(1, Math.min(160, Math.round(160 / Math.max(1, ratio))))
+  return [w, Math.max(1, Math.ceil(w * ratio))]
+}
+
+// Render ink strokes onto the thumbnail canvas (instant, cached Path2D).
+watch(
+  [near, () => props.ink, () => props.rotation, () => props.height],
+  ([isNear]) => {
+    if (!isNear || !inkCanvas.value) return
+    const list = props.ink ?? []
+    const [cw, ch] = thumbPixels()
+    if (inkCanvas.value.width !== cw || inkCanvas.value.height !== ch) {
+      inkCanvas.value.width = cw
+      inkCanvas.value.height = ch
+    }
+    const strokes = list.map((s) => buildStroke(s))
+    draw(inkCanvas.value, strokes, space.value)
+  },
+  { flush: 'post' },
+)
+
+// Debounced, serialized, abortable PDF thumbnail rendering with LRU cache.
+watch(
+  [near, () => props.docId, () => props.pdfIndex, () => props.rotation, () => props.pdf],
+  ([isNear]) => {
+    cancelPdf()
+    if (!isNear || props.pdfIndex === null || !props.pdf) return
+    const pdf = props.pdf
+    const pageIndex = props.pdfIndex
+    const docId = props.docId
+    const rotation = props.rotation
+    const [cw] = thumbPixels()
+    timer = window.setTimeout(() => {
+      timer = undefined
+      const ctrl = new AbortController()
+      abort = ctrl
+      void requestPdfThumb(docId, pdf, pageIndex, cw, rotation, ctrl.signal)
+        .then((src) => {
+          if (ctrl.signal.aborted || !backCanvas.value) return
+          backCanvas.value.width = src.width
+          backCanvas.value.height = src.height
+          const ctx = backCanvas.value.getContext('2d', { willReadFrequently: true })!
+          ctx.setTransform(1, 0, 0, 1, 0, 0)
+          ctx.clearRect(0, 0, src.width, src.height)
+          ctx.drawImage(src, 0, 0)
+        })
+        .catch(() => {
+          // Ignore aborted thumbnail renders during fast scrolling.
+        })
+    }, 60)
+  },
+  { flush: 'post' },
+)
+</script>
+<template>
+  <div ref="box" class="thumb-box" :style="thumbStyle">
+    <template v-if="near">
+      <canvas v-if="pdfIndex !== null" ref="backCanvas" />
+      <canvas
+        v-if="ink && ink.length"
+        ref="inkCanvas"
+        class="thumb-ink"
+      />
+    </template>
+  </div>
+</template>

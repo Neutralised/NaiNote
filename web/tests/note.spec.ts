@@ -544,10 +544,27 @@ test('page management rotates ink accurately, reorders, soft-deletes, and restor
   await page.getByTitle('撤销').click()
   await expect.poll(centerAlpha).toBe(255)
 
-  // Open page management drawer: move page 1 down, delete it, then restore it.
+  // Open page management drawer: verify rotated thumbnail renders ink, move page 1 down, delete, then restore.
   await page.getByTitle('页面管理').click()
   const panel = page.getByLabel('页面管理')
   await expect(panel).toBeVisible()
+  const thumbBox = (await panel.locator('.thumb-box').first().boundingBox())!
+  expect(thumbBox.width).toBeGreaterThan(thumbBox.height)
+  await expect
+    .poll(() =>
+      panel
+        .locator('.thumb-ink')
+        .first()
+        .evaluate((el: HTMLCanvasElement) => {
+          const data = el
+            .getContext('2d')!
+            .getImageData(Math.floor(el.width / 2) - 2, Math.floor(el.height / 2) - 2, 5, 5).data
+          let max = 0
+          for (let i = 3; i < data.length; i += 4) if (data[i] > max) max = data[i]
+          return max
+        }),
+    )
+    .toBeGreaterThan(0)
   await panel.locator('.panel-item').first().getByTitle('下移一页').click()
   await expect(panel.locator('.panel-item').nth(1)).toContainText('90°')
   await panel.locator('.panel-item').nth(1).getByTitle('删除此页').click()

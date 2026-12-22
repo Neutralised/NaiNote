@@ -51,11 +51,10 @@ pub fn directory(data: &[u8]) -> std::result::Result<String, String> {
     let doc = load(data).map_err(|e| e.to_string())?;
     let items = doc
         .entries()
-        .map_err(|e| e.to_string())?
-        .into_iter()
+        .iter()
         .map(|n| Item {
             id: n.doc_id.to_string(),
-            title: n.name,
+            title: n.name.clone(),
             trashed: n.trashed,
         })
         .collect::<Vec<_>>();
@@ -68,7 +67,9 @@ pub fn change_directory(data: &[u8], change: &str) -> std::result::Result<Vec<u8
 fn update(data: &[u8], change: &str) -> Result<Vec<u8>> {
     let mut doc = load(data)?;
     match serde_json::from_str(change)? {
-        Change::Add { id, title } => doc.add_note(parse_id(&id)?, &title)?,
+        Change::Add { id, title } => {
+            doc.add_note(parse_id(&id)?, &title)?;
+        }
         Change::Rename { id, title } => doc.rename(parse_id(&id)?, &title)?,
         Change::Trash { id, trashed } => doc.set_trashed(parse_id(&id)?, trashed)?,
     }

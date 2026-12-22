@@ -5,12 +5,14 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import app.nainote.core.validNoteTitle
 import app.nainote.core.NoteSession
+import app.nainote.core.Paper
 import app.nainote.core.WorkspaceSession
 import app.nainote.core.DirectoryCheckpoint
 import java.util.concurrent.Callable
-import app.nainote.data.core.ReaderSession
-import app.nainote.data.core.toPaper
-import app.nainote.feature.reader.NoteView
+import app.nainote.feature.reader.PDF_CHANGED
+import app.nainote.feature.reader.PdfSource
+import app.nainote.feature.reader.fingerprint
+import app.nainote.feature.reader.matchesPdfHash
 import app.nainote.feature.reader.withPdf
 import java.io.File
 import java.io.IOException
@@ -26,7 +28,23 @@ import kotlinx.coroutines.withContext
 data class LibraryEntry(val docId: String, val name: String, val modified: Long,
                         val pages: Int, val pdf: Boolean, val trashed: Boolean)
 
+internal class OpenedNote(
+    val entry: LibraryEntry,
+    val file: File?,
+    val local: LocalNote,
+    val pdfHash: String?,
+    private val markClosing: () -> Unit,
+    private val releaseLease: () -> Unit,
+) {
+    fun beginClose() = markClosing()
+    fun release() = releaseLease()
+}
+
 private const val WORKSPACE = "workspace"
+
+private fun PdfSource.toPaper() = Paper.Pdf(hash, pageIndex.toUInt(),
+    listOf(viewBox.x0, viewBox.y0, viewBox.x1, viewBox.y1).map { it.toDouble() },
+    userUnit.toDouble(), rotation)
 
 /** One local catalog. The title belongs to the directory, never to the Loro body. */
 class NoteLibrary(context: Context, private val database: String = "preview.db") {
@@ -74,6 +92,12 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
         }
     }
 
+    private fun NoteDatabase.entry(id: String): LibraryEntry? = directory(false) { session, journal ->
+        val item = session.entry(id) ?: return@directory null
+        val stat = checkNotNull(journal.stat(id)) { "目录与本地笔记不一致" }
+        LibraryEntry(stat.docId, item.name, stat.modified, stat.pages, stat.pdf, item.trashed)
+    }
+
     suspend fun list() = access { it.entries() }
 
     suspend fun rename(id: String, name: String) = edit(id) { it.rename(id, name) }
@@ -98,9 +122,8 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
         val id = core.writerState().docId
         val stats = NoteStats(id, System.currentTimeMillis(), pages, asset != null)
         return db.directory(true) { session, _ ->
-            session.addNote(id, name)
+            val item = session.addNote(id, name)
             LocalNote(db, id, asset).create(core, stats)
-            val item = session.entries().single { it.docId == id }
             LibraryEntry(id, item.name, stats.modified, pages, stats.pdf, item.trashed)
         }
     }
@@ -170,35 +193,41 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
         }
     }
 
-    internal suspend fun read(id: String, reader: ReaderSession, ready: (LibraryEntry, File?, NoteView) -> Unit) {
+    internal suspend fun open(id: String): OpenedNote {
         // The editor drains accepted gestures before releasing the writer on close.
         val key = database to id
-        val owner = WriterLease(reader)
+        val owner = WriterLease()
         while (true) {
             val previous = synchronized(writers) { writers.putIfAbsent(key, owner) } ?: break
-            check(previous.reader.closing) { "笔记正在其他窗口中编辑，请稍后重试" }
+            check(previous.closing) { "笔记正在其他窗口中编辑，请稍后重试" }
             previous.released.await()
         }
+        val release = {
+            val removed = synchronized(writers) {
+                if (writers[key] === owner) {
+                    writers.remove(key)
+                    true
+                } else false
+            }
+            if (removed) owner.released.complete(Unit)
+        }
         try {
-            access { db ->
+            return access { db ->
                 val journal = db.journal()
-                val entry = checkNotNull(db.entries().find { it.docId == id && !it.trashed }) { "找不到这篇笔记" }
+                val entry = checkNotNull(db.entry(id)?.takeIf { !it.trashed }) { "找不到这篇笔记" }
                 val asset = journal.asset(id)
                 check(entry.pdf == (asset != null) && journal.head(id)?.docId == id) { "笔记记录不完整" }
                 val file = asset?.original()
-                reader.run(LocalNote(db, id, asset)) { note ->
-                    check(note.sheets.size == entry.pages && if (asset == null) note.pages.isEmpty() else
-                        note.pages.size == entry.pages && note.pages.all { it.source.hash == asset.hash }) { "笔记页面与目录不符" }
-                    ready(entry, file, note)
-                }
+                OpenedNote(entry, file, LocalNote(db, id, asset), asset?.hash, { owner.closing = true }, release)
             }
-        } finally {
-            synchronized(writers) { writers.remove(key) }
-            owner.released.complete(Unit)
+        } catch (error: Throwable) {
+            release()
+            throw error
         }
     }
 
-    private class WriterLease(val reader: ReaderSession) {
+    private class WriterLease {
+        @Volatile var closing = false
         val released = CompletableDeferred<Unit>()
     }
 

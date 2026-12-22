@@ -17,14 +17,22 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.sin
 import org.junit.Test
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 
-/** Replay the same pen motion over a light and a dense page. Run on an unlocked device. */
+/**
+ * Replay the same pen motion over a light and a dense page. Run as a benchmark on an unlocked device:
+ * `./gradlew :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=app.nainote.InkFrameTest -Pandroid.testInstrumentationRunnerArguments.benchmark=true`
+ */
 class InkFrameTest {
     @get:Rule(order = 0) val storage = PreviewStorage()
     @Test fun replay() = replay(false)
     @Test fun longTranslucentStroke() = replay(true)
 
     private fun replay(translucent: Boolean) {
+        assumeTrue(
+            "Benchmark only: pass -Pandroid.testInstrumentationRunnerArguments.benchmark=true",
+            InstrumentationRegistry.getArguments().getString("benchmark") == "true"
+        )
         ActivityScenario.launch(ReaderPreviewActivity::class.java).use { scenario ->
             val cases = if (translucent) listOf(100 to 1f) else listOf(10 to 1f, 100 to 1f, 400 to 1f, 400 to 4f)
             for ((count, scale) in cases) NoteSession().use { note ->

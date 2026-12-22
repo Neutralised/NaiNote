@@ -18,8 +18,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-internal const val MAX_PDF_BYTES = 200L * 1024 * 1024
-
 internal data class PdfWindow(val scale: Float, val x: Float, val y: Float) {
     fun relativeTo(previous: PdfWindow): PdfWindow {
         val factor = scale / previous.scale

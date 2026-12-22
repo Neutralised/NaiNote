@@ -5,7 +5,10 @@ fn workspace_round_trip_retains_identity_and_independent_titles() {
     let a = NoteDoc::new().unwrap().id();
     let b = NoteDoc::new().unwrap().id();
     let mut workspace = WorkspaceDoc::new().unwrap();
-    workspace.add_note(a, " lesson ").unwrap();
+    let first = workspace.add_note(a, " lesson ").unwrap();
+    assert_eq!(first.doc_id, a);
+    assert_eq!(first.name, "lesson");
+    assert!(!first.trashed);
     workspace.add_note(b, "lesson").unwrap();
     let before = workspace.version();
     assert!(workspace.add_note(a, "duplicate").is_err());
@@ -17,8 +20,8 @@ fn workspace_round_trip_retains_identity_and_independent_titles() {
     let (peer, next) = workspace.writer();
     assert!(WorkspaceDoc::recover(&bytes, peer, next - 1).is_err());
     let mut restored = WorkspaceDoc::recover(&bytes, peer, next).unwrap();
-    assert_eq!(restored.entries().unwrap(), workspace.entries().unwrap());
-    let entries = restored.entries().unwrap();
+    assert_eq!(restored.entries(), workspace.entries());
+    let entries = restored.entries();
     assert_eq!(entries.len(), 2);
     assert!(
         entries
@@ -30,8 +33,9 @@ fn workspace_round_trip_retains_identity_and_independent_titles() {
             .iter()
             .any(|e| e.doc_id == b && e.name == "lesson" && e.trashed)
     );
+    assert_eq!(restored.entry(a).unwrap().name, "math");
     restored.set_trashed(b, false).unwrap();
-    assert!(restored.entries().unwrap().iter().all(|e| !e.trashed));
+    assert!(restored.entries().iter().all(|e| !e.trashed));
     assert_eq!(restored.writer().0, peer);
     assert!(restored.writer().1 > next);
 }
@@ -49,28 +53,5 @@ fn invalid_titles_do_not_advance_the_workspace() {
         assert!(workspace.rename(id, bad).is_err());
         assert_eq!(workspace.version(), before);
     }
-    assert_eq!(workspace.entries().unwrap()[0].name, title);
-}
-
-#[test]
-fn older_long_titles_can_be_recovered_and_renamed() {
-    let id = NoteDoc::new().unwrap().id();
-    let mut workspace = WorkspaceDoc::new().unwrap();
-    workspace.add_note(id, "old").unwrap();
-    let doc = loro::LoroDoc::new();
-    doc.import(&workspace.snapshot().unwrap()).unwrap();
-    let tree = doc.get_tree("entries");
-    let title = "a".repeat(300);
-    tree.get_meta(tree.roots()[0])
-        .unwrap()
-        .insert("name", title.as_str())
-        .unwrap();
-    doc.commit();
-    let peer = doc.peer_id();
-    let next = *doc.oplog_vv().get(&peer).unwrap();
-    let snapshot = doc.export(loro::ExportMode::Snapshot).unwrap();
-    let mut restored = WorkspaceDoc::recover(&snapshot, peer, next).unwrap();
-    assert_eq!(restored.entries().unwrap()[0].name, title);
-    restored.rename(id, "short").unwrap();
-    assert_eq!(restored.entries().unwrap()[0].name, "short");
+    assert_eq!(workspace.entries()[0].name, title);
 }

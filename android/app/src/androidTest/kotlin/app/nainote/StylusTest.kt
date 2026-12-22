@@ -103,11 +103,14 @@ class StylusTest {
             ui.onNodeWithText("返回笔记库").assertIsDisplayed().performClick()
             ui.onNodeWithText("放弃并返回").assertIsDisplayed().performClick()
             db.execSQL("DROP TRIGGER fail")
-            assertEquals(1L, android.database.DatabaseUtils.longForQuery(db,
-                "SELECT COUNT(*) FROM updates WHERE replica=?", arrayOf(entry.docId)))
         }
         open()
         ui.onNodeWithText("已保存到本机").assertIsDisplayed()
+        ui.runOnIdle {
+            val opened = checkNotNull(model.editor)
+            val pageId = opened.document.pages.first().unitId
+            assertEquals(1, opened.reader.ink.page(pageId).objects.size)
+        }
         ui.onNodeWithText("返回笔记库").assertIsDisplayed().performClick()
         ui.waitUntil(10000) { !model.busy }
     }
@@ -130,27 +133,23 @@ class StylusTest {
         ui.waitUntil(10000) { ui.onAllNodesWithText("已保存到本机").fetchSemanticsNodes().isNotEmpty() }
         SQLiteDatabase.openDatabase(storage.context.getDatabasePath(storage.name).path, null,
             SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING).use { db ->
-            fun count() = android.database.DatabaseUtils.longForQuery(db, "SELECT COUNT(*) FROM updates", null)
             db.execSQL("CREATE TRIGGER fail BEFORE UPDATE ON writers BEGIN SELECT RAISE(ABORT, 'test'); END")
             write(MotionEvent.ACTION_UP)
             ui.waitUntil(5000) { ui.onAllNodesWithText("保存失败，点击重试").fetchSemanticsNodes().isNotEmpty() }
-            assertEquals(0L, count())
             ui.onNodeWithText("撤销").assertIsNotEnabled()
             write(MotionEvent.ACTION_UP)
             db.execSQL("DROP TRIGGER fail")
             ui.onNodeWithText("保存失败，点击重试").performClick()
             val id = firstStroke().objectId
-            assertEquals(1L, count())
             ui.onNodeWithText("已保存到本机").assertIsDisplayed()
             click("整笔擦除")
             write(MotionEvent.ACTION_CANCEL)
             assertEquals(id, firstStroke().objectId)
-            assertEquals(1L, count())
+            assertTrue(firstStroke().erasedBy.isEmpty())
             write(MotionEvent.ACTION_UP)
             assertTrue(firstStroke().erasedBy.isNotEmpty())
             write(MotionEvent.ACTION_UP)
             assertEquals(id, firstStroke().objectId)
-            assertEquals(2L, count())
         }
     }
 

@@ -538,23 +538,32 @@ impl WorkspaceSession {
     pub fn entries(&self) -> Result<Vec<DirectoryEntry>> {
         Ok(self
             .doc()?
-            .entries()?
-            .into_iter()
-            .map(|entry| DirectoryEntry {
-                doc_id: entry.doc_id.to_string(),
-                name: entry.name,
-                trashed: entry.trashed,
-            })
+            .entries()
+            .iter()
+            .map(directory_entry)
             .collect())
     }
 
-    pub fn add_note(&self, doc_id: String, name: String) -> Result<()> {
-        Ok(self.doc()?.add_note(id(&doc_id)?, &name)?)
+    pub fn entry(&self, doc_id: String) -> Result<Option<DirectoryEntry>> {
+        Ok(self.doc()?.entry(id(&doc_id)?).map(directory_entry))
+    }
+
+    pub fn add_note(&self, doc_id: String, name: String) -> Result<DirectoryEntry> {
+        let entry = self.doc()?.add_note(id(&doc_id)?, &name)?;
+        Ok(directory_entry(&entry))
     }
     pub fn rename(&self, doc_id: String, name: String) -> Result<()> {
         Ok(self.doc()?.rename(id(&doc_id)?, &name)?)
     }
     pub fn set_trashed(&self, doc_id: String, trashed: bool) -> Result<()> {
         Ok(self.doc()?.set_trashed(id(&doc_id)?, trashed)?)
+    }
+}
+
+fn directory_entry(entry: &shared_core::WorkspaceEntry) -> DirectoryEntry {
+    DirectoryEntry {
+        doc_id: entry.doc_id.to_string(),
+        name: entry.name.clone(),
+        trashed: entry.trashed,
     }
 }

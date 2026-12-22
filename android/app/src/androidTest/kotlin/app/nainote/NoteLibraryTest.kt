@@ -1,6 +1,5 @@
 package app.nainote
 
-import app.nainote.data.local.NoteDatabase
 import android.app.Application
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
@@ -174,22 +173,25 @@ class NoteLibraryTest {
         }
     }
 
-    @Test fun upgradePreservesExistingPreviewJournal() = runBlocking {
-        val path = storage.context.getDatabasePath(storage.name)
-        // v1 consisted of the five journal tables. Recreate it with a known sample row.
-        library().list()
-        NoteDatabase.release(storage.context, storage.name)
-        SQLiteDatabase.openDatabase(path.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
-            db.execSQL("DROP TABLE note_stats")
-            db.execSQL("INSERT INTO writers VALUES ('reader-old', 1, 'sample', 23, 40, 1)")
-            db.version = 1
-        }
-        assertTrue(library().list().isEmpty())
-        library().create("after upgrade")
-        SQLiteDatabase.openDatabase(path.path, null, SQLiteDatabase.OPEN_READONLY).use { db ->
-            assertEquals(40L, android.database.DatabaseUtils.longForQuery(db,
-                "SELECT nextCounter FROM writers WHERE replica='reader-old'", null))
-        }
+    @Test fun importImmediatelyAfterCreationWaitsForInitialRefresh() = runBlocking {
+        val file = File.createTempFile("startup-import", ".pdf", storage.context.cacheDir)
+        try {
+            storage.context.assets.open("reader.pdf").use { input -> file.outputStream().use { input.copyTo(it) } }
+            withContext(Dispatchers.Main) {
+                val model = LibraryModel(storage.context.applicationContext as Application, library())
+                assertTrue(model.busy)
+                model.importPdf(Uri.fromFile(file))
+                withTimeout(10000) { while (model.busy || model.editor == null) delay(10) }
+                try {
+                    assertNull(model.error)
+                    assertEquals(1, model.entries.size)
+                    assertEquals(model.entries.single().docId, model.editor?.entry?.docId)
+                } finally {
+                    model.close()
+                    withTimeout(10000) { while (model.busy) delay(10) }
+                }
+            }
+        } finally { file.delete() }
     }
 
     @Test fun directoryWriteFailureRollsBackNoteAndAllowsRetry() = runBlocking {

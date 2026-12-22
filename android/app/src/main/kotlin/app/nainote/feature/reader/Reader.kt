@@ -4,8 +4,6 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.widget.Toast
 import androidx.compose.ui.platform.LocalContext
-import app.nainote.data.local.PDF_CHANGED
-import app.nainote.data.local.matchesPdfHash
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch

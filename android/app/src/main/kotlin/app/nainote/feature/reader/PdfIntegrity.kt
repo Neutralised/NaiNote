@@ -1,0 +1,34 @@
+package app.nainote.feature.reader
+
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.security.MessageDigest
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+
+internal const val MAX_PDF_BYTES = 200L * 1024 * 1024
+internal const val PDF_CHANGED = "PDF 原件与导入时不一致，请重新导入原文件。"
+
+internal suspend fun fingerprint(input: InputStream, output: OutputStream? = null): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val buffer = ByteArray(65536)
+    var total = 0L
+    while (true) {
+        currentCoroutineContext().ensureActive()
+        val read = input.read(buffer)
+        if (read < 0) break
+        total += read
+        if (total > MAX_PDF_BYTES) throw IOException("PDF 超过 200 MiB 上限")
+        digest.update(buffer, 0, read)
+        output?.write(buffer, 0, read)
+    }
+    if (total == 0L) throw IOException("PDF 文件为空")
+    return digest.digest().toHexString()
+}
+
+internal suspend fun File.matchesPdfHash(expected: String): Boolean {
+    if (!isFile || length() !in 1L..MAX_PDF_BYTES) return false
+    return inputStream().use { fingerprint(it) } == expected
+}

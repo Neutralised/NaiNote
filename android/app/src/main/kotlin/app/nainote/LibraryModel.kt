@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import app.nainote.data.core.ReaderSession
 import app.nainote.data.local.LibraryEntry
 import app.nainote.data.local.NoteLibrary
+import app.nainote.data.local.OpenedNote
 import app.nainote.feature.ink.InkTools
 import app.nainote.feature.reader.NoteView
 import java.io.File
@@ -28,6 +29,8 @@ class LibraryModel @JvmOverloads constructor(
     app: Application, private val library: NoteLibrary = NoteLibrary(app)
 ) : AndroidViewModel(app) {
     private var current: ReaderSession? = null
+    private var currentLease: OpenedNote? = null
+    private val pendingImports = ArrayDeque<Uri>()
     internal var editor by mutableStateOf<OpenNote?>(null)
         private set
     var tools by mutableStateOf(InkTools())
@@ -65,15 +68,23 @@ class LibraryModel @JvmOverloads constructor(
             } catch (e: Exception) {
                 failed(e)
             } finally {
-                if (current == null) busy = false
+                if (current == null) {
+                    val next = if (viewModelScope.isActive) pendingImports.removeFirstOrNull() else null
+                    busy = false
+                    if (next != null) importPdf(next)
+                }
             }
         }
     }
 
     private fun change(block: suspend () -> LibraryEntry?) = operation {
         val created = block()
-        entries = library.list()
-        if (created != null) startEditor(created)
+        if (created != null) {
+            entries = listOf(created) + entries.filterNot { it.docId == created.docId }
+            startEditor(created)
+        } else {
+            entries = library.list()
+        }
     }
 
     fun verify(entry: LibraryEntry) = operation {
@@ -83,7 +94,16 @@ class LibraryModel @JvmOverloads constructor(
 
     fun refresh() = change { null }
     fun create(name: String, pages: Int) = change { library.create(name, pages) }
-    fun importPdf(uri: Uri) = change { library.importPdf(uri) }
+
+    fun importPdf(uri: Uri) {
+        if (!viewModelScope.isActive) return
+        if (busy || current != null) {
+            if (current == null || current!!.closing) pendingImports.addLast(uri)
+            return
+        }
+        change { library.importPdf(uri) }
+    }
+
     fun rename(id: String, name: String) = change { library.rename(id, name); null }
     fun trash(entry: LibraryEntry) = change { library.trash(entry.docId, !entry.trashed); null }
 
@@ -94,19 +114,35 @@ class LibraryModel @JvmOverloads constructor(
         current = reader
         // Appending already accepted edits must survive the ViewModel being cleared.
         CoroutineScope(Dispatchers.Main.immediate).launch {
+            var opened: OpenedNote? = null
             try {
-                library.read(entry.docId, reader) { stored, file, document ->
-                    if (!viewModelScope.isActive) return@read
-                    editor = OpenNote(stored, file, document, reader)
+                val handle = library.open(entry.docId)
+                opened = handle
+                currentLease = handle
+                if (reader.closing) {
+                    handle.beginClose()
+                    return@launch
+                }
+                reader.run(handle.local) { note ->
+                    check(note.sheets.size == handle.entry.pages && if (handle.pdfHash == null) note.pages.isEmpty() else
+                        note.pages.size == handle.entry.pages && note.pages.all { it.source.hash == handle.pdfHash }) { "笔记页面与目录不符" }
+                    if (!viewModelScope.isActive) return@run
+                    editor = OpenNote(handle.entry, handle.file, note, reader)
                     busy = false
                 }
             } catch (e: Exception) {
                 failed(e)
             } finally {
+                opened?.release()
+                currentLease = null
                 editor = null
                 current = null
                 busy = false
-                if (viewModelScope.isActive && error == null) refresh()
+                if (viewModelScope.isActive) {
+                    val next = pendingImports.removeFirstOrNull()
+                    if (next != null) importPdf(next)
+                    else if (error == null) refresh()
+                }
             }
         }
     }
@@ -118,8 +154,13 @@ class LibraryModel @JvmOverloads constructor(
         } else if (note.reader.ink.busy || note.reader.ink.editing) return
         busy = true
         editor = null
+        currentLease?.beginClose()
         note.reader.close()
     }
 
-    override fun onCleared() { current?.close() }
+    override fun onCleared() {
+        pendingImports.clear()
+        currentLease?.beginClose()
+        current?.close()
+    }
 }

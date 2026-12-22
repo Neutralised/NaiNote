@@ -2,8 +2,6 @@ package app.nainote.data.local
 
 import android.content.Context
 import androidx.room.*
-import androidx.room.migration.Migration
-import androidx.sqlite.db.SupportSQLiteDatabase
 import app.nainote.core.NoteSession
 import app.nainote.core.Writer
 import java.security.MessageDigest
@@ -45,21 +43,18 @@ internal data class NoteStats(@PrimaryKey val docId: String, val modified: Long,
 @Entity(tableName = "asset_refs")
 internal class PdfRef(@PrimaryKey val replica: String, val hash: String)
 
-internal class UpdateChunk(@Embedded val update: UpdateRecord, val actualSize: Int)
 internal class SnapshotChunk(@Embedded val checkpoint: Checkpoint, val actualSize: Int)
 
 @Dao
 internal interface Journal {
-    // Read snapshots and deltas in slices smaller than Android's SQLite CursorWindow.
+    // Read snapshots in slices smaller than Android's SQLite CursorWindow.
     @Query("SELECT replica, position, version, length, digest, length(bytes) AS actualSize, substr(bytes, 1, 1048576) AS bytes FROM checkpoints WHERE replica = :id")
     fun firstChunk(id: String): SnapshotChunk?
     @Query("SELECT substr(bytes, :offset, 1048576) FROM checkpoints WHERE replica = :id")
     fun chunk(id: String, offset: Int): ByteArray
     @Query("SELECT * FROM writers WHERE replica = :id") fun head(id: String): Head?
-    @Query("SELECT replica, position, length, digest, length(bytes) AS actualSize, substr(bytes, 1, 1048576) AS bytes FROM updates WHERE replica = :id ORDER BY position")
-    fun updates(id: String): List<UpdateChunk>
-    @Query("SELECT substr(bytes, :offset, 1048576) FROM updates WHERE replica = :id AND position = :position")
-    fun updateChunk(id: String, position: Long, offset: Int): ByteArray
+    @Query("SELECT * FROM updates WHERE replica = :id ORDER BY position")
+    fun updates(id: String): List<UpdateRecord>
     @Query("DELETE FROM updates WHERE replica = :id AND position <= :position")
     fun prune(id: String, position: Long)
     @Query("SELECT EXISTS(SELECT 1 FROM asset_refs WHERE hash = :hash)") fun referenced(hash: String): Boolean
@@ -67,6 +62,7 @@ internal interface Journal {
     @Query("SELECT assets.* FROM assets JOIN asset_refs USING(hash) WHERE replica = :id") fun asset(id: String): PdfAsset?
 
     @Query("SELECT * FROM note_stats ORDER BY modified DESC, docId DESC") fun stats(): List<NoteStats>
+    @Query("SELECT * FROM note_stats WHERE docId = :id") fun stat(id: String): NoteStats?
     @Query("UPDATE note_stats SET modified = :time WHERE docId = :id") fun touch(id: String, time: Long): Int
     @Insert fun insert(stats: NoteStats)
     @Upsert fun saveDirectory(checkpoint: Checkpoint, head: Head)
@@ -78,7 +74,7 @@ internal interface Journal {
 }
 
 @Database(entities = [Checkpoint::class, UpdateRecord::class, Head::class, PdfAsset::class, PdfRef::class, NoteStats::class],
-    version = 2, exportSchema = false)
+    version = 1, exportSchema = false)
 internal abstract class NoteDatabase : RoomDatabase() {
     abstract fun journal(): Journal
 
@@ -92,14 +88,7 @@ internal abstract class NoteDatabase : RoomDatabase() {
             instances.remove(context.getDatabasePath(name).path)?.close()
         }
 
-        private val library = object : Migration(1, 2) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("""CREATE TABLE note_stats (docId TEXT NOT NULL PRIMARY KEY,
-                    modified INTEGER NOT NULL, pages INTEGER NOT NULL, pdf INTEGER NOT NULL)""")
-            }
-        }
-        fun open(context: Context, name: String) = Room.databaseBuilder(context, NoteDatabase::class.java, name)
-            .addMigrations(library).build()
+        fun open(context: Context, name: String) = Room.databaseBuilder(context, NoteDatabase::class.java, name).build()
     }
 }
 
@@ -147,17 +136,12 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
     }
 
     fun open(initialize: NoteSession.() -> Unit): NoteSession {
-        // Read a consistent cut, including all slices. Replay outside the SQLite transaction.
+        // Read a consistent cut, including all snapshot slices. Replay outside the SQLite transaction.
         val (checkpoint, head, updates) = db.runInTransaction(Callable {
             val checkpoint = journal.checkpoint(id)
             val head = journal.head(id)
             val pdf = journal.asset(id)
-            val updates = journal.updates(id).map { first ->
-                val record = first.update
-                UpdateRecord(id, record.position, record.delta.complete(first.actualSize) {
-                    journal.updateChunk(id, record.position, it)
-                })
-            }
+            val updates = journal.updates(id)
             if (checkpoint == null) check(head == null && updates.isEmpty() && pdf == null) { "本地快照缺失" }
             else check(head != null && pdf == asset) { "本地笔记记录不完整" }
             Triple(checkpoint, head, updates)

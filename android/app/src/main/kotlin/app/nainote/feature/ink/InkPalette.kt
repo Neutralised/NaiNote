@@ -25,9 +25,7 @@ import androidx.core.content.edit
 internal class InkPalette(private val prefs: SharedPreferences) {
     private var colors by mutableStateOf(load())
     private fun load() = ColorSlot.entries.associateWith { slot ->
-        // Versions before the 1% floor allowed invisible presets. Keep their RGB visible.
-        val color = prefs.getInt(slot.name, slot.argb)
-        if (color ushr 24 == 0) color or 0xff000000.toInt() else color
+        prefs.getInt(slot.name, slot.argb)
     }
     operator fun get(slot: ColorSlot) = colors.getValue(slot)
     fun save(slot: ColorSlot, color: Int) {

@@ -17,6 +17,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -157,45 +158,64 @@ private fun Pages(
         }
         return
     }
+    val ordinals = remember(note.visible) {
+        var count = 0
+        IntArray(note.visible.size) { i ->
+            if (note.visible[i] is WritingPage) ++count else count
+        }
+    }
     LazyColumn(
         modifier, state = state, horizontalAlignment = Alignment.CenterHorizontally,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        var number = 0
-        note.visible.forEach { unit ->
+        itemsIndexed(
+            note.visible,
+            key = { _, unit -> unit.unitId },
+            contentType = { _, unit ->
+                when (unit) {
+                    is MarkdownSection -> "markdown"
+                    is BlankPage -> "blank"
+                    is Page -> "pdf"
+                }
+            },
+        ) { idx, unit ->
             if (unit is MarkdownSection) {
-                val preceding = number
-                item(key = unit.unitId) { NoteCard(preceding, unit) }
-                return@forEach
+                NoteCard(ordinals[idx], unit)
+                return@itemsIndexed
             }
             val page = unit as WritingPage
-            val ordinal = ++number
-            item(key = page.unitId) {
-                Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
-                    val zoom = rememberSaveable(page.unitId, saver = PageZoom.Saver) { PageZoom() }
-                    Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
-                        val rotLabel = if (page.space.degrees != 0) " · ${page.space.degrees}°" else ""
-                        Text("第 ${ordinal} 页   /   ${note.sheets.size}$rotLabel", Modifier.padding(vertical = 8.dp),
-                            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Spacer(Modifier.weight(1f))
-                        ZoomReset(zoom)
-                        if (onRotate != null) {
-                            TextButton(onClick = { onRotate(page) }, enabled = !busy) { Text("旋转") }
-                        }
+            val ordinal = ordinals[idx]
+            Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
+                val zoom = rememberSaveable(page.unitId, saver = PageZoom.Saver) { PageZoom() }
+                Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val rotLabel = if (page.space.degrees != 0) " · ${page.space.degrees}°" else ""
+                    Text("第 ${ordinal} 页   /   ${note.sheets.size}$rotLabel", Modifier.padding(vertical = 6.dp),
+                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.weight(1f))
+                    ZoomReset(zoom)
+                    if (onRotate != null) {
+                        Text(
+                            "旋转",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (!busy) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primary.copy(alpha = 0.38f),
+                            modifier = Modifier
+                                .clickable(enabled = !busy) { onRotate(page) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
                     }
-                    if (page is BlankPage) {
-                        Box(Modifier.fillMaxWidth().aspectRatio(page.space.displayWidth / page.space.displayHeight)
-                            .background(Color.White).pageGestures(zoom)
-                            .semantics { contentDescription = "空白第 $ordinal 页" }) {
-                            overlay(page, ordinal, zoom)
-                        }
-                    } else if (page is Page) PageImage(requireNotNull(pdf), requireNotNull(reads), page, zoom, ordinal, overlay) { target ->
-                        val index = note.visible.indexOfFirst {
-                            it is Page && it.source.hash == page.source.hash && it.source.pageIndex == target
-                        }
-                        if (index >= 0) state.requestScrollToItem(index)
+                }
+                if (page is BlankPage) {
+                    Box(Modifier.fillMaxWidth().aspectRatio(page.space.displayWidth / page.space.displayHeight)
+                        .background(Color.White).pageGestures(zoom)
+                        .semantics { contentDescription = "空白第 $ordinal 页" }) {
+                        overlay(page, ordinal, zoom)
                     }
+                } else if (page is Page) PageImage(requireNotNull(pdf), requireNotNull(reads), page, zoom, ordinal, overlay) { target ->
+                    val index = note.visible.indexOfFirst {
+                        it is Page && it.source.hash == page.source.hash && it.source.pageIndex == target
+                    }
+                    if (index >= 0) state.requestScrollToItem(index)
                 }
             }
         }

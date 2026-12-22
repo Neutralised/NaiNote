@@ -9,6 +9,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import app.nainote.data.core.PageOp
 import app.nainote.data.core.ReaderSession
@@ -48,15 +49,16 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?, d
         val itemIndex = if (sheet != null) doc.visible.indexOfFirst { it.unitId == sheet.unitId } else -1
         if (itemIndex >= 0) scope.launch { listState.scrollToItem(itemIndex) }
     }
+    val pageError: (String) -> Unit = { report("页面操作失败 · $it") }
     val addBlank: () -> Unit = {
-        reader.editPage(PageOp.AddBlank) { updated ->
+        reader.editPage(PageOp.AddBlank, onError = pageError) { updated ->
             scrollToSheet(updated, updated.sheets.lastIndex)
             report("已追加第 ${updated.sheets.size} 页")
         }
     }
     val rotatePage: (WritingPage) -> Unit = { page ->
         val next = (page.space.degrees + 90) % 360
-        reader.editPage(PageOp.Rotate(page.unitId, next)) {
+        reader.editPage(PageOp.Rotate(page.unitId, next), onError = pageError) {
             report("已旋转至 ${next}°")
         }
     }
@@ -124,23 +126,23 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?, d
                     onAddBlank = addBlank,
                     onRotate = rotatePage,
                     onMove = { page, to ->
-                        reader.editPage(PageOp.Move(page.unitId, to)) { updated ->
+                        reader.editPage(PageOp.Move(page.unitId, to), onError = pageError) { updated ->
                             scrollToSheet(updated, to)
                             report("已移动至第 ${to + 1} 页")
                         }
                     },
                     onDelete = { page ->
-                        reader.editPage(PageOp.Delete(page.unitId)) {
+                        reader.editPage(PageOp.Delete(page.unitId), onError = pageError) {
                             report("已移入已删除页面")
                         }
                     },
                     onRestore = { page ->
-                        reader.editPage(PageOp.Restore(page.unitId)) {
+                        reader.editPage(PageOp.Restore(page.unitId), onError = pageError) {
                             report("已恢复页面")
                         }
                     },
                     onClose = { showPages = false },
-                    modifier = Modifier.width(panelWidth).fillMaxHeight(),
+                    modifier = Modifier.width(panelWidth).fillMaxHeight().graphicsLayer(),
                 )
             }
         }

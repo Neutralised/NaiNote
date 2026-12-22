@@ -37,7 +37,11 @@ internal sealed interface PageOp {
 internal class ReaderSession {
     private sealed interface Command {
         class Edit(val change: InkChange, val accept: (InkDelta) -> Unit) : Command
-        class PageAction(val op: PageOp, val accept: (NoteView) -> Unit) : Command
+        class PageAction(
+            val op: PageOp,
+            val accept: (NoteView) -> Unit,
+            val onError: (String) -> Unit,
+        ) : Command
         class Snapshot(val result: CompletableDeferred<ByteArray>) : Command
     }
 
@@ -71,11 +75,15 @@ internal class ReaderSession {
         if (!result.isClosed) result.getOrThrow()
     }
 
-    fun editPage(op: PageOp, onDone: (NoteView) -> Unit = {}) {
+    fun editPage(
+        op: PageOp,
+        onError: (String) -> Unit = {},
+        onDone: (NoteView) -> Unit = {},
+    ) {
         if (!opened || closing || ink.paused || ink.editing || ink.busy || pageBusy || saveError != null) return
         pageBusy = true
         ink.paused = true
-        val result = commands.trySend(Command.PageAction(op, onDone))
+        val result = commands.trySend(Command.PageAction(op, onDone, onError))
         if (result.isClosed) {
             pageBusy = false
             ink.paused = false
@@ -140,10 +148,11 @@ internal class ReaderSession {
                                 if (!closing) ink.paused = false
                                 command.accept(nextView)
                             }
-                        } catch (_: CoreException) {
+                        } catch (error: CoreException) {
                             withContext(Dispatchers.Main) {
                                 pageBusy = false
                                 if (!closing) ink.paused = false
+                                command.onError(error.message ?: "页面操作失败")
                             }
                         }
                     }
@@ -202,7 +211,7 @@ internal class ReaderSession {
         val pages = visibleSheets.iterator()
         return NoteView(template.visible.map { unit ->
             if (unit is MarkdownSection) unit else pages.next().also {
-                check(unit is Page && unit.copy(unitId = it.unitId) == it) { "本地页面与样本不符" }
+                check(unit is Page && it is Page && unit.source == it.source) { "本地页面与样本不符" }
             }
         })
     }

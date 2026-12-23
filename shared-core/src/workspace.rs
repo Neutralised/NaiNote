@@ -78,9 +78,8 @@ impl WorkspaceDoc {
             return Err(Error::UnsupportedFeature("nested workspace"));
         }
         let mut ids = HashSet::new();
-        let mut nodes = Vec::with_capacity(roots.len());
         let mut entries = Vec::with_capacity(roots.len());
-        for node in roots {
+        for &node in &roots {
             let map = tree.get_meta(node)?;
             let fields = map.get_value();
             if fields["kind"].as_string().map(|s| s.as_str()) != Some("note") {
@@ -99,14 +98,13 @@ impl WorkspaceDoc {
             let LoroValue::Bool(trashed) = fields["trashed"] else {
                 return Err(Error::Invalid("trashed"));
             };
-            nodes.push(node);
             entries.push(WorkspaceEntry {
                 doc_id,
                 name,
                 trashed,
             });
         }
-        Ok((nodes, entries))
+        Ok((roots, entries))
     }
 
     fn locate(&self, id: Uuid) -> Result<(usize, LoroMap)> {

@@ -78,30 +78,40 @@ class LocalNoteTest {
                 val page = core.view().pages.single().unitId
                 ids.add(core.appendStroke(page, stroke))
                 val first = checkNotNull(store.prepare(core))
-                sql.execSQL("CREATE TRIGGER fail BEFORE UPDATE ON writers BEGIN SELECT RAISE(ABORT, 'test'); END")
+                sql.execSQL("CREATE TRIGGER fail BEFORE UPDATE ON writers BEGIN SELECT RAISE(ABORT, 'fail_delta_writer'); END")
                 try {
-                    assertThrows(SQLiteException::class.java) { first() }
+                    val error = assertThrows(SQLiteException::class.java) { first() }
+                    if (error.message?.contains("fail_delta_writer") != true) throw error
                 } finally {
                     sql.execSQL("DROP TRIGGER fail")
                 }
                 verifyFailureRecovery(first)
 
                 var failedCheckpoint: (() -> Unit)? = null
-                sql.execSQL("CREATE TRIGGER fail BEFORE UPDATE ON checkpoints BEGIN SELECT RAISE(ABORT, 'test'); END")
+                // Fail after checkpoint replacement and log pruning, before advancing the writer.
+                val marker = "fail_checkpoint_writer"
+                sql.execSQL("""
+                    CREATE TRIGGER fail BEFORE UPDATE ON writers
+                    WHEN EXISTS (SELECT 1 FROM checkpoints
+                                 WHERE replica = NEW.replica AND position = NEW.position)
+                    BEGIN SELECT RAISE(ABORT, '$marker'); END
+                """.trimIndent())
                 try {
-                    while (failedCheckpoint == null) {
+                    for (attempt in 1..512) {
                         ids.add(core.appendStroke(page, stroke))
                         val save = checkNotNull(store.prepare(core))
                         try {
                             save()
-                        } catch (_: SQLiteException) {
+                        } catch (error: SQLiteException) {
+                            if (error.message?.contains(marker) != true) throw error
                             failedCheckpoint = save
+                            break
                         }
                     }
                 } finally {
                     sql.execSQL("DROP TRIGGER fail")
                 }
-                verifyFailureRecovery(checkNotNull(failedCheckpoint))
+                verifyFailureRecovery(checkNotNull(failedCheckpoint) { "Checkpoint trigger never fired" })
 
                 ids.add(core.appendStroke(page, stroke))
                 checkNotNull(store.prepare(core))()

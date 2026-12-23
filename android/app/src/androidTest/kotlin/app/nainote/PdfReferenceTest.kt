@@ -22,7 +22,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PdfReferenceTest {
-    @get:Rule val ui = createAndroidComposeRule<ReaderPreviewActivity>()
+    @get:Rule(order = 0) val storage = PreviewStorage()
+    @get:Rule(order = 1) val ui = createAndroidComposeRule<ReaderPreviewActivity>()
 
     private fun reference(test: suspend (File, Page, Page) -> Unit) = runBlocking {
         val runner = InstrumentationRegistry.getInstrumentation()

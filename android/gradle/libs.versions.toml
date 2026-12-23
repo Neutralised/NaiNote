@@ -5,6 +5,7 @@ ktor = "3.6.3"
 room = "2.8.5"
 
 [plugins]
+ksp = { id = "com.google.devtools.ksp", version = "2.3.16" }
 android-application = { id = "com.android.application", version.ref = "agp" }
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
 
@@ -14,6 +15,7 @@ jna = { module = "net.java.dev.jna:jna", version = "5.19.1" }
 activity-compose = { module = "androidx.activity:activity-compose", version = "1.13.1" }
 material3 = { module = "androidx.compose.material3:material3" }
 room = { module = "androidx.room:room-runtime", version.ref = "room" }
+roomCompiler = { module = "androidx.room:room-compiler", version.ref = "room" }
 ktor-okhttp = { module = "io.ktor:ktor-client-okhttp", version.ref = "ktor" }
 ktor-websockets = { module = "io.ktor:ktor-client-websockets", version.ref = "ktor" }
 junit = { module = "junit:junit", version = "4.13.2" }

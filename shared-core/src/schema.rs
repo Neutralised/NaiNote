@@ -13,7 +13,7 @@ use crate::{
     Rotation, Stroke, Uuid,
 };
 
-const SCHEMA_VERSION: i64 = 1;
+pub(crate) const SCHEMA_VERSION: i64 = 1;
 const BRUSH_FIELDS: &[&str] = &[
     "tip",
     "blend",
@@ -87,14 +87,14 @@ pub fn child_map(map: &LoroMap, key: &'static str) -> Result<LoroMap> {
     }
 }
 
-fn string(value: &LoroValue) -> Result<&str> {
+pub(crate) fn string(value: &LoroValue) -> Result<&str> {
     value
         .as_string()
         .map(|s| s.as_str())
         .ok_or(Error::Invalid("string"))
 }
 
-fn integer(value: &LoroValue) -> Result<i64> {
+pub(crate) fn integer(value: &LoroValue) -> Result<i64> {
     value.as_i64().copied().ok_or(Error::Invalid("integer"))
 }
 
@@ -135,7 +135,7 @@ pub fn id(map: &LoroMap, key: &'static str) -> Result<Uuid> {
     }
 }
 
-fn exact_fields(value: &LoroValue, keys: &[&str], label: &'static str) -> Result<()> {
+pub(crate) fn exact_fields(value: &LoroValue, keys: &[&str], label: &'static str) -> Result<()> {
     let fields = value.as_map().ok_or(Error::Invalid(label))?;
     if fields.len() != keys.len() || !keys.iter().all(|&key| fields.contains_key(key)) {
         return Err(Error::Invalid(label));

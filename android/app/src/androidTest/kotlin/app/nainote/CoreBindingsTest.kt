@@ -6,7 +6,7 @@ import app.nainote.core.InkRange
 import app.nainote.core.NoteSession
 import app.nainote.core.Paper
 import app.nainote.data.core.appendStroke
-import app.nainote.data.core.toPaper
+import app.nainote.feature.reader.toPaper
 import app.nainote.data.core.toStroke
 import app.nainote.feature.ink.InkPoint
 import app.nainote.feature.ink.Stroke

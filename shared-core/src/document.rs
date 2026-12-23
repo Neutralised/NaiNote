@@ -474,7 +474,7 @@ impl NoteDoc {
     }
 }
 
-fn import(doc: &LoroDoc, bytes: &[u8]) -> Result<()> {
+pub(crate) fn import(doc: &LoroDoc, bytes: &[u8]) -> Result<()> {
     if doc.import(bytes)?.pending.is_some() {
         return Err(Error::MissingDependencies);
     }

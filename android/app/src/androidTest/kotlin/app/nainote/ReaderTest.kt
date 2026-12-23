@@ -18,7 +18,8 @@ import org.junit.Rule
 import org.junit.Test
 
 class ReaderTest {
-    @get:Rule val ui = createAndroidComposeRule<ReaderPreviewActivity>()
+    @get:Rule(order = 0) val storage = PreviewStorage()
+    @get:Rule(order = 1) val ui = createAndroidComposeRule<ReaderPreviewActivity>()
 
     private fun scrollTo(text: String) {
         ui.waitUntil(10_000) { ui.onAllNodes(hasScrollToIndexAction()).fetchSemanticsNodes().isNotEmpty() }
@@ -123,6 +124,7 @@ class ReaderTest {
             }
             ui.runOnIdle { ui.activity.setContent { Reader(file, sheets) } }
             ui.waitUntil(10000) { ui.onAllNodesWithText("无法读取 PDF", substring = true).fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithText("原件与导入时不一致", substring = true).assertIsDisplayed()
             val descriptors = checkNotNull(File("/proc/self/fd").listFiles())
             assertTrue(descriptors.none { it.canonicalPath == file.canonicalPath })
         } finally {

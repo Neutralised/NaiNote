@@ -22,6 +22,9 @@ mod history;
 mod ink;
 mod model;
 mod schema;
+mod workspace;
+
+pub use workspace::{WorkspaceDoc, WorkspaceEntry};
 
 pub use document::{NoteDoc, WriterState};
 pub use ink::{Eraser, InkUpdate};

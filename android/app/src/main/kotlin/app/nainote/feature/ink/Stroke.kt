@@ -1,15 +1,17 @@
 package app.nainote.feature.ink
 
+import android.graphics.RectF
 import app.nainote.core.InkRange
 import kotlin.math.ceil
 import kotlin.math.max
 
-enum class InkColor(val label: String, val argb: Int) {
+enum class ColorSlot(val label: String, val argb: Int) {
     Black("墨黑", 0xFF242B38.toInt()), Blue("靛蓝", 0xFF3553CD.toInt()),
-    Red("朱红", 0xFFCE3843.toInt()), Green("松绿", 0xFF007665.toInt())
+    Red("朱红", 0xFFCE3843.toInt()), Green("松绿", 0xFF007665.toInt()),
+    Orange("橙黄", 0xFFF58B19.toInt()), Purple("紫罗兰", 0xFF8047CA.toInt())
 }
 
-data class Brush(val color: InkColor = InkColor.Blue, val width: Float = 1f) {
+data class Brush(val slot: ColorSlot = ColorSlot.Blue, val width: Float = 1f) {
     init { require(width in WIDTHS) }
     val baseWidth = width * .0045f
     val preset = Freehand()
@@ -30,7 +32,8 @@ data class InkTools(val brush: Brush = Brush(), val eraser: Eraser? = null, val 
 /** Read-only drawing data. The core owns masks and returns the visible ranges.
  * Pending pen input can be drawn immediately, before its canonical ID arrives. */
 class Stroke private constructor(val points: List<InkPoint>, val brush: Freehand, val width: Float,
-                                 val color: Int, objectId: String?, ranges: List<InkRange>) {
+                                 val color: Int, objectId: String?, ranges: List<InkRange>,
+                                 previous: List<VisiblePart> = emptyList()) {
     constructor(samples: List<InkPoint>, objectId: String? = null, brush: Freehand = Freehand(),
                 width: Float = .0045f, color: Int = 0xFF3553CD.toInt(),
                 ranges: List<InkRange> = listOf(InkRange(0.0, max(1, samples.lastIndex).toDouble()))) :
@@ -42,21 +45,62 @@ class Stroke private constructor(val points: List<InkPoint>, val brush: Freehand
     var objectId = objectId
         internal set
     val pointsBin get() = PointCodec.encode(points)
-    val visible = ranges.map { VisiblePart(it, path(it), points, brush, width) }
+    val visible: List<VisiblePart>
+    init {
+        // Core projections are ordered and disjoint. Unchanged slices share immutable geometry.
+        var cursor = 0
+        visible = ranges.map { span ->
+            while (cursor < previous.size && previous[cursor].span.start < span.start) cursor++
+            val old = previous.getOrNull(cursor)
+            if (old != null && old.span == span) old else VisiblePart(span, path(span), points, brush, width)
+        }
+    }
 
-    internal fun projected(ranges: List<InkRange>) = Stroke(points, brush, width, color, objectId, ranges)
+    internal fun projected(ranges: List<InkRange>) = Stroke(points, brush, width, color, objectId, ranges, visible)
+
+    // Merge visibility boundaries solely for raster invalidation. Between consecutive
+    // unmatched boundaries the before/after pixels can differ, including both caps.
+    internal fun damage(next: Stroke, out: RectF) {
+        fun edge(parts: List<VisiblePart>, i: Int): Double {
+            val span = parts.getOrNull(i / 2)?.span ?: return Double.POSITIVE_INFINITY
+            return if (i % 2 == 0) span.start else span.end
+        }
+        val pad = width.coerceIn(.00001f, 1f) // maximum radius at 2x pressure gain
+        fun include(p: InkPoint) = out.union(p.x - pad, p.y - pad, p.x + pad, p.y + pad)
+        var i = 0
+        var j = 0
+        var start = -1.0
+        while (i < visible.size * 2 || j < next.visible.size * 2) {
+            val a = edge(visible, i)
+            val b = edge(next.visible, j)
+            if (a <= b) i++
+            if (b <= a) j++
+            if (a == b) continue
+            val t = minOf(a, b)
+            if (start < 0) start = t else {
+                include(at(start))
+                for (k in start.toInt() + 1 until ceil(t).toInt()) include(points[k])
+                include(at(t))
+                start = -1.0
+            }
+        }
+    }
+
+    private fun at(t: Double): InkPoint {
+        if (points.size == 1) return points.first()
+        val i = t.toInt()
+        val a = points[i]
+        if (t == i.toDouble()) return a
+        val b = points[i + 1]
+        fun mix(x: Float, y: Float) = (x + (y.toDouble() - x) * (t - i)).toFloat()
+        return InkPoint(mix(a.x, b.x), mix(a.y, b.y), mix(a.pressure, b.pressure))
+    }
 
     // Reuse the original samples and interpolate only the two cut endpoints.
     private fun path(span: InkRange): List<InkPoint> {
         if (points.size == 1 || (span.start == 0.0 && span.end == points.lastIndex.toDouble())) return points
-        fun at(t: Double): InkPoint {
-            val i = t.toInt()
-            val a = points[i]
-            if (t == i.toDouble()) return a
-            val b = points[i + 1]
-            fun mix(x: Float, y: Float) = (x + (y.toDouble() - x) * (t - i)).toFloat()
-            return InkPoint(mix(a.x, b.x), mix(a.y, b.y), mix(a.pressure, b.pressure))
-        }
+        // A shared slice must not retain the previous Stroke and all its parts.
+        val samples = points
         val offset = span.start.toInt()
         val first = at(span.start)
         val last = at(span.end)
@@ -65,7 +109,7 @@ class Stroke private constructor(val points: List<InkPoint>, val brush: Freehand
             override fun get(index: Int) = when (index) {
                 0 -> first
                 lastIndex -> last
-                else -> points[offset + index]
+                else -> samples[offset + index]
             }
         }
     }
@@ -90,9 +134,26 @@ class VisiblePart internal constructor(val span: InkRange, val points: List<InkP
         return (a + (tip(samples[i + 1]).toDouble() - a) * (t - i)).toFloat()
     }
 
-    private val pad = points.indices.maxOf(::radius)
-    val left = points.minOf { it.x } - pad
-    val right = points.maxOf { it.x } + pad
-    val top = points.minOf { it.y } - pad
-    val bottom = points.maxOf { it.y } + pad
+    val left: Float
+    val right: Float
+    val top: Float
+    val bottom: Float
+    init {
+        var l = Float.POSITIVE_INFINITY
+        var t = Float.POSITIVE_INFINITY
+        var r = Float.NEGATIVE_INFINITY
+        var b = Float.NEGATIVE_INFINITY
+        for (i in points.indices) {
+            val p = points[i]
+            val radius = radius(i)
+            l = minOf(l, p.x - radius)
+            r = maxOf(r, p.x + radius)
+            t = minOf(t, p.y - radius)
+            b = maxOf(b, p.y + radius)
+        }
+        left = l
+        right = r
+        top = t
+        bottom = b
+    }
 }

@@ -7,6 +7,7 @@ import org.gradle.api.file.FileSystemOperations
 import org.gradle.process.ExecOperations
 
 plugins {
+    alias(libs.plugins.ksp)
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
 }
@@ -39,6 +40,7 @@ dependencies {
     implementation(libs.activity.compose)
     implementation(libs.material3)
     implementation(libs.room)
+    ksp(libs.roomCompiler)
     implementation(libs.ktor.okhttp)
     implementation(libs.ktor.websockets)
     testImplementation(libs.junit)

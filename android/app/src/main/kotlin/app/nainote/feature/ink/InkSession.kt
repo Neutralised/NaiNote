@@ -1,5 +1,6 @@
 package app.nainote.feature.ink
 
+import android.graphics.RectF
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -17,14 +18,21 @@ class InkSession internal constructor(private val submit: (InkChange, (InkDelta)
     private var pending by mutableIntStateOf(0)
     private var undoAvailable by mutableStateOf(false)
     private var redoAvailable by mutableStateOf(false)
+    @Volatile internal var closed = false
+        private set
+    internal var paused by mutableStateOf(false)
+    internal fun close() {
+        closed = true
+        paused = true
+    }
     internal val busy get() = pending > 0
-    val canUndo get() = !editing && !busy && undoAvailable
-    val canRedo get() = !editing && !busy && redoAvailable
+    val canUndo get() = !paused && !editing && !busy && undoAvailable
+    val canRedo get() = !paused && !editing && !busy && redoAvailable
 
     fun page(unitId: String) = pages.getOrPut(unitId) { InkPage(this, unitId) }
 
     internal fun begin(): Boolean {
-        if (editing) return false
+        if (paused || editing) return false
         editing = true
         return true
     }
@@ -32,6 +40,7 @@ class InkSession internal constructor(private val submit: (InkChange, (InkDelta)
     internal fun finish() { editing = false }
 
     internal fun send(change: InkChange, accept: (InkDelta) -> Unit = {}) {
+        if (closed) return
         pending++
         submit(change) { delta ->
             delta.updates.groupBy { it.unitId }.forEach { (id, updates) -> pages.getValue(id).applyUpdates(updates) }
@@ -58,10 +67,11 @@ class InkSession internal constructor(private val submit: (InkChange, (InkDelta)
 class InkPage internal constructor(internal val session: InkSession, val unitId: String) {
     private val strokes = mutableListOf<Stroke>()
     val objects: List<Stroke> get() = strokes
-    internal val listeners = mutableSetOf<(Collection<Stroke>) -> Unit>()
+    internal val listeners = mutableSetOf<(RectF) -> Unit>()
     private val slots = mutableMapOf<String, Int>()
 
     internal fun add(stroke: Stroke) {
+        if (session.closed) return
         val index = strokes.size
         strokes.add(stroke)
         val id = stroke.objectId
@@ -74,16 +84,15 @@ class InkPage internal constructor(internal val session: InkSession, val unitId:
     }
 
     internal fun applyUpdates(updates: List<InkUpdate>) {
-        val dirty = ArrayList<Stroke>(updates.size * 2)
+        val dirty = RectF()
         for (update in updates) {
             val index = slots.getValue(update.objectId)
             val old = strokes[index]
             val new = old.projected(update.visible)
             strokes[index] = new
-            dirty.add(old)
-            dirty.add(new)
+            old.damage(new, dirty)
         }
-        listeners.forEach { it(dirty) }
+        if (!dirty.isEmpty) listeners.forEach { it(dirty) }
     }
 }
 

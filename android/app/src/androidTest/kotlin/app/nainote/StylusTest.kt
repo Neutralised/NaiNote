@@ -1,6 +1,10 @@
 package app.nainote
 
+import android.database.sqlite.SQLiteDatabase
 import android.os.SystemClock
+import androidx.activity.compose.setContent
+import app.nainote.data.local.NoteLibrary
+import app.nainote.feature.ink.PenRouter
 import androidx.compose.ui.semantics.SemanticsActions
 import android.view.InputDevice
 import android.view.MotionEvent
@@ -10,7 +14,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
 import app.nainote.core.NoteSession
-import app.nainote.data.core.toPaper
+import app.nainote.feature.reader.toPaper
 import app.nainote.data.core.toStroke
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -20,9 +24,11 @@ import org.junit.Rule
 import org.junit.Test
 
 class StylusTest {
-    @get:Rule val ui = createAndroidComposeRule<ReaderPreviewActivity>()
+    @get:Rule(order = 0) val storage = PreviewStorage()
+    @get:Rule(order = 1) val ui = createAndroidComposeRule<ReaderPreviewActivity>()
 
-    private fun write(end: Int, number: Int = 1, wide: Boolean = false, beforeLift: (() -> Unit)? = null) {
+    private fun write(end: Int, number: Int = 1, wide: Boolean = false,
+                      router: PenRouter? = null, beforeLift: (() -> Unit)? = null) {
         val page = hasContentDescription("课件第 $number 页")
         ui.waitUntil(10000) { ui.onAllNodes(page).fetchSemanticsNodes().isNotEmpty() }
         val bounds = ui.onNode(page).fetchSemanticsNode().boundsInRoot
@@ -42,7 +48,8 @@ class StylusTest {
                     coords.x += if (wide) bounds.width * 2 / 3 else 60f
                     event.addBatch(SystemClock.uptimeMillis(), arrayOf(coords), 0)
                 }
-                ui.activity.dispatchTouchEvent(event)
+                if (router == null) ui.activity.dispatchTouchEvent(event)
+                else router.dispatch(event) { false }
                 event.recycle()
             }
         }
@@ -62,6 +69,117 @@ class StylusTest {
     private fun click(text: String) {
         ui.waitUntil(5000) { ui.onAllNodes(hasText(text) and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
         ui.onNodeWithText(text).performScrollTo().performClick()
+    }
+
+    @Test fun failedSaveRequiresConfirmationAndReleasesTheNoteForReopen() {
+        val library = NoteLibrary(storage.context, storage.name)
+        val source = java.io.File.createTempFile("lesson", ".pdf", storage.context.cacheDir)
+        val entry = try {
+            storage.context.assets.open("reader.pdf").use { input -> source.outputStream().use { input.copyTo(it) } }
+            runBlocking { library.importPdf(android.net.Uri.fromFile(source)) }
+        } finally { source.delete() }
+        val router = PenRouter()
+        val model = ui.runOnIdle {
+            val model = LibraryModel(ui.activity.application, library)
+            ui.activity.setContent { LibraryScreen(model, router) }
+            model
+        }
+        fun open() {
+            ui.waitUntil(10000) { !model.busy }
+            ui.runOnIdle { model.open(entry) }
+            ui.waitUntil(10000) { ui.onAllNodesWithContentDescription("课件第 1 页").fetchSemanticsNodes().isNotEmpty() }
+        }
+        open()
+        write(MotionEvent.ACTION_UP, router = router)
+        ui.waitUntil(5000) { ui.onAllNodes(hasText("撤销") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+        SQLiteDatabase.openDatabase(storage.context.getDatabasePath(storage.name).path, null,
+            SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING).use { db ->
+            db.execSQL("CREATE TRIGGER fail BEFORE UPDATE ON writers BEGIN SELECT RAISE(ABORT, 'test'); END")
+            write(MotionEvent.ACTION_UP, router = router)
+            ui.waitUntil(5000) { ui.onAllNodesWithText("保存失败，点击重试").fetchSemanticsNodes().isNotEmpty() }
+            ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
+            ui.onNodeWithText("继续编辑").assertIsDisplayed().performClick()
+            ui.onNodeWithText("保存失败，点击重试").assertIsDisplayed()
+            ui.onNodeWithText("返回笔记库").assertIsDisplayed().performClick()
+            ui.onNodeWithText("放弃并返回").assertIsDisplayed().performClick()
+            db.execSQL("DROP TRIGGER fail")
+        }
+        open()
+        ui.onNodeWithText("已保存到本机").assertIsDisplayed()
+        ui.runOnIdle {
+            val opened = checkNotNull(model.editor)
+            val pageId = opened.document.pages.first().unitId
+            assertEquals(1, opened.reader.ink.page(pageId).objects.size)
+        }
+        ui.onNodeWithText("返回笔记库").assertIsDisplayed().performClick()
+        ui.waitUntil(10000) { !model.busy }
+    }
+
+    @Test fun latePenUpAndUndoAfterViewModelClearsAreIgnored() {
+        write(MotionEvent.ACTION_UP)
+        val note = currentNote()
+        firstStroke()
+        ui.runOnIdle { assertTrue(note.session.canUndo) }
+        write(MotionEvent.ACTION_UP) { ui.runOnIdle { ui.activity.viewModelStore.clear() } }
+        ui.runOnIdle {
+            assertTrue(!note.session.undo())
+            assertTrue(!note.session.redo())
+            val id = note.fixture!!.note.pages.first().unitId
+            assertEquals(1, note.session.page(id).objects.size)
+        }
+    }
+
+    @Test fun failedTransactionRollsBackAndRetriesOriginalStroke() {
+        ui.waitUntil(10000) { ui.onAllNodesWithText("已保存到本机").fetchSemanticsNodes().isNotEmpty() }
+        SQLiteDatabase.openDatabase(storage.context.getDatabasePath(storage.name).path, null,
+            SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING).use { db ->
+            db.execSQL("CREATE TRIGGER fail BEFORE UPDATE ON writers BEGIN SELECT RAISE(ABORT, 'test'); END")
+            write(MotionEvent.ACTION_UP)
+            ui.waitUntil(5000) { ui.onAllNodesWithText("保存失败，点击重试").fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithText("撤销").assertIsNotEnabled()
+            write(MotionEvent.ACTION_UP)
+            db.execSQL("DROP TRIGGER fail")
+            ui.onNodeWithText("保存失败，点击重试").performClick()
+            val id = firstStroke().objectId
+            ui.onNodeWithText("已保存到本机").assertIsDisplayed()
+            click("整笔擦除")
+            write(MotionEvent.ACTION_CANCEL)
+            assertEquals(id, firstStroke().objectId)
+            assertTrue(firstStroke().erasedBy.isEmpty())
+            write(MotionEvent.ACTION_UP)
+            assertTrue(firstStroke().erasedBy.isNotEmpty())
+            write(MotionEvent.ACTION_UP)
+            assertEquals(id, firstStroke().objectId)
+        }
+    }
+
+    @Test fun newSessionRestoresPartialEraseAndDrainsQueuedRedo() {
+        write(MotionEvent.ACTION_UP, wide = true)
+        click("局部擦除")
+        write(MotionEvent.ACTION_UP)
+        val cut = firstStroke()
+        val note = currentNote()
+        val id = ui.runOnIdle { note.fixture!!.note.pages.first().unitId }
+        click("撤销")
+        assertTrue(firstStroke().partialErases.isEmpty())
+        val reopened = ui.runOnIdle {
+            assertTrue(note.session.redo())
+            note.reader.close()
+            PreviewInk().open(storage.context, false)
+        }
+        try {
+            ui.waitUntil(10000) { reopened.fixture != null || reopened.failure != null }
+            ui.runOnIdle {
+                reopened.failure?.let { throw it }
+                assertEquals(id, reopened.fixture!!.note.pages.first().unitId)
+                val stroke = reopened.session.page(id).objects.single()
+                assertEquals(cut.objectId, stroke.objectId)
+                assertEquals(cut.toStroke().visible.map { it.span }, stroke.visible.map { it.span })
+                assertTrue(!reopened.session.canUndo && !reopened.session.canRedo)
+            }
+        } finally {
+            ui.runOnIdle { reopened.reader.close() }
+        }
     }
 
     @Test fun partialEraseRoundTripsThroughReaderSnapshot() {
@@ -312,6 +430,56 @@ class StylusTest {
         for (x in listOf(pixels.width / 2 + 30, pixels.width - 5)) {
             val color = pixels[x, pixels.height / 2]
             assertTrue("Missing ink at $x: $color", color.blue > color.red + .3f)
+        }
+    }
+
+    @Test fun customColorIsSharedAndExistingInkKeepsItsOriginalArgb() {
+        val prefs = storage.context.getSharedPreferences("ink_palette", android.content.Context.MODE_PRIVATE)
+        val previous = prefs.all["Orange"] as? Int
+        fun field(index: Int) = ui.onAllNodes(hasSetTextAction())[index]
+        try {
+            prefs.edit().remove("Orange").apply()
+            val slot = ui.onNodeWithContentDescription("橙黄")
+            slot.performScrollTo().performClick().assertIsSelected()
+            ui.onNodeWithText("调色板").assertDoesNotExist()
+            write(MotionEvent.ACTION_UP)
+            val original = firstStroke().pen.color
+            slot.performClick()
+            ui.onNodeWithContentDescription("色相").performTouchInput { click(center) }
+            ui.onNodeWithContentDescription("饱和度与明度").performTouchInput { swipe(center, topRight) }
+            ui.onNodeWithContentDescription("不透明度").performTouchInput { click(center) }
+            field(0).performTextReplacement("FF00")
+            ui.onNodeWithText("确定").assertIsNotEnabled()
+            field(0).performTextReplacement(" #00ffaa ")
+            field(1).performTextReplacement("0")
+            ui.onNodeWithText("确定").assertIsNotEnabled()
+            field(1).performTextReplacement("50")
+            ui.activityRule.scenario.recreate()
+            ui.waitUntil(5000) { ui.onAllNodesWithText("调色板").fetchSemanticsNodes().isNotEmpty() }
+            field(0).assertTextContains("00FFAA")
+            field(1).assertTextContains("50")
+            ui.onNodeWithText("确定").performClick()
+            val custom = ui.onNodeWithContentDescription("色位 5 · #8000FFAA")
+            custom.assertIsSelected()
+            write(MotionEvent.ACTION_UP)
+            NoteSession.fromSnapshot(snapshot()).use { core ->
+                assertEquals(listOf(original, 0x8000ffaau), core.view().pages.first().strokes.map { it.pen.color })
+            }
+            ui.onNodeWithText("PDF 组件").performClick()
+            ui.activityRule.scenario.recreate()
+            custom.performScrollTo().assertIsSelected().performClick()
+            field(0).performTextReplacement("FFFFFF")
+            ui.onNodeWithText("取消").performClick()
+            custom.assertIsSelected()
+            // A nonzero legacy alpha can round down to 0% in the picker.
+            prefs.edit().putInt("Orange", 0x0100FFAA).apply()
+            ui.onNodeWithContentDescription("色位 5 · #0100FFAA").performScrollTo().performClick()
+            field(1).assertTextContains("1")
+            ui.onNodeWithText("确定").assertIsEnabled().performClick()
+            assertEquals(0x0100FFAA, prefs.getInt("Orange", 0))
+        } finally {
+            if (previous == null) prefs.edit().remove("Orange").apply()
+            else prefs.edit().putInt("Orange", previous).apply()
         }
     }
 

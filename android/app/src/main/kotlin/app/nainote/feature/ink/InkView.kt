@@ -2,8 +2,10 @@ package app.nainote.feature.ink
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Paint
 import android.os.Build
 import android.view.InputDevice
@@ -28,17 +30,17 @@ class InkView(
     private val report: (String) -> Unit
 ) : View(context) {
     private val strokes get() = page.objects
-    private val refresh: (Collection<Stroke>) -> Unit = { dirty ->
-        // More than one edit may arrive before onDraw catches up with new strokes.
-        history?.catchUp(strokes)
-        detail?.catchUp(strokes)
-        repair(dirty)
+    private val refresh: (RectF) -> Unit = { dirty ->
+        history?.markDirty(dirty)
+        detail?.markDirty(dirty)
+        requestDetail()
         invalidate()
     }
     private var space = PageSpace(1f)
     fun setPageSpace(value: PageSpace) {
         if (space == value) return
         space = value
+        mask = null
         history = null
         detail = null
         requestDetail()
@@ -47,6 +49,8 @@ class InkView(
 
     private val pen = InkPen()
     var tools = InkTools()
+    var inkColor = ColorSlot.Blue.argb
+    private var currentColor = inkColor
     private var current = tools
     private val radius get() = current.eraserDiameterDp * resources.displayMetrics.density / 2
     private val cursor = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -58,6 +62,7 @@ class InkView(
     private val visibleCount get() = strokes.count { it.visible.isNotEmpty() }
     private val original = PdfWindow(1f, 0f, 0f)
     private var zoom = original
+    private var mask: InkLayer? = null
     private var history: InkLayer? = null
     private var detail: InkLayer? = null
     private var redraw: Job? = null
@@ -76,9 +81,11 @@ class InkView(
             if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_POINTER_DOWN) return false
             if (event.getToolType(changed) != MotionEvent.TOOL_TYPE_STYLUS ||
                 event.getX(changed) !in 0f..width.toFloat() || event.getY(changed) !in 0f..height.toFloat()) return false
+            if (!tools.erasing && inkColor ushr 24 == 0) return false
             if (!page.session.begin()) return false
             active = event.getPointerId(changed)
             current = tools
+            currentColor = inkColor
             eraser = current.eraser?.let { mode ->
                 val (x0, y0) = intrinsic(0f, 0f)
                 val (x1, y1) = intrinsic(1f, 1f)
@@ -117,10 +124,13 @@ class InkView(
         } else if (preview.size > PointCodec.MAX_POINTS) return cancel("笔迹过长 · 请分段书写")
         else if (up) {
             val brush = current.brush
-            page.add(Stroke(preview, brush = brush.preset, width = brush.baseWidth, color = brush.color.argb))
+            page.add(Stroke(preview, brush = brush.preset, width = brush.baseWidth, color = currentColor))
             if (visibleCount == 1 && zoom.scale > 1f) detail = InkLayer(width, height, zoom, space)
             val range = "%.2f–%.2f".format(preview.minOf { it.pressure }, preview.maxOf { it.pressure })
             return finish("本页 ${visibleCount} 笔 · ${preview.size} 点（历史 $historical）· 压力 $range")
+        } else if (mask == null && preview.size > 64 && currentColor ushr 24 < 255) {
+            // Short gestures use the original path. Allocate coverage only for long translucent ink.
+            mask = InkLayer(width, height, zoom, space, Bitmap.Config.ALPHA_8)
         }
         invalidate()
         return true
@@ -143,12 +153,6 @@ class InkView(
         (x - zoom.x) * space.displayWidth / zoom.scale,
         (y - zoom.y) * space.displayHeight / zoom.scale)
 
-    private fun repair(changed: Collection<Stroke>) {
-        history?.repair(changed, strokes)
-        detail?.repair(changed, strokes)
-        requestDetail()
-    }
-
     private fun cancel(message: String): Boolean {
         eraser?.cancel()
         return finish(message)
@@ -158,6 +162,7 @@ class InkView(
         eraser = null
         active = MotionEvent.INVALID_POINTER_ID
         page.session.finish()
+        mask = null
         preview = mutableListOf()
         parent?.requestDisallowInterceptTouchEvent(false)
         invalidate()
@@ -168,6 +173,7 @@ class InkView(
     fun setViewport(scale: Float, x: Float, y: Float) {
         val next = PdfWindow(scale, x, y)
         if (zoom == next) return
+        mask = null
         zoom = next
         requestDetail()
         invalidate()
@@ -179,7 +185,8 @@ class InkView(
         removeCallbacks(renderDetail)
         redraw?.cancel()
         if (zoom.scale <= 1f) detail = null
-        if (!isAttachedToWindow || zoom.scale <= 1f || detail?.window == zoom || strokes.isEmpty() || width == 0 || height == 0) return
+        if (!isAttachedToWindow || zoom.scale <= 1f || detail?.window == zoom || width == 0 || height == 0) return
+        if (strokes.none { it.visible.isNotEmpty() }) return
         postDelayed(renderDetail, 120)
     }
 
@@ -208,6 +215,7 @@ class InkView(
         removeCallbacks(renderDetail)
         redraw?.cancel()
         detail = null
+        mask = null
         history = null
         page.listeners.remove(refresh)
         super.onDetachedFromWindow()
@@ -222,6 +230,7 @@ class InkView(
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         detail = null
         destination.set(0, 0, w, h)
+        mask = null
         history = null
         requestDetail()
     }
@@ -257,6 +266,13 @@ class InkView(
             canvas.drawBitmap(base.bitmap, null, destination, filter)
         }
         canvas.restore()
+        mask?.let { layer ->
+            layer.extendMask(preview, current.brush)
+            filter.color = currentColor
+            canvas.drawBitmap(layer.bitmap, null, destination, filter)
+            filter.color = android.graphics.Color.BLACK
+            return
+        }
         canvas.save()
         canvas.clipRect(0, 0, width, height)
         canvas.translate(zoom.x * width, zoom.y * height)
@@ -269,7 +285,7 @@ class InkView(
                 cursor.strokeWidth = 2f * resources.displayMetrics.density * unit
                 canvas.drawCircle(it.x, it.y, input.radius, cursor)
             }
-        } else pen.preview(canvas, preview, current.brush)
+        } else pen.preview(canvas, preview, current.brush, currentColor)
         canvas.restore()
     }
 }

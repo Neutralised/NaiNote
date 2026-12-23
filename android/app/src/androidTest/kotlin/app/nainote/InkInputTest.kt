@@ -1,5 +1,6 @@
 package app.nainote
 
+import org.junit.Rule
 import android.graphics.Canvas
 import android.graphics.Color
 import android.view.MotionEvent
@@ -22,6 +23,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InkInputTest {
+    @get:Rule(order = 0) val storage = PreviewStorage()
     private fun withPage(strokes: List<Stroke> = emptyList(), gap: InkRange? = null, test: (InkView) -> Unit) {
         NoteSession().use { withPage(it.testPage(strokes, gap), test) }
     }
@@ -337,6 +339,25 @@ class InkInputTest {
             assertTrue(inkAtCentre() && session.canRedo)
             session.redo()
             assertTrue(!inkAtCentre())
+        }
+    }
+
+    @Test fun localRepairRestoresOverlappingInkInDrawingOrder() {
+        // Both long lines cross the dirty rectangle with their endpoints outside it.
+        val line = listOf(InkPoint(.1f, .516f, .5f), InkPoint(.9f, .516f, .5f))
+        val red = Stroke(line, width = .02f, color = 0xffff0000.toInt())
+        val blue = Stroke(line, width = .02f, color = 0x800000ff.toInt())
+        val dot = Stroke(listOf(InkPoint(.5f, .5f, .5f)), width = .02f)
+        withPage(listOf(red, blue, dot)) { view ->
+            val before = view.image()
+            val blend = before.getPixel(500, 516)
+            assertTrue(Color.blue(blend) > Color.red(blend) && Color.red(blend) > 0)
+            view.tools = InkTools(eraser = Eraser.Partial, eraserDiameterDp = 4f)
+            view.send(MotionEvent.ACTION_DOWN, 500f, 500f, .5f)
+            view.send(MotionEvent.ACTION_UP, 500f, 500f, .5f)
+            val after = view.image()
+            assertTrue(Color.alpha(after.getPixel(500, 500)) == 0)
+            for (x in 465..535) assertTrue(after.getPixel(x, 516) == blend)
         }
     }
 

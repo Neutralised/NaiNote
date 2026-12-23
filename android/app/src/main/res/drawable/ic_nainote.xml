@@ -1,6 +1,14 @@
-<vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="48dp" android:height="48dp" android:viewportWidth="48" android:viewportHeight="48">
-    <path android:fillColor="#00685C" android:pathData="M10,3H38Q45,3 45,10V38Q45,45 38,45H10Q3,45 3,38V10Q3,3 10,3Z" />
-    <path android:fillColor="#FFFFFF" android:pathData="M13,35V13H18L30,27V13H35V35H30L18,21V35Z" />
-    <path android:fillColor="#FFB967" android:pathData="M30,8H35V11H30Z" />
-</vector>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- The mask shows the middle 72 of 108 dp. Keep the artwork beyond its edges. -->
+    <background>
+        <layer-list>
+            <item>
+                <shape><solid android:color="#D0CFCD" /></shape>
+            </item>
+            <item>
+                <inset android:drawable="@drawable/nainote_art" android:inset="12%" />
+            </item>
+        </layer-list>
+    </background>
+    <foreground android:drawable="@android:color/transparent" />
+</adaptive-icon>

@@ -203,7 +203,12 @@ impl Store {
             // The edit is already durably saved; skip failed background compaction.
             let _ = self.maybe_compact();
         }
-        self.session.as_ref().ok_or("open a note")?.view()
+        let session = self.session.as_mut().ok_or("open a note")?;
+        if op == "edit" {
+            session.edit_view()
+        } else {
+            session.view()
+        }
     }
     fn maybe_compact(&mut self) -> Result<()> {
         let Some(session) = self.session.as_mut() else {
@@ -267,7 +272,8 @@ mod tests {
         let list: Value = serde_json::from_str(&host.execute("list", "", 4.).unwrap()).unwrap();
         assert_eq!(list[1][0]["title"], "B");
         let reopened: Value = serde_json::from_str(&host.execute("open", id, 5.).unwrap()).unwrap();
-        assert_eq!(reopened["pages"], drawn["pages"]);
+        assert_eq!(reopened["pages"][0]["ink"][0], drawn["appended"]);
+        assert_eq!(reopened["pages"][0]["id"], drawn["page"]);
         assert_eq!(reopened["entry"], drawn["entry"]);
         assert_eq!(reopened["undo"], false);
     }
@@ -345,7 +351,7 @@ mod tests {
                  BEGIN SELECT RAISE(ABORT, 'fail_compact_writer'); END;",
             )
             .unwrap();
-        let mut committed = 0usize;
+        let mut committed = Vec::new();
         let mut hit_compaction = false;
         for i in 1..=512usize {
             let y = 0.05 + ((i % 160) as f64) * 0.005;
@@ -363,8 +369,8 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-            committed += 1;
-            assert_eq!(view["pages"][0]["ink"].as_array().unwrap().len(), committed);
+            assert!(view.get("pages").is_none());
+            committed.push(view["appended"].clone());
             if let Err(error) = host.maybe_compact() {
                 assert!(error.to_string().contains("fail_compact_writer"), "{error}");
                 hit_compaction = true;
@@ -379,10 +385,7 @@ mod tests {
         let mut host = Store::open(folder.path().into()).unwrap();
         let recovered: Value =
             serde_json::from_str(&host.execute("open", &id, 600.).unwrap()).unwrap();
-        assert_eq!(
-            recovered["pages"][0]["ink"].as_array().unwrap().len(),
-            committed
-        );
+        assert_eq!(recovered["pages"][0]["ink"].as_array().unwrap(), &committed);
 
         // One more edit triggers compaction cleanly and preserves all strokes across reopen.
         let pen = json!({
@@ -394,16 +397,13 @@ mod tests {
         });
         let last: Value =
             serde_json::from_str(&host.execute("edit", &pen.to_string(), 601.).unwrap()).unwrap();
-        assert_eq!(
-            last["pages"][0]["ink"].as_array().unwrap().len(),
-            committed + 1
-        );
+        committed.push(last["appended"].clone());
         assert_eq!(last["entry"]["position"], 0);
         drop(host);
 
         let mut host = Store::open(folder.path().into()).unwrap();
         let reopened: Value =
             serde_json::from_str(&host.execute("open", &id, 602.).unwrap()).unwrap();
-        assert_eq!(reopened["pages"], last["pages"]);
+        assert_eq!(reopened["pages"][0]["ink"].as_array().unwrap(), &committed);
     }
 }

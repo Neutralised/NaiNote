@@ -341,8 +341,16 @@ function go(n: number) {
 function edit(action: Edit) {
   if (!writable.value) return
   void run(async () => {
-    const view = await client.edit(action)
-    await show(view)
+    const result = await client.edit(action)
+    if ('appended' in result) {
+      const previous = current.value!
+      const pages = previous.pages.map((p) =>
+        p.id === result.page ? { ...p, ink: [...p.ink, result.appended] } : p,
+      )
+      current.value = { ...previous, pages, entry: result.entry, undo: result.undo, redo: result.redo }
+      status.value = '已保存到本机'
+    } else await show(result)
+    const view = current.value!
     if (action.type === 'add') go(view.pages.length - 1)
     entries.value = [
       { ...selected.value!, ...view.entry },

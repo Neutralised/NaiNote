@@ -204,7 +204,7 @@ function redrawInk() {
 // Single watcher for ink canvas sizing + rendering (no double-draw).
 watch(
   [width, near, () => props.page],
-  ([w, isNear, page]) => {
+  ([w, isNear, page], [, wasNear, prev]) => {
     if (!isNear) {
       renderedStrokes = []
       strokeIndex.clear()
@@ -212,13 +212,21 @@ watch(
       return
     }
     if (!w || !ink.value || !preview.value) return
-    syncStrokes(page.ink)
     const [cw, ch] = pageSize(w)
-    ensureSize(ink.value, cw, ch)
+    const resized = ensureSize(ink.value, cw, ch)
+    const append = !resized && wasNear && prev.id === page.id && prev.rotation === page.rotation &&
+      prev.ink.length === renderedStrokes.length && page.ink.length === prev.ink.length + 1 &&
+      prev.ink.every((stroke, i) => stroke === page.ink[i])
+    if (append) {
+      const stroke = buildStroke(page.ink[prev.ink.length])
+      strokeIndex.set(stroke.id, renderedStrokes.length)
+      renderedStrokes.push(stroke)
+      hasInk.value ||= stroke.parts.length > 0
+    } else syncStrokes(page.ink)
     if (!gesture && !holdingPreview && ensureSize(preview.value, cw, ch)) {
       previewDirty = false
     }
-    draw(ink.value, renderedStrokes)
+    draw(ink.value, append ? renderedStrokes.slice(-1) : renderedStrokes, append)
     // Immediately keep detailInk in sync on stroke commit / undo / redo without waiting 120ms.
     if (detailActive.value && lastDetailCrop && needsHighResDetail(w)) {
       paintDetailInk(lastDetailCrop)

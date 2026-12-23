@@ -8,6 +8,7 @@ import {
   type Events,
   type InkDelta,
   type View,
+  type EditResult,
 } from './types'
 const COMPACT_EDITS = 128
 const COMPACT_BYTES = 2 * 1024 * 1024
@@ -97,11 +98,13 @@ export async function connect(events: Events): Promise<Client> {
     logBytes = records.reduce((sum, r, pos) => (pos === 0 ? 0 : sum + r.length), 0)
     return JSON.parse(next.read()) as View
   }
-  async function commit(): Promise<View> {
+  function commit(): Promise<View>
+  function commit(edit: true): Promise<EditResult>
+  async function commit(edit = false): Promise<EditResult> {
     if (!active || !release) throw Error('本页只读')
     unsaved = true
     try {
-      const view: View = JSON.parse(active.read()),
+      const view: EditResult = JSON.parse(edit ? active.read_edit() : active.read()),
         entry = view.entry
       const bytes = new Uint8Array(active.update()),
         sha = await hash(bytes.buffer)
@@ -222,7 +225,7 @@ export async function connect(events: Events): Promise<Client> {
     },
     async edit(action) {
       if (!active || !release) throw Error('本页只读')
-      return active.apply(JSON.stringify(action), Date.now()) ? commit() : JSON.parse(active.read())
+      return active.apply(JSON.stringify(action), Date.now()) ? commit(true) : JSON.parse(active.read())
     },
     async erasePreview(batch: EraseBatch) {
       if (!active || !release) throw Error('本页只读')

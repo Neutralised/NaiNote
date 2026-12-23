@@ -6,6 +6,7 @@ import {
   type DirectoryItem,
   type InkDelta,
   type View,
+  type EditResult,
   type Events,
 } from './types'
 async function call<T = View>(op: string, arg = ''): Promise<T> {
@@ -21,7 +22,7 @@ export async function connect(_events: Events): Promise<Client> {
       if (file) seed.asset = await invoke<string>('import_asset', await file.arrayBuffer())
       return call('create', JSON.stringify(seed))
     },
-    edit: (action) => call('edit', JSON.stringify(action)),
+    edit: (action) => call<EditResult>('edit', JSON.stringify(action)),
     erasePreview: (batch) => call<InkDelta[]>('erase_preview', JSON.stringify(batch)),
     cancelErase: () => call<InkDelta[]>('cancel_erase'),
     retry: () => call('retry'),

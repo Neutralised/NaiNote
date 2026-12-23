@@ -101,15 +101,12 @@ function component(path: Path2D, tips: Point[]) {
 }
 
 export function sameTips(a: Point[], b: Point[]): boolean {
-  const n = a.length
-  if (n !== b.length) return false
-  if (n === 0) return true
-  const a0 = a[0],
-    b0 = b[0]
-  if (a0[0] !== b0[0] || a0[1] !== b0[1] || a0[2] !== b0[2]) return false
-  const al = a[n - 1],
-    bl = b[n - 1]
-  return al[0] === bl[0] && al[1] === bl[1] && al[2] === bl[2]
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (a[i][0] !== b[i][0] || a[i][1] !== b[i][1] || a[i][2] !== b[i][2]) return false
+  }
+  return true
 }
 
 function buildPart(tips: Point[]): CachedPart | null {
@@ -188,16 +185,11 @@ export function strokeDamage(
     if (clipped) return clipped
   }
   let dirty: Bounds | undefined
-  for (const p of prev.parts) {
-    if (!next.parts.some((q) => sameTips(p.tips, q.tips))) {
-      dirty = unionBounds(dirty, p.bounds)
-    }
-  }
-  for (const q of next.parts) {
-    if (!prev.parts.some((p) => sameTips(p.tips, q.tips))) {
-      dirty = unionBounds(dirty, q.bounds)
-    }
-  }
+  // buildStroke retains identical parts by reference, including during cancellation.
+  const before = new Set(prev.parts)
+  const after = new Set(next.parts)
+  for (const part of before) if (!after.has(part)) dirty = unionBounds(dirty, part.bounds)
+  for (const part of after) if (!before.has(part)) dirty = unionBounds(dirty, part.bounds)
   return dirty ?? null
 }
 
@@ -221,10 +213,9 @@ function drawCachedStroke(ctx: CanvasRenderingContext2D, stroke: CachedStroke, c
   ctx.fill(combinedPath(stroke))
 }
 
-export function draw(canvas: HTMLCanvasElement, strokes: CachedStroke[]) {
+export function draw(canvas: HTMLCanvasElement, strokes: CachedStroke[], append = false) {
   const ctx = ctx2d(canvas)
-  ctx.setTransform(1, 0, 0, 1, 0, 0)
-  ctx.clearRect(0, 0, canvas.width, canvas.height)
+  if (!append) clearCanvas(canvas)
   if (!strokes.length) return
   ctx.setTransform(canvas.width, 0, 0, canvas.width, 0, 0)
   for (const stroke of strokes) drawCachedStroke(ctx, stroke)

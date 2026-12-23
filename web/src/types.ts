@@ -23,6 +23,7 @@ export type Sheet = {
   ink: Ink[]
 }
 export type View = { entry: Header; pages: Sheet[]; undo: boolean; redo: boolean }
+export type EditResult = View | (Pick<View, 'entry' | 'undo' | 'redo'> & { page: string; appended: Ink })
 export type Source = { bounds: number[]; unit: number; rotation: number }
 export type Seed = { title: string; pages: Source[]; asset: string | null; blankPages?: number }
 export type Edit =
@@ -54,7 +55,7 @@ export interface Client {
   list(): Promise<Entry[]>
   create(seed: Seed, data?: File): Promise<View>
   open(id: string): Promise<View>
-  edit(action: Edit): Promise<View>
+  edit(action: Edit): Promise<EditResult>
   erasePreview(batch: EraseBatch): Promise<InkDelta[]>
   cancelErase(): Promise<InkDelta[]>
   retry(): Promise<View>

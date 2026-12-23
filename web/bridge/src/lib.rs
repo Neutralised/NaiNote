@@ -124,6 +124,15 @@ struct Ink {
     color: u32,
     paths: Vec<Vec<[f64; 3]>>,
 }
+impl From<&Stroke> for Ink {
+    fn from(s: &Stroke) -> Self {
+        Self {
+            id: s.object_id.to_string(),
+            color: s.pen.color,
+            paths: s.visible_paths().collect(),
+        }
+    }
+}
 #[derive(Serialize)]
 struct Sheet {
     id: String,
@@ -146,6 +155,7 @@ pub struct Session {
     entry: Entry,
     pending: Vec<u8>,
     pub(crate) title: String,
+    appended: Option<(String, Stroke)>,
     erase_cache: Option<HashMap<Uuid, Stroke>>,
 }
 
@@ -200,6 +210,7 @@ impl Session {
             entry,
             pending,
             title,
+            appended: None,
             erase_cache: None,
         })
     }
@@ -228,6 +239,7 @@ impl Session {
             entry,
             pending: vec![],
             title: String::new(),
+            appended: None,
             erase_cache: None,
         })
     }
@@ -302,6 +314,7 @@ impl Session {
         Ok(serde_json::to_string(&deltas)?)
     }
     pub fn edit(&mut self, action: &str, now: f64) -> Result<bool> {
+        self.appended = None;
         let before = self.doc.version();
         let mut pages_changed = false;
         match serde_json::from_str(action)? {
@@ -324,8 +337,19 @@ impl Session {
                 color,
             } => {
                 let pen = Pen::new(color, width, Pen::default().thinning())?;
-                self.doc
-                    .add_stroke(parse_id(&page)?, points(samples)?, pen)?;
+                let points = points(samples)?;
+                let object_id = self.doc.add_stroke(parse_id(&page)?, points.clone(), pen)?;
+                self.appended = Some((
+                    page,
+                    Stroke {
+                        object_id,
+                        points,
+                        pen,
+                        creation_undone: false,
+                        erased_by: BTreeSet::new(),
+                        partial_erases: BTreeMap::new(),
+                    },
+                ));
             }
             Action::Erase {
                 page,
@@ -382,6 +406,27 @@ impl Session {
         self.entry.position = 0;
         self.pending.clear();
     }
+    /// A pen edit appends exactly one object. Open and retry always read the full view.
+    pub fn edit_view(&mut self) -> Result<String> {
+        let Some((page, stroke)) = self.appended.take() else {
+            return self.view();
+        };
+        #[derive(Serialize)]
+        struct Append<'a> {
+            entry: &'a Entry,
+            page: String,
+            appended: Ink,
+            undo: bool,
+            redo: bool,
+        }
+        Ok(serde_json::to_string(&Append {
+            entry: &self.entry,
+            page,
+            appended: Ink::from(&stroke),
+            undo: self.doc.can_undo(),
+            redo: self.doc.can_redo(),
+        })?)
+    }
     pub fn view(&self) -> Result<String> {
         let note = self.doc.view()?;
         let pages = note
@@ -394,14 +439,7 @@ impl Session {
                     PageKind::Pdf(src) => Some(src.page_index),
                     _ => None,
                 },
-                ink: p
-                    .visible_strokes()
-                    .map(|s| Ink {
-                        id: s.object_id.to_string(),
-                        color: s.pen.color,
-                        paths: s.visible_paths().collect(),
-                    })
-                    .collect(),
+                ink: p.visible_strokes().map(Ink::from).collect(),
             })
             .collect();
         Ok(serde_json::to_string(&View {
@@ -438,6 +476,9 @@ mod browser {
         }
         pub fn abort_erase(&mut self) -> std::result::Result<String, String> {
             self.cancel_erase().map_err(|e| e.to_string())
+        }
+        pub fn read_edit(&mut self) -> std::result::Result<String, String> {
+            self.edit_view().map_err(|e| e.to_string())
         }
         pub fn read(&self) -> std::result::Result<String, String> {
             self.view().map_err(|e| e.to_string())

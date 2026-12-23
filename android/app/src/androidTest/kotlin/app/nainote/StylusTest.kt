@@ -14,7 +14,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
 import app.nainote.core.NoteSession
-import app.nainote.data.core.toPaper
+import app.nainote.feature.reader.toPaper
 import app.nainote.data.core.toStroke
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout

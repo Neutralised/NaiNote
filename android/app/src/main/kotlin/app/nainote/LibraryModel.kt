@@ -18,6 +18,7 @@ import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.isActive
 
@@ -29,8 +30,6 @@ class LibraryModel @JvmOverloads constructor(
     app: Application, private val library: NoteLibrary = NoteLibrary(app)
 ) : AndroidViewModel(app) {
     private var current: ReaderSession? = null
-    private var currentLease: OpenedNote? = null
-    private val pendingImports = ArrayDeque<Uri>()
     internal var editor by mutableStateOf<OpenNote?>(null)
         private set
     var tools by mutableStateOf(InkTools())
@@ -44,7 +43,7 @@ class LibraryModel @JvmOverloads constructor(
     var verifiedName by mutableStateOf<String?>(null)
         private set
 
-    init { refresh() }
+    private val initialRefresh: Job? = change { null }
 
     private fun failed(e: Exception) {
         if (e is CancellationException) throw e
@@ -57,27 +56,23 @@ class LibraryModel @JvmOverloads constructor(
         }
     }
 
-    private fun operation(block: suspend () -> Unit) {
-        if (!viewModelScope.isActive || busy || current != null) return
+    private fun operation(block: suspend () -> Unit): Job? {
+        if (!viewModelScope.isActive || busy || current != null) return null
         busy = true
         error = null
         verifiedName = null
-        viewModelScope.launch {
+        return viewModelScope.launch {
             try {
                 block()
             } catch (e: Exception) {
                 failed(e)
             } finally {
-                if (current == null) {
-                    val next = if (viewModelScope.isActive) pendingImports.removeFirstOrNull() else null
-                    busy = false
-                    if (next != null) importPdf(next)
-                }
+                if (current == null) busy = false
             }
         }
     }
 
-    private fun change(block: suspend () -> LibraryEntry?) = operation {
+    private fun change(block: suspend () -> LibraryEntry?): Job? = operation {
         val created = block()
         if (created != null) {
             entries = listOf(created) + entries.filterNot { it.docId == created.docId }
@@ -87,27 +82,28 @@ class LibraryModel @JvmOverloads constructor(
         }
     }
 
-    fun verify(entry: LibraryEntry) = operation {
-        library.verifyPdf(entry.docId)
-        verifiedName = entry.name
+    fun verify(entry: LibraryEntry) {
+        operation {
+            library.verifyPdf(entry.docId)
+            verifiedName = entry.name
+        }
     }
 
-    fun refresh() = change { null }
-    fun create(name: String, pages: Int) = change { library.create(name, pages) }
+    fun refresh() { change { null } }
+    fun create(name: String, pages: Int) { change { library.create(name, pages) } }
 
     fun importPdf(uri: Uri) {
         if (!viewModelScope.isActive) return
-        if (busy || current != null) {
-            if (current == null || current!!.closing) pendingImports.addLast(uri)
-            return
+        viewModelScope.launch {
+            initialRefresh?.join()
+            change { library.importPdf(uri) }
         }
-        change { library.importPdf(uri) }
     }
 
-    fun rename(id: String, name: String) = change { library.rename(id, name); null }
-    fun trash(entry: LibraryEntry) = change { library.trash(entry.docId, !entry.trashed); null }
+    fun rename(id: String, name: String) { change { library.rename(id, name); null } }
+    fun trash(entry: LibraryEntry) { change { library.trash(entry.docId, !entry.trashed); null } }
 
-    fun open(entry: LibraryEntry) = operation { startEditor(entry) }
+    fun open(entry: LibraryEntry) { operation { startEditor(entry) } }
 
     private fun startEditor(entry: LibraryEntry) {
         val reader = ReaderSession()
@@ -116,13 +112,9 @@ class LibraryModel @JvmOverloads constructor(
         CoroutineScope(Dispatchers.Main.immediate).launch {
             var opened: OpenedNote? = null
             try {
-                val handle = library.open(entry.docId)
+                val handle = library.open(entry.docId) { reader.closing }
                 opened = handle
-                currentLease = handle
-                if (reader.closing) {
-                    handle.beginClose()
-                    return@launch
-                }
+                if (reader.closing) return@launch
                 reader.run(handle.local) { note ->
                     check(note.sheets.size == handle.entry.pages && if (handle.pdfHash == null) note.pages.isEmpty() else
                         note.pages.size == handle.entry.pages && note.pages.all { it.source.hash == handle.pdfHash }) { "笔记页面与目录不符" }
@@ -134,15 +126,10 @@ class LibraryModel @JvmOverloads constructor(
                 failed(e)
             } finally {
                 opened?.release()
-                currentLease = null
                 editor = null
                 current = null
                 busy = false
-                if (viewModelScope.isActive) {
-                    val next = pendingImports.removeFirstOrNull()
-                    if (next != null) importPdf(next)
-                    else if (error == null) refresh()
-                }
+                if (viewModelScope.isActive && error == null) refresh()
             }
         }
     }
@@ -154,13 +141,8 @@ class LibraryModel @JvmOverloads constructor(
         } else if (note.reader.ink.busy || note.reader.ink.editing) return
         busy = true
         editor = null
-        currentLease?.beginClose()
         note.reader.close()
     }
 
-    override fun onCleared() {
-        pendingImports.clear()
-        currentLease?.beginClose()
-        current?.close()
-    }
+    override fun onCleared() { current?.close() }
 }

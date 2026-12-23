@@ -5,14 +5,13 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import app.nainote.core.validNoteTitle
 import app.nainote.core.NoteSession
-import app.nainote.core.Paper
 import app.nainote.core.WorkspaceSession
 import app.nainote.core.DirectoryCheckpoint
 import java.util.concurrent.Callable
 import app.nainote.feature.reader.PDF_CHANGED
-import app.nainote.feature.reader.PdfSource
 import app.nainote.feature.reader.fingerprint
 import app.nainote.feature.reader.matchesPdfHash
+import app.nainote.feature.reader.toPaper
 import app.nainote.feature.reader.withPdf
 import java.io.File
 import java.io.IOException
@@ -33,18 +32,12 @@ internal class OpenedNote(
     val file: File?,
     val local: LocalNote,
     val pdfHash: String?,
-    private val markClosing: () -> Unit,
     private val releaseLease: () -> Unit,
 ) {
-    fun beginClose() = markClosing()
     fun release() = releaseLease()
 }
 
 private const val WORKSPACE = "workspace"
-
-private fun PdfSource.toPaper() = Paper.Pdf(hash, pageIndex.toUInt(),
-    listOf(viewBox.x0, viewBox.y0, viewBox.x1, viewBox.y1).map { it.toDouble() },
-    userUnit.toDouble(), rotation)
 
 /** One local catalog. The title belongs to the directory, never to the Loro body. */
 class NoteLibrary(context: Context, private val database: String = "preview.db") {
@@ -193,13 +186,13 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
         }
     }
 
-    internal suspend fun open(id: String): OpenedNote {
+    internal suspend fun open(id: String, isClosing: () -> Boolean): OpenedNote {
         // The editor drains accepted gestures before releasing the writer on close.
         val key = database to id
-        val owner = WriterLease()
+        val owner = WriterLease(isClosing)
         while (true) {
             val previous = synchronized(writers) { writers.putIfAbsent(key, owner) } ?: break
-            check(previous.closing) { "笔记正在其他窗口中编辑，请稍后重试" }
+            check(previous.isClosing()) { "笔记正在其他窗口中编辑，请稍后重试" }
             previous.released.await()
         }
         val release = {
@@ -218,7 +211,7 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
                 val asset = journal.asset(id)
                 check(entry.pdf == (asset != null) && journal.head(id)?.docId == id) { "笔记记录不完整" }
                 val file = asset?.original()
-                OpenedNote(entry, file, LocalNote(db, id, asset), asset?.hash, { owner.closing = true }, release)
+                OpenedNote(entry, file, LocalNote(db, id, asset), asset?.hash, release)
             }
         } catch (error: Throwable) {
             release()
@@ -226,8 +219,7 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
         }
     }
 
-    private class WriterLease {
-        @Volatile var closing = false
+    private class WriterLease(val isClosing: () -> Boolean) {
         val released = CompletableDeferred<Unit>()
     }
 

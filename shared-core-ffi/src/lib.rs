@@ -536,12 +536,7 @@ impl WorkspaceSession {
     }
 
     pub fn entries(&self) -> Result<Vec<DirectoryEntry>> {
-        Ok(self
-            .doc()?
-            .entries()
-            .iter()
-            .map(directory_entry)
-            .collect())
+        Ok(self.doc()?.entries().iter().map(directory_entry).collect())
     }
 
     pub fn entry(&self, doc_id: String) -> Result<Option<DirectoryEntry>> {

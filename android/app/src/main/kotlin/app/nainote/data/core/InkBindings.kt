@@ -3,17 +3,11 @@ package app.nainote.data.core
 import app.nainote.core.InkPen
 import app.nainote.core.InkStroke
 import app.nainote.core.NoteSession
-import app.nainote.core.Paper
 import app.nainote.feature.ink.Freehand
 import app.nainote.feature.ink.PointCodec
 import app.nainote.feature.ink.InkChange
 import app.nainote.feature.ink.Eraser
 import app.nainote.feature.ink.Stroke
-import app.nainote.feature.reader.PdfSource
-
-fun PdfSource.toPaper() = Paper.Pdf(hash, pageIndex.toUInt(),
-    listOf(viewBox.x0, viewBox.y0, viewBox.x1, viewBox.y1).map { it.toDouble() },
-    userUnit.toDouble(), rotation)
 
 private fun Stroke.pen() = InkPen(color.toUInt(), width, brush.thinning)
 

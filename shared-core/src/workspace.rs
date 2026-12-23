@@ -1,6 +1,6 @@
 //! Local root-level notes in the schema-v1 workspace. No remote import or purge yet.
 use crate::{Error, Result, Uuid, VersionVector, schema};
-use loro::{ExportMode, LoroDoc, LoroMap, LoroValue};
+use loro::{ExportMode, LoroDoc, LoroMap, LoroValue, TreeID};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,6 +12,7 @@ pub struct WorkspaceEntry {
 
 pub struct WorkspaceDoc {
     doc: LoroDoc,
+    nodes: Vec<TreeID>,
     entries: Vec<WorkspaceEntry>,
 }
 
@@ -24,6 +25,7 @@ impl WorkspaceDoc {
         doc.commit();
         Ok(Self {
             doc,
+            nodes: Vec::new(),
             entries: Vec::new(),
         })
     }
@@ -42,8 +44,12 @@ impl WorkspaceDoc {
             return Err(Error::Invalid("workspace writer"));
         }
         doc.set_peer_id(peer)?;
-        let entries = Self::parse_entries(&doc)?;
-        Ok(Self { doc, entries })
+        let (nodes, entries) = Self::parse_entries(&doc)?;
+        Ok(Self {
+            doc,
+            nodes,
+            entries,
+        })
     }
 
     pub fn snapshot(&self) -> Result<Vec<u8>> {
@@ -65,52 +71,52 @@ impl WorkspaceDoc {
         self.entries.iter().find(|entry| entry.doc_id == id)
     }
 
-    fn parse_entries(doc: &LoroDoc) -> Result<Vec<WorkspaceEntry>> {
+    fn parse_entries(doc: &LoroDoc) -> Result<(Vec<TreeID>, Vec<WorkspaceEntry>)> {
         let tree = doc.get_tree("entries");
         let roots = tree.roots();
         if roots.len() != tree.nodes().len() {
             return Err(Error::UnsupportedFeature("nested workspace"));
         }
         let mut ids = HashSet::new();
-        roots
-            .into_iter()
-            .map(|node| {
-                let map = tree.get_meta(node)?;
-                let fields = map.get_value();
-                if fields["kind"].as_string().map(|s| s.as_str()) != Some("note") {
-                    return Err(Error::UnsupportedFeature("workspace entry"));
-                }
-                schema::exact_fields(
-                    &fields,
-                    &["kind", "docId", "name", "trashed"],
-                    "workspace entry",
-                )?;
-                let doc_id = schema::id(&map, "docId")?;
-                if !ids.insert(doc_id) {
-                    return Err(Error::Invalid("duplicate note"));
-                }
-                let name = Self::parse_title(schema::string(&fields["name"])?)?.to_owned();
-                let LoroValue::Bool(trashed) = fields["trashed"] else {
-                    return Err(Error::Invalid("trashed"));
-                };
-                Ok(WorkspaceEntry {
-                    doc_id,
-                    name,
-                    trashed,
-                })
-            })
-            .collect()
+        let mut nodes = Vec::with_capacity(roots.len());
+        let mut entries = Vec::with_capacity(roots.len());
+        for node in roots {
+            let map = tree.get_meta(node)?;
+            let fields = map.get_value();
+            if fields["kind"].as_string().map(|s| s.as_str()) != Some("note") {
+                return Err(Error::UnsupportedFeature("workspace entry"));
+            }
+            schema::exact_fields(
+                &fields,
+                &["kind", "docId", "name", "trashed"],
+                "workspace entry",
+            )?;
+            let doc_id = schema::id(&map, "docId")?;
+            if !ids.insert(doc_id) {
+                return Err(Error::Invalid("duplicate note"));
+            }
+            let name = Self::parse_title(schema::string(&fields["name"])?)?.to_owned();
+            let LoroValue::Bool(trashed) = fields["trashed"] else {
+                return Err(Error::Invalid("trashed"));
+            };
+            nodes.push(node);
+            entries.push(WorkspaceEntry {
+                doc_id,
+                name,
+                trashed,
+            });
+        }
+        Ok((nodes, entries))
     }
 
-    fn find(&self, id: Uuid) -> Result<Option<LoroMap>> {
-        let tree = self.doc.get_tree("entries");
-        for node in tree.roots() {
-            let map = tree.get_meta(node)?;
-            if schema::id(&map, "docId")? == id {
-                return Ok(Some(map));
-            }
-        }
-        Ok(None)
+    fn locate(&self, id: Uuid) -> Result<(usize, LoroMap)> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|entry| entry.doc_id == id)
+            .ok_or(Error::Invalid("missing note"))?;
+        let map = self.doc.get_tree("entries").get_meta(self.nodes[pos])?;
+        Ok((pos, map))
     }
 
     pub fn parse_title(value: &str) -> Result<&str> {
@@ -128,7 +134,7 @@ impl WorkspaceDoc {
         Ok(name)
     }
 
-    fn edit(&mut self, action: impl FnOnce(&LoroDoc) -> Result<()>) -> Result<()> {
+    fn edit<T>(&mut self, action: impl FnOnce(&LoroDoc) -> Result<T>) -> Result<T> {
         let before = self.doc.oplog_frontiers();
         let result = action(&self.doc);
         self.doc.commit();
@@ -146,44 +152,36 @@ impl WorkspaceDoc {
         if self.entry(id).is_some() {
             return Err(Error::Invalid("duplicate note"));
         }
-        self.edit(|doc| {
+        let node = self.edit(|doc| {
             let tree = doc.get_tree("entries");
-            let map = tree.get_meta(tree.create(None)?)?;
+            let node = tree.create(None)?;
+            let map = tree.get_meta(node)?;
             map.insert("kind", "note")?;
             map.insert("docId", id.to_string())?;
             map.insert("name", name)?;
             map.insert("trashed", false)?;
-            Ok(())
+            Ok(node)
         })?;
         let entry = WorkspaceEntry {
             doc_id: id,
             name: name.to_owned(),
             trashed: false,
         };
+        self.nodes.push(node);
         self.entries.push(entry.clone());
         Ok(entry)
     }
 
     pub fn rename(&mut self, id: Uuid, name: &str) -> Result<()> {
         let name = Self::parse_title(name)?;
-        let pos = self
-            .entries
-            .iter()
-            .position(|entry| entry.doc_id == id)
-            .ok_or(Error::Invalid("missing note"))?;
-        let map = self.find(id)?.ok_or(Error::Invalid("missing note"))?;
+        let (pos, map) = self.locate(id)?;
         self.edit(|_| Ok(map.insert("name", name)?))?;
         self.entries[pos].name = name.to_owned();
         Ok(())
     }
 
     pub fn set_trashed(&mut self, id: Uuid, trashed: bool) -> Result<()> {
-        let pos = self
-            .entries
-            .iter()
-            .position(|entry| entry.doc_id == id)
-            .ok_or(Error::Invalid("missing note"))?;
-        let map = self.find(id)?.ok_or(Error::Invalid("missing note"))?;
+        let (pos, map) = self.locate(id)?;
         self.edit(|_| Ok(map.insert("trashed", trashed)?))?;
         self.entries[pos].trashed = trashed;
         Ok(())

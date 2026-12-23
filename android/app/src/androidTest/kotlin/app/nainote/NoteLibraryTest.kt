@@ -1,6 +1,9 @@
 package app.nainote
 
 import android.app.Application
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
 import android.net.Uri
@@ -169,6 +172,31 @@ class NoteLibraryTest {
                 first.close()
                 second.close()
                 idle()
+            }
+        }
+    }
+
+    @Test fun clearingViewModelDuringOpenHandsOffImmediatelyToNextWriter() = runBlocking {
+        val entry = library().create("early-close")
+        withContext(Dispatchers.Main) {
+            val app = storage.context.applicationContext as Application
+            val store = ViewModelStore()
+            val first = ViewModelProvider(store, object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T = LibraryModel(app, library()) as T
+            })[LibraryModel::class.java]
+            val second = LibraryModel(app, library())
+            withTimeout(10000) { while (first.busy || second.busy) delay(10) }
+            try {
+                first.open(entry)
+                store.clear()
+                second.open(entry)
+                withTimeout(10000) { while (second.busy) delay(10) }
+                assertNull(second.error)
+                assertEquals(entry.docId, second.editor?.entry?.docId)
+            } finally {
+                second.close()
+                withTimeout(10000) { while (second.busy) delay(10) }
             }
         }
     }

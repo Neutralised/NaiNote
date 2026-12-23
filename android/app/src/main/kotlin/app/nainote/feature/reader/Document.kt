@@ -1,5 +1,7 @@
 package app.nainote.feature.reader
 
+import app.nainote.core.Paper
+
 /** Read projection of the units and resolved blocks supplied by the document core. */
 sealed interface NoteUnit {
     val unitId: String
@@ -23,6 +25,10 @@ data class PdfSource(val hash: String, val pageIndex: Int, val viewBox: ViewBox,
         require(userUnit.isFinite() && userUnit > 0 && width / height in .1f..10f)
     }
 }
+
+fun PdfSource.toPaper() = Paper.Pdf(hash, pageIndex.toUInt(),
+    listOf(viewBox.x0, viewBox.y0, viewBox.x1, viewBox.y1).map { it.toDouble() },
+    userUnit.toDouble(), rotation)
 
 sealed interface WritingPage : NoteUnit {
     val space: PageSpace

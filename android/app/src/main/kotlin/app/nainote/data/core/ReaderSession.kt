@@ -18,6 +18,7 @@ import app.nainote.feature.reader.ViewBox
 import app.nainote.feature.reader.MarkdownSection
 import app.nainote.feature.reader.NoteView
 import app.nainote.feature.reader.Page
+import app.nainote.feature.reader.toPaper
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers

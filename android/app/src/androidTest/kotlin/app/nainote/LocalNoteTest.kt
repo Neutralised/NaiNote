@@ -63,26 +63,46 @@ class LocalNoteTest {
         }
     }
 
-    @Test fun failedSaveRollsBackThenRetryPreservesWriterAndSubsequentEdits() {
+    @Test fun failedSaveAndCheckpointRollBackThenRetryPreservesWriterAndSubsequentEdits() {
         val ids = mutableListOf<String>()
         database { db ->
             val store = LocalNote(db, "a", asset)
             val sql = db.openHelper.writableDatabase
-            store.open { addPage(Paper.Blank(1.0)) }.use { core ->
-                val page = core.view().pages.single().unitId
-                repeat(2) {
-                    ids.add(core.appendStroke(page, stroke))
-                    checkNotNull(store.prepare(core))()
-                }
-                ids.add(core.appendStroke(page, stroke))
-                val save = checkNotNull(store.prepare(core))
-                sql.execSQL("CREATE TRIGGER fail BEFORE UPDATE ON writers BEGIN SELECT RAISE(ABORT, 'test'); END")
-                assertThrows(SQLiteException::class.java) { save() }
-                sql.execSQL("DROP TRIGGER fail")
+            fun verifyFailureRecovery(failed: () -> Unit) {
                 LocalNote(db, "a", asset).open { fail("Reimport") }.use { previous ->
                     assertEquals(ids.dropLast(1), previous.view().pages.single().strokes.map { it.objectId })
                 }
-                save()
+                failed()
+            }
+            store.open { addPage(Paper.Blank(1.0)) }.use { core ->
+                val page = core.view().pages.single().unitId
+                ids.add(core.appendStroke(page, stroke))
+                val first = checkNotNull(store.prepare(core))
+                sql.execSQL("CREATE TRIGGER fail BEFORE UPDATE ON writers BEGIN SELECT RAISE(ABORT, 'test'); END")
+                try {
+                    assertThrows(SQLiteException::class.java) { first() }
+                } finally {
+                    sql.execSQL("DROP TRIGGER fail")
+                }
+                verifyFailureRecovery(first)
+
+                var failedCheckpoint: (() -> Unit)? = null
+                sql.execSQL("CREATE TRIGGER fail BEFORE UPDATE ON checkpoints BEGIN SELECT RAISE(ABORT, 'test'); END")
+                try {
+                    while (failedCheckpoint == null) {
+                        ids.add(core.appendStroke(page, stroke))
+                        val save = checkNotNull(store.prepare(core))
+                        try {
+                            save()
+                        } catch (_: SQLiteException) {
+                            failedCheckpoint = save
+                        }
+                    }
+                } finally {
+                    sql.execSQL("DROP TRIGGER fail")
+                }
+                verifyFailureRecovery(checkNotNull(failedCheckpoint))
+
                 ids.add(core.appendStroke(page, stroke))
                 checkNotNull(store.prepare(core))()
                 LocalNote(db, "a", asset).open { fail("Reimport") }.use { restored ->

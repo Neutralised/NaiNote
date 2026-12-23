@@ -573,4 +573,11 @@ test('page management rotates ink accurately, reorders, soft-deletes, and restor
   await panel.getByTitle('恢复此页').click()
   await expect(page.locator('.pager')).toContainText('1 / 2')
   await expect(panel.locator('.panel-item').nth(1)).toContainText('90°')
+  await page.reload()
+  await page.locator('nav button').first().click()
+  await page.getByTitle('下一页').click()
+  const restored = page.locator('.sheet').nth(1)
+  await expect.poll(() => restored.getByLabel('已保存笔迹').evaluate((el: HTMLCanvasElement) =>
+    el.getContext('2d')!.getImageData(Math.floor(el.width / 2), Math.floor(el.height / 2), 1, 1).data[3],
+  )).toBe(255)
 })

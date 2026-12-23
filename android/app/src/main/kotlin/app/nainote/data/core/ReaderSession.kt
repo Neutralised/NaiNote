@@ -69,7 +69,11 @@ internal class ReaderSession {
         retry.close()
     }
 
-    val ink = InkSession { change, accept ->
+    val ink = InkSession(::submit)
+
+    private fun submit(change: InkChange, accept: (InkDelta) -> Unit) {
+        // History can remove or rotate the page. Resume input when the new layout is published.
+        if (change is InkChange.History) ink.paused = true
         // A detached view may deliver a final gesture after the worker stops.
         val result = commands.trySend(Command.Edit(change, accept))
         if (!result.isClosed) result.getOrThrow()
@@ -188,7 +192,8 @@ internal class ReaderSession {
 
     // Build the cache off-thread, before the UI can access any of its pages.
     private fun NoteSession.project(template: NoteView?, loadInk: Boolean): NoteView {
-        val sheets = view().pages.filter { !it.creationUndone }.map { sheet ->
+        val source = if (loadInk) view().pages else pageLayout()
+        val sheets = source.filter { !it.creationUndone }.map { sheet ->
             if (loadInk) {
                 val page = ink.page(sheet.unitId)
                 for (stroke in sheet.strokes) page.add(stroke.toStroke())
@@ -206,12 +211,22 @@ internal class ReaderSession {
         }
         if (template == null) return NoteView(sheets)
         // Debug fixtures interleave read-only Markdown sections with their PDF pages.
-        val visibleSheets = sheets.filter { it.hiddenBy.isEmpty() }
-        check(visibleSheets.size == template.pages.size) { "本地页数与样本不符" }
-        val pages = visibleSheets.iterator()
-        return NoteView(template.visible.map { unit ->
-            if (unit is MarkdownSection) unit else pages.next().also {
-                check(unit is Page && it is Page && unit.source == it.source) { "本地页面与样本不符" }
+        // Keep fixture annotations with their source page across moves and soft deletion.
+        val sections = mutableMapOf<PdfSource?, MutableList<MarkdownSection>>()
+        var anchor: PdfSource? = null
+        for (unit in template.visible) when (unit) {
+            is Page -> anchor = unit.source
+            is MarkdownSection -> sections.getOrPut(anchor) { mutableListOf() }.add(unit)
+            is BlankPage -> Unit
+        }
+        check(sheets.filterIsInstance<Page>().map { it.source }.toSet() == template.pages.map { it.source }.toSet()) {
+            "本地页面与样本不符"
+        }
+        return NoteView(buildList {
+            addAll(sections[null].orEmpty())
+            for (sheet in sheets) {
+                add(sheet)
+                if (sheet is Page && sheet.hiddenBy.isEmpty()) addAll(sections[sheet.source].orEmpty())
             }
         })
     }

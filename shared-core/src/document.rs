@@ -87,6 +87,11 @@ impl NoteDoc {
         }
     }
 
+    /// Current order, visibility and paper metadata only. Stroke lists are intentionally empty.
+    pub fn page_layout(&self) -> Result<NoteView> {
+        schema::page_layout(self.replica.raw_doc())
+    }
+
     pub fn version(&self) -> VersionVector {
         self.replica.version()
     }

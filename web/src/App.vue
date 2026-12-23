@@ -171,6 +171,7 @@ async function show(view: View) {
   writable.value = client.writable
   if (changed) {
     clearThumbCache()
+    navigationTop = undefined
     page.value = 0
     zoom.value = 100
     pagePanel.value = false
@@ -192,7 +193,16 @@ async function show(view: View) {
     if (innerWidth <= 850) sidebar.value = false
     navigationTop = undefined
     reader.value?.scrollTo(0, 0)
-  } else page.value = Math.max(0, Math.min(page.value, view.pages.length - 1))
+  } else {
+    // A delete can clamp scrollTop before the next scroll event. Keep the selected
+    // sheet by identity, or navigate to its neighbour when that sheet disappeared.
+    const selectedId = prevView?.pages[page.value]?.id
+    if (!view.pages.length) page.value = 0
+    else if (view.pages[page.value]?.id !== selectedId) {
+      const index = view.pages.findIndex((p) => p.id === selectedId)
+      go(index >= 0 ? index : Math.min(page.value, view.pages.length - 1))
+    }
+  }
   status.value = writable.value ? '已保存到本机' : '只读 · 其他标签页正在编辑'
 }
 let refreshPending = false
@@ -343,6 +353,7 @@ function go(n: number) {
   if (writing.value || !current.value || n < 0 || n >= current.value.pages.length) return
   page.value = n
   void nextTick(() => {
+    if (page.value !== n) return
     const el = pageEls[n]
     if (el && reader.value) {
       const pane = reader.value

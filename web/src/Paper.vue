@@ -8,6 +8,7 @@ import {
   drawDetail,
   drawEraserCursor,
   drawPreview,
+  drawPreviewSegment,
   repair,
   repairDetail,
   strokeDamage,
@@ -385,6 +386,7 @@ type EraseGesture = {
   page: string
   partial: boolean
   radius: number
+  window: [number, number, number, number] | undefined
   pending: Point[]
   last: Point | undefined
   prevFlushed: Point | undefined
@@ -444,6 +446,7 @@ async function flushErase(g: EraseGesture) {
       samples,
       partial: g.partial,
       radius: g.radius,
+      window: g.window,
     })
     applyDeltas(deltas, g.partial ? { samples: hintSamples, radius: g.radius } : undefined)
   })()
@@ -470,6 +473,16 @@ function preparePreviewViewport(rect: DOMRect): PreviewViewport {
   const [cw, ch] = pageSize(rect.width)
   ensureSize(c, cw, ch)
   return { fullW: cw, cropX: 0, cropY: 0 }
+}
+
+function eraseWindow(rect: DOMRect): [number, number, number, number] | undefined {
+  const crop = computeViewportCrop(rect, 0, 4096)
+  if (!crop) return undefined
+  const l = Math.max(0, crop.leftF)
+  const t = Math.max(0, crop.topF * props.page.height)
+  const r = Math.min(1, crop.rightF)
+  const b = Math.min(props.page.height, crop.bottomF * props.page.height)
+  return l < r && t < b ? [l, t, r, b] : undefined
 }
 
 function start(e: PointerEvent) {
@@ -511,6 +524,7 @@ function start(e: PointerEvent) {
       page,
       partial: props.tool === 'partial',
       radius: props.eraserDiameter / 2 / rect.width,
+      window: eraseWindow(rect),
       pending: [],
       last: undefined,
       prevFlushed: undefined,
@@ -535,13 +549,27 @@ function sample(e: PointerEvent) {
   const events = e.getCoalescedEvents?.()
   const list = events?.length ? events : [e]
   if (gesture.type === 'pen') {
+    const startIdx = gesture.samples.length
     for (const p of list) {
       const x = (p.clientX - rect.left) / rect.width
       const y = (p.clientY - rect.top) / rect.width
       gesture.samples.push([x, y, pressureOf(p)])
     }
-    previewDirty = true
-    drawPreview(c, gesture.samples, gesture.width, gesture.color, vp.fullW, vp.cropX, vp.cropY)
+    const opaque = (gesture.color >>> 24) === 255
+    if (opaque && previewDirty && startIdx > 0) {
+      drawPreviewSegment(
+        c,
+        gesture.samples.slice(startIdx - 1),
+        gesture.width,
+        gesture.color,
+        vp.fullW,
+        vp.cropX,
+        vp.cropY,
+      )
+    } else {
+      previewDirty = true
+      drawPreview(c, gesture.samples, gesture.width, gesture.color, vp.fullW, vp.cropX, vp.cropY)
+    }
   } else {
     let lastX = 0,
       lastY = 0
@@ -625,6 +653,7 @@ function finish(e: PointerEvent) {
             samples,
             partial: g.partial,
             radius: g.radius,
+            window: g.window,
           })
         } else {
           scheduleDetail()

@@ -59,6 +59,8 @@ enum Action {
         samples: Vec<[f32; 3]>,
         partial: bool,
         radius: f64,
+        #[serde(default)]
+        window: Option<[f64; 4]>,
     },
 }
 #[derive(Deserialize)]
@@ -67,6 +69,8 @@ struct EraseBatch {
     samples: Vec<[f32; 3]>,
     partial: bool,
     radius: f64,
+    #[serde(default)]
+    window: Option<[f64; 4]>,
 }
 #[derive(Serialize)]
 struct InkDelta {
@@ -246,6 +250,7 @@ impl Session {
             samples,
             partial,
             radius,
+            window,
         } = serde_json::from_str(batch)?;
         let page_id = parse_id(&page)?;
         let mode = if partial {
@@ -270,7 +275,7 @@ impl Session {
         }
         let (updates, _) = match self
             .doc
-            .erase_batch(page_id, mode, radius, None, &pts, false)
+            .erase_batch(page_id, mode, radius, window, &pts, false)
         {
             Ok(res) => res,
             Err(e) => {
@@ -298,15 +303,19 @@ impl Session {
     }
     pub fn edit(&mut self, action: &str, now: f64) -> Result<bool> {
         let before = self.doc.version();
+        let mut pages_changed = false;
         match serde_json::from_str(action)? {
             Action::Add => {
                 self.doc.add_page(PageKind::default())?;
+                pages_changed = true;
             }
             Action::Undo => {
                 self.doc.undo()?;
+                pages_changed = true;
             }
             Action::Redo => {
                 self.doc.redo()?;
+                pages_changed = true;
             }
             Action::Pen {
                 page,
@@ -323,6 +332,7 @@ impl Session {
                 samples,
                 radius,
                 partial,
+                window,
             } => {
                 let mode = if partial {
                     Eraser::Partial
@@ -333,7 +343,7 @@ impl Session {
                     parse_id(&page)?,
                     mode,
                     radius,
-                    None,
+                    window,
                     &points(samples)?,
                     true,
                 )?;
@@ -347,7 +357,9 @@ impl Session {
         let writer = self.doc.writer_state();
         self.entry.position += 1;
         self.entry.modified = now;
-        self.entry.pages = self.doc.view()?.visible_pages().count();
+        if pages_changed {
+            self.entry.pages = self.doc.view()?.visible_pages().count();
+        }
         self.entry.peer = writer.peer_id().to_string();
         self.entry.next = writer.next_counter();
         self.entry.version = self.doc.version().encode();

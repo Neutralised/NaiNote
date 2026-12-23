@@ -27,9 +27,9 @@ import {
   Pencil,
 } from 'lucide-vue-next'
 import { connect } from '@host'
-import type { Client, Entry, EraseBatch, InkDelta, View, Edit } from './types'
+import type { Client, Entry, EraseBatch, InkDelta, Sheet, View, Edit } from './types'
 import { loadPdf, inspect, type Pdf } from './pdf'
-import { argbToCss } from './ink'
+import { argbToCss, sameTips } from './ink'
 import { argbToHex8, COLOR_SLOTS, loadPalette, savePalette } from './palette'
 import ColorPicker from './ColorPicker.vue'
 import Paper from './Paper.vue'
@@ -127,8 +127,38 @@ let client: Client,
 async function list() {
   entries.value = (await client.list()).sort((a, b) => b.modified - a.modified)
 }
+function sameSheet(a: Sheet, b: Sheet): boolean {
+  if (
+    a.id !== b.id ||
+    a.rotation !== b.rotation ||
+    a.pdf !== b.pdf ||
+    a.height !== b.height ||
+    a.ink.length !== b.ink.length
+  )
+    return false
+  for (let i = 0; i < a.ink.length; i++) {
+    const sa = a.ink[i],
+      sb = b.ink[i]
+    if (sa.id !== sb.id || sa.color !== sb.color || sa.paths.length !== sb.paths.length) return false
+    for (let j = 0; j < sa.paths.length; j++) {
+      if (!sameTips(sa.paths[j], sb.paths[j])) return false
+    }
+  }
+  return true
+}
 async function show(view: View) {
-  const changed = current.value?.entry.id !== view.entry.id
+  const prevView = current.value
+  const changed = prevView?.entry.id !== view.entry.id
+  if (!changed && prevView) {
+    const prevById = new Map(prevView.pages.map((p) => [p.id, p]))
+    view = {
+      ...view,
+      pages: view.pages.map((next) => {
+        const prev = prevById.get(next.id)
+        return prev && sameSheet(prev, next) ? prev : next
+      }),
+    }
+  }
   pageEls.length = view.pages.length
   current.value = view
   writable.value = client.writable

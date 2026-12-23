@@ -8,7 +8,13 @@ export type Header = {
 export type Point = [number, number, number]
 export type Ink = { id: string; color: number; paths: Point[][] }
 export type InkDelta = { page: string; id: string; paths: Point[][] }
-export type EraseBatch = { page: string; samples: Point[]; radius: number; partial: boolean }
+export type EraseBatch = {
+  page: string
+  samples: Point[]
+  radius: number
+  partial: boolean
+  window?: [number, number, number, number]
+}
 export type Sheet = {
   id: string
   rotation: number
@@ -22,7 +28,14 @@ export type Seed = { title: string; pages: Source[]; asset: string | null; blank
 export type Edit =
   | { type: 'add' | 'undo' | 'redo' }
   | { type: 'pen'; page: string; samples: Point[]; color: number; width: number }
-  | { type: 'erase'; page: string; samples: Point[]; radius: number; partial: boolean }
+  | {
+      type: 'erase'
+      page: string
+      samples: Point[]
+      radius: number
+      partial: boolean
+      window?: [number, number, number, number]
+    }
 export type DirectoryItem = { id: string; title: string; trashed: boolean }
 export type Entry = Header & DirectoryItem
 export type Change =

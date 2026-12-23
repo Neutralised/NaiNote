@@ -17,6 +17,7 @@ pub struct Store {
     db: Connection,
     session: Option<Session>,
     pending: bool,
+    log_bytes: usize,
 }
 impl Store {
     pub fn open(root: PathBuf) -> Result<Self> {
@@ -34,6 +35,7 @@ impl Store {
             db,
             session: None,
             pending: false,
+            log_bytes: 0,
         })
     }
     pub fn import(&mut self, data: &[u8]) -> Result<String> {
@@ -71,7 +73,7 @@ impl Store {
         }
         Ok(bytes)
     }
-    fn load(&self, id: &str) -> Result<Session> {
+    fn load(&self, id: &str) -> Result<(Session, usize)> {
         let header: String =
             self.db
                 .query_row("SELECT entry FROM notes WHERE id=?1", [id], |r| r.get(0))?;
@@ -84,6 +86,7 @@ impl Store {
             .prepare("SELECT pos,data,size,sha FROM records WHERE id=?1 ORDER BY pos")?;
         let mut rows = stmt.query([id])?;
         let mut logs = vec![];
+        let mut total = 0usize;
         while let Some(row) = rows.next()? {
             let data: Vec<u8> = row.get(1)?;
             if row.get::<_, usize>(0)? != logs.len()
@@ -92,9 +95,10 @@ impl Store {
             {
                 return Err("damaged log".into());
             }
+            total += data.len();
             logs.push(data);
         }
-        Session::recover(entry, logs)
+        Ok((Session::recover(entry, logs)?, total))
     }
     fn directory(db: &Connection) -> Result<Vec<u8>> {
         match db
@@ -139,13 +143,19 @@ impl Store {
                     self.size(key)?;
                 }
                 self.session = Some(session);
+                self.log_bytes = 0;
                 self.pending = true;
             }
             "close" => {
                 self.session = None;
+                self.log_bytes = 0;
                 return Ok("null".into());
             }
-            "open" => self.session = Some(self.load(arg)?),
+            "open" => {
+                let (session, total) = self.load(arg)?;
+                self.session = Some(session);
+                self.log_bytes = total;
+            }
             "erase_preview" => {
                 return self
                     .session
@@ -182,8 +192,14 @@ impl Store {
                 Ok(())
             })();
             saved.map_err(|e| format!("SAVE: {e}"))?;
+            self.log_bytes = if entry.position == 0 {
+                bytes.len()
+            } else {
+                self.log_bytes + bytes.len()
+            };
             self.pending = false;
-            self.maybe_compact()?;
+            // The edit is already durably saved; skip failed background compaction.
+            let _ = self.maybe_compact();
         }
         self.session.as_ref().ok_or("open a note")?.view()
     }
@@ -195,12 +211,7 @@ impl Store {
         if entry.position == 0 {
             return Ok(());
         }
-        let total: usize = self.db.query_row(
-            "SELECT COALESCE(SUM(size), 0) FROM records WHERE id=?1",
-            [&entry.id],
-            |r| r.get(0),
-        )?;
-        if entry.position < COMPACT_EDITS && total < COMPACT_BYTES {
+        if entry.position < COMPACT_EDITS && self.log_bytes < COMPACT_BYTES {
             return Ok(());
         }
         let snap = session.snapshot()?;
@@ -217,6 +228,7 @@ impl Store {
             params![compacted.id, serde_json::to_string(&compacted)?],
         )?;
         tx.commit()?;
+        self.log_bytes = snap.len();
         session.mark_compacted();
         Ok(())
     }
@@ -307,14 +319,18 @@ mod tests {
                 "width": 0.004,
                 "color": 0xff305cb8u32
             });
-            match host.execute("edit", &pen.to_string(), i as f64 + 1.) {
-                Ok(_) => committed += 1,
-                Err(_) => {
-                    // The incremental edit itself was already committed before compaction failed.
-                    committed += 1;
-                    hit_compaction = true;
-                    break;
-                }
+            // Even when background compaction fails, the committed edit itself must succeed.
+            let view: Value = serde_json::from_str(
+                &host
+                    .execute("edit", &pen.to_string(), i as f64 + 1.)
+                    .unwrap(),
+            )
+            .unwrap();
+            committed += 1;
+            assert_eq!(view["pages"][0]["ink"].as_array().unwrap().len(), committed);
+            if host.maybe_compact().is_err() {
+                hit_compaction = true;
+                break;
             }
         }
         assert!(hit_compaction);

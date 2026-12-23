@@ -278,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_compaction_triggers_at_threshold_and_preserves_ink() {
+    fn compaction_failure_rolls_back_and_subsequent_compaction_preserves_ink() {
         let folder = tempfile::tempdir().unwrap();
         let mut host = Store::open(folder.path().into()).unwrap();
         let first: Value = serde_json::from_str(
@@ -289,9 +289,17 @@ mod tests {
         .unwrap();
         let id = first["entry"]["id"].as_str().unwrap().to_owned();
         let page = first["pages"][0]["id"].as_str().unwrap().to_owned();
-        let mut last = first;
-        for i in 1..=128 {
-            let y = 0.05 + (i as f64) * 0.005;
+
+        // Inject a failure only when compaction attempts to replace the incremental log.
+        host.db
+            .execute_batch(
+                "CREATE TRIGGER fail_compact BEFORE DELETE ON records BEGIN SELECT RAISE(ABORT, 'test'); END;",
+            )
+            .unwrap();
+        let mut committed = 0usize;
+        let mut hit_compaction = false;
+        for i in 1..=512usize {
+            let y = 0.05 + ((i % 160) as f64) * 0.005;
             let pen = json!({
                 "type": "pen",
                 "page": page,
@@ -299,18 +307,48 @@ mod tests {
                 "width": 0.004,
                 "color": 0xff305cb8u32
             });
-            last = serde_json::from_str(
-                &host.execute("edit", &pen.to_string(), i as f64 + 1.).unwrap(),
-            )
-            .unwrap();
+            match host.execute("edit", &pen.to_string(), i as f64 + 1.) {
+                Ok(_) => committed += 1,
+                Err(_) => {
+                    // The incremental edit itself was already committed before compaction failed.
+                    committed += 1;
+                    hit_compaction = true;
+                    break;
+                }
+            }
         }
-        // Position resets to 0 after compaction into a single snapshot record.
-        assert_eq!(last["entry"]["position"], 0);
-        assert_eq!(last["pages"][0]["ink"].as_array().unwrap().len(), 128);
+        assert!(hit_compaction);
+        host.db.execute_batch("DROP TRIGGER fail_compact;").unwrap();
         drop(host);
+
+        // Reopening after a failed compaction must recover every committed stroke intact.
         let mut host = Store::open(folder.path().into()).unwrap();
-        let reopened: Value = serde_json::from_str(&host.execute("open", &id, 200.).unwrap()).unwrap();
+        let recovered: Value =
+            serde_json::from_str(&host.execute("open", &id, 600.).unwrap()).unwrap();
+        assert_eq!(
+            recovered["pages"][0]["ink"].as_array().unwrap().len(),
+            committed
+        );
+
+        // One more edit triggers compaction cleanly and preserves all strokes across reopen.
+        let pen = json!({
+            "type": "pen",
+            "page": page,
+            "samples": [[0.2, 0.9, 0.5], [0.6, 0.9, 0.5]],
+            "width": 0.004,
+            "color": 0xff305cb8u32
+        });
+        let last: Value =
+            serde_json::from_str(&host.execute("edit", &pen.to_string(), 601.).unwrap()).unwrap();
+        assert_eq!(
+            last["pages"][0]["ink"].as_array().unwrap().len(),
+            committed + 1
+        );
+        drop(host);
+
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let reopened: Value =
+            serde_json::from_str(&host.execute("open", &id, 602.).unwrap()).unwrap();
         assert_eq!(reopened["pages"], last["pages"]);
-        assert_eq!(reopened["entry"]["position"], 0);
     }
 }

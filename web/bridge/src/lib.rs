@@ -462,7 +462,10 @@ mod tests {
         assert!(session.edit(&pen.to_string(), 2.).unwrap());
         let pos_after_pen = session.entry().position;
         let drawn: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
-        let stroke_id = drawn["pages"][0]["ink"][0]["id"].as_str().unwrap().to_owned();
+        let stroke_id = drawn["pages"][0]["ink"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let orig_paths = drawn["pages"][0]["ink"][0]["paths"].clone();
 
         // Live partial erase across midpoint splits the stroke without mutating Loro or position.
@@ -500,7 +503,10 @@ mod tests {
         assert_eq!(session.entry().position, pos_after_pen + 1);
         let after: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
         assert_eq!(
-            after["pages"][0]["ink"][0]["paths"].as_array().unwrap().len(),
+            after["pages"][0]["ink"][0]["paths"]
+                .as_array()
+                .unwrap()
+                .len(),
             2
         );
     }

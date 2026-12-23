@@ -122,7 +122,8 @@ const date = new Intl.DateTimeFormat('zh-CN', {
   minute: '2-digit',
 })
 let client: Client,
-  refreshPending = false
+  refreshPending = false,
+  activeWork: Promise<void> = Promise.resolve()
 async function list() {
   entries.value = (await client.list()).sort((a, b) => b.modified - a.modified)
 }
@@ -154,6 +155,8 @@ async function run(work: () => Promise<void>) {
   busy.value = true
   error.value = ''
   status.value = '正在处理…'
+  const done = Promise.withResolvers<void>()
+  activeWork = done.promise
   try {
     await work()
   } catch (e) {
@@ -162,6 +165,7 @@ async function run(work: () => Promise<void>) {
     status.value = retry.value ? '尚未保存' : '操作失败'
   } finally {
     busy.value = false
+    done.resolve()
     if (refreshPending && !retry.value) refresh()
   }
 }
@@ -225,28 +229,30 @@ function slotTitle(index: number): string {
 }
 function create(file?: File) {
   void run(async () => {
-    const name = file ? file.name.replace(/\.pdf$/i, '') || '未命名笔记' : title.value.trim() || '未命名笔记'
+    const name = (file ? file.name.replace(/\.pdf$/i, '') : title.value).trim() || '未命名笔记'
     const pages = file ? await inspect(file) : []
-    await show(
-      await client.create(
-        {
-          title: name,
-          pages,
-          asset: null,
-          blankPages: file ? undefined : blankPages.value,
-        },
-        file,
-      ),
+    const view = await client.create(
+      {
+        title: name,
+        pages,
+        asset: null,
+        blankPages: file ? undefined : blankPages.value,
+      },
+      file,
     )
+    await show(view)
     query.value = ''
     trash.value = false
-    await list()
+    const created: Entry = { ...view.entry, title: name, trashed: false }
+    entries.value = [created, ...entries.value.filter((n) => n.id !== created.id)]
   })
 }
-function pick() {
+async function pick() {
   const selected = file.value?.files?.[0]
-  if (selected) create(selected)
   file.value!.value = ''
+  if (!selected) return
+  while (busy.value) await activeWork
+  create(selected)
 }
 function newNote() {
   editingSlot.value = null

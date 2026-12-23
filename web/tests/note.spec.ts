@@ -269,6 +269,17 @@ test('blank note page count, translucent color slot persistence, and eraser diam
   await page.mouse.move(x - 100, y)
   await page.mouse.down()
   await page.mouse.move(x + 100, y, { steps: 10 })
+  await page.mouse.move(x - 100, y, { steps: 10 })
+  const preview = await page.locator('.preview-canvas').first().evaluate((canvas: HTMLCanvasElement) => {
+    const rect = canvas.getBoundingClientRect()
+    const sheet = canvas.parentElement!.getBoundingClientRect()
+    const pixel = canvas.getContext('2d')!.getImageData(
+      (sheet.left + sheet.width / 2 - rect.left) * canvas.width / rect.width,
+      (sheet.top + sheet.width / 4 - rect.top) * canvas.height / rect.height, 1, 1,
+    )
+    return pixel.data[3] * Number(getComputedStyle(canvas).opacity)
+  })
+  expect(preview).toBeCloseTo(128, 0)
   await page.mouse.up()
   await expect(page.getByText('已保存到本机')).toBeVisible()
   const a = await page
@@ -292,4 +303,21 @@ test('blank note page count, translucent color slot persistence, and eraser diam
   await page.reload()
   await page.locator('nav button').first().click()
   await expect(page.locator('.swatch-btn').nth(1)).toHaveAttribute('title', /#80FF0000/)
+})
+
+test('scrolling away during pen capture releases the editor and allows writing on the last page', async ({ page }) => {
+  await page.goto('/')
+  await page.getByText('新建空白笔记').click()
+  await page.getByLabel('空白页数').fill('100')
+  await page.getByText('创建', { exact: true }).click()
+  const first = page.locator('.sheet').first().getByLabel('手写画布')
+  await first.hover({ position: { x: 100, y: 100 } })
+  await page.mouse.down()
+  await page.locator('.reader').evaluate((el) => el.scrollTop = el.scrollHeight)
+  await expect(first).toHaveCount(0)
+  await page.mouse.up()
+  await expect(page.locator('.pager')).toContainText('100 / 100')
+  await expect(page.getByTitle('追加空白页')).toBeEnabled()
+  await page.locator('.sheet').last().getByLabel('手写画布').click()
+  await expect(page.getByTitle('撤销')).toBeEnabled()
 })

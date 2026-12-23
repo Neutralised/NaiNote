@@ -292,27 +292,6 @@ export function repairDetail(
   ctx.restore()
 }
 
-export function drawPreview(
-  canvas: HTMLCanvasElement,
-  samples: Point[],
-  width: number,
-  color: number,
-  pagePxWidth = canvas.width,
-  cropX = 0,
-  cropY = 0,
-) {
-  const ctx = ctx2d(canvas)
-  ctx.setTransform(1, 0, 0, 1, 0, 0)
-  ctx.clearRect(0, 0, canvas.width, canvas.height)
-  if (!samples.length || (color >>> 24) === 0) return
-  ctx.setTransform(pagePxWidth, 0, 0, pagePxWidth, -cropX, -cropY)
-  const tips: Point[] = samples.map(([u, v, p]) => [u, v, tipRadius(width, p)])
-  const path = new Path2D()
-  component(path, tips)
-  ctx.fillStyle = argbToCss(color)
-  ctx.fill(path)
-}
-
 export function drawPreviewSegment(
   canvas: HTMLCanvasElement,
   samples: Point[],

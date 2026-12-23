@@ -95,7 +95,9 @@ impl Store {
             {
                 return Err("damaged log".into());
             }
-            total += data.len();
+            if !logs.is_empty() {
+                total += data.len();
+            }
             logs.push(data);
         }
         Ok((Session::recover(entry, logs)?, total))
@@ -193,7 +195,7 @@ impl Store {
             })();
             saved.map_err(|e| format!("SAVE: {e}"))?;
             self.log_bytes = if entry.position == 0 {
-                bytes.len()
+                0
             } else {
                 self.log_bytes + bytes.len()
             };
@@ -228,7 +230,7 @@ impl Store {
             params![compacted.id, serde_json::to_string(&compacted)?],
         )?;
         tx.commit()?;
-        self.log_bytes = snap.len();
+        self.log_bytes = 0;
         session.mark_compacted();
         Ok(())
     }
@@ -290,6 +292,38 @@ mod tests {
     }
 
     #[test]
+    fn a_large_checkpoint_does_not_force_compaction_on_every_small_edit() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let note: Value = serde_json::from_str(
+            &host
+                .execute("create", r#"{"title":"Large","pages":[]}"#, 1.)
+                .unwrap(),
+        )
+        .unwrap();
+        let id = note["entry"]["id"].as_str().unwrap();
+        let mut seed = 42u32;
+        let mut sample = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed as f32 / u32::MAX as f32
+        };
+        let samples: Vec<_> = (0..200_000)
+            .map(|_| [sample(), sample(), sample()])
+            .collect();
+        let pen = json!({"type":"pen","page":note["pages"][0]["id"],"samples":samples,"width":0.004,"color":0xff305cb8u32});
+        let large: Value =
+            serde_json::from_str(&host.execute("edit", &pen.to_string(), 2.).unwrap()).unwrap();
+        assert_eq!(large["entry"]["position"], 0);
+        let add = r#"{"type":"add"}"#;
+        let first: Value = serde_json::from_str(&host.execute("edit", add, 3.).unwrap()).unwrap();
+        assert_eq!(first["entry"]["position"], 1);
+        host.execute("open", id, 4.).unwrap();
+        let next: Value = serde_json::from_str(&host.execute("edit", add, 5.).unwrap()).unwrap();
+        assert_eq!(next["entry"]["position"], 2);
+        assert_eq!(next["pages"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
     fn compaction_failure_rolls_back_and_subsequent_compaction_preserves_ink() {
         let folder = tempfile::tempdir().unwrap();
         let mut host = Store::open(folder.path().into()).unwrap();
@@ -305,7 +339,10 @@ mod tests {
         // Inject a failure only when compaction attempts to replace the incremental log.
         host.db
             .execute_batch(
-                "CREATE TRIGGER fail_compact BEFORE DELETE ON records BEGIN SELECT RAISE(ABORT, 'test'); END;",
+                "CREATE TRIGGER fail_compact BEFORE INSERT ON notes
+                 WHEN json_extract(NEW.entry, '$.position') = 0
+                   AND EXISTS (SELECT 1 FROM records WHERE id = NEW.id AND pos = 0)
+                 BEGIN SELECT RAISE(ABORT, 'fail_compact_writer'); END;",
             )
             .unwrap();
         let mut committed = 0usize;
@@ -328,7 +365,8 @@ mod tests {
             .unwrap();
             committed += 1;
             assert_eq!(view["pages"][0]["ink"].as_array().unwrap().len(), committed);
-            if host.maybe_compact().is_err() {
+            if let Err(error) = host.maybe_compact() {
+                assert!(error.to_string().contains("fail_compact_writer"), "{error}");
                 hit_compaction = true;
                 break;
             }
@@ -360,6 +398,7 @@ mod tests {
             last["pages"][0]["ink"].as_array().unwrap().len(),
             committed + 1
         );
+        assert_eq!(last["entry"]["position"], 0);
         drop(host);
 
         let mut host = Store::open(folder.path().into()).unwrap();

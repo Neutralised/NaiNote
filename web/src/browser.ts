@@ -94,7 +94,7 @@ export async function connect(events: Events): Promise<Client> {
     active?.free()
     active = next
     id = key
-    logBytes = records.reduce((sum, r) => sum + r.length, 0)
+    logBytes = records.reduce((sum, r, pos) => (pos === 0 ? 0 : sum + r.length), 0)
     return JSON.parse(next.read()) as View
   }
   async function commit(): Promise<View> {
@@ -133,7 +133,7 @@ export async function connect(events: Events): Promise<Client> {
       }
       if (entry.position === 0) await navigator.locks.request('nainote:local:workspace', write)
       else await write()
-      logBytes = entry.position === 0 ? bytes.length : logBytes + bytes.length
+      logBytes = entry.position === 0 ? 0 : logBytes + bytes.length
       pending = undefined
       unsaved = false
       if (entry.position >= COMPACT_EDITS || (entry.position > 0 && logBytes >= COMPACT_BYTES)) {
@@ -149,7 +149,7 @@ export async function connect(events: Events): Promise<Client> {
             tx.done,
           ])
           active.finish_compaction()
-          logBytes = snap.length
+          logBytes = 0
           view.entry.position = 0
         } catch {
           // The edit itself is already durably saved; skip failed background compaction.

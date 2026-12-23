@@ -64,7 +64,6 @@ const dialog = ref<HTMLDialogElement>(),
 const validBlankPages = computed(
   () => Number.isInteger(blankPages.value) && blankPages.value >= 1 && blankPages.value <= 100,
 )
-const scrollTick = ref(0)
 const pageEls: (HTMLElement | null)[] = []
 let scrollRaf = 0
 let manualNavUntil = 0
@@ -75,27 +74,23 @@ function onReaderScroll() {
   if (scrollRaf) return
   scrollRaf = requestAnimationFrame(() => {
     scrollRaf = 0
-    scrollTick.value++
     if (!reader.value || !current.value || performance.now() < manualNavUntil) return
     const container = reader.value
     const rect = container.getBoundingClientRect()
     const focusY = rect.top + rect.height * 0.35
-    let best = page.value
-    let bestDist = Infinity
-    for (let i = 0; i < current.value.pages.length; i++) {
-      const el = pageEls[i]
-      if (!el) continue
-      const r = el.getBoundingClientRect()
-      if (r.top <= focusY && r.bottom >= focusY) {
-        best = i
-        break
-      }
-      const dist = Math.min(Math.abs(r.top - focusY), Math.abs(r.bottom - focusY))
-      if (dist < bestDist) {
-        bestDist = dist
-        best = i
-      }
+    // Slots are ordered vertically. Compare adjacent edges in the gap between pages.
+    let lo = 0, hi = current.value.pages.length - 1
+    if (hi < 0) return
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      const el = pageEls[mid]
+      if (!el) return
+      if (el.getBoundingClientRect().bottom < focusY) lo = mid + 1
+      else hi = mid
     }
+    const top = pageEls[lo]?.getBoundingClientRect().top
+    const bottom = pageEls[lo - 1]?.getBoundingClientRect().bottom
+    const best = top !== undefined && bottom !== undefined && focusY < (bottom + top) / 2 ? lo - 1 : lo
     if (best !== page.value) page.value = best
   })
 }
@@ -681,7 +676,6 @@ onUnmounted(() => {
                 :width="width"
                 :eraser-diameter="eraserDiameter"
                 :zoom="zoom"
-                :scroll-tick="scrollTick"
                 :reader-el="reader"
                 :disabled="busy || retry || !writable"
                 :tool="tool"

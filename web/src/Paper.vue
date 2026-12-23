@@ -7,7 +7,6 @@ import {
   draw,
   drawDetail,
   drawEraserCursor,
-  drawPreview,
   drawPreviewSegment,
   repair,
   repairDetail,
@@ -26,7 +25,6 @@ const props = defineProps<{
   width: number
   eraserDiameter: number
   zoom: number
-  scrollTick: number
   readerEl?: HTMLElement
   disabled: boolean
   erasePreview: (batch: EraseBatch) => Promise<InkDelta[]>
@@ -41,7 +39,7 @@ const surface = ref<HTMLDivElement>(),
   detailPdf = ref<HTMLCanvasElement>(),
   detailInk = ref<HTMLCanvasElement>()
 const width = ref(0),
-  near = ref(true),
+  near = ref(false),
   warning = ref(''),
   links = ref<Link[]>([])
 
@@ -82,6 +80,7 @@ onMounted(() => {
     resize.observe(surface.value)
     visibilityObserver = new IntersectionObserver(
       ([entry]) => {
+        if (!entry.isIntersecting) cancel()
         near.value = entry.isIntersecting
       },
       { root: props.readerEl ?? null, rootMargin: '600px 0px' },
@@ -206,8 +205,14 @@ function redrawInk() {
 watch(
   [width, near, () => props.page],
   ([w, isNear, page]) => {
+    if (!isNear) {
+      renderedStrokes = []
+      strokeIndex.clear()
+      hasInk.value = false
+      return
+    }
+    if (!w || !ink.value || !preview.value) return
     syncStrokes(page.ink)
-    if (!isNear || !w || !ink.value || !preview.value) return
     const [cw, ch] = pageSize(w)
     ensureSize(ink.value, cw, ch)
     if (!gesture && !holdingPreview && ensureSize(preview.value, cw, ch)) {
@@ -345,9 +350,17 @@ async function renderDetail() {
   }
 }
 
+// Only nearby sheets need viewport detail updates during scrolling.
+watch([near, () => props.readerEl], ([isNear, reader], _, onCleanup) => {
+  if (!isNear || !reader) return
+  const scroll = () => scheduleDetail()
+  reader.addEventListener('scroll', scroll)
+  onCleanup(() => reader.removeEventListener('scroll', scroll))
+})
+
 watch(
-  [width, near, hasInk, () => props.zoom, () => props.scrollTick, () => props.page.id, () => props.pdf],
-  ([w, isNear, inkNow], [, , prevInk, , , prevId]) => {
+  [width, near, hasInk, () => props.zoom, () => props.page.id, () => props.pdf],
+  ([w, isNear, inkNow], [, , prevInk, , prevId]) => {
     if (!isNear || !needsHighResDetail(w)) {
       hideDetail()
     } else if (props.page.id !== prevId) {
@@ -504,6 +517,8 @@ function start(e: PointerEvent) {
   holdingPreview = false
   const vp = preparePreviewViewport(rect)
   if (props.tool === 'pen') {
+    // Composite the whole stroke once so self-overlaps retain the selected opacity.
+    previewStyle.value = { ...previewStyle.value, opacity: String((props.color >>> 24) / 255) }
     gesture = {
       type: 'pen',
       pointer: e.pointerId,
@@ -555,21 +570,16 @@ function sample(e: PointerEvent) {
       const y = (p.clientY - rect.top) / rect.width
       gesture.samples.push([x, y, pressureOf(p)])
     }
-    const opaque = (gesture.color >>> 24) === 255
-    if (opaque && previewDirty && startIdx > 0) {
-      drawPreviewSegment(
-        c,
-        gesture.samples.slice(startIdx - 1),
-        gesture.width,
-        gesture.color,
-        vp.fullW,
-        vp.cropX,
-        vp.cropY,
-      )
-    } else {
-      previewDirty = true
-      drawPreview(c, gesture.samples, gesture.width, gesture.color, vp.fullW, vp.cropX, vp.cropY)
-    }
+    previewDirty = true
+    drawPreviewSegment(
+      c,
+      gesture.samples.slice(Math.max(0, startIdx - 1)),
+      gesture.width,
+      gesture.color | 0xff000000,
+      vp.fullW,
+      vp.cropX,
+      vp.cropY,
+    )
   } else {
     let lastX = 0,
       lastY = 0

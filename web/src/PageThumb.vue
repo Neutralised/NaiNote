@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import type { Ink } from './types'
+import type { Client, DeletedSheet, Ink } from './types'
 import { buildStroke, draw, pageSpace, type CachedStroke } from './ink'
 import type { Pdf } from './pdf'
 import { requestPdfThumb } from './thumbs'
@@ -11,6 +11,8 @@ const props = defineProps<{
   rotation: number
   pdfIndex: number | null
   ink?: Ink[]
+  deleted?: DeletedSheet
+  loadDeleted?: Client['deletedInk']
   pdf?: Pdf
   rootEl?: HTMLElement
 }>()
@@ -19,6 +21,7 @@ const box = ref<HTMLDivElement>()
 const backCanvas = ref<HTMLCanvasElement>()
 const inkCanvas = ref<HTMLCanvasElement>()
 const near = ref(false)
+const inkFailed = ref(false)
 const space = computed(() => pageSpace(props.height, props.rotation))
 const aspect = computed(() => space.value.displayWidth / space.value.displayHeight)
 const thumbStyle = computed(() => {
@@ -70,25 +73,45 @@ function thumbPixels(): [number, number] {
   return [w, Math.max(1, Math.ceil(w * ratio))]
 }
 
-// Render ink strokes onto the thumbnail canvas (reusing unchanged CachedStroke Path2Ds).
+function paintInk(canvas: HTMLCanvasElement, list: Ink[], cachePaths: boolean) {
+  const [cw, ch] = thumbPixels()
+  if (canvas.width !== cw || canvas.height !== ch) {
+    canvas.width = cw
+    canvas.height = ch
+  }
+  const nextCache = new Map<string, CachedStroke>()
+  const strokes = list.map((s) => {
+    const built = buildStroke(s, strokeCache.get(s.id))
+    if (cachePaths) nextCache.set(s.id, built)
+    return built
+  })
+  strokeCache = nextCache
+  draw(canvas, strokes, space.value)
+}
+
 watch(
-  [near, () => props.ink, () => props.rotation, () => props.height],
-  ([isNear]) => {
-    if (!isNear || !inkCanvas.value) return
-    const list = props.ink ?? []
-    const [cw, ch] = thumbPixels()
-    if (inkCanvas.value.width !== cw || inkCanvas.value.height !== ch) {
-      inkCanvas.value.width = cw
-      inkCanvas.value.height = ch
-    }
-    const nextCache = new Map<string, CachedStroke>()
-    const strokes = list.map((s) => {
-      const built = buildStroke(s, strokeCache.get(s.id))
-      nextCache.set(s.id, built)
-      return built
+  [near, () => props.ink, () => props.deleted, () => props.rotation, () => props.height],
+  ([isNear, ink, deleted], _, onCleanup) => {
+    inkFailed.value = false
+    const canvas = inkCanvas.value
+    if (!isNear || !canvas) return
+    if (ink) return paintInk(canvas, ink, true)
+    const load = props.loadDeleted
+    if (!deleted?.strokes || !load) return
+    // Skip fast scrolls. Keep only the small canvas after drawing a deleted page.
+    let stale = false
+    const delay = window.setTimeout(async () => {
+      try {
+        const strokes = await load(deleted.id)
+        if (!stale) paintInk(canvas, strokes, false)
+      } catch {
+        if (!stale) inkFailed.value = true
+      }
+    }, 60)
+    onCleanup(() => {
+      stale = true
+      clearTimeout(delay)
     })
-    strokeCache = nextCache
-    draw(inkCanvas.value, strokes, space.value)
   },
   { flush: 'post' },
 )
@@ -131,10 +154,11 @@ watch(
     <template v-if="near">
       <canvas v-if="pdfIndex !== null" ref="backCanvas" />
       <canvas
-        v-if="ink && ink.length"
+        v-if="ink?.length || deleted?.strokes"
         ref="inkCanvas"
         class="thumb-ink"
       />
+      <span v-if="inkFailed" style="position: relative; background: white">笔迹预览失败</span>
     </template>
   </div>
 </template>

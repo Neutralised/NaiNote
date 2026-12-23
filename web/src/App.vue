@@ -829,6 +829,8 @@ onUnmounted(() => {
                       :height="d.height"
                       :rotation="d.rotation"
                       :pdf-index="d.pdf"
+                      :deleted="d"
+                      :load-deleted="client.deletedInk"
                       :pdf="pdf"
                       :root-el="panelList"
                     />

@@ -71,6 +71,7 @@ export interface Client {
   create(seed: Seed, data?: File): Promise<View>
   open(id: string): Promise<View>
   edit(action: Edit): Promise<EditResult>
+  deletedInk(page: string): Promise<Ink[]>
   erasePreview(batch: EraseBatch): Promise<InkDelta[]>
   cancelErase(): Promise<InkDelta[]>
   retry(): Promise<View>

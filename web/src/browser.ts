@@ -233,6 +233,10 @@ export async function connect(events: Events): Promise<Client> {
       if (!active || !release) throw Error('本页只读')
       return active.apply(JSON.stringify(action), Date.now()) ? commit(true) : JSON.parse(active.read_edit())
     },
+    async deletedInk(page) {
+      if (!active) throw Error('笔记未打开')
+      return JSON.parse(active.read_deleted_ink(page))
+    },
     async erasePreview(batch: EraseBatch) {
       if (!active || !release) throw Error('本页只读')
       return JSON.parse(active.preview_erase(JSON.stringify(batch))) as InkDelta[]

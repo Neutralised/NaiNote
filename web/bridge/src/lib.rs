@@ -428,6 +428,15 @@ impl Session {
             None => self.view(),
         }
     }
+    pub fn deleted_ink(&self, id: &str) -> Result<String> {
+        let page = self.doc.page_view(parse_id(id)?)?;
+        if page.creation_undone || page.hidden_by.is_empty() {
+            return Err("page is not deleted".into());
+        }
+        Ok(serde_json::to_string(
+            &page.visible_strokes().map(Ink::from).collect::<Vec<_>>(),
+        )?)
+    }
     pub fn view(&self) -> Result<String> {
         self.serialize(self.full_view()?)
     }
@@ -520,6 +529,9 @@ mod browser {
         }
         pub fn read_edit(&mut self) -> std::result::Result<String, String> {
             self.edit_view().map_err(|e| e.to_string())
+        }
+        pub fn read_deleted_ink(&self, id: &str) -> std::result::Result<String, String> {
+            self.deleted_ink(id).map_err(|e| e.to_string())
         }
         pub fn read(&self) -> std::result::Result<String, String> {
             self.view().map_err(|e| e.to_string())
@@ -731,6 +743,14 @@ mod tests {
         assert_eq!(v2["deleted"][0]["id"], p0);
         assert_eq!(v2["deleted"][0]["rotation"], 90);
         assert_eq!(v2["deleted"][0]["strokes"], 1);
+        assert!(v2["deleted"][0].get("ink").is_none());
+        let preview: Value = serde_json::from_str(&session.deleted_ink(&p0).unwrap()).unwrap();
+        assert_eq!(preview, v1["pages"][1]["ink"]);
+        assert!(session.deleted_ink(&p1).is_err());
+        assert_eq!(
+            serde_json::from_str::<Value>(&session.view().unwrap()).unwrap(),
+            v2
+        );
 
         assert!(
             session

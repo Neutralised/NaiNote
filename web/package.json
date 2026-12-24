@@ -1,17 +1,21 @@
 {
   "name": "nainote",
   "private": true,
+  "packageManager": "pnpm@10.33.0",
   "type": "module",
   "scripts": {
     "wasm": "node scripts/wasm.mjs",
-    "dev": "npm run wasm && vite",
-    "build": "npm run wasm -- --release && vue-tsc --noEmit && vite build && node scripts/offline.mjs",
+    "dev": "pnpm run wasm && vite",
+    "build": "pnpm run wasm --release && vue-tsc --noEmit && vite build && node scripts/offline.mjs",
     "desktop": "tauri dev",
     "desktop:build": "tauri build --no-bundle",
-    "test": "npm run build && playwright test",
+    "test": "pnpm run build && playwright test",
     "desktop:ui": "vite --mode desktop",
     "desktop:ui:build": "vue-tsc --noEmit -p tsconfig.desktop.json && vite build --mode desktop",
     "preview": "vite preview"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": ["esbuild"]
   },
   "dependencies": {
     "@tauri-apps/api": "~2.10.0",

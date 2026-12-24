@@ -4,8 +4,8 @@
   "version": "0.1.0",
   "build": {
     "devUrl": "http://localhost:5173",
-    "beforeDevCommand": "npm run desktop:ui",
-    "beforeBuildCommand": "npm run desktop:ui:build",
+    "beforeDevCommand": "pnpm run desktop:ui",
+    "beforeBuildCommand": "pnpm run desktop:ui:build",
     "frontendDist": "../dist-desktop"
   },
   "app": {

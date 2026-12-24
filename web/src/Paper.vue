@@ -191,7 +191,7 @@ function computeViewportCrop(rect: DOMRect, pad = 32, maxDim = 4096): CropMetric
 
 function needsHighResDetail(w: number): boolean {
   if (!near.value || !w) return false
-  if (props.page.pdf === null && !hasInk.value) return false
+  if ((props.page.pdf === null || !props.pdf) && !hasInk.value) return false
   const [baseW] = pageSize(w)
   return w * devicePixelRatio > baseW + 2
 }
@@ -273,11 +273,7 @@ watch(
   async ([w, isNear], _, onCleanup) => {
     links.value = []
     warning.value = ''
-    if (!isNear || !w || props.page.pdf === null) return
-    if (!props.pdf) {
-      warning.value = 'PDF 原件暂不可用，仍可阅读笔迹'
-      return
-    }
+    if (!isNear || !w || props.page.pdf === null || !props.pdf) return
     if (!back.value) return
     const [size] = pageSize(w)
     const abort = new AbortController()
@@ -397,13 +393,13 @@ watch(
     () => props.page.rotation,
     () => props.pdf,
   ],
-  ([w, isNear, inkNow], [, , prevInk, , prevId, prevRot]) => {
+  ([w, isNear, inkNow], [, , prevInk, , prevId, prevRot, prevPdf]) => {
     if (!isNear || !needsHighResDetail(w)) {
       hideDetail()
-    } else if (props.page.id !== prevId || props.page.rotation !== prevRot) {
+    } else if (props.page.id !== prevId || props.page.rotation !== prevRot || props.pdf !== prevPdf) {
       hideDetail()
       scheduleDetail(120)
-    } else if (inkNow && !prevInk && props.page.pdf === null) {
+    } else if (inkNow && !prevInk && (props.page.pdf === null || !props.pdf)) {
       // First stroke on a blank page: activate high-res detail immediately without 120ms blur.
       scheduleDetail(0)
     } else {
@@ -704,7 +700,7 @@ function finish(e: PointerEvent) {
     :style="{ aspectRatio: String(space.displayWidth / space.displayHeight) }"
   >
     <template v-if="near">
-      <canvas v-if="page.pdf !== null" ref="back" />
+      <canvas v-if="page.pdf !== null && pdf" ref="back" />
       <canvas
         ref="ink"
         aria-label="已保存笔迹"
@@ -715,10 +711,10 @@ function finish(e: PointerEvent) {
       <div
         v-if="detailActive && detailStyle"
         class="detail-layer"
-        :class="{ blank: page.pdf === null }"
+        :class="{ blank: page.pdf === null || !pdf }"
         :style="detailStyle"
       >
-        <canvas v-if="page.pdf !== null" ref="detailPdf" />
+        <canvas v-if="page.pdf !== null && pdf" ref="detailPdf" />
         <canvas ref="detailInk" :style="{ visibility: hasInk ? 'visible' : 'hidden' }" />
       </div>
       <canvas v-if="pens?.length && !held" ref="queued" aria-label="待保存笔迹" />

@@ -1,5 +1,5 @@
-import { MAX_PDF_BYTES } from './pdf'
 import { openDB, type DBSchema } from 'idb'
+import { MAX_PDF_BYTES } from './pdf'
 import init, { Session, directory, change_directory } from '../pkg/note_client'
 import {
   catalog,
@@ -46,11 +46,6 @@ export async function connect(events: Events): Promise<Client> {
     newTitle = '',
     unsaved = false,
     logBytes = 0
-  async function asset(key: string) {
-    const file = await db.get('assets', key)
-    if (!file?.size || file.size > MAX_PDF_BYTES) throw Error('PDF 原件缺失或大小不符')
-    return file
-  }
   function unlock() {
     release?.()
     release = undefined
@@ -246,10 +241,26 @@ export async function connect(events: Events): Promise<Client> {
       return JSON.parse(active.abort_erase()) as InkDelta[]
     },
     retry: commit,
-    asset,
-    async verifyAsset(key) {
-      const file = await asset(key)
-      if ((await hash(await file.arrayBuffer())) !== key) throw Error('PDF 原件校验失败')
+    async asset(key, mode = 'open') {
+      const file = await db.get('assets', key)
+      if (!file?.size || file.size > MAX_PDF_BYTES) throw Error('PDF 原件缺失或大小异常')
+      const bytes = await file.arrayBuffer()
+      if (mode !== 'open' && (await hash(bytes)) !== key) throw Error('PDF 原件校验失败')
+      return bytes
+    },
+    async restoreAsset(key, file) {
+      if (!file.size) throw Error('PDF 文件为空')
+      if (file.size > MAX_PDF_BYTES) throw Error('PDF 超过 200 MiB 上限')
+      const note = active
+      if (!note || (await db.get('notes', id))?.asset !== key) throw Error('当前笔记的 PDF 原件已改变')
+      const bytes = await file.arrayBuffer()
+      if ((await hash(bytes)) !== key) throw Error('所选文件与 PDF 原件的 SHA-256 不一致')
+      if (active !== note) throw Error('当前笔记已切换')
+      // Persist exactly the bytes checked, even if the user changes the source file on disk.
+      const original = new File([bytes], `${key}.pdf`, { type: 'application/pdf' })
+      const tx = db.transaction('assets', 'readwrite', { durability: 'strict' })
+      await Promise.all([tx.store.put(original, key), tx.done])
+      return bytes
     },
   }
 }

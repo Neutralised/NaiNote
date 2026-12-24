@@ -9,7 +9,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
 internal const val MAX_PDF_BYTES = 200L * 1024 * 1024
-internal const val PDF_CHANGED = "PDF 原件与导入时不一致，请重新导入原文件。"
+internal const val PDF_CHANGED = "PDF 原件与导入时不一致，请打开笔记补回原件。"
 
 internal suspend fun fingerprint(input: InputStream, output: OutputStream? = null): String {
     val digest = MessageDigest.getInstance("SHA-256")

@@ -15,6 +15,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -28,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import app.nainote.core.validNoteTitle
 import app.nainote.data.local.LibraryEntry
 import app.nainote.feature.ink.PenRouter
+import app.nainote.feature.reader.Page
 import java.text.DateFormat
 import java.util.Date
 
@@ -70,14 +74,56 @@ fun LibraryScreen(model: LibraryModel, router: PenRouter, samples: (() -> Unit)?
                         TextButton(onClick = leave, enabled = failed || (!note.reader.ink.busy && !note.reader.ink.editing && !note.reader.pageBusy)) {
                             Text("返回笔记库")
                         }
-                        Text(note.entry.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        Text(note.entry.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.titleMedium)
+                        if (note.pdfHash != null) PdfOriginal(note, model)
                     }
                     NoteEditor(router, note.reader, note.file, model.tools,
-                        { model.tools = it }, note.status) { note.status = it }
+                        { model.tools = it }, note.status, note.pdfRevision, onPdfFailure = {
+                            note.file = null
+                            note.pdfIssue = it
+                            note.status = it
+                        }) { note.status = it }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PdfOriginal(note: OpenNote, model: LibraryModel) {
+    val id = note.entry.docId
+    val picker = rememberLauncherForActivityResult(OpenDocument()) { uri ->
+        if (uri != null) model.recoverPdf(id, uri)
+    }
+    var details by rememberSaveable { mutableStateOf(false) }
+    val missing = note.file == null
+    val ink = note.reader.ink
+    TextButton(onClick = { details = true }, enabled = !ink.editing && !ink.busy && !note.reader.pageBusy) {
+        if (missing) Text("底图暂缺 · 补回原件", color = MaterialTheme.colorScheme.error)
+        else Text("PDF 原件")
+    }
+    if (note.checkingPdf) {
+        AlertDialog(onDismissRequest = {}, title = { Text("正在校验 PDF 原件…") },
+            text = { LinearProgressIndicator(Modifier.fillMaxWidth()) }, confirmButton = {})
+    } else if (details) {
+        val doc = note.reader.document ?: return
+        val pages = doc.sheets.mapIndexedNotNull { i, sheet -> if (sheet is Page) i + 1 else null }
+        val deleted = doc.allPages.size - pages.size
+        AlertDialog(onDismissRequest = { details = false }, title = { Text("PDF 原件") }, text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (missing) Text("底图暂不可用，仍可在原页面书写和擦除。")
+                note.pdfIssue?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                Text("请选择导入时的同一份 PDF。文件名可以不同，内容必须完全一致。")
+                SelectionContainer { Text("SHA-256\n${note.pdfHash}", style = MaterialTheme.typography.bodySmall) }
+                if (pages.isNotEmpty()) Text("关联页码　${pages.joinToString("、")}")
+                if (deleted > 0) Text("已删除页面中另有 $deleted 页")
+            }
+        }, confirmButton = {
+            TextButton({ details = false; picker.launch(arrayOf("application/pdf")) }) { Text("选择原件") }
+        }, dismissButton = {
+            TextButton({ details = false; model.recoverPdf(id) }) { Text(if (missing) "重试加载" else "检查原件") }
+        })
     }
 }
 

@@ -8,6 +8,7 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+const MAX_PDF_BYTES: usize = 200 * 1024 * 1024;
 const COMPACT_EDITS: u32 = 128;
 const COMPACT_BYTES: usize = 2 * 1024 * 1024;
 
@@ -48,37 +49,78 @@ impl Store {
             .ok_or("missing PDF metadata")?;
         let seed = std::str::from_utf8(&body[..end])?;
         let data = &body[end + 1..];
-        if data.is_empty() {
-            return Err("empty PDF".into());
-        }
-        let key = hash(data);
+        let key = Self::pdf_hash(data)?;
         let session = Session::create(seed, now, Some(key.clone()))?;
-        let target = self.root.join(&key);
-        if !target.exists() || hash(&fs::read(&target)?) != key {
-            let temp = self.root.join("import.tmp");
-            let mut file = File::create(&temp)?;
-            file.write_all(data)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(temp, target)?;
-        }
+        self.publish(&key, data, false)?;
         self.session = Some(session);
         self.pending = true;
         self.finish(false)
+    }
+    pub fn restore_asset(&self, key: &str, data: &[u8]) -> Result<()> {
+        if self.asset_key()? != key {
+            return Err("当前笔记的 PDF 原件已改变".into());
+        }
+        if Self::pdf_hash(data)? != key {
+            return Err("所选文件与 PDF 原件的 SHA-256 不一致".into());
+        }
+        self.publish(key, data, true)?;
+        self.db.execute(
+            "INSERT OR REPLACE INTO assets VALUES(?1,?2)",
+            params![key, data.len()],
+        )?;
+        Ok(())
+    }
+    fn pdf_hash(data: &[u8]) -> Result<String> {
+        if data.is_empty() {
+            return Err("PDF 文件为空".into());
+        }
+        if data.len() > MAX_PDF_BYTES {
+            return Err("PDF 超过 200 MiB 上限".into());
+        }
+        Ok(hash(data))
+    }
+    fn publish(&self, key: &str, data: &[u8], repair: bool) -> Result<()> {
+        let target = self.root.join(key);
+        // Repair must work even when the old file cannot be read.
+        if repair
+            || !target.exists()
+            || target.metadata()?.len() != data.len() as u64
+            || hash(&fs::read(&target)?) != key
+        {
+            let temp = self.root.join("import.tmp");
+            let write = || -> std::io::Result<()> {
+                let mut file = File::create(&temp)?;
+                file.write_all(data)?;
+                file.sync_all()?;
+                drop(file);
+                fs::rename(&temp, target)
+            };
+            if let Err(error) = write() {
+                let _ = fs::remove_file(temp);
+                return Err(error.into());
+            }
+        }
+        Ok(())
     }
     fn size(&self, key: &str) -> Result<usize> {
         Ok(self
             .db
             .query_row("SELECT size FROM assets WHERE hash=?1", [key], |r| r.get(0))?)
     }
-    pub fn asset(&self, verify: bool) -> Result<Vec<u8>> {
-        let key = self
-            .session
+    fn asset_key(&self) -> Result<&str> {
+        self.session
             .as_ref()
             .and_then(|s| s.entry().asset.as_deref())
-            .ok_or("no asset")?;
+            .ok_or_else(|| "no asset".into())
+    }
+    pub fn asset(&self, verify: bool) -> Result<Vec<u8>> {
+        let key = self.asset_key()?;
         let size = self.size(key)?;
-        let bytes = fs::read(self.root.join(key))?;
+        let path = self.root.join(key);
+        if !(1..=MAX_PDF_BYTES).contains(&size) || path.metadata()?.len() != size as u64 {
+            return Err("PDF integrity check failed".into());
+        }
+        let bytes = fs::read(path)?;
         if bytes.len() != size || (verify && hash(&bytes) != key) {
             return Err("PDF integrity check failed".into());
         }
@@ -357,15 +399,44 @@ mod tests {
         let asset = view["entry"]["asset"].as_str().unwrap();
         assert_eq!(view["pages"][0]["height"], 0.75);
         assert_eq!(host.asset(false).unwrap(), pdf);
-        std::fs::write(folder.path().join(asset), vec![0; pdf.len()]).unwrap();
+        let id = view["entry"]["id"].as_str().unwrap();
+        let path = folder.path().join(asset);
+        let damaged = vec![0; pdf.len()];
+        std::fs::write(&path, &damaged).unwrap();
         assert!(host.asset(false).is_ok());
         assert!(host.asset(true).is_err());
-        std::fs::write(folder.path().join(asset), b"short").unwrap();
+        let wrong = b"%PDF-1.7 wrong original";
+        let foreign = note_client::hash(wrong);
+        assert!(host.restore_asset(asset, wrong).is_err());
+        assert!(host.restore_asset(&foreign, wrong).is_err());
+        assert!(!folder.path().join(foreign).exists());
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        host.restore_asset(asset, pdf).unwrap();
+        assert_eq!(host.asset(false).unwrap(), pdf);
+
+        std::fs::write(&path, b"short").unwrap();
         assert!(host.asset(false).is_err());
-        assert!(
-            host.execute("open", view["entry"]["id"].as_str().unwrap(), 2.)
-                .is_ok()
-        );
+        std::fs::remove_file(&path).unwrap();
+        host.execute("open", id, 2.).unwrap();
+        assert!(host.asset(false).is_err());
+        let pen = json!({"type":"pen","page":view["pages"][0]["id"],"samples":[[0.1,0.2,0.2],[0.6,0.2,0.8]],"width":0.01,"color":2147483648u32});
+        let drawn: Value =
+            serde_json::from_str(&host.execute("edit", &pen.to_string(), 3.).unwrap()).unwrap();
+        let before = host.execute("list", "", 4.).unwrap();
+        host.restore_asset(asset, pdf).unwrap();
+        assert_eq!(host.execute("list", "", 5.).unwrap(), before);
+        let undone: Value =
+            serde_json::from_str(&host.execute("edit", r#"{"type":"undo"}"#, 6.).unwrap()).unwrap();
+        assert_eq!(undone["changed"][0]["id"], drawn["appended"]["id"]);
+        assert_eq!(undone["changed"][0]["paths"], json!([]));
+        assert_eq!(undone["redo"], true);
+        host.execute("edit", r#"{"type":"redo"}"#, 7.).unwrap();
+        drop(host);
+
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let reopened: Value = serde_json::from_str(&host.execute("open", id, 8.).unwrap()).unwrap();
+        assert_eq!(reopened["pages"][0]["ink"][0], drawn["appended"]);
+        assert_eq!(host.asset(false).unwrap(), pdf);
     }
 
     #[test]

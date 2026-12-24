@@ -103,9 +103,23 @@ class NoteLibraryTest {
             assertThrows(IllegalStateException::class.java) { runBlocking { library().verifyPdf(entry.docId) } }
             assertTrue(original.delete())
             assertThrows(IllegalStateException::class.java) { runBlocking { library().verifyPdf(entry.docId) } }
-            library().importPdf(Uri.fromFile(source))
+            val other = library().importPdf(Uri.fromFile(source))
             library().verifyPdf(entry.docId)
-            assertTrue(entry in library().list())
+            val before = library().list()
+            assertTrue(entry in before)
+            original.writeText("truncated")
+            source.writeBytes(bytes)
+            val mismatch = assertThrows(IllegalArgumentException::class.java) {
+                runBlocking { library().restorePdf(entry.docId, Uri.fromFile(source)) }
+            }
+            assertTrue(mismatch.message.orEmpty().contains("SHA-256"))
+            assertEquals("truncated", original.readText())
+            bytes[bytes.lastIndex - 1] = 'A'.code.toByte()
+            source.writeBytes(bytes)
+            library().restorePdf(entry.docId, Uri.fromFile(source))
+            library().verifyPdf(entry.docId)
+            library().verifyPdf(other.docId)
+            assertEquals(before, library().list())
         } finally {
             original.delete()
             source.delete()

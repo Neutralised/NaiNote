@@ -4,10 +4,10 @@ import type { Source } from './types'
 GlobalWorkerOptions.workerSrc = worker
 export type Pdf = PDFDocumentProxy
 export const MAX_PDF_BYTES = 200 * 1024 * 1024
-export async function loadPdf(file: Blob) {
+export async function loadPdf(bytes: ArrayBuffer) {
   const base = new URL('/pdf/', location.href).href
   return getDocument({
-    data: new Uint8Array(await file.arrayBuffer()),
+    data: new Uint8Array(bytes),
     cMapUrl: base + 'cmaps/',
     cMapPacked: true,
     standardFontDataUrl: base + 'standard_fonts/',
@@ -19,7 +19,7 @@ export async function loadPdf(file: Blob) {
 export async function inspect(file: File) {
   if (file.size === 0) throw Error('PDF 文件为空')
   if (file.size > MAX_PDF_BYTES) throw Error('PDF 超过 200 MiB 上限')
-  const pdf = await loadPdf(file)
+  const pdf = await loadPdf(await file.arrayBuffer())
   try {
     if (pdf.numPages > 2000) throw Error('单份 PDF 最多支持 2000 页')
     const pages: Source[] = []

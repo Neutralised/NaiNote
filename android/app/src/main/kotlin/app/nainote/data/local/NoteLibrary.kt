@@ -128,16 +128,7 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
             if (column >= 0 && it.moveToFirst()) it.getString(column) else null
         }
         val name = display?.substringBeforeLast('.')?.trim()?.takeIf(::validNoteTitle) ?: "导入的 PDF"
-        val temp = File.createTempFile("import-", ".tmp", app.filesDir)
-        try {
-            val input = resolver.openInputStream(uri) ?: throw IOException("无法打开文件")
-            val hash = input.use {
-                temp.outputStream().use { out ->
-                    val digest = fingerprint(input, out)
-                    out.fd.sync()
-                    digest
-                }
-            }
+        stagePdf(uri) { temp, hash ->
             val target = File(app.filesDir, "$hash.pdf")
             NoteSession().use { core ->
                 val count = temp.withPdf { pdf ->
@@ -168,22 +159,55 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
                     }
                 }
             }
+        }
+    }
+
+    private suspend fun <T> stagePdf(uri: Uri, publish: suspend (File, String) -> T): T {
+        val temp = File.createTempFile("import-", ".tmp", app.filesDir)
+        try {
+            val input = resolver.openInputStream(uri) ?: throw IOException("无法打开文件")
+            val hash = input.use {
+                temp.outputStream().use { out ->
+                    val digest = fingerprint(input, out)
+                    out.fd.sync()
+                    digest
+                }
+            }
+            return publish(temp, hash)
         } finally {
             temp.delete()
         }
     }
 
-    private fun PdfAsset.original(): File {
+    private fun PdfAsset.path(): File {
         check(hash.matches(Regex("[0-9a-f]{64}"))) { "PDF 原件记录无效" }
-        return File(app.filesDir, "$hash.pdf").also {
-            check(it.isFile && it.length() == length) { "PDF 原件丢失或大小异常，请重新导入原文件" }
-        }
+        return File(app.filesDir, "$hash.pdf")
     }
 
-    suspend fun verifyPdf(id: String) {
-        val asset = access { checkNotNull(it.journal().asset(id)) { "找不到 PDF 原件记录" } }
-        withContext(Dispatchers.IO) {
-            check(asset.original().matchesPdfHash(asset.hash)) { PDF_CHANGED }
+    private fun PdfAsset.available(): File? = path().takeIf { it.isFile && it.length() == length }
+
+    private suspend fun asset(id: String) = access { checkNotNull(it.journal().asset(id)) { "找不到 PDF 原件记录" } }
+
+    suspend fun verifyPdf(id: String): File = withContext(Dispatchers.IO) {
+        val asset = asset(id)
+        val file = checkNotNull(asset.available()) { "PDF 原件缺失或大小异常，请打开笔记补回原件" }
+        check(file.matchesPdfHash(asset.hash)) { PDF_CHANGED }
+        file
+    }
+
+    /** Restore only the immutable resource shared by notes. Never edit a replica or its history. */
+    suspend fun restorePdf(id: String, uri: Uri): File = withContext(Dispatchers.IO) {
+        val asset = asset(id)
+        val target = asset.path()
+        stagePdf(uri) { temp, hash ->
+            require(hash == asset.hash) { "所选文件与 PDF 原件的 SHA-256 不一致" }
+            check(temp.length() == asset.length) { "PDF 原件记录大小异常" }
+            val context = currentCoroutineContext()
+            synchronized(publication) {
+                context.ensureActive()
+                Files.move(temp.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            }
+            target
         }
     }
 
@@ -211,7 +235,7 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
                 val entry = checkNotNull(db.entry(id)?.takeIf { !it.trashed }) { "找不到这篇笔记" }
                 val asset = journal.asset(id)
                 check(entry.pdf == (asset != null) && journal.head(id)?.docId == id) { "笔记记录不完整" }
-                val file = asset?.original()
+                val file = asset?.available()
                 OpenedNote(entry, file, LocalNote(db, id, asset), asset?.hash, release)
             }
         } catch (error: Throwable) {

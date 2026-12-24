@@ -27,11 +27,26 @@ fn import_pdf(host: Host<'_>, request: Request<'_>) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
-fn asset(host: Host<'_>, verify: bool) -> Result<Response, String> {
+fn restore_asset(host: Host<'_>, request: Request<'_>) -> Result<(), String> {
+    let InvokeBody::Raw(data) = request.body() else {
+        return Err("expected PDF bytes".into());
+    };
+    let key = request
+        .headers()
+        .get("x-nainote-asset")
+        .and_then(|value| value.to_str().ok())
+        .ok_or("expected PDF digest")?;
+    host.lock()
+        .unwrap()
+        .restore_asset(key, data)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn asset(host: Host<'_>, verify: bool, check_only: bool) -> Result<Response, String> {
     host.lock()
         .unwrap()
         .asset(verify)
-        .map(|bytes| Response::new(if verify { Vec::new() } else { bytes }))
+        .map(|bytes| Response::new(if check_only { Vec::new() } else { bytes }))
         .map_err(|e| e.to_string())
 }
 fn main() {
@@ -42,7 +57,12 @@ fn main() {
             )?));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![notes, import_pdf, asset])
+        .invoke_handler(tauri::generate_handler![
+            notes,
+            import_pdf,
+            restore_asset,
+            asset
+        ])
         .run(tauri::generate_context!())
         .expect("NaiNote desktop failed");
 }

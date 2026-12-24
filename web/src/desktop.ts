@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
+import { MAX_PDF_BYTES } from './pdf'
 import {
   catalog,
   type Client,
@@ -30,11 +31,14 @@ export async function connect(_events: Events): Promise<Client> {
     erasePreview: (batch) => call<InkDelta[]>('erase_preview', JSON.stringify(batch)),
     cancelErase: () => call<InkDelta[]>('cancel_erase'),
     retry: () => call('retry'),
-    async asset() {
-      return new Blob([await invoke<ArrayBuffer>('asset', { verify: false })], { type: 'application/pdf' })
-    },
-    async verifyAsset() {
-      await invoke('asset', { verify: true })
+    asset: (_, mode = 'open') =>
+      invoke<ArrayBuffer>('asset', { verify: mode !== 'open', checkOnly: mode === 'check' }),
+    async restoreAsset(key, file) {
+      if (!file.size) throw Error('PDF 文件为空')
+      if (file.size > MAX_PDF_BYTES) throw Error('PDF 超过 200 MiB 上限')
+      const bytes = await file.arrayBuffer()
+      await invoke<void>('restore_asset', bytes, { headers: { 'x-nainote-asset': key } })
+      return bytes
     },
     close: () => call<void>('close'),
     async takeover() {},

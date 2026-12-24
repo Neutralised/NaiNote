@@ -30,14 +30,15 @@ import java.io.File
 
 @Composable
 internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
-                        tools: InkTools, select: (InkTools) -> Unit, status: String, report: (String) -> Unit) {
+                        tools: InkTools, select: (InkTools) -> Unit, status: String,
+                        pdfRevision: Int = 0, onPdfFailure: ((String) -> Unit)? = null, report: (String) -> Unit) {
     val session = reader.ink
     val palette = rememberInkPalette()
     val currentDoc = reader.document
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    val thumbCache = remember(reader) { LruCache<String, Bitmap>(24) }
-    var openPdf by remember(reader) { mutableStateOf<OpenPdf?>(null) }
+    val thumbCache = remember(reader, pdfRevision) { LruCache<String, Bitmap>(24) }
+    var openPdf by remember(reader, pdfRevision) { mutableStateOf<OpenPdf?>(null) }
     var showPages by rememberSaveable { mutableStateOf(false) }
 
     val busy = reader.pageBusy || session.busy || session.editing || reader.saveError != null
@@ -106,6 +107,8 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
                 onAddBlank = addBlank,
                 onOpenPages = { showPages = true },
                 onPdfChanged = { openPdf = it },
+                pdfRevision = pdfRevision,
+                onPdfFailure = onPdfFailure,
             ) { page, ordinal, zoom ->
                 InkOverlay(router, page.space, zoom, session.page(page.unitId), tools, palette[tools.brush.slot]) {
                     report("第 ${ordinal} 页 · $it")

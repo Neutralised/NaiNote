@@ -70,8 +70,8 @@ export interface Client {
   erasePreview(batch: EraseBatch): Promise<InkDelta[]>
   cancelErase(): Promise<InkDelta[]>
   retry(): Promise<View>
-  asset(key: string): Promise<Blob>
-  verifyAsset(key: string): Promise<void>
+  asset(key: string, mode?: 'open' | 'check' | 'recover'): Promise<ArrayBuffer>
+  restoreAsset(key: string, file: File): Promise<ArrayBuffer>
   close(): void | Promise<void>
   takeover(): Promise<void>
   readonly writable: boolean

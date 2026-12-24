@@ -55,10 +55,11 @@ internal fun Reader(
     onAddBlank: (() -> Unit)? = null,
     onOpenPages: (() -> Unit)? = null,
     onPdfChanged: (OpenPdf?) -> Unit = {},
+    pdfRevision: Int = 0,
+    onPdfFailure: ((String) -> Unit)? = null,
     overlay: @Composable (WritingPage, Int, PageZoom) -> Unit = { _, _, _ -> }
 ) {
     if (file == null) {
-        require(note.allPages.isEmpty())
         DisposableEffect(Unit) {
             onPdfChanged(null)
             onDispose {}
@@ -66,14 +67,14 @@ internal fun Reader(
         Pages(null, note, modifier, listState, busy, onRotate, onAddBlank, onOpenPages, overlay)
         return
     }
-    key(file) {
+    key(file, pdfRevision) {
         var pdf by remember { mutableStateOf<OpenPdf?>(null) }
         var error by remember { mutableStateOf<String?>(null) }
         val scope = rememberCoroutineScope()
         val hash = note.allPages.firstOrNull()?.source?.hash
         val reads = remember(hash) { PdfReads(scope, file, hash) }
         LaunchedEffect(file, reads) {
-            reads.run({ error = it }) {
+            reads.run({ error = it; onPdfFailure?.invoke(it) }) {
                 file.withPdf { opened ->
                     if (opened.count == 0) throw IOException("Empty PDF")
                     withContext(Dispatchers.Main) {
@@ -90,7 +91,10 @@ internal fun Reader(
         }
         val document = pdf
         when {
-            error != null -> Text(error!!)
+            error != null -> Column(modifier) {
+                Text(error!!)
+                Pages(null, note, Modifier.fillMaxSize(), listState, busy, onRotate, onAddBlank, onOpenPages, overlay)
+            }
             document == null -> CircularProgressIndicator()
             else -> Pages(document, note, modifier, listState, busy, onRotate, onAddBlank, onOpenPages, overlay, reads)
         }
@@ -205,13 +209,9 @@ private fun Pages(
                         )
                     }
                 }
-                if (page is BlankPage) {
-                    Box(Modifier.fillMaxWidth().aspectRatio(page.space.displayWidth / page.space.displayHeight)
-                        .background(Color.White).pageGestures(zoom)
-                        .semantics { contentDescription = "空白第 $ordinal 页" }) {
-                        overlay(page, ordinal, zoom)
-                    }
-                } else if (page is Page) PageImage(requireNotNull(pdf), requireNotNull(reads), page, zoom, ordinal, overlay) { target ->
+                if (page is BlankPage || pdf == null) {
+                    PaperSurface(page, zoom, ordinal, overlay)
+                } else if (page is Page) PageImage(pdf, requireNotNull(reads), page, zoom, ordinal, overlay) { target ->
                     val index = note.visible.indexOfFirst {
                         it is Page && it.source.hash == page.source.hash && it.source.pageIndex == target
                     }
@@ -219,6 +219,18 @@ private fun Pages(
                 }
             }
         }
+    }
+}
+
+// Keep the original page id, intrinsic dimensions and rotation even without the background.
+@Composable
+private fun PaperSurface(page: WritingPage, zoom: PageZoom, ordinal: Int,
+                         overlay: @Composable (WritingPage, Int, PageZoom) -> Unit) {
+    val label = if (page is Page) "底图暂缺" else "空白"
+    Box(Modifier.fillMaxWidth().aspectRatio(page.space.displayWidth / page.space.displayHeight)
+        .background(Color.White).pageGestures(zoom)
+        .semantics { contentDescription = "${label}第 $ordinal 页" }) {
+        overlay(page, ordinal, zoom)
     }
 }
 
@@ -245,8 +257,10 @@ private fun PageImage(pdf: OpenPdf, reads: PdfReads, page: Page, zoom: PageZoom,
         if (size.width > 0) reads.run({ error = it }) { value = pdf.renderPage(page, size.width) }
     }
     val base = image
-    if (error != null) Text(error!!)
-    else {
+    if (error != null) {
+        Text(error!!)
+        PaperSurface(page, zoom, ordinal, overlay)
+    } else {
         if (base?.missingAppearance == true) Text("本页部分批注或表单缺少保存的外观，请查看原件")
         if (base?.aligned == false) Text("PDF 页面尺寸或方向与记录不符，本页只读")
         Box(Modifier.fillMaxWidth().aspectRatio(base?.ratio ?: (page.space.displayWidth / page.space.displayHeight)).background(Color.White)
@@ -272,7 +286,7 @@ private fun PageImage(pdf: OpenPdf, reads: PdfReads, page: Page, zoom: PageZoom,
                     if (size.width <= 0 || size.height <= 0) return@produceState
                     snapshotFlow { zoom.window() }.debounce { if (it.scale > 1f) 120L else 0L }.collectLatest { window ->
                         if (window.scale <= 1f) value = null
-                        else reads.run({ error = it }) {
+                        else reads.run({ Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }) {
                             val crop = pdf.renderWindow(page, size.width, size.height, window)
                             if (window == zoom.window()) value = Detail(window, crop.asImageBitmap())
                         }

@@ -134,7 +134,7 @@ watch(
 <template>
   <div ref="box" class="thumb-box" :style="thumbStyle">
     <template v-if="near">
-      <canvas v-if="pdfIndex !== null" ref="backCanvas" />
+      <canvas v-if="pdfIndex !== null && pdf" ref="backCanvas" />
       <canvas
         v-if="ink?.length || deleted?.strokes"
         ref="inkCanvas"

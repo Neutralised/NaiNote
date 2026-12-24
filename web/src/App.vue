@@ -40,10 +40,12 @@ import { clearThumbCache } from './thumbs'
 import ColorPicker from './ColorPicker.vue'
 import PageThumb from './PageThumb.vue'
 import Paper from './Paper.vue'
+import PdfOriginal from './PdfOriginal.vue'
 const desktop = import.meta.env.MODE === 'desktop'
 const entries = ref<Entry[]>([]),
   current = shallowRef<View>(),
   pdf = shallowRef<Pdf>()
+const pdfIssue = ref('')
 let client: Client
 const {
   busy, retry, writing, writable, status, error, disabled, canStart, frozen, pensByPage,
@@ -150,18 +152,14 @@ async function readEntries() {
   return (await client.list()).sort((a, b) => b.modified - a.modified)
 }
 let checkedPdf = false
-async function verifyPdf(manual = false) {
+async function diagnosePdf() {
   const key = current.value?.entry.asset
-  if (!key || (!manual && checkedPdf)) return
+  if (!key || checkedPdf) return
   checkedPdf = true
   try {
-    await client.verifyAsset(key)
-    if (manual) status.value = 'PDF 原件校验通过'
+    await client.asset(key, 'check')
   } catch (e) {
-    if (current.value?.entry.asset === key && !retry.value) {
-      error.value = String(e)
-      if (manual) status.value = 'PDF 原件校验失败'
-    }
+    if (current.value?.entry.asset === key && checkedPdf) pdfIssue.value = String(e)
   }
 }
 async function show(view: View) {
@@ -181,17 +179,8 @@ async function show(view: View) {
     const old = pdf.value
     pdf.value = undefined
     await old?.destroy()
-    checkedPdf = false
-    if (view.entry.asset) {
-      let file: Blob | undefined
-      try {
-        file = await client.asset(view.entry.asset)
-        pdf.value = await loadPdf(file)
-      } catch (e) {
-        error.value = String(e)
-        if (file) await verifyPdf()
-      }
-    }
+    pdfIssue.value = ''
+    if (view.entry.asset) await readOriginal(view.entry.asset)
     if (innerWidth <= 850) sidebar.value = false
   } else {
     const index = view.pages.findIndex((p) => p.id === selectedId)
@@ -200,6 +189,44 @@ async function show(view: View) {
     else page.value = 0
   }
   status.value = writable.value ? '已保存到本机' : '只读 · 其他标签页正在编辑'
+}
+// A background can arrive after its note. Keep the live writer, page selection and history.
+async function readOriginal(key: string, verify = false, replacement?: File) {
+  // If the selection is rejected the previous background must remain usable.
+  let bytes = replacement && (await client.restoreAsset(key, replacement))
+  try {
+    checkedPdf = verify
+    bytes ??= await client.asset(key, !verify ? 'open' : pdf.value ? 'check' : 'recover')
+    if (!pdf.value || replacement) {
+      const old = pdf.value
+      pdf.value = await loadPdf(bytes)
+      if (old) {
+        clearThumbCache()
+        await old.destroy()
+      }
+    }
+    pdfIssue.value = ''
+  } catch (e) {
+    const old = pdf.value
+    pdf.value = undefined
+    clearThumbCache()
+    console.warn('PDF 原件不可用', e)
+    pdfIssue.value = bytes ? '无法解析 PDF。' : '本机原件缺失、无法读取或校验失败。'
+    if (bytes) await diagnosePdf()
+    await old?.destroy()
+  }
+}
+function recoverPdf(id: string, file?: File) {
+  const entry = current.value?.entry
+  if (entry?.id !== id || !entry.asset) return
+  const key = entry.asset
+  void run(async () => {
+    await readOriginal(key, true, file)
+    if (pdfIssue.value) error.value = pdfIssue.value + '已保留笔记和批注。'
+    if (!writable.value) status.value = '只读 · 其他标签页正在编辑'
+    else if (pdfIssue.value) status.value = '已保存到本机'
+    else status.value = file ? '已补回 PDF 原件' : 'PDF 原件校验通过'
+  })
 }
 let refreshPending = false
 let refreshing = false
@@ -417,6 +444,7 @@ async function home() {
   current.value = undefined
   void pdf.value?.destroy()
   pdf.value = undefined
+  pdfIssue.value = ''
   status.value = '仅本机'
   sidebar.value = true
 }
@@ -425,8 +453,12 @@ function key(e: KeyboardEvent) {
     editingSlot.value = null
     return
   }
-  if (e.target instanceof HTMLInputElement || dialog.value?.open || frozen.value || !current.value)
-    return
+  if (
+    e.target instanceof HTMLInputElement ||
+    document.querySelector('dialog[open]') ||
+    frozen.value ||
+    !current.value
+  ) return
   if ((e.ctrlKey || e.metaKey) && ['z', 'y'].includes(e.key.toLowerCase())) {
     e.preventDefault()
     edit({ type: e.shiftKey || e.key === 'y' ? 'redo' : 'undo' })
@@ -526,9 +558,6 @@ onUnmounted(() => {
         <button :disabled="writing" title="切换侧栏" @click="sidebar = !sidebar"><PanelLeft /></button>
         <strong>{{ selected?.title || '笔记库' }}</strong>
         <template v-if="selected">
-          <button v-if="selected.asset" title="校验 PDF 原件" :disabled="frozen" @click="run(() => verifyPdf(true))">
-            <FileText />
-          </button>
           <button title="重命名" :disabled="frozen" @click="rename"><Pencil /></button>
           <button
             :title="selected.trashed ? '恢复笔记' : '移入回收站'"
@@ -539,6 +568,14 @@ onUnmounted(() => {
             <Trash2 v-else />
           </button>
         </template>
+        <PdfOriginal
+          v-if="current?.entry.asset"
+          :key="current.entry.id"
+          :view="current"
+          :issue="pdfIssue"
+          :disabled="frozen"
+          @recover="recoverPdf"
+        />
         <div class="status">
           <Check v-if="current && writable && !frozen && !error" />
           {{ status }}
@@ -756,7 +793,7 @@ onUnmounted(() => {
                   :disabled="disabled"
                   :can-start="canStart"
                   :pens="pensByPage.get(p.id)"
-                  @pdf-error="verifyPdf()"
+                  @pdf-error="diagnosePdf()"
                   :tool="tool"
                   :begin-erase="beginErase"
                   @drawing="writing = $event"

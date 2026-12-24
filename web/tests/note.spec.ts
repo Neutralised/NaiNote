@@ -82,7 +82,8 @@ test('PDF reference renders annotations and follows internal link', async ({ pag
   await expect(page.locator('.pdf-warning')).toContainText('缺少外观')
   await page.getByLabel('跳转到原件页').click()
   await expect(page.locator('.pager')).toContainText('1 / 2')
-  await page.getByTitle('校验 PDF 原件').click()
+  await page.getByTitle('PDF 原件', { exact: true }).click()
+  await page.getByText('检查原件').click()
   await expect(page.getByText('PDF 原件校验通过')).toBeVisible()
   // Change just the final newline. The PDF is still renderable and the same size.
   await page.evaluate(async () => {
@@ -108,8 +109,9 @@ test('PDF reference renders annotations and follows internal link', async ({ pag
   await page.getByTitle('下一页').click()
   await expect(page.getByLabel('跳转到原件页')).toBeVisible()
   await expect(page.getByRole('alert')).toHaveCount(0)
-  await page.getByTitle('校验 PDF 原件').click()
-  await expect(page.getByRole('alert')).toContainText('PDF 原件校验失败')
+  await page.getByTitle('PDF 原件', { exact: true }).click()
+  await page.getByText('检查原件').click()
+  await expect(page.getByRole('alert')).toContainText('校验失败')
 })
 
 test('workspace rename, trash and restore survive reload', async ({ page }) => {

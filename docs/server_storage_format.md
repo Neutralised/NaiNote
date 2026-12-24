@@ -8,6 +8,8 @@
 
 ## 云端副本
 
+开发和集成测试以 **PostgreSQL 18** 为基准。运行 `docker compose up -d postgres` 后，官方镜像把 `pgdata18` 卷挂载到 `/var/lib/postgresql`，数据存放在 `18/docker` 子目录。若旧版 `pgdata` 卷中已有 PostgreSQL 17 数据，需要从旧实例导出再导入新库。[Compose 配置](../compose.yaml) · [PostgreSQL 跨版本升级](https://www.postgresql.org/docs/18/upgrading.html)
+
 每个账号有一份工作区，每篇笔记有一份独立的正文副本。`WorkspaceReplica` 和 `NoteReplica` 使用同一套存储方式。标题、目录、页面、笔迹和正文以 Loro 文档为准。服务端可以从文档重建列表、搜索索引和原件引用。[文档模型](./data_model.md)
 
 下表的“标识”用来唯一定位一行。例如 `(replica_id, position)` 允许不同笔记各有自己的第 101 条更新，同一篇笔记的第 101 条只出现一次。
@@ -15,6 +17,7 @@
 | PostgreSQL 表 | 标识 | 主要字段 |
 | --- | --- | --- |
 | `users` | `id` | 邮箱、口令摘要、配额 `quota_bytes`、已用 `used_bytes` 和预留 `reserved_bytes` |
+| `storage_meta` | 单行 | PostgreSQL 集群 ID 与绑定的 S3 桶 ID |
 | `sessions` | `id` | `user_id`、设备、交付方式 `credential_delivery`（`cookie` 或 `token`）、长期会话凭据摘要、过期与撤销时间 |
 | `access_tokens` | 令牌摘要 | 所属 `session_id`、短期令牌过期时间。鉴权时同时检查所属会话 |
 | `replicas` | `id` | `user_id, kind, doc_id, initialized, head_position, version, purged_at` |
@@ -25,6 +28,10 @@
 
 - 工作区的 `kind=workspace` 且 `doc_id` 为空。仅对工作区行按 `user_id` 建唯一索引，保证每个账号至多有一个工作区。
 - 笔记的 `kind=note` 且 `doc_id` 为客户端分配的 UUIDv7，`(user_id, doc_id)` 唯一。工作区先登记新笔记，首份正文到达前 `initialized=false`。
+
+启动时，服务端核对 PostgreSQL 的 `storage_meta` 与 S3 桶的 `.nainote-bucket-owner` 中记录的 `(cluster_id, bucket_id)`。首次 `serve` 可以创建桶，在空桶中有条件地写入归属标记，再把标记中的桶 ID 写回数据库。若两个实例同时启动，或写完标记后进程退出，后续实例会沿用同一集群先写入的桶 ID。已绑定的数据库拒绝切换到其他桶。
+
+桶里已有数据却缺少标记时，需显式运行 `nainote-server bind-bucket`。该命令不会建桶。恢复标记要求桶非空、`assets` 至少有一条记录，且每个登记的对象键和字节数都与桶中对象相符。后台按事务发件箱 `storage_deletions` 中的精确对象键删除，并在 `recheck_until` 窗口内复查迟到的写入。低频巡检只列出未完成的分片上传，不遍历 `assets/` 删除原件。
 
 快照和更新用 `BYTEA`（字节数组）保存 Loro 原始字节。日志位置用 `BIGINT`（64 位整数），版本向量用 `JSONB`（数据库可查询的 JSON），沿用协议中的十进制字符串。一个更新可以包含许多操作，因此 `head_position` 记录这份副本最后一次落盘的日志位置，`version` 记录各写入者已经到达的操作计数。跨设备比较进度使用后者。[版本向量示例](./protocol.md#怎样比较两个副本) · [编码规则](./protocol.md#版本向量的表示)
 
@@ -44,7 +51,7 @@
 | 2 | | 提交快照 150，并删除已覆盖的日志 |
 | 3 | 查询日志 101 至 150，结果为空 | |
 
-每次查询单独看都正确，拼在一起得到的副本却少了 50 条更新，容易误判为数据损坏。因此多次读取使用 `REPEATABLE READ` 隔离级别的只读事务（`READ ONLY`），让所有查询看到同一个数据库快照。这里的数据库快照指查询可见的数据范围，Loro 完整快照指实际保存的文档字节。[PostgreSQL 事务隔离](https://www.postgresql.org/docs/current/transaction-iso.html)
+每次查询单独看都正确，拼在一起得到的副本却少了 50 条更新，容易误判为数据损坏。因此多次读取使用 `REPEATABLE READ` 隔离级别的只读事务（`READ ONLY`），让所有查询看到同一个数据库快照。这里的数据库快照指查询可见的数据范围，Loro 完整快照指实际保存的文档字节。[PostgreSQL 事务隔离](https://www.postgresql.org/docs/18/transaction-iso.html)
 
 一次 `push` 分为三个阶段。
 
@@ -54,7 +61,7 @@
 
 ### 写入为什么先锁账号
 
-考虑平板正在恢复一页，电脑恰好准备释放这页的 PDF。两次写入会改动不同的表，必须有一个共同的等待点。所有影响附件引用或可用性的操作都先锁同一账号行。`FOR SHARE` 允许多个事务同时持有共享锁，`FOR UPDATE` 要等其他共享锁和排他锁释放。事务结束时释放行锁。[PostgreSQL 行锁](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS)
+考虑平板正在恢复一页，电脑恰好准备释放这页的 PDF。两次写入会改动不同的表，必须有一个共同的等待点。所有影响附件引用或可用性的操作都先锁同一账号行。`FOR SHARE` 允许多个事务同时持有共享锁，`FOR UPDATE` 要等其他共享锁和排他锁释放。事务结束时释放行锁。[PostgreSQL 行锁](https://www.postgresql.org/docs/18/explicit-locking.html#LOCKING-ROWS)
 
 | 操作 | `users` 账号行 | 随后锁定的 `replicas` 行 |
 | --- | --- | --- |
@@ -92,7 +99,7 @@
 2. **只检查新增历史。** 保留位置 $p$ 的快照副本作为只读基线，在独立副本中导入连续日志 $p+1$ 至 $h$。以基线版本向量为起点做增量历史检查，最后仍检查文档结构、依赖及 `replicas.version`。例如 $p=100$、$h=103$ 时，只扫描三条更新引入的新操作，仍需读取快照本身。
 3. **完整检查的情形。** 没有受信起点、校验规则不兼容或首次接收外部数据时，从完整历史验证操作与结构。快照校验失败、日志缺失或版本不一致时按恢复规则重读和隔离。客户端提交的数据不能自行声明为受信快照。
 
-这是服务端 `NoteReplica` 的设计。当前 `NoteDoc::recover` 调用 `history::check(&doc, None)` 扫描完整历史，增量路径使用已验证的 `previous` 副本。[当前恢复代码](../shared-core/src/document.rs) · [历史校验](../shared-core/src/history.rs)
+服务端从受信快照恢复时调用 `NoteReplica::recover_trusted`，其余情况调用 `NoteReplica::recover`。客户端的 `NoteDoc` 持有一份 `NoteReplica`。`NoteDoc::recover` 委托 `NoteReplica::recover_client` 检查完整历史，并在同一次结构检查中生成编辑视图和原件引用。增量合并以已校验的副本为基线，只检查新增的操作历史。[副本恢复](../shared-core/src/replica.rs) · [编辑会话](../shared-core/src/document.rs) · [历史校验](../shared-core/src/history.rs)
 
 ## 原件与上传记录
 
@@ -131,7 +138,7 @@
 
 **租约**是一段有截止时间的处理权。任务行保存 `lease_id`、`lease_until`、尝试次数、下次尝试时间和最近错误。以一次校验为例。
 
-1. **领取。** 进程用 `FOR UPDATE SKIP LOCKED` 选取已到执行时间、没有有效租约的任务。这个查询会跳过其他进程正锁定的行。写入新租约 ID 和截止时间后立即提交，释放行锁。[PostgreSQL 查询锁定子句](https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE)
+1. **领取。** 进程用 `FOR UPDATE SKIP LOCKED` 选取已到执行时间、没有有效租约的任务。这个查询会跳过其他进程正锁定的行。写入新租约 ID 和截止时间后立即提交，释放行锁。[PostgreSQL 查询锁定子句](https://www.postgresql.org/docs/18/sql-select.html#SQL-FOR-UPDATE-SHARE)
 2. **执行。** 后台在事务外读取 S3，长任务按数据库时间续租。若进程退出，租约到期后另一进程可以领取同一任务。网络超时等暂时故障按退避间隔重试，格式错误等确定性失败直接记录原因并释放占用。
 3. **发布。** 在短事务内复核任务状态、租约 ID 和有效期，再提交结果。租约到期允许其他实例接管，业务截止时间到达则结束上传或导出。物理清理失败时保留记录继续重试。
 
@@ -196,10 +203,10 @@ S3 写入成功后返回分片或对象的标识 **ETag**。在同一个 S3 上�
 ### 合并、校验与发布
 
 1. `complete` 在事务内检查所有片号均已确认，冻结分片清单，将会话从 `uploading` 改为 `completing`。此后停止接收新分片。后台按片号升序携带 ETag 调用 `CompleteMultipartUpload`，单片直接使用已写入的对象。
-2. 对象就绪后进入 `verifying`。后台用 `GetObject` 顺序读取整件，边读边计算总长度和 SHA-256，识别真实格式，核对 PDF 页数或图片尺寸。
+2. 对象就绪后进入 `verifying`。后台用 `GetObject` 顺序读取整件，边读边计算总长度和 SHA-256，识别真实格式，核对 PDF 页数、每页几何信息或图片尺寸。
 3. 校验成功后，在账号账目锁下复核会话仍处于 `verifying`、租约有效且会话未过期，登记 `assets` 并将预留转为已用，同时把会话标为 `ready`。正式记录沿用已校验的对象键。若已存在相同原件，释放预留并按实际键清理多余对象。提交后才发布 `ASSET_READY`，允许签发下载地址。
 
-PDF 解析器可能先读文件尾部的索引，再跳到前面的页面对象。服务端向解析器提供按位置读取的接口，命中内存缓存时直接返回，否则用 S3 `Range` 请求指定的字节区间。每次跳读都带上整件首次读取时的 ETag 作为 `If-Match` 条件。若对象已改变，放弃本轮结果并重新核对。缓存有容量上限，任务结束后释放。这样只依赖 S3 保存文件，代价是一次整件回读和额外的跳读请求。[S3 GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+校验 PDF 时，流式读取在计算摘要的同时将字节写入已解除目录链接的匿名临时文件，写完后以只读内存映射（`mmap`）交给共享核心的纯 Rust 解析器核对页树、可视框、单位与旋转。临时文件不承载任何可恢复状态，进程退出即由操作系统回收，重启后从 S3 重新读取，仍无需本地持久卷。单个 PDF 上限为 200 MiB，设并发校验上限为 $K$，容器需预留至少 $200K\text{ MiB}$ 的临时文件空间（若 `/tmp` 挂载为 `tmpfs`，该部分计入内存预算）。[S3 GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
 
 ### 中断与清理
 

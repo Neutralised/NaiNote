@@ -1,4 +1,5 @@
-use shared_core::{NoteDoc, WorkspaceDoc};
+use loro::{ExportMode, LoroDoc};
+use shared_core::{NoteDoc, Result, Uuid, WorkspaceDoc, WorkspaceReplica};
 
 #[test]
 fn workspace_round_trip_retains_identity_and_independent_titles() {
@@ -54,4 +55,80 @@ fn invalid_titles_do_not_advance_the_workspace() {
         assert_eq!(workspace.version(), before);
     }
     assert_eq!(workspace.entries()[0].name, title);
+}
+
+#[test]
+fn legacy_workspace_resumes_only_its_exact_local_writer() -> Result<()> {
+    // Exported by WorkspaceDoc at c837e7d, together with its persisted writer.
+    let bytes = include_bytes!("../../tests/fixtures/legacy_c837e7d_workspace.loro");
+    let (peer, next) = (7_622_072_593_819_884_145, 12);
+    for (wrong_peer, wrong_next) in [
+        (peer, next - 1),
+        (peer, next + 1),
+        (peer + 1, next),
+        (peer + 1, 0),
+        (u64::MAX, next),
+    ] {
+        assert!(WorkspaceDoc::recover(bytes, wrong_peer, wrong_next).is_err());
+    }
+    let mut local = WorkspaceDoc::recover(bytes, peer, next)?;
+    assert_eq!(local.writer(), (peer, next));
+    let entries = local.entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].name, "高等数学");
+    assert!(!entries[0].trashed);
+    assert_eq!(entries[1].name, "线性代数");
+    assert!(entries[1].trashed);
+    let id = entries[1].doc_id;
+    local.rename(id, "  代数  ")?;
+    local.set_trashed(id, false)?;
+    assert_eq!(local.writer().0, peer);
+    assert!(local.writer().1 > next);
+    let reopened = WorkspaceReplica::from_snapshot(&local.snapshot()?)?;
+    assert_eq!(reopened.view().note_title(id), Some("代数"));
+    assert!(!reopened.view().get(id).unwrap().in_trash);
+    Ok(())
+}
+
+#[test]
+fn flat_list_inherits_trash_and_restores_a_child_without_restoring_its_folder() -> Result<()> {
+    let mut tree = WorkspaceReplica::new_cloud()?;
+    let folder = tree.create_folder(None, "课程")?;
+    let note = Uuid::now_v7();
+    tree.create_note(Some(folder), note, "数学")?;
+    tree.trash_entry(folder)?;
+    let writer = tree.writer_state();
+    let mut local =
+        WorkspaceDoc::recover(&tree.snapshot()?, writer.peer_id(), writer.next_counter())?;
+    assert_eq!(local.entries().len(), 1);
+    assert!(local.entry(note).unwrap().trashed);
+    assert!(local.entry(folder).is_none());
+    assert!(local.rename(folder, "folder").is_err());
+    assert!(local.set_trashed(folder, false).is_err());
+    assert_eq!(local.version(), tree.version());
+    local.set_trashed(note, false)?;
+    assert!(!local.entry(note).unwrap().trashed);
+    let restored = WorkspaceReplica::from_snapshot(&local.snapshot()?)?;
+    assert!(restored.view().get(folder).unwrap().in_trash);
+    assert_eq!(restored.view().get(note).unwrap().parent_id, None);
+    Ok(())
+}
+
+#[test]
+fn invalid_remote_note_titles_cannot_enter_a_workspace() -> Result<()> {
+    let mut replica = WorkspaceReplica::new_cloud()?;
+    let note = Uuid::now_v7();
+    replica.create_note(None, note, "original")?;
+    let version = replica.version();
+    let remote = LoroDoc::from_snapshot(&replica.snapshot()?)?;
+    let entries = remote.get_tree("entries");
+    entries
+        .get_meta(entries.roots()[0])?
+        .insert("name", "bad\ntitle")?;
+    let update = remote.export(ExportMode::updates(&version))?;
+    assert!(replica.merge_client(&update).is_err());
+    assert_eq!(replica.version(), version);
+    assert_eq!(replica.view().note_title(note), Some("original"));
+    assert!(WorkspaceReplica::from_snapshot(&remote.export(ExportMode::Snapshot)?).is_err());
+    Ok(())
 }

@@ -26,7 +26,7 @@ flowchart TB
 
     Clients <-->|"HTTPS · 同步与上传"| API["Nginx → Rust 服务<br/>Axum 请求处理<br/>Tokio 后台任务"]
     API -->|"WSS · 变更通知"| Clients
-    API --- DB["PostgreSQL<br/>工作区与笔记副本<br/>资源索引与任务"]
+    API --- DB["PostgreSQL 18<br/>工作区与笔记副本<br/>资源索引与任务"]
     API <-->|"写入与校验"| Files["私有 S3 对象存储<br/>PDF 原件与图片<br/>导出文件"]
     Files -->|"原件与成品直连下载"| Clients
 ```
@@ -35,7 +35,7 @@ flowchart TB
 
 初次阅读可以从“采样定理”笔记开始，看平板和电脑怎样交换修改，再看断网或进程重启时如何续传课件。[总体架构](./docs/architecture.md) → [一轮同步](./docs/protocol.md#一轮同步) → [上传中断示例](./docs/server_storage_format.md#中断与清理)
 
-下列文档描述目标设计。当前 `shared-core` 已有笔记编辑、快照和合并能力，副本层拆分、工作区和服务端仍待实现。[共享核心入口](./shared-core/src/lib.rs) · [服务端入口](./server/src/main.rs)
+下列文档描述当前实现与目标设计。共享核心已经包含笔记副本层、客户端编辑会话和服务端所需的结构校验，服务端 MVP 已提供认证、同步、S3 资源管理和后台任务。[共享核心入口](./shared-core/src/lib.rs) · [服务端入口](./server/src/main.rs)
 
 | 想了解的问题 | 文档 |
 | --- | --- |

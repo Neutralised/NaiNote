@@ -23,11 +23,11 @@ fn import_asset(host: Host<'_>, request: Request<'_>) -> Result<String, String> 
     host.lock().unwrap().import(data).map_err(|e| e.to_string())
 }
 #[tauri::command]
-fn asset(host: Host<'_>) -> Result<Response, String> {
+fn asset(host: Host<'_>, verify: bool) -> Result<Response, String> {
     host.lock()
         .unwrap()
-        .asset()
-        .map(Response::new)
+        .asset(verify)
+        .map(|bytes| Response::new(if verify { Vec::new() } else { bytes }))
         .map_err(|e| e.to_string())
 }
 fn main() {

@@ -16,19 +16,16 @@ export const COLOR_SLOTS: readonly ColorSlotDef[] = [
 
 const STORAGE_KEY = 'nainote:ink_palette'
 
-export function sanitizeArgb(value: unknown, fallback: number): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback >>> 0
-  const u = value >>> 0
-  // Never allow 0% invisible ink; keep RGB visible like Android InkPalette.
-  return (u >>> 24) === 0 ? (u | 0xff000000) >>> 0 : u
-}
-
 export function loadPalette(): number[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (raw) {
       const parsed = JSON.parse(raw) as Record<string, unknown>
-      return COLOR_SLOTS.map((s) => sanitizeArgb(parsed[s.key], s.defaultArgb))
+      return COLOR_SLOTS.map(({ key, defaultArgb }) => {
+        const value = parsed[key]
+        return typeof value === 'number' && Number.isInteger(value) && value >= 0x03000000 && value <= 0xffffffff
+          ? value : defaultArgb
+      })
     }
   } catch {
     // Fall back to defaults if localStorage is unavailable or corrupted.
@@ -39,7 +36,7 @@ export function loadPalette(): number[] {
 export function savePalette(colors: number[]): void {
   const payload: Record<string, number> = {}
   COLOR_SLOTS.forEach((s, i) => {
-    payload[s.key] = sanitizeArgb(colors[i], s.defaultArgb)
+    payload[s.key] = colors[i]
   })
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(payload))

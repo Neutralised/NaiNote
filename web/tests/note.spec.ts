@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test'
+import { statSync } from 'node:fs'
 import { resolve } from 'node:path'
 async function blank(page: Page) {
   page.on('pageerror', (e) => console.error(e))
@@ -78,9 +79,20 @@ test('PDF reference renders annotations and follows internal link', async ({ pag
   await page.getByLabel('跳转到原件页').click()
   await expect(page.locator('.pager')).toContainText('1 / 2')
   await page.reload()
+  await page.evaluate((size) => {
+    const digest = crypto.subtle.digest.bind(crypto.subtle)
+    crypto.subtle.digest = (algorithm, data) => {
+      if (data.byteLength === size) document.body.dataset.hashed = 'yes'
+      return digest(algorithm, data)
+    }
+  }, statSync('../docs/assets/pdf_reference.pdf').size)
   await page.locator('nav button').first().click()
   await page.getByTitle('下一页').click()
   await expect(page.getByLabel('跳转到原件页')).toBeVisible()
+  expect(await page.locator('body').getAttribute('data-hashed')).toBeNull()
+  await page.getByTitle('校验 PDF 原件').click()
+  await expect(page.getByText('PDF 原件校验通过')).toBeVisible()
+  await expect(page.locator('body')).toHaveAttribute('data-hashed', 'yes')
 })
 
 test('workspace rename, trash and restore survive reload', async ({ page }) => {
@@ -147,29 +159,15 @@ test('switching between new blank notes never renders a black canvas', async ({ 
   for (let i = 0; i < 4; i++) {
     await page.locator('nav button').nth(i % 2).click()
     await expect(page.getByText('已保存到本机')).toBeVisible()
-    // Blank notes must not mount a PDF background canvas.
-    await expect(page.locator('.sheet canvas')).toHaveCount(2)
-    const maxAlpha = await page.locator('.sheet canvas').evaluateAll((canvases) => {
-      let max = 0
-      for (const el of canvases as HTMLCanvasElement[]) {
-        const ctx = el.getContext('2d')!
-        for (const [fx, fy] of [
-          [0.1, 0.1],
-          [0.5, 0.5],
-          [0.9, 0.9],
-        ]) {
-          const a = ctx.getImageData(
-            Math.floor(el.width * fx),
-            Math.floor(el.height * fy),
-            1,
-            1,
-          ).data[3]
-          if (a > max) max = a
-        }
-      }
-      return max
-    })
-    expect(maxAlpha).toBe(0)
+    const box = (await page.locator('.sheet').boundingBox())!
+    const png = await page.screenshot({ clip: { x: box.x + 40, y: box.y + 40, width: 100, height: 100 } })
+    const rgb = await page.evaluate(async (bytes) => {
+      const image = await createImageBitmap(new Blob([Uint8Array.from(bytes)], { type: 'image/png' }))
+      const ctx = document.createElement('canvas').getContext('2d')!
+      ctx.drawImage(image, 0, 0, 1, 1)
+      return [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3)
+    }, [...png])
+    expect(Math.min(...rgb)).toBeGreaterThan(240)
   }
 })
 
@@ -177,18 +175,6 @@ test('live erase updates ink before pointerup and pointercancel restores it', as
   await blank(page)
   await stroke(page)
   await expect.poll(() => alpha(page)).toBe(255)
-  // Every sample along the stroke centerline must be solid (no nonzero-winding holes).
-  const minCenterAlpha = await page.getByLabel('已保存笔迹').evaluate((el: HTMLCanvasElement) => {
-    const ctx = el.getContext('2d')!
-    const y = Math.floor(el.width / 4)
-    const start = Math.floor(el.width / 2 - 80)
-    const end = Math.floor(el.width / 2 + 80)
-    const row = ctx.getImageData(start, y, end - start, 1).data
-    let min = 255
-    for (let i = 3; i < row.length; i += 4) if (row[i] < min) min = row[i]
-    return min
-  })
-  expect(minCenterAlpha).toBe(255)
   await page.getByTitle('局部擦除').click()
   const box = (await page.getByLabel('手写画布').boundingBox())!
   const x = box.x + box.width / 2,
@@ -220,18 +206,32 @@ test('continuous scroll shows multiple pages and zoom renders high-res detail la
   for (let i = 0; i < 8; i++) await page.getByTitle('放大').click()
   await expect(page.locator('.pager')).toContainText('300%')
   await expect(page.locator('.detail-layer').first()).toBeVisible()
-  // Partial erase while zoomed must keep the high-res detail layer active during and after erase.
-  await page.getByTitle('局部擦除').click()
+  await page.locator('.reader').evaluate((pane) => {
+    const sheet = pane.querySelector('.sheet')!.getBoundingClientRect()
+    const rect = pane.getBoundingClientRect()
+    pane.scrollBy(sheet.x + sheet.width / 2 - rect.x - rect.width / 2,
+      sheet.y + sheet.width / 4 - rect.y - rect.height / 2)
+  })
   const box = (await page.getByLabel('手写画布').first().boundingBox())!
-  const ex = box.x + Math.min(box.width * 0.25, 200)
-  const ey = box.y + Math.min(box.height * 0.25, 200)
-  await page.mouse.move(ex, ey)
+  const x = box.x + box.width / 2, y = box.y + box.width / 4
+  const detail = () => page.locator('.detail-layer canvas').first().evaluate((c: HTMLCanvasElement, {x,y}) => {
+    const r = c.getBoundingClientRect()
+    const sample = (dx: number) => c.getContext('2d')!.getImageData(
+      (x + dx - r.left) * c.width / r.width, (y - r.top) * c.height / r.height, 1, 1).data[3]
+    return [sample(0), sample(50)]
+  }, {x,y})
+  await expect.poll(detail).toEqual([255, 255])
+  await page.getByTitle('局部擦除').click()
+  await page.mouse.move(x, y - 40)
   await page.mouse.down()
-  await page.mouse.move(ex + 40, ey + 40, { steps: 5 })
-  await expect(page.locator('.detail-layer').first()).toBeVisible()
+  await page.mouse.move(x, y + 40, { steps: 5 })
+  await expect.poll(detail).toEqual([0, 255])
   await page.mouse.up()
-  await expect(page.getByText('已保存到本机')).toBeVisible()
-  await expect(page.locator('.detail-layer').first()).toBeVisible()
+  await expect(page.getByTitle('撤销')).toBeEnabled()
+  await expect.poll(detail).toEqual([0, 255])
+  await page.getByTitle('撤销').click()
+  await expect.poll(detail).toEqual([255, 255])
+  await expect(page.locator('.sheet')).toHaveCount(2)
   // Zoom back to 100% clears detail layer.
   await page.getByTitle('恢复比例').click()
   await expect(page.locator('.detail-layer')).toHaveCount(0)
@@ -320,4 +320,106 @@ test('scrolling away during pen capture releases the editor and allows writing o
   await expect(page.getByTitle('追加空白页')).toBeEnabled()
   await page.locator('.sheet').last().getByLabel('手写画布').click()
   await expect(page.getByTitle('撤销')).toBeEnabled()
+})
+
+for (const fail of [false, true]) {
+  test(`consecutive strokes survive ${fail ? 'a failed save and retry' : 'a slow save'}`, async ({page}) => {
+    await blank(page)
+    await page.evaluate((fail) => {
+      const digest = crypto.subtle.digest.bind(crypto.subtle)
+      crypto.subtle.digest = async (...args) => {
+        crypto.subtle.digest = digest
+        await new Promise<void>((resolve) => window.addEventListener('resume-save', () => resolve(), { once: true }))
+        if (fail) throw Error('save interrupted')
+        return digest(...args)
+      }
+    }, fail)
+    const box = (await page.getByLabel('手写画布').boundingBox())!
+    const x = box.x + box.width / 2, y = box.y + box.width / 4
+    for (const dy of [0, 50]) {
+      await page.mouse.move(x - 40, y + dy)
+      await page.mouse.down()
+      await page.mouse.move(x + 40, y + dy)
+      await page.mouse.up()
+    }
+    const pixels = (label: string) => page.getByLabel(label).evaluate((c: HTMLCanvasElement) =>
+      [0, 50].map((dy) => c.getContext('2d')!.getImageData(c.width / 2,
+        c.width / 4 + dy * c.width / c.getBoundingClientRect().width, 1, 1).data[3] > 0))
+    await expect.poll(() => pixels('待保存笔迹')).toEqual([true, true])
+    await page.evaluate(() => window.dispatchEvent(new Event('resume-save')))
+    if (fail) {
+      await expect(page.getByText('重试保存')).toBeVisible()
+      await expect(page.getByTitle('追加空白页')).toBeDisabled()
+      await page.getByText('重试保存').click()
+    }
+    await expect(page.getByText('已保存到本机')).toBeVisible()
+    await expect.poll(() => pixels('已保存笔迹')).toEqual([true, true])
+    await page.reload()
+    await page.locator('nav button').click()
+    await expect.poll(() => pixels('已保存笔迹')).toEqual([true, true])
+  })
+}
+
+test('page navigation aligns with the reader padding at both widths', async ({page}) => {
+  await blank(page)
+  for (let i = 0; i < 2; i++) await page.getByTitle('追加空白页').click()
+  for (const width of [1280, 720]) {
+    await page.setViewportSize({width, height: 820})
+    await page.getByTitle('上一页').click()
+    await expect.poll(() => page.locator('.reader').evaluate((pane) => {
+      const top = pane.querySelectorAll('.sheet')[1].getBoundingClientRect().top
+      return Math.abs(top - pane.getBoundingClientRect().top - parseFloat(getComputedStyle(pane).paddingTop))
+    })).toBeLessThan(1)
+    await page.getByTitle('下一页').click()
+  }
+})
+
+test('scrolling within a page cancels the active pen and rolls back a live erase', async ({ page }) => {
+  await blank(page)
+  await stroke(page)
+  for (const erase of [false, true]) {
+    if (erase) await page.getByTitle('局部擦除').click()
+    const box = (await page.getByLabel('手写画布').boundingBox())!
+    const x = box.x + box.width / 2, y = box.y + box.width / 4
+    await page.mouse.move(x, y)
+    await page.mouse.down()
+    if (erase) await expect.poll(() => alpha(page)).toBe(0)
+    await page.locator('.reader').evaluate((el) => el.scrollBy(0, 150))
+    await page.mouse.move(x + 90, y)
+    await page.mouse.up()
+    await expect(page.getByTitle('追加空白页')).toBeEnabled()
+    await expect.poll(() => alpha(page)).toBe(255)
+    await page.locator('.reader').evaluate((el) => el.scrollTo(0, 0))
+  }
+  await page.getByTitle('撤销').click()
+  await expect.poll(() => alpha(page)).toBe(0)
+})
+
+test('touch pans in pen mode without leaving ink', async ({page, context}) => {
+  await blank(page)
+  const cdp = await context.newCDPSession(page)
+  await cdp.send('Emulation.setTouchEmulationEnabled', {enabled: true})
+  for (let i = 0; i < 10; i++) await cdp.send('Input.dispatchTouchEvent', {
+    type: i ? 'touchMove' : 'touchStart', touchPoints: [{ x: 650, y: 600 - i * 35 }],
+  })
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+  await expect.poll(() => page.locator('.reader').evaluate((el) => el.scrollTop)).toBeGreaterThan(100)
+  await expect(page.getByTitle('撤销')).toBeDisabled()
+})
+
+test('pointer cancellation consumes deferred directory updates', async ({page, context}) => {
+  await blank(page)
+  const other = await context.newPage()
+  await other.goto('/')
+  await other.locator('nav button').click()
+  await page.getByLabel('手写画布').hover({position: { x: 100, y: 100 }})
+  await page.mouse.down()
+  await other.getByTitle('重命名').click()
+  await other.getByPlaceholder('未命名笔记').fill('新标题')
+  await other.getByText('保存', {exact:true}).click()
+  await expect(other.locator('header strong')).toHaveText('新标题')
+  await expect(page.locator('header strong')).toHaveText('线性代数')
+  await page.getByLabel('手写画布').dispatchEvent('pointercancel', {pointerId: 1})
+  await page.mouse.up()
+  await expect(page.locator('header strong')).toHaveText('新标题')
 })

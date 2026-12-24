@@ -664,6 +664,10 @@ input[type='range'] {
 }
 .active {
   cursor: crosshair;
+  touch-action: pan-x pan-y;
+}
+.reader.writing .input-layer,
+.active.stylus {
   touch-action: none;
 }
 .sheet a,

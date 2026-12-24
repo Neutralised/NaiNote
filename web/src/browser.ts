@@ -1,3 +1,4 @@
+import { MAX_PDF_BYTES } from './pdf'
 import { openDB, type DBSchema } from 'idb'
 import init, { Session, directory, change_directory } from '../pkg/note_client'
 import {
@@ -45,6 +46,11 @@ export async function connect(events: Events): Promise<Client> {
     newTitle = '',
     unsaved = false,
     logBytes = 0
+  async function asset(key: string) {
+    const file = await db.get('assets', key)
+    if (!file?.size || file.size > MAX_PDF_BYTES) throw Error('PDF 原件缺失或大小不符')
+    return file
+  }
   function unlock() {
     release?.()
     release = undefined
@@ -225,7 +231,7 @@ export async function connect(events: Events): Promise<Client> {
     },
     async edit(action) {
       if (!active || !release) throw Error('本页只读')
-      return active.apply(JSON.stringify(action), Date.now()) ? commit(true) : JSON.parse(active.read())
+      return active.apply(JSON.stringify(action), Date.now()) ? commit(true) : JSON.parse(active.read_edit())
     },
     async erasePreview(batch: EraseBatch) {
       if (!active || !release) throw Error('本页只读')
@@ -236,10 +242,10 @@ export async function connect(events: Events): Promise<Client> {
       return JSON.parse(active.abort_erase()) as InkDelta[]
     },
     retry: commit,
-    async asset(key) {
-      const file = await db.get('assets', key)
-      if (!file || (await hash(await file.arrayBuffer())) !== key) throw Error('PDF 原件缺失或校验失败')
-      return file
+    asset,
+    async verifyAsset(key) {
+      const file = await asset(key)
+      if ((await hash(await file.arrayBuffer())) !== key) throw Error('PDF 原件校验失败')
     },
   }
 }

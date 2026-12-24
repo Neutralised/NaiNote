@@ -27,7 +27,10 @@ export async function connect(_events: Events): Promise<Client> {
     cancelErase: () => call<InkDelta[]>('cancel_erase'),
     retry: () => call('retry'),
     async asset() {
-      return new Blob([await invoke<ArrayBuffer>('asset')], { type: 'application/pdf' })
+      return new Blob([await invoke<ArrayBuffer>('asset', { verify: false })], { type: 'application/pdf' })
+    },
+    async verifyAsset() {
+      await invoke('asset', { verify: true })
     },
     close: () => call<void>('close'),
     async takeover() {},

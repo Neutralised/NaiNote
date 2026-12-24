@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef, onMounted, onUnmounted } from 'vue'
+import { computed, watch, nextTick, ref, shallowRef, onMounted, onUnmounted } from 'vue'
 import {
   Plus,
   FileUp,
@@ -27,7 +27,7 @@ import {
   Pencil,
 } from 'lucide-vue-next'
 import { connect } from '@host'
-import type { Client, Entry, EraseBatch, InkDelta, Sheet, View, Edit } from './types'
+import type { Client, PenEdit, EditResult, Entry, EraseBatch, InkDelta, Sheet, View, Edit } from './types'
 import { loadPdf, inspect, type Pdf } from './pdf'
 import { argbToCss, sameTips } from './ink'
 import { argbToHex8, COLOR_SLOTS, loadPalette, savePalette } from './palette'
@@ -55,7 +55,7 @@ const page = ref(0),
   slot = ref(1),
   editingSlot = ref<number | null>(null),
   pickerPos = ref<{ left: string; top: string }>({ left: '16px', top: '120px' })
-const activeColor = computed(() => palette.value[slot.value] ?? COLOR_SLOTS[1].defaultArgb)
+const activeColor = computed(() => palette.value[slot.value])
 const dialog = ref<HTMLDialogElement>(),
   file = ref<HTMLInputElement>(),
   title = ref(''),
@@ -94,7 +94,18 @@ function onReaderScroll() {
     if (best !== page.value) page.value = best
   })
 }
-const frozen = computed(() => busy.value || retry.value || writing.value)
+const pens = shallowRef<PenEdit[]>([])
+const pensByPage = computed(() => {
+  const groups = new Map<string, PenEdit[]>()
+  for (const pen of pens.value) {
+    const group = groups.get(pen.page)
+    if (group) group.push(pen)
+    else groups.set(pen.page, [pen])
+  }
+  return groups
+})
+const canStart = () => !writing.value && !busy.value && !retry.value && writable.value
+const frozen = computed(() => busy.value || retry.value || writing.value || pens.value.length > 0)
 const trash = ref(false),
   renaming = ref('')
 const selected = computed(() => entries.value.find((n) => n.id === current.value?.entry.id))
@@ -141,6 +152,21 @@ function sameSheet(a: Sheet, b: Sheet): boolean {
   }
   return true
 }
+let checkedPdf = false
+async function verifyPdf(manual = false) {
+  const key = current.value?.entry.asset
+  if (!key || (!manual && checkedPdf)) return
+  checkedPdf = true
+  try {
+    await client.verifyAsset(key)
+    if (manual) status.value = 'PDF 原件校验通过'
+  } catch (e) {
+    if (current.value?.entry.asset === key && !retry.value) {
+      error.value = String(e)
+      if (manual) status.value = 'PDF 原件校验失败'
+    }
+  }
+}
 async function show(view: View) {
   const prevView = current.value
   const changed = prevView?.entry.id !== view.entry.id
@@ -164,12 +190,17 @@ async function show(view: View) {
     const old = pdf.value
     pdf.value = undefined
     await old?.destroy()
-    if (view.entry.asset)
+    checkedPdf = false
+    if (view.entry.asset) {
+      let file: Blob | undefined
       try {
-        pdf.value = await loadPdf(await client.asset(view.entry.asset))
+        file = await client.asset(view.entry.asset)
+        pdf.value = await loadPdf(file)
       } catch (e) {
         error.value = String(e)
+        if (file) await verifyPdf()
       }
+    }
     if (innerWidth <= 850) sidebar.value = false
     reader.value?.scrollTo(0, 0)
   } else page.value = Math.min(page.value, view.pages.length - 1)
@@ -191,9 +222,11 @@ async function run(work: () => Promise<void>) {
   } finally {
     busy.value = false
     done.resolve()
-    if (refreshPending && !retry.value) refresh()
   }
 }
+watch(frozen, (locked) => {
+  if (!locked && refreshPending) refresh()
+})
 function refresh() {
   if (frozen.value) {
     refreshPending = true
@@ -248,7 +281,7 @@ function updateSlotColor(color: number) {
 }
 function slotTitle(index: number): string {
   const def = COLOR_SLOTS[index]
-  const value = palette.value[index] ?? def.defaultArgb
+  const value = palette.value[index]
   const name = value === def.defaultArgb ? def.label : `色位 ${index + 1} · #${argbToHex8(value)}`
   return tool.value === 'pen' && slot.value === index ? `${name}（再次点击调色）` : name
 }
@@ -321,6 +354,8 @@ function toggleTrash(n: Entry) {
   })
 }
 async function saveAgain() {
+  if (writing.value || !retry.value) return
+  if (pens.value.length) return drainPens()
   retry.value = false
   await run(async () => {
     await show(await client.retry())
@@ -334,28 +369,75 @@ function go(n: number) {
   void nextTick(() => {
     const el = pageEls[n]
     if (el && reader.value) {
-      reader.value.scrollTo({ top: Math.max(0, el.offsetTop - 26), behavior: 'instant' })
+      const pane = reader.value
+      const offset = el.getBoundingClientRect().top - pane.getBoundingClientRect().top
+      const padding = parseFloat(getComputedStyle(pane).paddingTop)
+      pane.scrollTo({ top: pane.scrollTop + offset - pane.clientTop - padding, behavior: 'instant' })
     }
   })
 }
+async function applyEdit(result: EditResult) {
+  if ('pages' in result) await show(result)
+  else {
+    const { entry, undo, redo } = result
+    const pages = current.value!.pages.slice()
+    if ('appended' in result) {
+      const i = pages.findIndex((p) => p.id === result.page)
+      pages[i] = { ...pages[i], ink: [...pages[i].ink, result.appended] }
+    } else if (result.erased.length) {
+      const i = pages.findIndex((p) => p.id === result.erased[0].page)
+      const hits = new Map(result.erased.map((d) => [d.id, d.paths]))
+      const ink = pages[i].ink.flatMap((stroke) => {
+        const paths = hits.get(stroke.id)
+        if (!paths) return [stroke]
+        return paths.length ? [{ ...stroke, paths }] : []
+      })
+      pages[i] = { ...pages[i], ink }
+    }
+    current.value = { pages, entry, undo, redo }
+  }
+  entries.value = [
+    { ...selected.value!, ...result.entry },
+    ...entries.value.filter((n) => n.id !== result.entry.id),
+  ]
+  status.value = '已保存到本机'
+}
+// Only the head may have been applied to the replica. Retry its persistence, never its edit.
+async function drainPens() {
+  let persistOnly = retry.value
+  retry.value = false
+  error.value = ''
+  while (pens.value.length) {
+    status.value = '保存中…'
+    let result: EditResult
+    try {
+      result = persistOnly ? await client.retry() : await client.edit(pens.value[0])
+    } catch (e) {
+      error.value = String(e)
+      if (error.value.includes('SAVE:')) {
+        retry.value = true
+        status.value = '尚未保存'
+        return
+      }
+      pens.value = pens.value.slice(1)
+      status.value = '操作失败'
+      continue
+    }
+    persistOnly = false
+    pens.value = pens.value.slice(1)
+    await applyEdit(result)
+  }
+}
 function edit(action: Edit) {
   if (!writable.value) return
+  if (action.type === 'pen') {
+    pens.value = [...pens.value, action]
+    if (pens.value.length === 1 && !retry.value) void drainPens()
+    return
+  }
   void run(async () => {
-    const result = await client.edit(action)
-    if ('appended' in result) {
-      const previous = current.value!
-      const pages = previous.pages.map((p) =>
-        p.id === result.page ? { ...p, ink: [...p.ink, result.appended] } : p,
-      )
-      current.value = { ...previous, pages, entry: result.entry, undo: result.undo, redo: result.redo }
-      status.value = '已保存到本机'
-    } else await show(result)
-    const view = current.value!
-    if (action.type === 'add') go(view.pages.length - 1)
-    entries.value = [
-      { ...selected.value!, ...view.entry },
-      ...entries.value.filter((n) => n.id !== view.entry.id),
-    ]
+    await applyEdit(await client.edit(action))
+    if (action.type === 'add') go(current.value!.pages.length - 1)
   })
 }
 async function erasePreview(batch: EraseBatch): Promise<InkDelta[]> {
@@ -400,7 +482,7 @@ function key(e: KeyboardEvent) {
   }
 }
 function leave(e: BeforeUnloadEvent) {
-  if (writing.value || busy.value || retry.value) e.preventDefault()
+  if (frozen.value) e.preventDefault()
 }
 onMounted(async () => {
   window.addEventListener('keydown', key)
@@ -489,6 +571,9 @@ onUnmounted(() => {
         <button :disabled="writing" title="切换侧栏" @click="sidebar = !sidebar"><PanelLeft /></button>
         <strong>{{ selected?.title || '笔记库' }}</strong>
         <template v-if="selected">
+          <button v-if="selected.asset" title="校验 PDF 原件" :disabled="frozen" @click="run(() => verifyPdf(true))">
+            <FileText />
+          </button>
           <button title="重命名" :disabled="frozen" @click="rename"><Pencil /></button>
           <button
             :title="selected.trashed ? '恢复笔记' : '移入回收站'"
@@ -500,7 +585,7 @@ onUnmounted(() => {
           </button>
         </template>
         <div class="status">
-          <Check v-if="current && writable && !busy && !retry && !error" />
+          <Check v-if="current && writable && !busy && !retry && !pens.length && !error" />
           {{ status }}
         </div>
         <button v-if="current && !writable" class="primary" :disabled="frozen" @click="takeover">
@@ -509,7 +594,7 @@ onUnmounted(() => {
       </header>
       <div role="alert" v-if="error">
         {{ error }}
-        <button v-if="retry" @click="saveAgain">重试保存</button>
+        <button v-if="retry" :disabled="writing" @click="saveAgain">重试保存</button>
         <button v-else @click="error = ''"><X /></button>
       </div>
       <div v-if="!current" class="library">
@@ -621,7 +706,7 @@ onUnmounted(() => {
                   @click="clickSlot(idx, $event)"
                 >
                   <span class="swatch checker">
-                    <span :style="{ background: argbToCss(palette[idx] ?? def.defaultArgb) }" />
+                    <span :style="{ background: argbToCss(palette[idx]) }" />
                   </span>
                 </button>
               </div>
@@ -663,13 +748,13 @@ onUnmounted(() => {
         >
           <div class="picker-anchor" :style="pickerPos">
             <ColorPicker
-              :initial="palette[editingSlot] ?? COLOR_SLOTS[editingSlot].defaultArgb"
+              :initial="palette[editingSlot]"
               @confirm="updateSlotColor"
               @cancel="editingSlot = null"
             />
           </div>
         </div>
-        <div class="reader" ref="reader" @scroll="onReaderScroll">
+        <div class="reader" :class="{ writing }" ref="reader" @scroll="onReaderScroll">
           <div :style="{ width: zoom + '%' }" class="page-wrap">
             <div
               v-for="(p, i) in current.pages"
@@ -686,6 +771,9 @@ onUnmounted(() => {
                 :zoom="zoom"
                 :reader-el="reader"
                 :disabled="busy || retry || !writable"
+                :can-start="canStart"
+                :pens="pensByPage.get(p.id)"
+                @pdf-error="verifyPdf()"
                 :tool="tool"
                 :erase-preview="erasePreview"
                 :cancel-erase="cancelErase"

@@ -92,12 +92,24 @@ impl Stroke {
     /// Each component is a sweep of round tips [u, v, radius] in page units.
     /// Blend all components of the stroke in one nonzero-winding fill.
     pub fn visible_paths(&self) -> impl Iterator<Item = Vec<[f64; 3]>> + '_ {
-        self.visible_ranges().into_iter().map(|span| {
-            self.path(span)
-                .into_iter()
-                .map(|p| [p.x, p.y, p.r])
-                .collect()
-        })
+        self.paths_for(self.visible_ranges())
+    }
+
+    /// Project the visible intervals supplied by an InkUpdate for this stroke.
+    pub fn paths_for<'a>(
+        &'a self,
+        ranges: impl IntoIterator<Item = InkRange> + 'a,
+    ) -> impl Iterator<Item = Vec<[f64; 3]>> + 'a {
+        let end = crate::schema::domain_end(&self.points);
+        ranges
+            .into_iter()
+            .filter(move |r| 0. <= r.start && r.start < r.end && r.end <= end)
+            .map(|span| {
+                self.path(span)
+                    .into_iter()
+                    .map(|p| [p.x, p.y, p.r])
+                    .collect()
+            })
     }
 }
 
@@ -357,7 +369,7 @@ impl PageKind {
 }
 
 impl Gesture {
-    pub fn new(page: Page, mode: Eraser, radius: f64) -> Self {
+    pub fn new(page: &Page, mode: Eraser, radius: f64) -> Self {
         let height = page.kind.height();
         let mut parts = Vec::new();
         let mut original = BTreeMap::new();

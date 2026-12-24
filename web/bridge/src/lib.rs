@@ -4,8 +4,8 @@ pub use directory::{change_directory, directory};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use shared_core::{
-    Canvas, Eraser, InkPoint, InkRange, InkUpdate, NoteDoc, PageKind, PdfSource, Pen, Points,
-    Rotation, Stroke, Uuid, WriterState, parse_id,
+    Canvas, Eraser, InkPoint, InkUpdate, NoteDoc, PageKind, PdfSource, Pen, Points, Rotation,
+    Stroke, Uuid, WriterState, parse_id,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
@@ -54,14 +54,7 @@ enum Action {
         width: f32,
         color: u32,
     },
-    Erase {
-        page: String,
-        samples: Vec<[f32; 3]>,
-        partial: bool,
-        radius: f64,
-        #[serde(default)]
-        window: Option<[f64; 4]>,
-    },
+    Erase(EraseBatch),
 }
 #[derive(Deserialize)]
 struct EraseBatch {
@@ -85,38 +78,22 @@ fn points(raw: Vec<[f32; 3]>) -> shared_core::Result<Points> {
             .collect::<Vec<_>>(),
     )
 }
-fn paths_for_visible(stroke: &Stroke, visible: &[InkRange]) -> Vec<Vec<[f64; 3]>> {
-    if visible.is_empty() {
-        return Vec::new();
-    }
-    let end = (stroke.points.iter().len().max(2) - 1) as f64;
-    let mut cuts = Vec::new();
-    let mut cursor = 0.0;
-    for span in visible {
-        if cursor < span.start {
-            cuts.push(InkRange {
-                start: cursor,
-                end: span.start,
-            });
+#[derive(Default)]
+struct ErasePreview {
+    strokes: HashMap<Uuid, Stroke>,
+    // Only keep intervals until commit. A later batch supersedes the previous hit.
+    hits: HashMap<Uuid, InkUpdate>,
+}
+impl ErasePreview {
+    fn project(&self, update: &InkUpdate) -> InkDelta {
+        InkDelta {
+            page: update.unit_id.to_string(),
+            id: update.object_id.to_string(),
+            paths: self.strokes[&update.object_id]
+                .paths_for(update.visible.iter().copied())
+                .collect(),
         }
-        cursor = span.end;
     }
-    if cursor < end {
-        cuts.push(InkRange { start: cursor, end });
-    }
-    let mut partial_erases = BTreeMap::new();
-    if !cuts.is_empty() {
-        partial_erases.insert(Uuid::nil(), cuts);
-    }
-    let projected = Stroke {
-        object_id: stroke.object_id,
-        points: stroke.points.clone(),
-        pen: stroke.pen,
-        creation_undone: false,
-        erased_by: BTreeSet::new(),
-        partial_erases,
-    };
-    projected.visible_paths().collect()
 }
 #[derive(Serialize)]
 struct Ink {
@@ -156,7 +133,8 @@ pub struct Session {
     pending: Vec<u8>,
     pub(crate) title: String,
     appended: Option<(String, Stroke)>,
-    erase_cache: Option<HashMap<Uuid, Stroke>>,
+    preview: Option<ErasePreview>,
+    erased: Option<Vec<InkDelta>>,
 }
 
 impl Session {
@@ -211,7 +189,8 @@ impl Session {
             pending,
             title,
             appended: None,
-            erase_cache: None,
+            preview: None,
+            erased: None,
         })
     }
     pub fn recover(entry: Entry, records: Vec<Vec<u8>>) -> Result<Self> {
@@ -240,81 +219,70 @@ impl Session {
             pending: vec![],
             title: String::new(),
             appended: None,
-            erase_cache: None,
+            preview: None,
+            erased: None,
         })
     }
-    fn project_updates(cache: &HashMap<Uuid, Stroke>, updates: Vec<InkUpdate>) -> Vec<InkDelta> {
-        updates
-            .into_iter()
-            .filter_map(|u| {
-                let stroke = cache.get(&u.object_id)?;
-                Some(InkDelta {
-                    page: u.unit_id.to_string(),
-                    id: u.object_id.to_string(),
-                    paths: paths_for_visible(stroke, &u.visible),
-                })
-            })
-            .collect()
-    }
-    pub fn erase_preview(&mut self, batch: &str) -> Result<String> {
-        let EraseBatch {
-            page,
-            samples,
-            partial,
-            radius,
-            window,
-        } = serde_json::from_str(batch)?;
-        let page_id = parse_id(&page)?;
-        let mode = if partial {
+    fn erase(&mut self, batch: EraseBatch, finish: bool) -> Result<Vec<InkDelta>> {
+        let page = parse_id(&batch.page)?;
+        let mode = if batch.partial {
             Eraser::Partial
         } else {
             Eraser::Whole
         };
-        let pts = points(samples)?;
-        let fresh = self.erase_cache.is_none();
-        if fresh {
-            let note = self.doc.view()?;
-            let strokes = note
-                .visible_pages()
-                .find(|p| p.unit_id == page_id)
-                .map(|p| {
-                    p.visible_strokes()
-                        .map(|s| (s.object_id, s.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            self.erase_cache = Some(strokes);
+        let samples = points(batch.samples)?;
+        if self.preview.is_none() {
+            let strokes = self.doc.begin_erase(page, mode, batch.radius)?;
+            self.preview = Some(ErasePreview {
+                strokes: strokes.into_iter().map(|s| (s.object_id, s)).collect(),
+                ..Default::default()
+            });
         }
-        let (updates, _) = match self
-            .doc
-            .erase_batch(page_id, mode, radius, window, &pts, false)
-        {
-            Ok(res) => res,
-            Err(e) => {
-                if fresh {
-                    self.erase_cache = None;
+        let (updates, _) =
+            match self
+                .doc
+                .erase_batch(page, mode, batch.radius, batch.window, &samples, finish)
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    self.cancel_erase()?;
+                    return Err(error.into());
                 }
-                return Err(e.into());
+            };
+        let preview = self.preview.as_mut().unwrap();
+        let mut deltas = Vec::new();
+        for update in updates {
+            if !finish {
+                deltas.push(preview.project(&update));
             }
-        };
-        let deltas = self
-            .erase_cache
-            .as_ref()
-            .map(|c| Self::project_updates(c, updates))
-            .unwrap_or_default();
-        Ok(serde_json::to_string(&deltas)?)
+            preview.hits.insert(update.object_id, update);
+        }
+        if finish {
+            let preview = self.preview.take().unwrap();
+            deltas.extend(preview.hits.values().map(|u| preview.project(u)));
+        }
+        Ok(deltas)
+    }
+    pub fn erase_preview(&mut self, batch: &str) -> Result<String> {
+        Ok(serde_json::to_string(
+            &self.erase(serde_json::from_str(batch)?, false)?,
+        )?)
     }
     pub fn cancel_erase(&mut self) -> Result<String> {
-        let updates = self.doc.cancel_erase();
-        let deltas = self
-            .erase_cache
-            .take()
-            .map(|c| Self::project_updates(&c, updates))
-            .unwrap_or_default();
+        let Some(preview) = self.preview.take() else {
+            return Ok("[]".into());
+        };
+        let deltas: Vec<_> = self
+            .doc
+            .cancel_erase()
+            .iter()
+            .map(|u| preview.project(u))
+            .collect();
         Ok(serde_json::to_string(&deltas)?)
     }
     pub fn edit(&mut self, action: &str, now: f64) -> Result<bool> {
         self.appended = None;
+        self.erased = None;
         let before = self.doc.version();
         let mut pages_changed = false;
         match serde_json::from_str(action)? {
@@ -351,28 +319,7 @@ impl Session {
                     },
                 ));
             }
-            Action::Erase {
-                page,
-                samples,
-                radius,
-                partial,
-                window,
-            } => {
-                let mode = if partial {
-                    Eraser::Partial
-                } else {
-                    Eraser::Whole
-                };
-                self.doc.erase_batch(
-                    parse_id(&page)?,
-                    mode,
-                    radius,
-                    window,
-                    &points(samples)?,
-                    true,
-                )?;
-                self.erase_cache = None;
-            }
+            Action::Erase(batch) => self.erased = Some(self.erase(batch, true)?),
         }
         if self.doc.version() == before {
             return Ok(false);
@@ -406,8 +353,23 @@ impl Session {
         self.entry.position = 0;
         self.pending.clear();
     }
-    /// A pen edit appends exactly one object. Open and retry always read the full view.
+    /// Ink edits only project affected strokes. Open and retry read the full view.
     pub fn edit_view(&mut self) -> Result<String> {
+        if let Some(erased) = self.erased.take() {
+            #[derive(Serialize)]
+            struct Erase<'a> {
+                entry: &'a Entry,
+                erased: Vec<InkDelta>,
+                undo: bool,
+                redo: bool,
+            }
+            return Ok(serde_json::to_string(&Erase {
+                entry: &self.entry,
+                erased,
+                undo: self.doc.can_undo(),
+                redo: self.doc.can_redo(),
+            })?);
+        }
         let Some((page, stroke)) = self.appended.take() else {
             return self.view();
         };
@@ -554,6 +516,9 @@ mod tests {
         });
         assert!(session.edit(&finish.to_string(), 3.).unwrap());
         assert_eq!(session.entry().position, pos_after_pen + 1);
+        let result: Value = serde_json::from_str(&session.edit_view().unwrap()).unwrap();
+        assert!(result.get("pages").is_none());
+        assert_eq!(result["erased"], deltas);
         let after: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
         assert_eq!(
             after["pages"][0]["ink"][0]["paths"]
@@ -562,6 +527,33 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn erase_commit_covers_preview_and_final_hits_and_skips_empty_edits() {
+        let mut session =
+            Session::create(r#"{"title":"Ink","pages":[],"blankPages":5}"#, 1.).unwrap();
+        let view: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
+        let page = &view["pages"][0]["id"];
+        for y in [0.2, 0.8] {
+            let pen = json!({"type":"pen","page":page,"samples":[[0.5,y,0.5]],"width":0.01,"color":0xff305cb8u32});
+            assert!(session.edit(&pen.to_string(), 2.).unwrap());
+        }
+        let batch = |y: f32| {
+            json!({"type":"erase","page":page,"samples":[[0.5,y,0.5]],"partial":false,"radius":0.04}).to_string()
+        };
+        session.erase_preview(&batch(0.2)).unwrap();
+        assert!(session.edit(&batch(0.8), 3.).unwrap());
+        let result: Value = serde_json::from_str(&session.edit_view().unwrap()).unwrap();
+        assert!(result.get("pages").is_none());
+        let hits = result["erased"].as_array().unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_ne!(hits[0]["id"], hits[1]["id"]);
+        assert!(hits.iter().all(|hit| hit["paths"] == json!([])));
+        assert!(!session.edit(&batch(0.8), 4.).unwrap());
+        let empty: Value = serde_json::from_str(&session.edit_view().unwrap()).unwrap();
+        assert_eq!(empty["erased"], json!([]));
+        assert!(empty.get("pages").is_none());
     }
 
     #[test]

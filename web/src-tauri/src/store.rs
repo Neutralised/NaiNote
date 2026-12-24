@@ -60,7 +60,7 @@ impl Store {
             .db
             .query_row("SELECT size FROM assets WHERE hash=?1", [key], |r| r.get(0))?)
     }
-    pub fn asset(&self) -> Result<Vec<u8>> {
+    pub fn asset(&self, verify: bool) -> Result<Vec<u8>> {
         let key = self
             .session
             .as_ref()
@@ -68,7 +68,7 @@ impl Store {
             .ok_or("no asset")?;
         let size = self.size(key)?;
         let bytes = fs::read(self.root.join(key))?;
-        if bytes.len() != size || hash(&bytes) != key {
+        if bytes.len() != size || (verify && hash(&bytes) != key) {
             return Err("PDF integrity check failed".into());
         }
         Ok(bytes)
@@ -288,9 +288,12 @@ mod tests {
         let view: Value =
             serde_json::from_str(&host.execute("create", &seed.to_string(), 1.).unwrap()).unwrap();
         assert_eq!(view["pages"][0]["height"], 0.75);
-        assert_eq!(host.asset().unwrap(), pdf);
-        std::fs::write(folder.path().join(asset), vec![0; pdf.len()]).unwrap();
-        assert!(host.asset().is_err());
+        assert_eq!(host.asset(false).unwrap(), pdf);
+        std::fs::write(folder.path().join(&asset), vec![0; pdf.len()]).unwrap();
+        assert!(host.asset(false).is_ok());
+        assert!(host.asset(true).is_err());
+        std::fs::write(folder.path().join(asset), b"short").unwrap();
+        assert!(host.asset(false).is_err());
         assert!(
             host.execute("open", view["entry"]["id"].as_str().unwrap(), 2.)
                 .is_ok()
@@ -342,17 +345,33 @@ mod tests {
         let id = first["entry"]["id"].as_str().unwrap().to_owned();
         let page = first["pages"][0]["id"].as_str().unwrap().to_owned();
 
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let hit = Arc::new(AtomicBool::new(false));
+        let flag = hit.clone();
+        host.db
+            .create_scalar_function(
+                "mark_fault",
+                0,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                move |_| {
+                    flag.store(true, Ordering::Relaxed);
+                    Ok(0)
+                },
+            )
+            .unwrap();
         // Inject a failure only when compaction attempts to replace the incremental log.
         host.db
             .execute_batch(
                 "CREATE TRIGGER fail_compact BEFORE INSERT ON notes
                  WHEN json_extract(NEW.entry, '$.position') = 0
                    AND EXISTS (SELECT 1 FROM records WHERE id = NEW.id AND pos = 0)
-                 BEGIN SELECT RAISE(ABORT, 'fail_compact_writer'); END;",
+                 BEGIN SELECT mark_fault(); SELECT RAISE(ABORT, 'fail_compact_writer'); END;",
             )
             .unwrap();
         let mut committed = Vec::new();
-        let mut hit_compaction = false;
         for i in 1..=512usize {
             let y = 0.05 + ((i % 160) as f64) * 0.005;
             let pen = json!({
@@ -371,13 +390,11 @@ mod tests {
             .unwrap();
             assert!(view.get("pages").is_none());
             committed.push(view["appended"].clone());
-            if let Err(error) = host.maybe_compact() {
-                assert!(error.to_string().contains("fail_compact_writer"), "{error}");
-                hit_compaction = true;
+            if hit.load(Ordering::Relaxed) {
                 break;
             }
         }
-        assert!(hit_compaction);
+        assert!(hit.load(Ordering::Relaxed));
         host.db.execute_batch("DROP TRIGGER fail_compact;").unwrap();
         drop(host);
 

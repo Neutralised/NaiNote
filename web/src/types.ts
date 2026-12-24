@@ -23,20 +23,14 @@ export type Sheet = {
   ink: Ink[]
 }
 export type View = { entry: Header; pages: Sheet[]; undo: boolean; redo: boolean }
-export type EditResult = View | (Pick<View, 'entry' | 'undo' | 'redo'> & { page: string; appended: Ink })
+export type EditResult = View | (Pick<View, 'entry' | 'undo' | 'redo'> & ({ page: string; appended: Ink } | { erased: InkDelta[] }))
 export type Source = { bounds: number[]; unit: number; rotation: number }
 export type Seed = { title: string; pages: Source[]; asset: string | null; blankPages?: number }
 export type Edit =
   | { type: 'add' | 'undo' | 'redo' }
   | { type: 'pen'; page: string; samples: Point[]; color: number; width: number }
-  | {
-      type: 'erase'
-      page: string
-      samples: Point[]
-      radius: number
-      partial: boolean
-      window?: [number, number, number, number]
-    }
+  | ({ type: 'erase' } & EraseBatch)
+export type PenEdit = Extract<Edit, { type: 'pen' }>
 export type DirectoryItem = { id: string; title: string; trashed: boolean }
 export type Entry = Header & DirectoryItem
 export type Change =
@@ -60,6 +54,7 @@ export interface Client {
   cancelErase(): Promise<InkDelta[]>
   retry(): Promise<View>
   asset(key: string): Promise<Blob>
+  verifyAsset(key: string): Promise<void>
   close(): void | Promise<void>
   takeover(): Promise<void>
   readonly writable: boolean

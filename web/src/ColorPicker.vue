@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { argbToCss } from './ink'
 import { argbToHex6, hsvToRgb, rgbToHsv } from './palette'
 
@@ -15,22 +15,9 @@ const [initH, initS, initV] = rgbToHsv(props.initial & 0xffffff)
 const hue = ref(initH)
 const sat = ref(initS)
 const val = ref(initV)
-const alpha = ref(Math.max(1, (props.initial >>> 24) & 0xff))
+const alpha = ref(props.initial >>> 24)
 const hexInput = ref(argbToHex6(props.initial))
-const pctInput = ref(String(Math.max(1, Math.round((alpha.value * 100) / 255))))
-
-watch(
-  () => props.initial,
-  (next) => {
-    const [h, s, v] = rgbToHsv(next & 0xffffff)
-    hue.value = h
-    sat.value = s
-    val.value = v
-    alpha.value = Math.max(1, (next >>> 24) & 0xff)
-    hexInput.value = argbToHex6(next)
-    pctInput.value = String(Math.max(1, Math.round((alpha.value * 100) / 255)))
-  },
-)
+const pctInput = ref(String(Math.round((alpha.value * 100) / 255)))
 
 const validHex = computed(() => /^[0-9A-F]{6}$/.test(hexInput.value))
 const validAlpha = computed(() => {

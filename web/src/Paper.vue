@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { nextTick, ref, watch, onMounted, onUnmounted } from 'vue'
-import type { Edit, EraseBatch, InkDelta, Point, Sheet } from './types'
+import type { Edit, PenEdit, EraseBatch, InkDelta, Point, Sheet } from './types'
 import {
   buildStroke,
   clearCanvas,
@@ -27,14 +27,17 @@ const props = defineProps<{
   zoom: number
   readerEl?: HTMLElement
   disabled: boolean
+  canStart: () => boolean
+  pens?: PenEdit[]
   erasePreview: (batch: EraseBatch) => Promise<InkDelta[]>
   cancelErase: () => Promise<InkDelta[]>
 }>()
-const emit = defineEmits<{ edit: [Edit]; drawing: [boolean]; jump: [number] }>()
+const emit = defineEmits<{ edit: [Edit]; drawing: [boolean]; jump: [number]; pdfError: [] }>()
 
 const surface = ref<HTMLDivElement>(),
   back = ref<HTMLCanvasElement>(),
   ink = ref<HTMLCanvasElement>(),
+  queued = ref<HTMLCanvasElement>(),
   preview = ref<HTMLCanvasElement>(),
   detailPdf = ref<HTMLCanvasElement>(),
   detailInk = ref<HTMLCanvasElement>()
@@ -63,7 +66,6 @@ type CropMetrics = {
 
 let renderedStrokes: CachedStroke[] = []
 let strokeIndex = new Map<string, number>()
-let holdingPreview = false
 let committing = false
 let previewDirty = false
 let detailTimer: number | undefined
@@ -71,6 +73,7 @@ let detailAbort: AbortController | undefined
 let lastDetailCrop: CropMetrics | null = null
 
 const resize = new ResizeObserver(([box]) => {
+  cancelIfMoved()
   if (!gesture && !committing) width.value = box.contentRect.width
 })
 let visibilityObserver: IntersectionObserver | undefined
@@ -99,9 +102,13 @@ function updateHasInk() {
   hasInk.value = renderedStrokes.some((s) => s.parts.length > 0)
 }
 
-function syncStrokes(list: Sheet['ink']) {
-  const prevById = new Map(renderedStrokes.map((s) => [s.id, s]))
-  renderedStrokes = list.map((s) => buildStroke(s, prevById.get(s.id)))
+function syncStrokes(list: Sheet['ink'], previous: Sheet['ink']) {
+  renderedStrokes = list.map((s) => {
+    const index = strokeIndex.get(s.id)
+    if (index === undefined) return buildStroke(s)
+    const cached = renderedStrokes[index]
+    return previous[index] === s ? cached : buildStroke(s, cached)
+  })
   strokeIndex = new Map(renderedStrokes.map((s, i) => [s.id, i]))
   updateHasInk()
 }
@@ -206,6 +213,7 @@ watch(
   [width, near, () => props.page],
   ([w, isNear, page], [, wasNear, prev]) => {
     if (!isNear) {
+      releaseHeld()
       renderedStrokes = []
       strokeIndex.clear()
       hasInk.value = false
@@ -222,43 +230,32 @@ watch(
       strokeIndex.set(stroke.id, renderedStrokes.length)
       renderedStrokes.push(stroke)
       hasInk.value ||= stroke.parts.length > 0
-    } else syncStrokes(page.ink)
-    if (!gesture && !holdingPreview && ensureSize(preview.value, cw, ch)) {
-      previewDirty = false
-    }
+    } else syncStrokes(page.ink, prev.ink)
+
     draw(ink.value, append ? renderedStrokes.slice(-1) : renderedStrokes, append)
     // Immediately keep detailInk in sync on stroke commit / undo / redo without waiting 120ms.
     if (detailActive.value && lastDetailCrop && needsHighResDetail(w)) {
       paintDetailInk(lastDetailCrop)
     }
-    if (holdingPreview && !gesture) {
-      if (needsHighResDetail(w) && !detailActive.value) {
-        // First stroke on a zoomed blank page: wait for detailInk before clearing crisp preview.
-        void renderDetail().finally(() => {
-          if (holdingPreview && !gesture) {
-            clearPreview()
-            holdingPreview = false
-          }
-        })
-      } else {
-        clearPreview()
-        holdingPreview = false
-      }
-    }
   },
   { flush: 'post' },
 )
 
-// Clear held preview if an edit failed without updating props.page.
-watch(
-  () => props.disabled,
-  (disabled, wasDisabled) => {
-    if (wasDisabled && !disabled && holdingPreview && !gesture) {
-      clearPreview()
-      holdingPreview = false
-    }
-  },
-)
+// A single pending pen can stay in the crisp pointer preview. Only allocate a
+// second canvas when the next stroke needs that preview before the save returns.
+const held = ref(false)
+function releaseHeld() {
+  if (!held.value) return
+  held.value = false
+  clearPreview()
+}
+watch([() => props.pens, width, queued], ([list, w, canvas]) => {
+  if (!list?.length) return releaseHeld()
+  if (!canvas || !w) return
+  const [cw, ch] = pageSize(w)
+  if (!ensureSize(canvas, cw, ch)) clearCanvas(canvas)
+  for (const p of list) drawPreviewSegment(canvas, p.samples, p.width, p.color)
+}, { flush: 'post' })
 
 // Dedicated watcher for base PDF background rendering only.
 watch(
@@ -282,7 +279,10 @@ watch(
         if (result.warning) warning.value = '部分批注缺少外观，请查看原件'
       }
     } catch (e) {
-      if (!abort.signal.aborted) warning.value = '底图渲染失败 · ' + e
+      if (!abort.signal.aborted) {
+        warning.value = '底图渲染失败 · ' + e
+        emit('pdfError')
+      }
     }
   },
   { flush: 'post' },
@@ -361,7 +361,10 @@ async function renderDetail() {
 // Only nearby sheets need viewport detail updates during scrolling.
 watch([near, () => props.readerEl], ([isNear, reader], _, onCleanup) => {
   if (!isNear || !reader) return
-  const scroll = () => scheduleDetail()
+  const scroll = () => {
+    cancelIfMoved()
+    scheduleDetail()
+  }
   reader.addEventListener('scroll', scroll)
   onCleanup(() => reader.removeEventListener('scroll', scroll))
 })
@@ -506,11 +509,16 @@ function eraseWindow(rect: DOMRect): [number, number, number, number] | undefine
   return l < r && t < b ? [l, t, r, b] : undefined
 }
 
+// Chromium determines touch-action before pointerdown. A hovering pen must disable panning first.
+const stylus = ref(false)
+function penHover(e: PointerEvent, inside: boolean) {
+  if (e.pointerType === 'pen') stylus.value = inside
+}
 function start(e: PointerEvent) {
   if (
     gesture ||
     committing ||
-    props.disabled ||
+    !props.canStart() ||
     e.button !== 0 ||
     e.pointerType === 'touch' ||
     props.tool === 'read'
@@ -522,7 +530,8 @@ function start(e: PointerEvent) {
   if (!rect.width) return
   const page = props.page.id
   ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
-  holdingPreview = false
+  e.preventDefault()
+  releaseHeld()
   const vp = preparePreviewViewport(rect)
   if (props.tool === 'pen') {
     // Composite the whole stroke once so self-overlaps retain the selected opacity.
@@ -565,7 +574,15 @@ function pressureOf(e: PointerEvent): number {
   return Number.isFinite(e.pressure) ? Math.min(1, Math.max(0, e.pressure)) : 0.5
 }
 
+function cancelIfMoved() {
+  if (!gesture || !surface.value) return
+  const before = gesture.rect
+  const now = surface.value.getBoundingClientRect()
+  if (before.left !== now.left || before.top !== now.top || before.width !== now.width || before.height !== now.height) cancel()
+}
+
 function sample(e: PointerEvent) {
+  cancelIfMoved()
   if (!gesture || gesture.pointer !== e.pointerId) return
   const c = preview.value!
   const { rect, vp } = gesture
@@ -638,11 +655,12 @@ function cancel(e?: PointerEvent) {
 function finish(e: PointerEvent) {
   if (!gesture || gesture.pointer !== e.pointerId) return
   sample(e)
+  if (!gesture) return
   const g = gesture
   gesture = undefined
   if (g.type === 'pen') {
-    // Keep crisp 1:1 preview painted until props.page updates with the committed stroke.
-    holdingPreview = true
+    if (props.pens?.length) clearPreview()
+    else held.value = true
     emit('drawing', false)
     emit('edit', {
       type: 'pen',
@@ -705,6 +723,7 @@ function finish(e: PointerEvent) {
         <canvas v-if="page.pdf !== null" ref="detailPdf" />
         <canvas ref="detailInk" :style="{ visibility: hasInk ? 'visible' : 'hidden' }" />
       </div>
+      <canvas v-if="pens?.length && !held" ref="queued" aria-label="待保存笔迹" />
       <canvas
         ref="preview"
         class="preview-canvas"
@@ -713,7 +732,9 @@ function finish(e: PointerEvent) {
       <div
         class="input-layer"
         aria-label="手写画布"
-        :class="{ active: tool !== 'read' && !disabled }"
+        :class="{ active: tool !== 'read' && !disabled, stylus }"
+        @pointerenter="penHover($event, true)"
+        @pointerleave="penHover($event, false)"
         @pointerdown="start"
         @pointermove="sample"
         @pointerup="finish"

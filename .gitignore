@@ -29,6 +29,7 @@ pnpm-debug.log*
 **/build/
 local.properties
 *.iml
+hs_err_pid*.log
 .idea/
 captures/
 .externalNativeBuild/

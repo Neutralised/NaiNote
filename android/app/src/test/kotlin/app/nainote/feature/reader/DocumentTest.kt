@@ -1,5 +1,7 @@
 package app.nainote.feature.reader
 
+import app.nainote.data.pdf.PdfSource
+import app.nainote.data.pdf.ViewBox
 import org.junit.Assert.*
 import org.junit.Test
 

@@ -14,7 +14,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
 import app.nainote.core.NoteSession
-import app.nainote.feature.reader.toPaper
+import app.nainote.data.pdf.toPaper
 import app.nainote.data.core.toStroke
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -471,12 +471,18 @@ class StylusTest {
             field(0).performTextReplacement("FFFFFF")
             ui.onNodeWithText("取消").performClick()
             custom.assertIsSelected()
-            // A nonzero legacy alpha can round down to 0% in the picker.
-            prefs.edit().putInt("Orange", 0x0100FFAA).apply()
-            ui.onNodeWithContentDescription("色位 5 · #0100FFAA").performScrollTo().performClick()
+            custom.performClick()
+            field(1).performTextReplacement("1")
+            ui.onNodeWithText("确定").performClick()
+            ui.onNodeWithText("定位样本").performClick()
+            ui.activityRule.scenario.recreate()
+            ui.onNodeWithContentDescription("色位 5 · #0300FFAA").performScrollTo().assertIsSelected().performClick()
             field(1).assertTextContains("1")
-            ui.onNodeWithText("确定").assertIsEnabled().performClick()
-            assertEquals(0x0100FFAA, prefs.getInt("Orange", 0))
+            ui.onNodeWithText("确定").performClick()
+            write(MotionEvent.ACTION_UP)
+            NoteSession.fromSnapshot(snapshot()).use { core ->
+                assertEquals(0x0300ffaau, core.view().pages.first().strokes.last().pen.color)
+            }
         } finally {
             if (previous == null) prefs.edit().remove("Orange").apply()
             else prefs.edit().putInt("Orange", previous).apply()

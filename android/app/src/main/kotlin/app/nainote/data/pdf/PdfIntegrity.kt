@@ -1,4 +1,4 @@
-package app.nainote.feature.reader
+package app.nainote.data.pdf
 
 import java.io.File
 import java.io.IOException

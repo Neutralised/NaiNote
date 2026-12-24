@@ -13,12 +13,12 @@ import app.nainote.feature.ink.InkChange
 import app.nainote.feature.ink.InkSession
 import app.nainote.feature.reader.BlankPage
 import app.nainote.feature.reader.PageSpace
-import app.nainote.feature.reader.PdfSource
-import app.nainote.feature.reader.ViewBox
+import app.nainote.data.pdf.PdfSource
+import app.nainote.data.pdf.ViewBox
 import app.nainote.feature.reader.MarkdownSection
 import app.nainote.feature.reader.NoteView
 import app.nainote.feature.reader.Page
-import app.nainote.feature.reader.toPaper
+import app.nainote.data.pdf.toPaper
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers

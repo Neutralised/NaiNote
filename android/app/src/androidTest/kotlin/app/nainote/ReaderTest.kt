@@ -1,5 +1,7 @@
 package app.nainote
 
+import app.nainote.feature.reader.renderPage
+import app.nainote.feature.reader.renderWindow
 import android.graphics.Color
 import androidx.activity.compose.setContent
 import androidx.compose.material3.Text
@@ -10,7 +12,7 @@ import java.io.IOException
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import app.nainote.feature.reader.PdfWindow
-import app.nainote.feature.reader.withPdf
+import app.nainote.data.pdf.withPdf
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertTrue

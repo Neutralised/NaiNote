@@ -1,5 +1,6 @@
 package app.nainote.data.local
 
+import app.nainote.core.DirectoryEntry
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -8,11 +9,11 @@ import app.nainote.core.NoteSession
 import app.nainote.core.WorkspaceSession
 import app.nainote.core.DirectoryCheckpoint
 import java.util.concurrent.Callable
-import app.nainote.feature.reader.PDF_CHANGED
-import app.nainote.feature.reader.fingerprint
-import app.nainote.feature.reader.matchesPdfHash
-import app.nainote.feature.reader.toPaper
-import app.nainote.feature.reader.withPdf
+import app.nainote.data.pdf.PDF_CHANGED
+import app.nainote.data.pdf.fingerprint
+import app.nainote.data.pdf.matchesPdfHash
+import app.nainote.data.pdf.toPaper
+import app.nainote.data.pdf.withPdf
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -26,6 +27,9 @@ import kotlinx.coroutines.withContext
 
 data class LibraryEntry(val docId: String, val name: String, val modified: Long,
                         val pages: Int, val pdf: Boolean, val trashed: Boolean)
+
+private fun NoteStats.toEntry(item: DirectoryEntry) =
+    LibraryEntry(docId, item.name, modified, pages, pdf, item.trashed)
 
 internal class OpenedNote(
     val entry: LibraryEntry,
@@ -79,16 +83,13 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
         val directory = session.entries().associateBy { it.docId }
         val stats = journal.stats()
         check(directory.size == stats.size) { "目录与本地笔记不一致" }
-        stats.map {
-            val item = directory.getValue(it.docId)
-            LibraryEntry(it.docId, item.name, it.modified, it.pages, it.pdf, item.trashed)
-        }
+        stats.map { it.toEntry(directory.getValue(it.docId)) }
     }
 
     private fun NoteDatabase.entry(id: String): LibraryEntry? = directory(false) { session, journal ->
         val item = session.entry(id) ?: return@directory null
         val stat = checkNotNull(journal.stat(id)) { "目录与本地笔记不一致" }
-        LibraryEntry(stat.docId, item.name, stat.modified, stat.pages, stat.pdf, item.trashed)
+        stat.toEntry(item)
     }
 
     suspend fun list() = access { it.entries() }
@@ -117,7 +118,7 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
         return db.directory(true) { session, _ ->
             val item = session.addNote(id, name)
             LocalNote(db, id, asset).create(core, stats)
-            LibraryEntry(id, item.name, stats.modified, pages, stats.pdf, item.trashed)
+            stats.toEntry(item)
         }
     }
 
@@ -156,7 +157,7 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
                     val fresh = !target.exists() && !db.journal().referenced(hash)
                     Files.move(temp.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
                     try {
-                        save(db, core, name, count, PdfAsset(hash, target.name, target.length(), count))
+                        save(db, core, name, count, PdfAsset(hash, target.length(), count))
                     } catch (failure: Exception) {
                         try {
                             if (fresh && !db.journal().referenced(hash)) Files.deleteIfExists(target.toPath())
@@ -173,8 +174,8 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
     }
 
     private fun PdfAsset.original(): File {
-        check(hash.matches(Regex("[0-9a-f]{64}")) && fileName == "$hash.pdf") { "PDF 原件记录无效" }
-        return File(app.filesDir, fileName).also {
+        check(hash.matches(Regex("[0-9a-f]{64}"))) { "PDF 原件记录无效" }
+        return File(app.filesDir, "$hash.pdf").also {
             check(it.isFile && it.length() == length) { "PDF 原件丢失或大小异常，请重新导入原文件" }
         }
     }

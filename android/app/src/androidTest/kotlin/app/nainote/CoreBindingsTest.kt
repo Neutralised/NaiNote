@@ -6,12 +6,12 @@ import app.nainote.core.InkRange
 import app.nainote.core.NoteSession
 import app.nainote.core.Paper
 import app.nainote.data.core.appendStroke
-import app.nainote.feature.reader.toPaper
+import app.nainote.data.pdf.toPaper
 import app.nainote.data.core.toStroke
 import app.nainote.feature.ink.InkPoint
 import app.nainote.feature.ink.Stroke
-import app.nainote.feature.reader.PdfSource
-import app.nainote.feature.reader.ViewBox
+import app.nainote.data.pdf.PdfSource
+import app.nainote.data.pdf.ViewBox
 import org.junit.Assert.*
 import org.junit.Test
 

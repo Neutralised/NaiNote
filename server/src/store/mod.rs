@@ -7,6 +7,7 @@ mod replicas;
 mod sessions;
 mod uploads;
 
+pub(crate) use exports::{CreateExportParams, EXPORT_OPERATION};
 pub use exports::{ExportFormat, ExportJob, ExportStatus};
 
 use std::collections::{BTreeMap, BTreeSet};

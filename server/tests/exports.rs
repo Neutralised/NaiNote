@@ -84,3 +84,224 @@ async fn only_the_owner_can_read_result_metadata_and_failure_codes() {
         }));
     }).await;
 }
+
+async fn push_note(app: &TestApp, token: &str, note: &NoteDoc) -> shared_core::WireVersion {
+    app.push_bytes(
+        token,
+        &format!("/docs/{}/push", note.id()),
+        &note
+            .updates_since(&shared_core::VersionVector::new())
+            .unwrap(),
+    )
+    .await
+}
+
+async fn submit(app: &TestApp, token: &str, doc_id: Uuid, body: &Value) -> Response {
+    app.client
+        .post(format!("{}/docs/{doc_id}/exports", app.base_url))
+        .bearer_auth(token)
+        .json(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn accepted(response: Response) -> Uuid {
+    let http_status = response.status();
+    let body = response.json::<Value>().await.unwrap();
+    assert_eq!(http_status, StatusCode::ACCEPTED, "{body}");
+    let id: Uuid = serde_json::from_value(body["jobId"].clone()).unwrap();
+    shared_core::require_v7(id).unwrap()
+}
+
+async fn assert_error(response: Response, expected: StatusCode, code: &str) -> Value {
+    let http_status = response.status();
+    let body = response.json::<Value>().await.unwrap();
+    assert_eq!(http_status, expected, "{body}");
+    assert_eq!(body["code"], code, "{body}");
+    body
+}
+
+#[tokio::test]
+async fn concurrent_retries_freeze_one_version_and_survive_edits_and_renames() {
+    run_test(|app| async move {
+        let (_, token) = account(&app, "author@example.com").await;
+        let mut note = NoteDoc::new().unwrap();
+        let id = note.id();
+        let mut ws = register_note(&app, &token, id).await;
+        let version = push_note(&app, &token, &note).await;
+        let body = json!({"requestId":"one-click", "version":version, "format":"pdf"});
+        let replies =
+            futures_util::future::join_all((0..8).map(|_| submit(&app, &token, id, &body))).await;
+        let mut replies = replies.into_iter();
+        let job = accepted(replies.next().unwrap()).await;
+        for reply in replies {
+            assert_eq!(accepted(reply).await, job);
+        }
+        assert_eq!(
+            status(&app, &token, job)
+                .await
+                .json::<Value>()
+                .await
+                .unwrap(),
+            json!({"jobId":job, "status":"queued", "format":"pdf"})
+        );
+
+        let before = ws.version();
+        ws.rename(id, "新标题").unwrap();
+        app.push_bytes(
+            &token,
+            "/workspace/push",
+            &ws.updates_since(&before).unwrap(),
+        )
+        .await;
+        note.add_page(Default::default()).unwrap();
+        let next = push_note(&app, &token, &note).await;
+        let mut replay = body.clone();
+        replay["version"]["0"] = json!("0");
+        assert_eq!(accepted(submit(&app, &token, id, &replay).await).await, job);
+        for (target, changed) in [
+            (
+                id,
+                json!({"requestId":"one-click", "version":next, "format":"pdf"}),
+            ),
+            (
+                id,
+                json!({"requestId":"one-click", "version":version, "format":"markdown_zip"}),
+            ),
+            (Uuid::now_v7(), body.clone()),
+        ] {
+            assert_error(
+                submit(&app, &token, target, &changed).await,
+                StatusCode::CONFLICT,
+                "REQUEST_ID_CONFLICT",
+            )
+            .await;
+        }
+        let mut stale = body.clone();
+        stale["requestId"] = json!("new-click");
+        assert_error(
+            submit(&app, &token, id, &stale).await,
+            StatusCode::CONFLICT,
+            "VERSION_CHANGED",
+        )
+        .await;
+
+        // Reopen the durable renderer input after the live document has advanced.
+        let (title, snapshot): (String, Vec<u8>) =
+            sqlx::query_as("SELECT title, snapshot FROM exports WHERE id = $1")
+                .bind(job)
+                .fetch_one(app.state.store.pool())
+                .await
+                .unwrap();
+        let frozen = NoteDoc::from_snapshot(&snapshot).unwrap();
+        assert_eq!(title, "采样定理");
+        assert_eq!(frozen.id(), id);
+        assert_eq!(
+            shared_core::WireVersion::from_vv(&frozen.version()).unwrap(),
+            version
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn reject_malformed_or_unavailable_notes_before_enqueue() {
+    run_test(|app| async move {
+        let (_, token) = account(&app, "input@example.com").await;
+        let (_, other) = account(&app, "separate@example.com").await;
+        let id = NoteDoc::new().unwrap().id();
+        register_note(&app, &token, id).await;
+        let body = json!({"requestId":"start", "version":{}, "format":"pdf"});
+        assert_error(
+            submit(&app, &token, id, &body).await,
+            StatusCode::CONFLICT,
+            "DOC_NOT_INITIALIZED",
+        )
+        .await;
+        assert_error(
+            submit(&app, &other, id, &body).await,
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+        )
+        .await;
+        assert_error(
+            submit(&app, "invalid", id, &body).await,
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+        )
+        .await;
+        for invalid in [
+            json!({"requestId":"   ", "version":{}, "format":"pdf"}),
+            json!({"requestId":"bad\0id", "version":{}, "format":"pdf"}),
+            json!({"requestId":"start", "version":{}, "format":"zip"}),
+            json!({"requestId":"start", "version":{"1":5}, "format":"pdf"}),
+            json!({"requestId":"start", "format":"pdf"}),
+        ] {
+            assert_error(
+                submit(&app, &token, id, &invalid).await,
+                StatusCode::BAD_REQUEST,
+                "INVALID_DATA",
+            )
+            .await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn missing_visible_original_is_retryable_and_hidden_only_pages_need_no_upload() {
+    run_test(|app| async move {
+        let (_, token) = account(&app, "assets@example.com").await;
+        let mut note = NoteDoc::new().unwrap();
+        let id = note.id();
+        register_note(&app, &token, id).await;
+        let pdf = common::reference_pdf_bytes();
+        let hash = AssetHash::digest(&pdf);
+        let mut pages = shared_core::inspect_pdf(hash, &pdf).unwrap();
+        let first = note
+            .add_page(shared_core::PageKind::Pdf(pages.remove(0)))
+            .unwrap();
+        let second = note
+            .add_page(shared_core::PageKind::Pdf(pages.remove(0)))
+            .unwrap();
+        let version = push_note(&app, &token, &note).await;
+        let mut body =
+            json!({"requestId":"upload-later", "version":version, "format":"markdown_zip"});
+        let error = assert_error(
+            submit(&app, &token, id, &body).await,
+            StatusCode::CONFLICT,
+            "MISSING_ASSETS",
+        )
+        .await;
+        assert_eq!(error["missing"], json!([hash]));
+        note.delete_page(first).unwrap();
+        note.delete_page(second).unwrap();
+        let hidden_version = push_note(&app, &token, &note).await;
+        let hidden_body =
+            json!({"requestId":"hidden-only", "version":hidden_version, "format":"pdf"});
+        accepted(submit(&app, &token, id, &hidden_body).await).await;
+        note.restore_page(first).unwrap();
+        note.restore_page(second).unwrap();
+        body["version"] = json!(push_note(&app, &token, &note).await);
+        let error = assert_error(
+            submit(&app, &token, id, &body).await,
+            StatusCode::CONFLICT,
+            "MISSING_ASSETS",
+        )
+        .await;
+        assert_eq!(error["missing"], json!([hash]));
+        app.upload_complete_asset(&token, shared_core::MediaType::Pdf, &pdf)
+            .await;
+        let job = accepted(submit(&app, &token, id, &body).await).await;
+        assert_eq!(
+            status(&app, &token, job)
+                .await
+                .json::<Value>()
+                .await
+                .unwrap(),
+            json!({"jobId":job, "status":"queued", "format":"markdown_zip"})
+        );
+    })
+    .await;
+}

@@ -1,5 +1,6 @@
 //! Application state, resource concurrency limits, and service sub-modules.
 
+pub mod exports;
 pub mod purge;
 pub mod replicas;
 pub mod uploads;
@@ -34,6 +35,7 @@ pub struct ServerConfig {
     pub max_replica_push_bytes: usize,
     pub upload_part_size: u64,
     pub upload_ttl_secs: i64,
+    pub export_ttl_secs: i64,
     pub part_lease_secs: i64,
     pub worker_lease_secs: i64,
     pub late_write_recheck_secs: i64,
@@ -66,6 +68,7 @@ impl ServerConfig {
             max_replica_push_bytes: 32 * 1024 * 1024, // 32 MiB (`413 UPDATE_TOO_LARGE`)
             upload_part_size: DEFAULT_PART_SIZE,      // 8 MiB
             upload_ttl_secs: 24 * 3600,               // 24 hours
+            export_ttl_secs: 24 * 3600,               // maximum time queued or running
             part_lease_secs: (timeout_secs + 15).max(60),
             worker_lease_secs: 120,
             // Keep a second deletion pass beyond the configured S3 operation timeout.

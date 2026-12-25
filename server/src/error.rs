@@ -4,7 +4,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value as JsonValue, json};
-use shared_core::{Error as CoreError, WireVersion};
+use shared_core::{AssetHash, Error as CoreError, WireVersion};
 
 pub type ApiResult<T> = std::result::Result<T, ApiError>;
 
@@ -36,6 +36,9 @@ pub enum ApiError {
 
     #[error("target version or scope changed")]
     VersionChanged,
+
+    #[error("required export assets are missing")]
+    MissingAssets(Vec<AssetHash>),
 
     #[error("upload still has unconfirmed parts")]
     MissingParts(Vec<u32>),
@@ -161,6 +164,15 @@ impl IntoResponse for ApiError {
                 Json(json!({
                     "code": "VERSION_CHANGED",
                     "message": "target version or scope has changed"
+                })),
+            )
+                .into_response(),
+            Self::MissingAssets(missing) => (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "code": "MISSING_ASSETS",
+                    "message": "required export assets are missing",
+                    "missing": missing,
                 })),
             )
                 .into_response(),

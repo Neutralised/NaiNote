@@ -1,12 +1,33 @@
 //! Account-scoped cloud export jobs. Status reads never fetch frozen snapshots.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use shared_core::{AssetHash, Uuid};
+use serde_json::{Value, json};
+use shared_core::{AssetHash, Uuid, WireVersion};
 use sqlx::Row;
 
-use super::{PgStore, parse_hash_bytes};
+use super::{
+    PgStore, database_time, lock_user_shared, lookup_idempotency_tx, parse_hash_bytes,
+    parse_wire_version, save_idempotency_tx,
+};
 use crate::error::{ApiError, ApiResult};
+
+pub(crate) const EXPORT_OPERATION: &str = "create_export";
+
+pub(crate) struct CreateExportParams<'a> {
+    pub user_id: Uuid,
+    pub doc_id: Uuid,
+    pub request_id: &'a str,
+    pub request_hash: AssetHash,
+    pub format: ExportFormat,
+    pub workspace_position: i64,
+    pub title: &'a str,
+    pub version: &'a WireVersion,
+    pub snapshot: &'a [u8],
+    pub required: &'a [Vec<u8>],
+    pub deadline_after: Duration,
+    pub replay_window: Duration,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +78,127 @@ pub enum ExportStatus {
 }
 
 impl PgStore {
+    /// `None` asks the caller to read the title again after a workspace change.
+    pub(crate) async fn create_export(
+        &self,
+        p: CreateExportParams<'_>,
+    ) -> ApiResult<Option<Value>> {
+        let mut tx = self.pool.begin().await?;
+        lock_user_shared(&mut tx, p.user_id).await?;
+        let rows = sqlx::query(
+            "SELECT kind, initialized, paused, head_position, version, purged_at IS NOT NULL AS purged
+             FROM replicas WHERE user_id = $1 AND (kind = 'workspace' OR doc_id = $2)
+             ORDER BY id FOR UPDATE",
+        )
+        .bind(p.user_id)
+        .bind(p.doc_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        // All exports for this account lock its workspace. A concurrent retry may
+        // have committed while we prepared the snapshot or waited for those locks.
+        let now = database_time(&mut tx).await?;
+        if let Some((_, body)) = lookup_idempotency_tx(
+            &mut tx,
+            p.user_id,
+            p.request_id,
+            EXPORT_OPERATION,
+            p.request_hash,
+            now,
+        )
+        .await?
+        {
+            return Ok(Some(body));
+        }
+        if rows.len() != 2 {
+            return Err(ApiError::NotFound);
+        }
+        let mut stale_workspace = false;
+        for row in rows {
+            if row.try_get::<bool, _>("purged")? {
+                return Err(ApiError::DocPurged {
+                    final_version: parse_wire_version(row.try_get("version")?)?,
+                });
+            }
+            if row.try_get::<bool, _>("paused")? {
+                return Err(ApiError::ReplicaPaused);
+            }
+            if row.try_get::<&str, _>("kind")? == "workspace" {
+                stale_workspace = row.try_get::<i64, _>("head_position")? != p.workspace_position;
+            } else if !row.try_get::<bool, _>("initialized")? {
+                return Err(ApiError::DocNotInitialized);
+            } else if parse_wire_version(row.try_get("version")?)? != *p.version {
+                return Err(ApiError::VersionChanged);
+            }
+        }
+        if stale_workspace {
+            return Ok(None);
+        }
+
+        // The shared account lock prevents release or GC between this check and
+        // pinning. Reject missing originals before writing a potentially large snapshot.
+        if !p.required.is_empty() {
+            let missing: Vec<Vec<u8>> = sqlx::query_scalar(
+                "SELECT h FROM unnest($2::bytea[]) AS required(h)
+                 WHERE NOT EXISTS (SELECT 1 FROM assets WHERE user_id = $1 AND hash = h)
+                 ORDER BY h",
+            )
+            .bind(p.user_id)
+            .bind(p.required)
+            .fetch_all(&mut *tx)
+            .await?;
+            if !missing.is_empty() {
+                return Err(ApiError::MissingAssets(
+                    missing
+                        .iter()
+                        .map(|h| parse_hash_bytes(h))
+                        .collect::<ApiResult<_>>()?,
+                ));
+            }
+        }
+        let job_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO exports (id, user_id, doc_id, format, title, version, snapshot, deadline)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(job_id)
+        .bind(p.user_id)
+        .bind(p.doc_id)
+        .bind(p.format)
+        .bind(p.title)
+        .bind(sqlx::types::Json(p.version))
+        .bind(p.snapshot)
+        .bind(now + p.deadline_after)
+        .execute(&mut *tx)
+        .await?;
+        if !p.required.is_empty() {
+            sqlx::query(
+                "INSERT INTO export_asset_pins (export_id, user_id, hash, object_key)
+                 SELECT $1, user_id, hash, object_key FROM assets
+                 WHERE user_id = $2 AND hash = ANY($3) ORDER BY hash",
+            )
+            .bind(job_id)
+            .bind(p.user_id)
+            .bind(p.required)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let body = json!({"jobId": job_id});
+        save_idempotency_tx(
+            &mut tx,
+            p.user_id,
+            p.request_id,
+            EXPORT_OPERATION,
+            p.request_hash,
+            202,
+            &body,
+            now + p.replay_window,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(body))
+    }
+
     pub async fn get_export(&self, user_id: Uuid, job_id: Uuid) -> ApiResult<ExportJob> {
         let row = sqlx::query(
             "SELECT format, status, error_code, size_bytes, sha256, expires_at

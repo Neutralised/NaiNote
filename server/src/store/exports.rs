@@ -7,8 +7,9 @@ use shared_core::{AssetHash, Uuid, WireVersion};
 use sqlx::{Postgres, Row, Transaction};
 
 use super::{
-    DeletionKind, PgStore, database_time, enqueue_deletion_tx, lock_user_shared,
-    lookup_idempotency_tx, parse_hash_bytes, parse_wire_version, save_idempotency_tx,
+    DeletionKind, PgStore, database_time, enqueue_deletion_tx, lock_user_exclusive,
+    lock_user_shared, lookup_idempotency_tx, parse_hash_bytes, parse_wire_version,
+    save_idempotency_tx,
 };
 use crate::error::{ApiError, ApiResult};
 
@@ -78,6 +79,35 @@ pub enum ExportStatus {
 }
 
 impl PgStore {
+    /// Abandoned jobs must not keep snapshots and originals pinned indefinitely.
+    /// Recheck under the same account lock as purge and asset collection.
+    pub(super) async fn expire_exports(&self, recheck_window_secs: i64) -> ApiResult<()> {
+        let users: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT user_id FROM exports
+             WHERE status IN ('queued', 'running') AND deadline <= statement_timestamp()",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for user_id in users {
+            let mut tx = self.pool.begin().await?;
+            lock_user_exclusive(&mut tx, user_id).await?;
+            let timed_out = sqlx::query_as(
+                "UPDATE exports
+                 SET status = 'failed', error_code = 'EXPORT_TIMEOUT', title = NULL,
+                     version = NULL, snapshot = NULL, object_key = NULL
+                 WHERE user_id = $1 AND status IN ('queued', 'running')
+                   AND deadline <= statement_timestamp()
+                 RETURNING OLD.id, OLD.object_key",
+            )
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            release_export_resources_tx(&mut tx, user_id, timed_out, recheck_window_secs).await?;
+            tx.commit().await?;
+        }
+        Ok(())
+    }
+
     /// `None` asks the caller to read the title again after a workspace change.
     pub(crate) async fn create_export(
         &self,

@@ -394,3 +394,46 @@ async fn an_export_blocks_release_until_purge_cancels_it_and_deletes_its_output(
         }).await;
     }).await;
 }
+
+#[tokio::test]
+async fn timed_out_exports_release_originals_and_keep_their_replay_result() {
+    let mut config = common::default_test_config();
+    config.export_ttl_secs = 0;
+    config.asset_protection_secs = 0;
+    common::run_test_with_config(config, |app| async move {
+        let PinnedPage {
+            user,
+            token,
+            job,
+            id,
+            hash,
+            body,
+            ..
+        } = hide_after_enqueue(&app).await;
+        let store = &app.state.store;
+        assert!(
+            store
+                .list_unused_assets(user, Utc::now())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store.run_periodic_maintenance(Utc::now(), 1).await.unwrap();
+        let unused = store.list_unused_assets(user, Utc::now()).await.unwrap();
+        assert_eq!(unused.len(), 1);
+        assert_eq!(unused[0].hash, hash);
+        assert_eq!(accepted(submit(&app, &token, id, &body).await).await, job);
+        let result = status(&app, &token, job)
+            .await
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            json!({
+                "jobId":job, "format":"pdf", "status":"failed", "errorCode":"EXPORT_TIMEOUT"
+            })
+        );
+    })
+    .await;
+}

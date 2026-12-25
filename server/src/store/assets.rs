@@ -397,7 +397,10 @@ impl PgStore {
             tx.commit().await?;
         }
 
-        // 3. Auto-GC assets past `protected_until` that have ZERO references (not even hidden_refs!).
+        // 3. Release pins from timed-out exports before selecting GC candidates.
+        self.expire_exports(recheck_window_secs).await?;
+
+        // 4. Auto-GC assets past `protected_until` that have ZERO references (not even hidden_refs!).
         let gc_users: Vec<(Uuid,)> = sqlx::query_as(
             "SELECT DISTINCT a.user_id \
              FROM unpinned_assets a \

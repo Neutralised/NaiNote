@@ -57,6 +57,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/docs/{doc_id}/pull", post(note_pull_handler))
         .route("/docs/{doc_id}/snapshot", get(note_snapshot_handler))
         .route("/docs/{doc_id}/push", post(note_push_handler))
+        .route("/exports/{job_id}", get(export_status_handler))
         // Assets & Uploads
         .route("/assets/missing", post(missing_assets_handler))
         .route("/assets/unused", get(unused_assets_handler))
@@ -619,4 +620,16 @@ async fn workspace_purge_handler(
     let (code, body) = purge_workspace(&state, auth.user_id, req).await?;
     let status = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
     Ok((status, Json(body)).into_response())
+}
+
+// ---------------- Cloud Exports ----------------
+
+async fn export_status_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let auth = require_auth(&state, &headers).await?;
+    let job_id = parse_uuid_v7_param(&job_id)?;
+    Ok(Json(state.store.get_export(auth.user_id, job_id).await?))
 }

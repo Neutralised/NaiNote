@@ -1,10 +1,13 @@
 //! Concrete PostgreSQL 18 storage layer (`PgStore`), split by domain into
-//! `sessions`, `replicas`, `uploads`, and `assets`.
+//! `sessions`, `replicas`, `uploads`, `assets`, and `exports`.
 
 mod assets;
+mod exports;
 mod replicas;
 mod sessions;
 mod uploads;
+
+pub use exports::{ExportFormat, ExportJob, ExportStatus};
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -27,12 +27,15 @@ CREATE TABLE exports (
     CHECK ((status = 'failed') = (error_code IS NOT NULL)),
     CHECK (num_nonnulls(size_bytes, sha256, expires_at) =
         CASE WHEN status = 'completed' THEN 3 ELSE 0 END),
-    CHECK (status = 'running' OR (status = 'completed') = (object_key IS NOT NULL))
+    -- A completed job keeps its metadata after its file expires.
+    CONSTRAINT exports_object_key_status_check
+        CHECK (object_key IS NULL OR status IN ('running', 'completed'))
 );
 
 CREATE INDEX exports_note_idx ON exports (user_id, doc_id);
 CREATE INDEX exports_deadline_idx ON exports (deadline) WHERE status IN ('queued', 'running');
-CREATE INDEX exports_expiry_idx ON exports (expires_at) WHERE status = 'completed';
+CREATE INDEX exports_expiry_idx ON exports (expires_at)
+    WHERE status = 'completed' AND object_key IS NOT NULL;
 
 CREATE TABLE export_asset_pins (
     export_id UUID NOT NULL,
@@ -41,7 +44,9 @@ CREATE TABLE export_asset_pins (
     object_key TEXT NOT NULL,
     PRIMARY KEY (export_id, hash),
     FOREIGN KEY (user_id, export_id) REFERENCES exports (user_id, id) ON DELETE CASCADE,
+    -- Let account deletion cascade through replicas and exports before checking pins.
     FOREIGN KEY (user_id, hash) REFERENCES assets (user_id, hash)
+        DEFERRABLE INITIALLY DEFERRED
 );
 
 CREATE INDEX export_asset_pins_asset_idx ON export_asset_pins (user_id, hash);

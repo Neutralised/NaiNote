@@ -262,7 +262,7 @@ impl PgStore {
                  (id, user_id, kind, doc_id, initialized, paused, head_position, version, created_at) \
                  SELECT t.id, $1, 'note', t.doc_id, FALSE, FALSE, 0, '{}'::jsonb, $4 \
                  FROM UNNEST($2::uuid[], $3::uuid[]) AS t(id, doc_id) \
-                 ON CONFLICT (user_id, doc_id) WHERE kind = 'note' DO NOTHING",
+                 ON CONFLICT (user_id, doc_id) DO NOTHING",
             )
             .bind(params.user_id)
             .bind(&row_ids)

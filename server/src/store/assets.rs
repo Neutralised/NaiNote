@@ -400,7 +400,7 @@ impl PgStore {
         // 3. Auto-GC assets past `protected_until` that have ZERO references (not even hidden_refs!).
         let gc_users: Vec<(Uuid,)> = sqlx::query_as(
             "SELECT DISTINCT a.user_id \
-             FROM assets a \
+             FROM unpinned_assets a \
              WHERE a.protected_until <= $1 \
                AND NOT EXISTS ( \
                    SELECT 1 FROM asset_refs r \
@@ -418,7 +418,7 @@ impl PgStore {
 
             let victims: Vec<(Vec<u8>, String, i64)> = sqlx::query_as(
                 "SELECT a.hash, a.object_key, a.size_bytes \
-                 FROM assets a \
+                 FROM unpinned_assets a \
                  WHERE a.user_id = $1 \
                    AND a.protected_until <= $2 \
                    AND NOT EXISTS ( \
@@ -516,7 +516,7 @@ impl PgStore {
 
 /// Compute `C = A \ (P ∪ ⋃ N(D))` (`docs/server_storage_format.md` §清理附件):
 /// returns `BTreeMap<AssetHash, (size_bytes, object_key, sorted_hidden_refs)>` for all
-/// registered assets past `protected_until` that have no `required = TRUE` reference.
+/// unpinned assets past `protected_until` that have no `required = TRUE` reference.
 async fn compute_releasable_assets_tx(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
@@ -524,7 +524,7 @@ async fn compute_releasable_assets_tx(
 ) -> ApiResult<BTreeMap<AssetHash, (u64, String, Vec<DocHiddenRef>)>> {
     let asset_rows: Vec<(Vec<u8>, i64, String)> = sqlx::query_as(
         "SELECT a.hash, a.size_bytes, a.object_key \
-         FROM assets a \
+         FROM unpinned_assets a \
          WHERE a.user_id = $1 \
            AND a.protected_until <= $2 \
            AND NOT EXISTS ( \

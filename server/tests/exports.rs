@@ -114,6 +114,69 @@ async fn only_the_owner_can_read_result_metadata_and_failure_codes() {
     .await;
 }
 
+#[tokio::test]
+async fn expiring_a_completed_export_removes_only_the_file_and_keeps_its_metadata() {
+    run_test(|app| async move {
+        let (user, token) = account(&app, "expiry@example.com").await;
+        let id = NoteDoc::new().unwrap().id();
+        register_note(&app, &token, id).await;
+        let store = &app.state.store;
+        let job = Uuid::now_v7();
+        let key = format!("exports/{user}/{job}/{}", Uuid::now_v7());
+        let pdf = common::reference_pdf_bytes();
+        let size = pdf.len();
+        let hash = AssetHash::digest(&pdf);
+        app.s3
+            .put_object(&key, pdf.into(), "application/pdf")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO exports (id, user_id, doc_id, format, status, deadline,
+                                  object_key, size_bytes, sha256, expires_at)
+             VALUES ($1, $2, $3, 'pdf', 'completed', now(), $4, $5, $6, now() + interval '1 hour')",
+        )
+        .bind(job)
+        .bind(user)
+        .bind(id)
+        .bind(&key)
+        .bind(size as i64)
+        .bind(hash.as_bytes().as_slice())
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        store.run_periodic_maintenance(Utc::now(), 1).await.unwrap();
+        assert!(store.is_protected_object_key(&key).await.unwrap());
+        let expiry: chrono::DateTime<Utc> = sqlx::query_scalar(
+            "UPDATE exports SET expires_at = now() WHERE id = $1 RETURNING expires_at",
+        )
+        .bind(job)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        store.run_periodic_maintenance(Utc::now(), 1).await.unwrap();
+        assert!(!store.is_protected_object_key(&key).await.unwrap());
+        common::wait_until(std::time::Duration::from_secs(5), || async {
+            app.s3.head_object(&key).await.unwrap().is_none()
+        })
+        .await;
+        let result = status(&app, &token, job)
+            .await
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            json!({
+                "jobId": job, "format": "pdf", "status": "completed",
+                "size": size, "hash": hash, "mediaType": "application/pdf",
+                "expiresAt": expiry.timestamp_millis(),
+            })
+        );
+    })
+    .await;
+}
+
 async fn push_note(app: &TestApp, token: &str, note: &NoteDoc) -> shared_core::WireVersion {
     app.push_bytes(
         token,

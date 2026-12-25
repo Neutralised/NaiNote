@@ -80,12 +80,16 @@ pub enum ExportStatus {
 }
 
 impl PgStore {
-    /// Abandoned jobs must not keep snapshots and originals pinned indefinitely.
-    /// Recheck under the same account lock as purge and asset collection.
+    /// The processing deadline and the completed file's retention period are
+    /// independent. Recheck both under the same account lock as purge.
     pub(super) async fn expire_exports(&self, recheck_window_secs: i64) -> ApiResult<()> {
         let users: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT DISTINCT user_id FROM exports
-             WHERE status IN ('queued', 'running') AND deadline <= statement_timestamp()",
+            "SELECT user_id FROM exports
+             WHERE status IN ('queued', 'running') AND deadline <= statement_timestamp()
+             UNION
+             SELECT user_id FROM exports
+             WHERE status = 'completed' AND object_key IS NOT NULL
+               AND expires_at <= statement_timestamp()",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -104,6 +108,29 @@ impl PgStore {
             .fetch_all(&mut *tx)
             .await?;
             release_export_resources_tx(&mut tx, user_id, timed_out, recheck_window_secs).await?;
+
+            // Retain completion metadata for status queries and request replays.
+            let expired_keys: Vec<String> = sqlx::query_scalar(
+                "UPDATE exports SET object_key = NULL
+                 WHERE user_id = $1 AND status = 'completed' AND object_key IS NOT NULL
+                   AND expires_at <= statement_timestamp()
+                 RETURNING OLD.object_key",
+            )
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            for key in expired_keys {
+                enqueue_deletion_tx(
+                    &mut tx,
+                    user_id,
+                    &key,
+                    DeletionKind::DeleteObject,
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+            }
             tx.commit().await?;
         }
         Ok(())

@@ -454,10 +454,7 @@ pub async fn release_assets(
     user_id: Uuid,
     req: ReleaseAssetsRequest,
 ) -> ApiResult<(u16, JsonValue)> {
-    let request_id = req.request_id.trim();
-    if request_id.is_empty() || request_id.len() > 128 {
-        return Err(ApiError::InvalidData("requestId".into()));
-    }
+    let request_id = super::parse_request_id(&req.request_id)?;
     let mut confirmed_map: BTreeMap<AssetHash, Vec<DocHiddenRef>> = BTreeMap::new();
     for item in req.assets {
         let mut refs = item.hidden_refs;

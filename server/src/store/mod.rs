@@ -1,10 +1,14 @@
 //! Concrete PostgreSQL 18 storage layer (`PgStore`), split by domain into
-//! `sessions`, `replicas`, `uploads`, and `assets`.
+//! `sessions`, `replicas`, `uploads`, `assets`, and `exports`.
 
 mod assets;
+mod exports;
 mod replicas;
 mod sessions;
 mod uploads;
+
+pub(crate) use exports::{CreateExportParams, EXPORT_OPERATION};
+pub use exports::{ExportFormat, ExportJob, ExportStatus};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -390,6 +394,7 @@ pub struct PurgeWorkspaceParams<'a> {
     pub response_body: &'a JsonValue,
     pub idempotency_expires_at: DateTime<Utc>,
     pub protection_until: DateTime<Utc>,
+    pub recheck_window_secs: i64,
     pub now: DateTime<Utc>,
 }
 
@@ -568,9 +573,11 @@ pub(crate) async fn lookup_idempotency_tx(
     };
 
     if expires_at <= now {
-        sqlx::query("DELETE FROM idempotency_keys WHERE user_id = $1 AND request_id = $2")
+        // A concurrent shared-lock request may already have replaced the expired entry.
+        sqlx::query("DELETE FROM idempotency_keys WHERE user_id = $1 AND request_id = $2 AND expires_at <= $3")
             .bind(user_id)
             .bind(request_id)
+            .bind(now)
             .execute(&mut **tx)
             .await?;
         return Ok(None);

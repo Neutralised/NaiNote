@@ -1,0 +1,804 @@
+//! Cloud export HTTP contracts against PostgreSQL and S3.
+
+mod common;
+
+use chrono::Utc;
+use common::{TestApp, run_test};
+use reqwest::{Response, StatusCode};
+use serde_json::{Value, json};
+use server::object_store::ObjectStore;
+use shared_core::{AssetHash, NoteDoc, Uuid, WorkspaceReplica};
+
+async fn account(app: &TestApp, email: &str) -> (Uuid, String) {
+    app.create_user(email, "password", 64 * 1024 * 1024).await;
+    let (id, token, _) = app.login_native(email, "password").await;
+    (id, token)
+}
+
+async fn register_note(app: &TestApp, token: &str, doc_id: Uuid) -> WorkspaceReplica {
+    let snapshot = app
+        .client
+        .get(format!("{}/workspace/snapshot", app.base_url))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let mut workspace = WorkspaceReplica::from_snapshot(&snapshot).unwrap();
+    let before = workspace.version();
+    workspace.create_note(None, doc_id, "采样定理").unwrap();
+    app.push_bytes(
+        token,
+        "/workspace/push",
+        &workspace.updates_since(&before).unwrap(),
+    )
+    .await;
+    workspace
+}
+
+async fn status(app: &TestApp, token: &str, job_id: Uuid) -> Response {
+    app.client
+        .get(format!("{}/exports/{job_id}", app.base_url))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn only_the_owner_can_read_result_metadata_and_failure_codes() {
+    run_test(|app| async move {
+        let (user, token) = account(&app, "owner@example.com").await;
+        let (_, other) = account(&app, "other@example.com").await;
+        let doc_id = NoteDoc::new().unwrap().id();
+        register_note(&app, &token, doc_id).await;
+        let completed = Uuid::now_v7();
+        let failed = Uuid::now_v7();
+        let hash = AssetHash::digest(b"archive");
+        let expires_at = Utc::now() + chrono::Duration::hours(2);
+        // Seed terminal results as they would be published by the renderer.
+        sqlx::query(
+            "INSERT INTO exports (id, user_id, doc_id, format, status, deadline, object_key,
+                                  size_bytes, sha256, expires_at, error_code)
+             VALUES ($1, $2, $3, 'markdown_zip', 'completed', now(),
+                     'private/key', 7, $4, $5, NULL),
+                    ($6, $2, $3, 'pdf', 'failed', now(), NULL, NULL, NULL, NULL, 'RENDER_FAILED')",
+        )
+        .bind(completed)
+        .bind(user)
+        .bind(doc_id)
+        .bind(hash.as_bytes().as_slice())
+        .bind(expires_at)
+        .bind(failed)
+        .execute(app.state.store.pool())
+        .await
+        .unwrap();
+
+        assert_eq!(
+            status(&app, &other, completed).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(&app, &token, Uuid::now_v7()).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(&app, "invalid", completed).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let response = status(&app, &token, completed).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({
+                "jobId": completed, "format": "markdown_zip", "status": "completed",
+                "size": 7, "hash": hash, "mediaType": "application/zip",
+                "expiresAt": expires_at.timestamp_millis(),
+            })
+        );
+        assert_eq!(
+            status(&app, &token, failed)
+                .await
+                .json::<Value>()
+                .await
+                .unwrap(),
+            json!({
+                "jobId": failed, "format": "pdf", "status": "failed", "errorCode": "RENDER_FAILED",
+            })
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn expiring_a_completed_export_removes_only_the_file_and_keeps_its_metadata() {
+    run_test(|app| async move {
+        let (user, token) = account(&app, "expiry@example.com").await;
+        let id = NoteDoc::new().unwrap().id();
+        register_note(&app, &token, id).await;
+        let store = &app.state.store;
+        let job = Uuid::now_v7();
+        let key = format!("exports/{user}/{job}/{}", Uuid::now_v7());
+        let pdf = common::reference_pdf_bytes();
+        let size = pdf.len();
+        let hash = AssetHash::digest(&pdf);
+        app.s3
+            .put_object(&key, pdf.into(), "application/pdf")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO exports (id, user_id, doc_id, format, status, deadline,
+                                  object_key, size_bytes, sha256, expires_at)
+             VALUES ($1, $2, $3, 'pdf', 'completed', now(), $4, $5, $6, now() + interval '1 hour')",
+        )
+        .bind(job)
+        .bind(user)
+        .bind(id)
+        .bind(&key)
+        .bind(size as i64)
+        .bind(hash.as_bytes().as_slice())
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        store.run_periodic_maintenance(Utc::now(), 1).await.unwrap();
+        assert!(store.is_protected_object_key(&key).await.unwrap());
+        let expiry: chrono::DateTime<Utc> = sqlx::query_scalar(
+            "UPDATE exports SET expires_at = now() WHERE id = $1 RETURNING expires_at",
+        )
+        .bind(job)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        store.run_periodic_maintenance(Utc::now(), 1).await.unwrap();
+        assert!(!store.is_protected_object_key(&key).await.unwrap());
+        common::wait_until(std::time::Duration::from_secs(5), || async {
+            app.s3.head_object(&key).await.unwrap().is_none()
+        })
+        .await;
+        let result = status(&app, &token, job)
+            .await
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            json!({
+                "jobId": job, "format": "pdf", "status": "completed",
+                "size": size, "hash": hash, "mediaType": "application/pdf",
+                "expiresAt": expiry.timestamp_millis(),
+            })
+        );
+    })
+    .await;
+}
+
+async fn push_note(app: &TestApp, token: &str, note: &NoteDoc) -> shared_core::WireVersion {
+    app.push_bytes(
+        token,
+        &format!("/docs/{}/push", note.id()),
+        &note
+            .updates_since(&shared_core::VersionVector::new())
+            .unwrap(),
+    )
+    .await
+}
+
+async fn submit(app: &TestApp, token: &str, doc_id: Uuid, body: &Value) -> Response {
+    app.client
+        .post(format!("{}/docs/{doc_id}/exports", app.base_url))
+        .bearer_auth(token)
+        .json(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn accepted(response: Response) -> Uuid {
+    let http_status = response.status();
+    let body = response.json::<Value>().await.unwrap();
+    assert_eq!(http_status, StatusCode::ACCEPTED, "{body}");
+    let id: Uuid = serde_json::from_value(body["jobId"].clone()).unwrap();
+    shared_core::require_v7(id).unwrap()
+}
+
+async fn assert_error(response: Response, expected: StatusCode, code: &str) -> Value {
+    let http_status = response.status();
+    let body = response.json::<Value>().await.unwrap();
+    assert_eq!(http_status, expected, "{body}");
+    assert_eq!(body["code"], code, "{body}");
+    body
+}
+
+#[tokio::test]
+async fn concurrent_retries_freeze_one_version_and_survive_edits_and_renames() {
+    run_test(|app| async move {
+        let (_, token) = account(&app, "author@example.com").await;
+        let mut note = NoteDoc::new().unwrap();
+        let id = note.id();
+        let mut ws = register_note(&app, &token, id).await;
+        let version = push_note(&app, &token, &note).await;
+        let body = json!({"requestId":"one-click", "version":version, "format":"pdf"});
+        let replies =
+            futures_util::future::join_all((0..8).map(|_| submit(&app, &token, id, &body))).await;
+        let mut replies = replies.into_iter();
+        let job = accepted(replies.next().unwrap()).await;
+        for reply in replies {
+            assert_eq!(accepted(reply).await, job);
+        }
+        assert_eq!(
+            status(&app, &token, job)
+                .await
+                .json::<Value>()
+                .await
+                .unwrap(),
+            json!({"jobId":job, "status":"queued", "format":"pdf"})
+        );
+
+        let before = ws.version();
+        ws.rename(id, "新标题").unwrap();
+        app.push_bytes(
+            &token,
+            "/workspace/push",
+            &ws.updates_since(&before).unwrap(),
+        )
+        .await;
+        note.add_page(Default::default()).unwrap();
+        let next = push_note(&app, &token, &note).await;
+        let mut replay = body.clone();
+        replay["version"]["0"] = json!("0");
+        assert_eq!(accepted(submit(&app, &token, id, &replay).await).await, job);
+        for (target, changed) in [
+            (
+                id,
+                json!({"requestId":"one-click", "version":next, "format":"pdf"}),
+            ),
+            (
+                id,
+                json!({"requestId":"one-click", "version":version, "format":"markdown_zip"}),
+            ),
+            (Uuid::now_v7(), body.clone()),
+        ] {
+            assert_error(
+                submit(&app, &token, target, &changed).await,
+                StatusCode::CONFLICT,
+                "REQUEST_ID_CONFLICT",
+            )
+            .await;
+        }
+        let mut stale = body.clone();
+        stale["requestId"] = json!("new-click");
+        assert_error(
+            submit(&app, &token, id, &stale).await,
+            StatusCode::CONFLICT,
+            "VERSION_CHANGED",
+        )
+        .await;
+
+        // Reopen the durable renderer input after the live document has advanced.
+        let (title, snapshot): (String, Vec<u8>) =
+            sqlx::query_as("SELECT title, snapshot FROM exports WHERE id = $1")
+                .bind(job)
+                .fetch_one(app.state.store.pool())
+                .await
+                .unwrap();
+        let frozen = NoteDoc::from_snapshot(&snapshot).unwrap();
+        assert_eq!(title, "采样定理");
+        assert_eq!(frozen.id(), id);
+        assert_eq!(
+            shared_core::WireVersion::from_vv(&frozen.version()).unwrap(),
+            version
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn reject_malformed_or_unavailable_notes_before_enqueue() {
+    run_test(|app| async move {
+        let (_, token) = account(&app, "input@example.com").await;
+        let (_, other) = account(&app, "separate@example.com").await;
+        let id = NoteDoc::new().unwrap().id();
+        register_note(&app, &token, id).await;
+        let body = json!({"requestId":"start", "version":{}, "format":"pdf"});
+        assert_error(
+            submit(&app, &token, id, &body).await,
+            StatusCode::CONFLICT,
+            "DOC_NOT_INITIALIZED",
+        )
+        .await;
+        assert_error(
+            submit(&app, &other, id, &body).await,
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+        )
+        .await;
+        assert_error(
+            submit(&app, "invalid", id, &body).await,
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+        )
+        .await;
+        for invalid in [
+            json!({"requestId":"   ", "version":{}, "format":"pdf"}),
+            json!({"requestId":"bad\0id", "version":{}, "format":"pdf"}),
+            json!({"requestId":"start", "version":{}, "format":"zip"}),
+            json!({"requestId":"start", "version":{"1":5}, "format":"pdf"}),
+            json!({"requestId":"start", "format":"pdf"}),
+        ] {
+            assert_error(
+                submit(&app, &token, id, &invalid).await,
+                StatusCode::BAD_REQUEST,
+                "INVALID_DATA",
+            )
+            .await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn export_json_distinguishes_invalid_data_from_media_type_and_accepts_extensions() {
+    run_test(|app| async move {
+        let (_, token) = account(&app, "json@example.com").await;
+        let note = NoteDoc::new().unwrap();
+        let id = note.id();
+        register_note(&app, &token, id).await;
+        let version = push_note(&app, &token, &note).await;
+        let body = json!({"requestId":"json", "version":version, "format":"pdf"});
+        let post = || {
+            app.client
+                .post(format!("{}/docs/{id}/exports", app.base_url))
+                .bearer_auth(&token)
+        };
+        let wrong_type = post()
+            .header("content-type", "text/plain")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_type.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let malformed = post()
+            .header("content-type", "application/json")
+            .body("{")
+            .send()
+            .await
+            .unwrap();
+        assert_error(malformed, StatusCode::BAD_REQUEST, "INVALID_DATA").await;
+        let mut extended = body.clone();
+        extended["extraField"] = json!(true);
+        let job = accepted(submit(&app, &token, id, &extended).await).await;
+        assert_eq!(accepted(submit(&app, &token, id, &body).await).await, job);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn missing_visible_original_is_retryable_and_hidden_only_pages_need_no_upload() {
+    run_test(|app| async move {
+        let (_, token) = account(&app, "assets@example.com").await;
+        let mut note = NoteDoc::new().unwrap();
+        let id = note.id();
+        register_note(&app, &token, id).await;
+        let pdf = common::reference_pdf_bytes();
+        let hash = AssetHash::digest(&pdf);
+        let mut pages = shared_core::inspect_pdf(hash, &pdf).unwrap();
+        let first = note
+            .add_page(shared_core::PageKind::Pdf(pages.remove(0)))
+            .unwrap();
+        let second = note
+            .add_page(shared_core::PageKind::Pdf(pages.remove(0)))
+            .unwrap();
+        let version = push_note(&app, &token, &note).await;
+        let mut body =
+            json!({"requestId":"upload-later", "version":version, "format":"markdown_zip"});
+        let error = assert_error(
+            submit(&app, &token, id, &body).await,
+            StatusCode::CONFLICT,
+            "MISSING_ASSETS",
+        )
+        .await;
+        assert_eq!(error["missing"], json!([hash]));
+        note.delete_page(first).unwrap();
+        note.delete_page(second).unwrap();
+        let hidden_version = push_note(&app, &token, &note).await;
+        let hidden_body =
+            json!({"requestId":"hidden-only", "version":hidden_version, "format":"pdf"});
+        accepted(submit(&app, &token, id, &hidden_body).await).await;
+        note.restore_page(first).unwrap();
+        note.restore_page(second).unwrap();
+        body["version"] = json!(push_note(&app, &token, &note).await);
+        let error = assert_error(
+            submit(&app, &token, id, &body).await,
+            StatusCode::CONFLICT,
+            "MISSING_ASSETS",
+        )
+        .await;
+        assert_eq!(error["missing"], json!([hash]));
+        app.upload_complete_asset(&token, shared_core::MediaType::Pdf, &pdf)
+            .await;
+        let job = accepted(submit(&app, &token, id, &body).await).await;
+        assert_eq!(
+            status(&app, &token, job)
+                .await
+                .json::<Value>()
+                .await
+                .unwrap(),
+            json!({"jobId":job, "status":"queued", "format":"markdown_zip"})
+        );
+    })
+    .await;
+}
+
+struct PinnedPage {
+    user: Uuid,
+    token: String,
+    workspace: WorkspaceReplica,
+    id: Uuid,
+    page: Uuid,
+    hash: AssetHash,
+    job: Uuid,
+    body: Value,
+    hidden_version: shared_core::WireVersion,
+}
+
+/// Submit an export, then remove the PDF from the live note's visible pages.
+async fn hide_after_enqueue(app: &TestApp) -> PinnedPage {
+    let (user, token) = account(app, "pinned@example.com").await;
+    let mut note = NoteDoc::new().unwrap();
+    let id = note.id();
+    let workspace = register_note(app, &token, id).await;
+    let pdf = common::reference_pdf_bytes();
+    let hash = AssetHash::digest(&pdf);
+    let original = shared_core::inspect_pdf(hash, &pdf).unwrap().remove(0);
+    let page = note.add_page(shared_core::PageKind::Pdf(original)).unwrap();
+    let version = push_note(app, &token, &note).await;
+    app.upload_complete_asset(&token, shared_core::MediaType::Pdf, &pdf)
+        .await;
+    let body = json!({"requestId":"pin", "version":version, "format":"pdf"});
+    let job = accepted(submit(app, &token, id, &body).await).await;
+    note.delete_page(page).unwrap();
+    let hidden_version = push_note(app, &token, &note).await;
+    PinnedPage {
+        user,
+        token,
+        workspace,
+        id,
+        page,
+        hash,
+        job,
+        body,
+        hidden_version,
+    }
+}
+
+#[tokio::test]
+async fn pinned_assets_block_standalone_deletion_but_allow_account_cascade() {
+    run_test(|app| async move {
+        let PinnedPage {
+            user, hash, job, ..
+        } = hide_after_enqueue(&app).await;
+        let store = &app.state.store;
+        let err = sqlx::query("DELETE FROM assets WHERE user_id = $1 AND hash = $2")
+            .bind(user)
+            .bind(hash.as_bytes().as_slice())
+            .execute(store.pool())
+            .await
+            .unwrap_err();
+        assert!(err.as_database_error().unwrap().is_foreign_key_violation());
+        assert!(store.get_asset(user, hash).await.unwrap().is_some());
+
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(store.get_asset(user, hash).await.unwrap().is_none());
+        assert!(matches!(
+            store.get_export(user, job).await,
+            Err(server::error::ApiError::NotFound)
+        ));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_export_blocks_release_until_purge_cancels_it_and_deletes_its_output() {
+    let mut config = common::default_test_config();
+    config.asset_protection_secs = 0;
+    common::run_test_with_config(config, |app| async move {
+        let PinnedPage {
+            user,
+            token,
+            mut workspace,
+            id,
+            page,
+            hash,
+            job,
+            body,
+            hidden_version,
+        } = hide_after_enqueue(&app).await;
+        let unused = app
+            .state
+            .store
+            .list_unused_assets(user, Utc::now())
+            .await
+            .unwrap();
+        assert!(unused.is_empty());
+        let release = app
+            .client
+            .post(format!("{}/assets/release", app.base_url))
+            .bearer_auth(&token)
+            .json(&json!({
+                "requestId":"release",
+                "assets":[{"hash":hash,"hiddenRefs":[{"docId":id,"unitId":page}]}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_error(release, StatusCode::CONFLICT, "VERSION_CHANGED").await;
+
+        // Another attempt has produced an object, but has not published it yet.
+        let second = json!({"requestId":"other", "format":"pdf", "version":hidden_version});
+        let running = accepted(submit(&app, &token, id, &second).await).await;
+        let key = format!("exports/{user}/{running}/{}", Uuid::now_v7());
+        sqlx::query("UPDATE exports SET status = 'running', object_key = $2 WHERE id = $1")
+            .bind(running)
+            .bind(&key)
+            .execute(app.state.store.pool())
+            .await
+            .unwrap();
+        app.s3
+            .put_object(
+                &key,
+                common::reference_pdf_bytes().into(),
+                "application/pdf",
+            )
+            .await
+            .unwrap();
+        let before = workspace.version();
+        workspace.trash_entry(id).unwrap();
+        let ws_version = app
+            .push_bytes(
+                &token,
+                "/workspace/push",
+                &workspace.updates_since(&before).unwrap(),
+            )
+            .await;
+        assert_eq!(
+            status(&app, &token, running)
+                .await
+                .json::<Value>()
+                .await
+                .unwrap()["status"],
+            "running"
+        );
+        let purge = app
+            .client
+            .post(format!("{}/workspace/purge", app.base_url))
+            .bearer_auth(&token)
+            .json(&json!({
+                "requestId":"purge", "targetId":id, "workspaceVersion":ws_version,
+                "members":[{"id":id,"kind":"note","parentId":null,"version":hidden_version}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(purge.status(), StatusCode::OK);
+        for cancelled in [job, running] {
+            let result = status(&app, &token, cancelled)
+                .await
+                .json::<Value>()
+                .await
+                .unwrap();
+            assert_eq!(result["status"], "cancelled");
+        }
+        assert_eq!(accepted(submit(&app, &token, id, &body).await).await, job);
+        let fresh = json!({"requestId":"after-purge","version":hidden_version,"format":"pdf"});
+        assert_error(
+            submit(&app, &token, id, &fresh).await,
+            StatusCode::GONE,
+            "DOC_PURGED",
+        )
+        .await;
+        app.state
+            .store
+            .run_periodic_maintenance(Utc::now(), 1)
+            .await
+            .unwrap();
+        assert!(
+            app.state
+                .store
+                .get_asset(user, hash)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        common::wait_until(std::time::Duration::from_secs(5), || async {
+            app.s3.head_object(&key).await.unwrap().is_none()
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn timed_out_exports_release_originals_and_keep_their_replay_result() {
+    let mut config = common::default_test_config();
+    config.export_ttl_secs = 0;
+    config.asset_protection_secs = 0;
+    common::run_test_with_config(config, |app| async move {
+        let PinnedPage {
+            user,
+            token,
+            job,
+            id,
+            hash,
+            body,
+            ..
+        } = hide_after_enqueue(&app).await;
+        let store = &app.state.store;
+        assert!(
+            store
+                .list_unused_assets(user, Utc::now())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store.run_periodic_maintenance(Utc::now(), 1).await.unwrap();
+        let unused = store.list_unused_assets(user, Utc::now()).await.unwrap();
+        assert_eq!(unused.len(), 1);
+        assert_eq!(unused[0].hash, hash);
+        assert_eq!(accepted(submit(&app, &token, id, &body).await).await, job);
+        let result = status(&app, &token, job)
+            .await
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            json!({
+                "jobId":job, "format":"pdf", "status":"failed", "errorCode":"EXPORT_TIMEOUT"
+            })
+        );
+    })
+    .await;
+}
+
+/// Hold the replica lock until both HTTP requests are waiting. The edit goes
+/// first, so the export must reconcile a change made after its initial read.
+async fn submit_during_push(
+    app: &TestApp,
+    token: &str,
+    id: Uuid,
+    body: &Value,
+    target_doc: Option<Uuid>,
+    update: Vec<u8>,
+) -> Response {
+    let pool = app.state.store.pool();
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM replicas WHERE doc_id IS NOT DISTINCT FROM $1 FOR UPDATE")
+        .bind(target_doc)
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    let wait_for_blocked = |count: i64| async move {
+        common::wait_until(std::time::Duration::from_secs(5), || async {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT count(*) >= $1 FROM pg_stat_activity
+                 WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0",
+            )
+            .bind(count)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        })
+        .await;
+    };
+    let path = target_doc.map_or_else(
+        || "/workspace/push".to_owned(),
+        |id| format!("/docs/{id}/push"),
+    );
+    let (_, response, _) = tokio::join!(
+        app.push_bytes(token, &path, &update),
+        async {
+            wait_for_blocked(1).await;
+            submit(app, token, id, body).await
+        },
+        async {
+            wait_for_blocked(2).await;
+            gate.commit().await.unwrap();
+        },
+    );
+    response
+}
+
+#[tokio::test]
+async fn edit_during_export_reloads_the_title_but_rejects_a_different_note_version() {
+    run_test(|app| async move {
+        let (_, token) = account(&app, "race@example.com").await;
+        let mut note = NoteDoc::new().unwrap();
+        let id = note.id();
+        let mut workspace = register_note(&app, &token, id).await;
+        let version = push_note(&app, &token, &note).await;
+        let mut body = json!({"requestId":"rename", "version":version, "format":"pdf"});
+        let before = workspace.version();
+        workspace.rename(id, "信号与系统").unwrap();
+        let rename = workspace.updates_since(&before).unwrap();
+        let response = submit_during_push(&app, &token, id, &body, None, rename).await;
+        let job = accepted(response).await;
+        let title: String = sqlx::query_scalar("SELECT title FROM exports WHERE id = $1")
+            .bind(job)
+            .fetch_one(app.state.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(title, "信号与系统");
+
+        body["requestId"] = json!("note-edit");
+        let before = note.version();
+        note.add_page(Default::default()).unwrap();
+        let edit = note.updates_since(&before).unwrap();
+        let response = submit_during_push(&app, &token, id, &body, Some(id), edit).await;
+        assert_error(response, StatusCode::CONFLICT, "VERSION_CHANGED").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn purge_during_snapshot_preparation_reports_the_final_version() {
+    use server::service::AppState;
+    use server::service::purge::purge_workspace;
+    use std::sync::Arc;
+
+    run_test(|app| async move {
+        let (user, token) = account(&app, "purge-race@example.com").await;
+        let note = NoteDoc::new().unwrap();
+        let id = note.id();
+        let mut workspace = register_note(&app, &token, id).await;
+        let version = push_note(&app, &token, &note).await;
+        let before = workspace.version();
+        workspace.trash_entry(id).unwrap();
+        let ws_version = app
+            .push_bytes(
+                &token,
+                "/workspace/push",
+                &workspace.updates_since(&before).unwrap(),
+            )
+            .await;
+        let body = json!({"requestId":"export-during-purge", "version":version, "format":"pdf"});
+        let purge = serde_json::from_value(json!({
+            "requestId":"purge", "targetId":id, "workspaceVersion":ws_version,
+            "members":[{"id":id,"kind":"note","parentId":null,"version":version}]
+        }))
+        .unwrap();
+
+        // The push warmed the note cache. Hold all CPU slots until the request
+        // is waiting to encode its snapshot, then purge from a second instance.
+        let cpu = &app.state.cpu_permits;
+        let held = cpu
+            .acquire_many(cpu.available_permits() as u32)
+            .await
+            .unwrap();
+        let owners = Arc::strong_count(cpu);
+        let (response, ()) = tokio::join!(submit(&app, &token, id, &body), async {
+            common::wait_until(std::time::Duration::from_secs(5), || async {
+                Arc::strong_count(cpu) > owners
+            })
+            .await;
+            let other = AppState::new(
+                common::default_test_config(),
+                app.state.store.clone(),
+                app.s3.clone(),
+            );
+            purge_workspace(&other, user, purge).await.unwrap();
+            drop(held);
+        });
+        let error = assert_error(response, StatusCode::GONE, "DOC_PURGED").await;
+        assert_eq!(error["finalVersion"], json!(version));
+    })
+    .await;
+}

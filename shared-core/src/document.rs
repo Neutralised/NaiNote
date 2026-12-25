@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
-use loro::{ExportMode, ID, LoroDoc, LoroMap, UndoManager};
+use loro::{ID, LoroDoc, LoroMap, UndoManager};
 
 use crate::{
-    Eraser, Error, InkRange, InkUpdate, NoteView, PageKind, Pen, Points, Result, Rotation, Uuid,
-    VersionVector, history, ink::Gesture, schema,
+    AssetHash, Eraser, Error, InkRange, InkUpdate, NoteReplica, NoteView, PageKind, Pen, Points,
+    Result, Rotation, Uuid, VersionVector, ink::Gesture, schema,
 };
 
 /// Store this alongside the log position in the same local transaction.
@@ -29,6 +29,14 @@ impl WriterState {
         })
     }
 
+    pub(crate) const fn unchecked(doc_id: Uuid, peer_id: u64, next_counter: i32) -> Self {
+        Self {
+            doc_id,
+            peer_id,
+            next_counter,
+        }
+    }
+
     pub fn doc_id(self) -> Uuid {
         self.doc_id
     }
@@ -42,69 +50,58 @@ impl WriterState {
     }
 }
 
-/// One editable replica. Create another writer from a snapshot, never by
-/// sharing a Loro handle or copying another device's writer record.
+/// One editable client session composing a validated `NoteReplica` with local
+/// undo history and in-progress eraser gesture state.
 pub struct NoteDoc {
     history: UndoManager,
     gesture: Option<Gesture>,
-    doc: LoroDoc,
-    id: Uuid,
+    replica: NoteReplica,
     // Reuse the projection already parsed when accepting a snapshot or update.
     imported_view: Option<NoteView>,
 }
 
 impl NoteDoc {
     pub fn new() -> Result<Self> {
-        let doc = LoroDoc::new();
-        let id = Uuid::now_v7();
-        schema::initialize(&doc, id)?;
+        let replica = NoteReplica::new()?;
+        let history = local_history(replica.raw_doc());
         Ok(Self {
-            history: local_history(&doc),
+            history,
             gesture: None,
-            doc,
-            id,
+            replica,
             imported_view: None,
         })
     }
 
+    pub fn replica(&self) -> &NoteReplica {
+        &self.replica
+    }
+
     pub fn id(&self) -> Uuid {
-        self.id
+        self.replica.id()
     }
 
     pub fn view(&self) -> Result<NoteView> {
         match &self.imported_view {
             Some(view) => Ok(view.clone()),
-            None => schema::view(&self.doc),
+            None => schema::view(self.replica.raw_doc()),
         }
     }
 
     pub fn version(&self) -> VersionVector {
-        self.doc.oplog_vv()
+        self.replica.version()
     }
 
     pub fn writer_state(&self) -> WriterState {
-        self.writer_at(&self.version())
-    }
-
-    fn writer_at(&self, version: &VersionVector) -> WriterState {
-        let peer_id = self.doc.peer_id();
-        WriterState {
-            doc_id: self.id,
-            peer_id,
-            next_counter: version.get(&peer_id).copied().unwrap_or(0),
-        }
+        self.replica.writer_state()
     }
 
     pub fn snapshot(&self) -> Result<Vec<u8>> {
-        Ok(self.doc.export(ExportMode::Snapshot)?)
+        self.replica.snapshot()
     }
 
     /// Use an empty version vector for the first upload of a new note.
     pub fn updates_since(&self, version: &VersionVector) -> Result<Vec<u8>> {
-        if version.values().any(|&counter| counter < 0) {
-            return Err(Error::Invalid("version vector"));
-        }
-        Ok(self.doc.export(ExportMode::updates(version))?)
+        self.replica.updates_since(version)
     }
 
     /// Start an independent replica with a fresh writer identity.
@@ -120,29 +117,12 @@ impl NoteDoc {
         updates: impl IntoIterator<Item = &'a [u8]>,
         writer: Option<WriterState>,
     ) -> Result<Self> {
-        let doc = LoroDoc::new();
-        if let Some(snapshot) = snapshot {
-            import(&doc, snapshot)?;
-        }
-        for update in updates {
-            import(&doc, update)?;
-        }
-        history::check(&doc, None)?;
-        let view = schema::view(&doc)?;
-        let id = view.doc_id;
-        if let Some(writer) = writer {
-            if writer.doc_id != id {
-                return Err(Error::WrongDocument);
-            }
-            if doc.oplog_vv().get(&writer.peer_id).copied().unwrap_or(0) == writer.next_counter {
-                doc.set_peer_id(writer.peer_id)?;
-            }
-        }
+        let (replica, view) = NoteReplica::recover_client(snapshot, updates, writer)?;
+        let history = local_history(replica.raw_doc());
         Ok(Self {
-            history: local_history(&doc),
+            history,
             gesture: None,
-            doc,
-            id,
+            replica,
             imported_view: Some(view),
         })
     }
@@ -162,31 +142,27 @@ impl NoteDoc {
         persist: impl FnOnce(&NoteView, &VersionVector, WriterState) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         self.require_idle()?;
-        let candidate = self.doc.fork();
-        import(&candidate, bytes)?;
-        let before = self.version();
-        let version = candidate.oplog_vv();
-        if version == before {
-            return Ok(());
+        if let Some(view) = self.replica.merge_client_with(bytes, persist)? {
+            self.imported_view = Some(view);
         }
-        history::check(&candidate, Some(&self.doc))?;
-        let view = schema::view(&candidate)?;
-        if view.doc_id != self.id {
-            return Err(Error::WrongDocument.into());
-        }
-        persist(&view, &version, self.writer_at(&version))?;
-        import(&self.doc, bytes)?;
-        self.imported_view = Some(view);
         Ok(())
     }
 
     pub fn add_page(&mut self, kind: PageKind) -> Result<Uuid> {
-        self.edit(|doc| schema::append_page(doc, kind))
+        let asset = match &kind {
+            PageKind::Pdf(source) => Some(AssetHash::parse(source.hash())?),
+            PageKind::Canvas(_) => None,
+        };
+        let id = self.edit(false, |doc| schema::append_page(doc, kind))?;
+        if let Some(hash) = asset {
+            self.replica.require_asset(hash);
+        }
+        Ok(id)
     }
 
     /// Move to a zero-based position in the visible page sequence.
     pub fn move_page(&mut self, unit_id: Uuid, to: usize) -> Result<()> {
-        let units = self.doc.get_movable_list("units");
+        let units = self.replica.raw_doc().get_movable_list("units");
         let mut visible = Vec::new();
         let mut from = None;
         for (index, page) in schema::maps(&units).enumerate() {
@@ -205,21 +181,25 @@ impl NoteDoc {
         let from = from.ok_or(Error::PageNotFound(unit_id))?;
         let &target = visible.get(to).ok_or(Error::Invalid("page position"))?;
         if from != target {
-            self.edit(|_| Ok(units.mov(from, target)?))?;
+            self.edit(false, |_| Ok(units.mov(from, target)?))?;
         }
         Ok(())
     }
 
     pub fn set_rotation(&mut self, unit_id: Uuid, rotation: Rotation) -> Result<()> {
         let page = self.visible_page(unit_id)?;
-        self.edit(|_| Ok(page.insert("extraRotation", rotation as u16)?))
+        self.edit(
+            false,
+            |_| Ok(page.insert("extraRotation", rotation as u16)?),
+        )
     }
 
     /// Return the deletion ID so this action can be undone independently.
     pub fn delete_page(&mut self, unit_id: Uuid) -> Result<Uuid> {
-        let hidden = schema::child_map(&self.visible_page(unit_id)?, "hiddenBy")?;
+        let page = self.visible_page(unit_id)?;
+        let hidden = schema::child_map(&page, "hiddenBy")?;
         let delete_id = Uuid::now_v7();
-        self.edit(|_| {
+        self.edit(true, |_| {
             hidden.insert(&delete_id.to_string(), true)?;
             Ok(delete_id)
         })
@@ -231,7 +211,7 @@ impl NoteDoc {
         if hidden.get(&key).is_none() {
             return Ok(());
         }
-        self.edit(|_| Ok(hidden.delete(&key)?))
+        self.edit(true, |_| Ok(hidden.delete(&key)?))
     }
 
     /// Remove all currently observed deletion reasons. Concurrent deletes survive.
@@ -241,7 +221,7 @@ impl NoteDoc {
             return Ok(());
         }
         // LoroMap::clear also emits deletes for old tombstones.
-        self.edit(|_| {
+        self.edit(true, |_| {
             for key in hidden.keys() {
                 hidden.delete(&key)?;
             }
@@ -251,7 +231,7 @@ impl NoteDoc {
 
     pub fn add_stroke(&mut self, unit_id: Uuid, points: Points, pen: Pen) -> Result<Uuid> {
         let ink = schema::ink(&self.visible_page(unit_id)?)?;
-        self.edit(|doc| schema::append_stroke(doc, &ink, points, pen))
+        self.edit(false, |doc| schema::append_stroke(doc, &ink, points, pen))
     }
 
     /// The optional viewport is [left, top, right, bottom] in intrinsic page units.
@@ -367,7 +347,7 @@ impl NoteDoc {
         }
         let erase_id = Uuid::now_v7();
         let key = erase_id.to_string();
-        self.edit(|_| {
+        self.edit(false, |_| {
             for (masks, span) in targets {
                 masks.insert(&key, span)?;
             }
@@ -388,7 +368,7 @@ impl NoteDoc {
         if targets.is_empty() {
             return Ok(());
         }
-        self.edit(|_| {
+        self.edit(false, |_| {
             for masks in targets {
                 masks.delete(&key)?;
             }
@@ -413,10 +393,11 @@ impl NoteDoc {
         }
         let start = ID::new(before.peer_id, before.next_counter);
         let count = (self.writer_state().next_counter - before.next_counter) as usize;
-        let changed = self.doc.try_get_changed_containers_in(start, count)?;
+        let doc = self.replica.raw_doc();
+        let changed = doc.try_get_changed_containers_in(start, count)?;
         let mut updates = Vec::new();
         for container in changed {
-            if let Some(update) = schema::ink_update(&self.doc, &container)? {
+            if let Some(update) = schema::ink_update(doc, &container)? {
                 updates.push(update);
             }
         }
@@ -425,22 +406,46 @@ impl NoteDoc {
     }
 
     pub fn undo(&mut self) -> Result<bool> {
-        self.require_idle()?;
-        self.imported_view = None;
-        Ok(self.history.undo()?)
+        self.step_history(false)
     }
+
     pub fn redo(&mut self) -> Result<bool> {
+        self.step_history(true)
+    }
+
+    fn step_history(&mut self, redo: bool) -> Result<bool> {
         self.require_idle()?;
         self.imported_view = None;
-        Ok(self.history.redo()?)
+        let before = self.writer_state();
+        let moved = if redo {
+            self.history.redo()?
+        } else {
+            self.history.undo()?
+        };
+        if moved {
+            let count = (self.writer_state().next_counter - before.next_counter) as usize;
+            if count > 0 {
+                let start = ID::new(before.peer_id, before.next_counter);
+                let doc = self.replica.raw_doc();
+                let changed = doc.try_get_changed_containers_in(start, count)?;
+                if changed
+                    .iter()
+                    .any(|cid| schema::container_may_affect_assets(doc, cid))
+                {
+                    self.replica.refresh_unit_assets()?;
+                }
+            }
+        }
+        Ok(moved)
     }
+
     /// Forget local actions after seeding a document. No replicated data changes.
     pub fn clear_history(&mut self) {
         self.history.clear();
     }
 
     fn page(&self, unit_id: Uuid) -> Result<LoroMap> {
-        for page in schema::maps(&self.doc.get_movable_list("units")) {
+        for page in schema::maps(&self.replica.raw_doc().get_movable_list("units")) {
             let page = page?;
             if schema::id(&page, "unitId")? == unit_id {
                 return Ok(page);
@@ -457,28 +462,19 @@ impl NoteDoc {
         Ok(page)
     }
 
-    fn edit<T>(&mut self, action: impl FnOnce(&LoroDoc) -> Result<T>) -> Result<T> {
+    fn edit<T>(
+        &mut self,
+        refresh_unit_assets: bool,
+        action: impl FnOnce(&LoroDoc) -> Result<T>,
+    ) -> Result<T> {
         self.require_idle()?;
-        let before = self.doc.oplog_frontiers();
         self.imported_view = None;
-        let result = action(&self.doc);
-        self.doc.commit();
-        if result.is_err() && self.doc.oplog_frontiers() != before {
-            // Loro has no transaction rollback. Only copy history on failure.
-            let restored = self.doc.fork_at(&before)?;
-            restored.set_peer_id(self.doc.peer_id())?;
-            self.history = local_history(&restored);
-            self.doc = restored;
-        }
-        result
+        let history = &mut self.history;
+        self.replica
+            .edit_doc(refresh_unit_assets, action, |restored| {
+                *history = local_history(restored)
+            })
     }
-}
-
-pub(crate) fn import(doc: &LoroDoc, bytes: &[u8]) -> Result<()> {
-    if doc.import(bytes)?.pending.is_some() {
-        return Err(Error::MissingDependencies);
-    }
-    Ok(())
 }
 
 fn local_history(doc: &LoroDoc) -> UndoManager {

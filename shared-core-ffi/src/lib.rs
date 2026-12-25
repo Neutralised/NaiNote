@@ -3,7 +3,7 @@
 
 use shared_core::{
     Canvas, Error, NoteDoc, PageKind, PdfSource, Pen, Points, Rotation, Uuid, VersionVector,
-    WriterState,
+    WireVersion, WriterState, version_leq,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -52,6 +52,15 @@ impl From<Error> for CoreError {
             Error::PageNotFound(id) => Self::PageNotFound { id: id.to_string() },
             Error::HiddenPage(id) => Self::HiddenPage { id: id.to_string() },
             Error::StrokeNotFound(id) => Self::StrokeNotFound { id: id.to_string() },
+            Error::PermissionDenied(field) => Self::Invalid {
+                reason: field.into(),
+            },
+            Error::FileTooLarge { size, limit } => Self::Invalid {
+                reason: format!("file size {size} exceeds limit {limit}"),
+            },
+            Error::VersionChanged => Self::Failure {
+                reason: error.to_string(),
+            },
             Error::Loro(_) | Error::Encode(_) => Self::Failure {
                 reason: error.to_string(),
             },
@@ -561,4 +570,25 @@ fn directory_entry(entry: &shared_core::WorkspaceEntry) -> DirectoryEntry {
         name: entry.name.clone(),
         trashed: entry.trashed,
     }
+}
+
+/// Convert Loro binary version vector bytes into canonical `/api/v1` JSON (`{"21":"10"}`).
+#[uniffi::export]
+pub fn encode_version_json(version: Vec<u8>) -> Result<String> {
+    let vv = VersionVector::decode(&version).map_err(|_| Error::Invalid("version vector"))?;
+    Ok(WireVersion::from_vv(&vv)?.to_json_string()?)
+}
+
+/// Parse canonical `/api/v1` JSON version vector into Loro binary version vector bytes.
+#[uniffi::export]
+pub fn decode_version_json(json: String) -> Result<Vec<u8>> {
+    Ok(WireVersion::from_json_str(&json)?.to_vv().encode())
+}
+
+/// Partial order check `left <= right` on Loro binary version vectors.
+#[uniffi::export]
+pub fn version_at_most(left: Vec<u8>, right: Vec<u8>) -> Result<bool> {
+    let a = VersionVector::decode(&left).map_err(|_| Error::Invalid("version vector"))?;
+    let b = VersionVector::decode(&right).map_err(|_| Error::Invalid("version vector"))?;
+    Ok(version_leq(&a, &b))
 }

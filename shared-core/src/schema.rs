@@ -1,19 +1,51 @@
-//! Loro storage schema. Lists contain real child maps, so concurrent edits
-//! continue to address the same page or stroke after a move.
-
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use loro::{
-    Container, ContainerID, Index, LoroDoc, LoroMap, LoroMovableList, LoroValue, ValueOrContainer,
-    loro_value,
+    Container, ContainerID, ExpandType, Index, LoroDoc, LoroMap, LoroMovableList, LoroText,
+    LoroTree, LoroValue, StyleConfig, StyleConfigMap, TreeParentId, ValueOrContainer, loro_value,
 };
 
 use crate::{
-    Canvas, Error, InkRange, InkUpdate, NoteView, Page, PageKind, PdfSource, Pen, Points, Result,
-    Rotation, Stroke, Uuid,
+    AssetHash, Canvas, Error, HiddenRef, InkRange, InkUpdate, NoteAssets, NoteView, Page, PageKind,
+    PdfSource, Pen, Points, Result, Rotation, Stroke, Uuid,
 };
 
-pub(crate) const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 1;
+
+const META_FIELDS: &[&str] = &[
+    "docId",
+    "schemaVersion",
+    "defaultPageHeight",
+    "defaultTemplate",
+];
+const PDF_PAGE_FIELDS: &[&str] = &[
+    "unitId",
+    "kind",
+    "hiddenBy",
+    "source",
+    "extraRotation",
+    "ink",
+];
+const CANVAS_PAGE_FIELDS: &[&str] = &[
+    "unitId",
+    "kind",
+    "hiddenBy",
+    "height",
+    "template",
+    "extraRotation",
+    "ink",
+];
+const SECTION_FIELDS: &[&str] = &["unitId", "kind", "hiddenBy", "flow", "blocks"];
+const STROKE_FIELDS: &[&str] = &[
+    "objectId",
+    "erasedSpans",
+    "geometry",
+    "brush",
+    "width",
+    "color",
+    "fill",
+    "transform",
+];
 const BRUSH_FIELDS: &[&str] = &[
     "tip",
     "blend",
@@ -28,63 +60,107 @@ const BRUSH_FIELDS: &[&str] = &[
     "chiselAspect",
     "dashPattern",
 ];
-const SECTION_FIELDS: &[&str] = &["unitId", "kind", "hiddenBy", "flow", "blocks"];
-const CANVAS_PAGE_FIELDS: &[&str] = &[
-    "unitId",
-    "kind",
-    "hiddenBy",
-    "extraRotation",
-    "ink",
-    "height",
-    "template",
-];
-const PDF_PAGE_FIELDS: &[&str] = &[
-    "unitId",
-    "kind",
-    "hiddenBy",
-    "extraRotation",
-    "ink",
-    "source",
-];
+const OUTLINE_NODE_FIELDS: &[&str] = &["bookmarkId", "hiddenBy", "title", "target"];
 
 fn blank_paper() -> LoroValue {
     loro_value!({
-        "pattern": "blank", "paperColor": 0xffffffff_u32, "lineColor": 0xffdddddd_u32,
+        "pattern": "blank", "paperColor": 0xffff_ffffu32, "lineColor": 0xffdd_ddddu32,
         "spacing": 0.04, "topMargin": 0.0
     })
 }
 
+fn legacy_blank_paper_e0() -> LoroValue {
+    loro_value!({
+        "pattern": "blank", "paperColor": 0xffff_ffffu32, "lineColor": 0xffe0_e0e0u32,
+        "spacing": 0.04, "topMargin": 0.0
+    })
+}
+
+/// Configure Loro rich-text style expansion rules (`docs/data_model.md` §各类块的内容):
+/// `bold`, `italic`, `strikethrough`, and `highlight` expand at the end (`After`),
+/// whereas `blockId`, `link`, `code`, and `math` do not expand at either boundary (`None`).
+pub fn configure_note_text_styles(doc: &LoroDoc) {
+    let mut styles = StyleConfigMap::new();
+    for non_expanding in ["blockId", "link", "code", "math"] {
+        styles.insert(
+            non_expanding.into(),
+            StyleConfig {
+                expand: ExpandType::None,
+            },
+        );
+    }
+    for after_expanding in ["bold", "italic", "strikethrough", "highlight"] {
+        styles.insert(
+            after_expanding.into(),
+            StyleConfig {
+                expand: ExpandType::After,
+            },
+        );
+    }
+    doc.config_text_style(styles);
+}
+
 pub fn initialize(doc: &LoroDoc, id: Uuid) -> Result<()> {
+    configure_note_text_styles(doc);
     let meta = doc.get_map("meta");
-    meta.insert("schemaVersion", SCHEMA_VERSION)?;
     meta.insert("docId", id.to_string())?;
+    meta.insert("schemaVersion", SCHEMA_VERSION)?;
     meta.insert("defaultPageHeight", Canvas::A4.height())?;
     meta.insert("defaultTemplate", blank_paper())?;
-    doc.get_movable_list("units");
-    doc.get_tree("outline");
+    doc.get_tree("outline").enable_fractional_index(0);
     doc.commit();
     Ok(())
 }
 
-pub fn maps(list: &LoroMovableList) -> impl Iterator<Item = Result<LoroMap>> + '_ {
-    (0..list.len()).map(|i| match list.get(i) {
+pub fn require_v7(id: Uuid) -> Result<Uuid> {
+    match (id.get_version_num(), id.get_variant()) {
+        (7, uuid::Variant::RFC4122) => Ok(id),
+        _ => Err(Error::Invalid("UUIDv7 identifier")),
+    }
+}
+
+pub fn parse_id(text: &str) -> Result<Uuid> {
+    if text.len() != 36
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || b == b'-')
+    {
+        return Err(Error::Invalid("UUIDv7 identifier"));
+    }
+    let id = Uuid::parse_str(text).map_err(|_| Error::Invalid("UUIDv7 identifier"))?;
+    require_v7(id)
+}
+
+pub fn id(container: &LoroMap, key: &'static str) -> Result<Uuid> {
+    parse_id(string(&container.get_value()[key])?)
+}
+
+pub fn child_map(container: &LoroMap, key: &'static str) -> Result<LoroMap> {
+    match container.get(key) {
         Some(ValueOrContainer::Container(Container::Map(map))) => Ok(map),
-        _ => Err(Error::Invalid("list element")),
-    })
+        _ => Err(Error::Invalid(key)),
+    }
+}
+
+pub fn child_text(container: &LoroMap, key: &'static str) -> Result<LoroText> {
+    match container.get(key) {
+        Some(ValueOrContainer::Container(Container::Text(text))) => Ok(text),
+        _ => Err(Error::Invalid(key)),
+    }
 }
 
 pub fn ink(page: &LoroMap) -> Result<LoroMovableList> {
     match page.get("ink") {
         Some(ValueOrContainer::Container(Container::MovableList(list))) => Ok(list),
-        _ => Err(Error::Invalid("ink")),
+        _ => Err(Error::Invalid("ink layer")),
     }
 }
 
-pub fn child_map(map: &LoroMap, key: &'static str) -> Result<LoroMap> {
-    match map.get(key) {
-        Some(ValueOrContainer::Container(Container::Map(masks))) => Ok(masks),
-        _ => Err(Error::Invalid(key)),
-    }
+pub fn maps(list: &LoroMovableList) -> impl Iterator<Item = Result<LoroMap>> + '_ {
+    (0..list.len()).map(|index| match list.get(index) {
+        Some(ValueOrContainer::Container(Container::Map(map))) => Ok(map),
+        _ => Err(Error::Invalid("list item")),
+    })
 }
 
 pub(crate) fn string(value: &LoroValue) -> Result<&str> {
@@ -98,41 +174,17 @@ pub(crate) fn integer(value: &LoroValue) -> Result<i64> {
     value.as_i64().copied().ok_or(Error::Invalid("integer"))
 }
 
-fn unsigned(value: &LoroValue) -> Result<u32> {
-    integer(value)?
-        .try_into()
-        .map_err(|_| Error::Invalid("unsigned integer"))
+pub(crate) fn unsigned(value: &LoroValue) -> Result<u32> {
+    u32::try_from(integer(value)?).map_err(|_| Error::Invalid("unsigned integer"))
 }
 
-fn number(value: &LoroValue) -> Result<f64> {
-    value
-        .as_double()
-        .copied()
-        .filter(|x| x.is_finite())
-        .ok_or(Error::Invalid("number"))
-}
-
-pub fn parse_id(text: &str) -> Result<Uuid> {
-    let id = Uuid::parse_str(text).map_err(|_| Error::Invalid("UUID"))?;
-    require_v7(id)?;
-    if id.to_string() != text {
-        return Err(Error::Invalid("non-canonical UUID"));
-    }
-    Ok(id)
-}
-
-pub fn require_v7(id: Uuid) -> Result<()> {
-    if id.get_version_num() != 7 || id.get_variant() != uuid::Variant::RFC4122 {
-        return Err(Error::Invalid("UUIDv7"));
-    }
-    Ok(())
-}
-
-pub fn id(map: &LoroMap, key: &'static str) -> Result<Uuid> {
-    match map.get(key) {
-        Some(ValueOrContainer::Value(LoroValue::String(s))) => parse_id(&s),
-        _ => Err(Error::Invalid(key)),
-    }
+pub(crate) fn number(value: &LoroValue) -> Result<f64> {
+    let n = match value {
+        LoroValue::Double(v) => *v,
+        LoroValue::I64(v) => *v as f64,
+        _ => return Err(Error::Invalid("number")),
+    };
+    n.is_finite().then_some(n).ok_or(Error::Invalid("number"))
 }
 
 pub(crate) fn exact_fields(value: &LoroValue, keys: &[&str], label: &'static str) -> Result<()> {
@@ -150,7 +202,7 @@ fn choice(value: &LoroValue, allowed: &[&str], label: &'static str) -> Result<()
     Ok(())
 }
 
-fn read_ranges(value: &LoroValue, end: f64) -> Result<Vec<InkRange>> {
+fn read_ranges(value: &LoroValue, end: Option<f64>) -> Result<Vec<InkRange>> {
     let ranges = value.as_list().ok_or(Error::Invalid("erasure ranges"))?;
     if ranges.is_empty() {
         return Err(Error::Invalid("empty erasure"));
@@ -162,7 +214,7 @@ fn read_ranges(value: &LoroValue, end: f64) -> Result<Vec<InkRange>> {
         let stop = number(&range["end"])?;
         if start < 0.0
             || start >= stop
-            || stop > end
+            || end.is_some_and(|e| stop > e)
             || parsed.last().is_some_and(|p| start <= p.end)
         {
             return Err(Error::Invalid("erasure range"));
@@ -270,21 +322,106 @@ pub fn points(fields: &LoroValue) -> Result<Points> {
     Points::parse(bytes.clone())
 }
 
-// Keep scanning after a recognized unsupported feature. Malformed records
-// and duplicate identities anywhere in the note must still reject the input.
-#[derive(Default)]
+/// Unified single-pass `schemaVersion = 1` note inspection result.
+///
+/// `NoteReplica` requires zero `unprojected_invalid` errors (enforcing full v1 schema
+/// integrity), while `NoteDoc` additionally requires `unsupported.is_none()` so features
+/// not yet rendered by `NoteView` report `Error::UnsupportedFeature` at the session boundary.
+pub struct InspectedNote {
+    pub doc_id: Uuid,
+    pub default_canvas: Canvas,
+    pub pages: Vec<Page>,
+    pub assets: NoteAssets,
+    unsupported: Option<&'static str>,
+    unprojected_invalid: Option<(&'static str, Error)>,
+}
+
+impl InspectedNote {
+    pub fn into_replica(self) -> Result<(Uuid, NoteAssets)> {
+        if let Some((_, err)) = self.unprojected_invalid {
+            return Err(err);
+        }
+        Ok((self.doc_id, self.assets))
+    }
+
+    pub fn into_client_view(self) -> Result<(Uuid, NoteAssets, NoteView)> {
+        if let Some((feature, _)) = self.unprojected_invalid {
+            return Err(Error::UnsupportedFeature(feature));
+        }
+        if let Some(feature) = self.unsupported {
+            return Err(Error::UnsupportedFeature(feature));
+        }
+        let view = NoteView {
+            doc_id: self.doc_id,
+            default_canvas: self.default_canvas,
+            pages: self.pages,
+        };
+        Ok((self.doc_id, self.assets, view))
+    }
+}
+
 struct Reader {
     ids: HashSet<Uuid>,
     unsupported: Option<&'static str>,
+    unprojected_invalid: Option<(&'static str, Error)>,
+    assets: NoteAssets,
 }
 
 impl Reader {
+    fn new() -> Self {
+        Self {
+            ids: HashSet::new(),
+            unsupported: None,
+            unprojected_invalid: None,
+            assets: NoteAssets::new(),
+        }
+    }
+
     fn entity_id(&mut self, text: &str) -> Result<Uuid> {
         let id = parse_id(text)?;
         if !self.ids.insert(id) {
             return Err(Error::Invalid("duplicate object ID"));
         }
         Ok(id)
+    }
+
+    fn record_asset(&mut self, hash: AssetHash, visible: bool, hidden_ref: HiddenRef) {
+        let usage = self.assets.entry(hash).or_default();
+        if visible {
+            usage.required = true;
+        } else {
+            usage.hidden_refs.insert(hidden_ref);
+        }
+    }
+
+    fn record_unprojected_check(&mut self, feature: &'static str, check: Result<()>) {
+        self.unsupported.get_or_insert(feature);
+        if let Err(err) = check
+            && self.unprojected_invalid.is_none()
+        {
+            self.unprojected_invalid = Some((feature, err));
+        }
+    }
+
+    fn parse_hidden_by(container: &LoroMap, key: &'static str) -> Result<(bool, BTreeSet<Uuid>)> {
+        let mut creation_undone = false;
+        let mut hidden_by = BTreeSet::new();
+        for (k, value) in child_map(container, key)?
+            .get_value()
+            .as_map()
+            .ok_or(Error::Invalid("visibility masks"))?
+            .iter()
+        {
+            if value != &LoroValue::Bool(true) {
+                return Err(Error::Invalid("page visibility mask"));
+            }
+            if k == "init" {
+                creation_undone = true;
+            } else {
+                hidden_by.insert(parse_id(k)?);
+            }
+        }
+        Ok((creation_undone, hidden_by))
     }
 
     fn template(&mut self, template: &LoroValue) -> Result<()> {
@@ -303,7 +440,7 @@ impl Reader {
         if number(&template["spacing"])? <= 0.0 || number(&template["topMargin"])? < 0.0 {
             return Err(Error::Invalid("canvas template"));
         }
-        if template != &blank_paper() {
+        if template != &blank_paper() && template != &legacy_blank_paper_e0() {
             self.unsupported.get_or_insert("canvas template");
         }
         Ok(())
@@ -312,23 +449,9 @@ impl Reader {
     fn unit(&mut self, page: &LoroMap) -> Result<Option<Page>> {
         let fields = page.get_value();
         let unit_id = self.entity_id(string(&fields["unitId"])?)?;
-        let mut creation_undone = false;
-        let mut hidden_by = BTreeSet::new();
-        for (key, value) in child_map(page, "hiddenBy")?
-            .get_value()
-            .as_map()
-            .ok_or(Error::Invalid("visibility masks"))?
-            .iter()
-        {
-            if value != &LoroValue::Bool(true) {
-                return Err(Error::Invalid("page visibility mask"));
-            }
-            if key == "init" {
-                creation_undone = true;
-            } else {
-                hidden_by.insert(parse_id(key)?);
-            }
-        }
+        let (creation_undone, hidden_by) = Self::parse_hidden_by(page, "hiddenBy")?;
+        let unit_visible = !creation_undone && hidden_by.is_empty();
+
         let kind = match string(&fields["kind"])? {
             "pdfPage" => {
                 exact_fields(&fields, PDF_PAGE_FIELDS, "PDF page fields")?;
@@ -344,13 +467,23 @@ impl Reader {
                 let [x0, y0, x1, y1] = bounds.as_slice() else {
                     return Err(Error::Invalid("viewBox"));
                 };
-                PageKind::Pdf(PdfSource::new(
+                let pdf = PdfSource::new(
                     string(&source["hash"])?,
                     unsigned(&source["pageIndex"])?,
                     [number(x0)?, number(y0)?, number(x1)?, number(y1)?],
                     number(&source["userUnit"])?,
                     Rotation::try_from(integer(&source["rotation"])?)?,
-                )?)
+                )?;
+                let hash = AssetHash::parse(pdf.hash())?;
+                self.record_asset(
+                    hash,
+                    unit_visible,
+                    HiddenRef {
+                        unit_id,
+                        block_id: None,
+                    },
+                );
+                PageKind::Pdf(pdf)
             }
             "canvasPage" => {
                 exact_fields(&fields, CANVAS_PAGE_FIELDS, "canvas page fields")?;
@@ -359,17 +492,21 @@ impl Reader {
             }
             "markdownSection" => {
                 exact_fields(&fields, SECTION_FIELDS, "Markdown section fields")?;
-                if !matches!(
-                    page.get("flow"),
-                    Some(ValueOrContainer::Container(Container::Text(_)))
-                ) {
-                    return Err(Error::Invalid("section flow"));
-                }
+                let flow = child_text(page, "flow")?;
                 let blocks = child_map(page, "blocks")?;
+                // Always enforce global UUIDv7 uniqueness on block keys in core envelope pass.
+                let mut block_ids = Vec::new();
                 for key in blocks.keys() {
-                    self.entity_id(&key)?;
+                    block_ids.push((key.to_string(), self.entity_id(&key)?));
                 }
-                self.unsupported.get_or_insert("Markdown section");
+                let inner = self.validate_markdown_section(
+                    unit_id,
+                    unit_visible,
+                    &flow,
+                    &blocks,
+                    &block_ids,
+                );
+                self.record_unprojected_check("Markdown section", inner);
                 return Ok(None);
             }
             _ => return Err(Error::Invalid("page kind")),
@@ -389,6 +526,197 @@ impl Reader {
             creation_undone,
             strokes,
         }))
+    }
+
+    fn validate_markdown_section(
+        &mut self,
+        unit_id: Uuid,
+        section_visible: bool,
+        flow: &LoroText,
+        blocks: &LoroMap,
+        block_ids: &[(String, Uuid)],
+    ) -> Result<()> {
+        let mut marker_ids = HashSet::new();
+        let richtext = flow.get_richtext_value();
+        let deltas = richtext
+            .as_list()
+            .ok_or(Error::Invalid("section flow delta"))?;
+        for item in deltas.iter() {
+            let map = item.as_map().ok_or(Error::Invalid("flow delta entry"))?;
+            let text = string(map.get("insert").ok_or(Error::Invalid("flow insert"))?)?;
+            if let Some(attrs_val) = map.get("attributes")
+                && !attrs_val.is_null()
+            {
+                let attrs = attrs_val
+                    .as_map()
+                    .ok_or(Error::Invalid("flow attributes"))?;
+                self.validate_inline_attributes(attrs)?;
+                if let Some(block_id_val) = attrs.get("blockId")
+                    && !block_id_val.is_null()
+                {
+                    if text != "\u{fffc}" {
+                        return Err(Error::Invalid("block marker must cover a single U+FFFC"));
+                    }
+                    let block_id = parse_id(string(block_id_val)?)?;
+                    if !marker_ids.insert(block_id) {
+                        return Err(Error::Invalid("duplicate block marker in flow"));
+                    }
+                }
+            }
+        }
+
+        let mut record_ids = HashSet::with_capacity(block_ids.len());
+        for (key, block_id) in block_ids {
+            record_ids.insert(*block_id);
+            let Some(ValueOrContainer::Container(Container::Map(block))) = blocks.get(key) else {
+                return Err(Error::Invalid("section block container"));
+            };
+            self.validate_block(unit_id, section_visible, *block_id, &block)?;
+        }
+
+        if marker_ids != record_ids {
+            return Err(Error::Invalid("block marker and block record mismatch"));
+        }
+        Ok(())
+    }
+
+    fn validate_inline_attributes(&self, attrs: &loro::LoroMapValue) -> Result<()> {
+        for (key, val) in attrs.iter() {
+            if val.is_null() {
+                continue;
+            }
+            match key.as_str() {
+                "blockId" => {
+                    parse_id(string(val)?)?;
+                }
+                "bold" | "italic" | "strikethrough" | "code" | "math" => {
+                    if !matches!(val, LoroValue::Bool(_)) {
+                        return Err(Error::Invalid("inline bool attribute"));
+                    }
+                }
+                "highlight" => {
+                    unsigned(val)?;
+                }
+                "link" => {
+                    let target = string(val)?;
+                    if !is_valid_link_target(target) {
+                        return Err(Error::Invalid("inline link target"));
+                    }
+                }
+                _ => return Err(Error::Invalid("unknown inline attribute")),
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_block(
+        &mut self,
+        unit_id: Uuid,
+        section_visible: bool,
+        block_id: Uuid,
+        block: &LoroMap,
+    ) -> Result<()> {
+        let fields = block.get_value();
+        let (creation_undone, hidden_by) = Self::parse_hidden_by(block, "hiddenBy")?;
+        let block_visible = section_visible && !creation_undone && hidden_by.is_empty();
+
+        match string(&fields["kind"])? {
+            "textBlock" => {
+                let map = fields.as_map().ok_or(Error::Invalid("textBlock"))?;
+                for key in map.keys() {
+                    if !matches!(key.as_str(), "kind" | "hiddenBy" | "style" | "checked") {
+                        return Err(Error::Invalid("textBlock fields"));
+                    }
+                }
+                if !map.contains_key("style") {
+                    return Err(Error::Invalid("textBlock style"));
+                }
+                if let Some(checked) = map.get("checked")
+                    && !matches!(checked, LoroValue::Bool(_))
+                {
+                    return Err(Error::Invalid("textBlock checked"));
+                }
+                validate_text_block_style(&fields["style"])?;
+            }
+            "codeBlock" => {
+                exact_fields(
+                    &fields,
+                    &["kind", "hiddenBy", "language", "code"],
+                    "codeBlock fields",
+                )?;
+                string(&fields["language"])?;
+                child_text(block, "code")?;
+            }
+            "mathBlock" => {
+                exact_fields(&fields, &["kind", "hiddenBy", "latex"], "mathBlock fields")?;
+                child_text(block, "latex")?;
+            }
+            "imageBlock" => {
+                exact_fields(
+                    &fields,
+                    &["kind", "hiddenBy", "source", "widthRatio", "alt"],
+                    "imageBlock fields",
+                )?;
+                let source = &fields["source"];
+                exact_fields(source, &["hash", "width", "height"], "imageBlock source")?;
+                let hash = AssetHash::parse(string(&source["hash"])?)?;
+                let w = unsigned(&source["width"])?;
+                let h = unsigned(&source["height"])?;
+                if w == 0 || h == 0 {
+                    return Err(Error::Invalid("imageBlock dimensions"));
+                }
+                let ratio = number(&fields["widthRatio"])?;
+                if !(0.1..=1.0).contains(&ratio) {
+                    return Err(Error::Invalid("imageBlock widthRatio"));
+                }
+                child_text(block, "alt")?;
+                self.record_asset(
+                    hash,
+                    block_visible,
+                    HiddenRef {
+                        unit_id,
+                        block_id: Some(block_id),
+                    },
+                );
+            }
+            "inkBlock" => {
+                exact_fields(
+                    &fields,
+                    &["kind", "hiddenBy", "height", "template", "ink"],
+                    "inkBlock fields",
+                )?;
+                let height = number(&fields["height"])?;
+                if !(0.15..=4.0).contains(&height) {
+                    return Err(Error::Invalid("inkBlock height"));
+                }
+                self.template(&fields["template"])?;
+                for map in maps(&ink(block)?) {
+                    self.stroke(&map?)?;
+                }
+            }
+            _ => return Err(Error::Invalid("block kind")),
+        }
+        Ok(())
+    }
+
+    fn validate_outline(&mut self, tree: &LoroTree) -> Result<()> {
+        let nodes = tree.get_nodes(true);
+        if !nodes.is_empty() {
+            self.unsupported.get_or_insert("outline bookmarks");
+        }
+        for node in nodes {
+            if matches!(node.parent, TreeParentId::Deleted | TreeParentId::Unexist) {
+                return Err(Error::Invalid("deleted outline node"));
+            }
+            let meta = tree.get_meta(node.id)?;
+            let fields = meta.get_value();
+            exact_fields(&fields, OUTLINE_NODE_FIELDS, "outline node fields")?;
+            let _bookmark_id = self.entity_id(string(&fields["bookmarkId"])?)?;
+            Self::parse_hidden_by(&meta, "hiddenBy")?;
+            string(&fields["title"])?;
+            validate_outline_target(&fields["target"])?;
+        }
+        Ok(())
     }
 
     fn pen(&mut self, fields: &LoroValue) -> Result<Pen> {
@@ -444,6 +772,7 @@ impl Reader {
 
     fn stroke(&mut self, stroke: &LoroMap) -> Result<Option<Stroke>> {
         let fields = stroke.get_value();
+        exact_fields(&fields, STROKE_FIELDS, "stroke fields")?;
         let object_id = self.entity_id(string(&fields["objectId"])?)?;
         let pen = self.pen(&fields)?;
         let transform = &fields["transform"];
@@ -467,7 +796,9 @@ impl Reader {
             string(&fields["geometry"]["kind"])?,
             "line" | "arrow" | "polyline" | "polygon" | "rectangle" | "ellipse" | "arc"
         ) {
-            self.unsupported.get_or_insert("geometric shape");
+            let check =
+                validate_shape_geometry(&fields["geometry"], &fields["brush"], fill, &erased);
+            self.record_unprojected_check("geometric shape", check);
             return Ok(None);
         }
         let points = points(&fields)?;
@@ -489,9 +820,271 @@ impl Reader {
     }
 }
 
+fn is_valid_link_target(target: &str) -> bool {
+    if let Some(id_str) = target.strip_prefix("#unit:") {
+        parse_id(id_str).is_ok()
+    } else if let Some(id_str) = target.strip_prefix("#block:") {
+        parse_id(id_str).is_ok()
+    } else {
+        target.starts_with("https://")
+            || target.starts_with("http://")
+            || target.starts_with("mailto:")
+    }
+}
+
+fn validate_text_block_style(style: &LoroValue) -> Result<()> {
+    let map = style.as_map().ok_or(Error::Invalid("textBlock style"))?;
+    match string(
+        map.get("type")
+            .ok_or(Error::Invalid("textBlock style type"))?,
+    )? {
+        "heading" => {
+            exact_fields(style, &["type", "level"], "heading style")?;
+            let level = integer(&style["level"])?;
+            if !(1..=6).contains(&level) {
+                return Err(Error::Invalid("heading level"));
+            }
+        }
+        "paragraph" => {
+            exact_fields(style, &["type", "quoteDepth"], "paragraph style")?;
+            if integer(&style["quoteDepth"])? < 0 {
+                return Err(Error::Invalid("quoteDepth"));
+            }
+        }
+        "listItem" => {
+            for key in map.keys() {
+                if !matches!(key.as_str(), "type" | "listKind" | "depth" | "start") {
+                    return Err(Error::Invalid("listItem style fields"));
+                }
+            }
+            choice(
+                map.get("listKind").ok_or(Error::Invalid("listKind"))?,
+                &["bullet", "ordered", "task"],
+                "listKind",
+            )?;
+            if integer(map.get("depth").ok_or(Error::Invalid("list depth"))?)? < 0 {
+                return Err(Error::Invalid("list depth"));
+            }
+            if let Some(start) = map.get("start")
+                && !start.is_null()
+                && integer(start)? < 0
+            {
+                return Err(Error::Invalid("ordered list start"));
+            }
+        }
+        _ => return Err(Error::Invalid("textBlock style type")),
+    }
+    Ok(())
+}
+
+fn validate_outline_target(target: &LoroValue) -> Result<()> {
+    if target.is_null() {
+        return Ok(());
+    }
+    let map = target.as_map().ok_or(Error::Invalid("outline target"))?;
+    if map.is_empty()
+        || (map.len() == 1
+            && map
+                .get("kind")
+                .and_then(|v| v.as_string())
+                .is_some_and(|s| s.as_str() == "group"))
+    {
+        return Ok(());
+    }
+    let unit_val = map.get("unitId").ok_or(Error::Invalid("outline unitId"))?;
+    parse_id(string(unit_val)?)?;
+    for (k, v) in map.iter() {
+        match k.as_str() {
+            "unitId" => {}
+            "blockId" => {
+                if map.contains_key("point") {
+                    return Err(Error::Invalid("outline target"));
+                }
+                parse_id(string(v)?)?;
+            }
+            "point" => {
+                if !v.is_null() {
+                    validate_point_2d(v, "outline point")?;
+                }
+            }
+            _ => return Err(Error::Invalid("outline target field")),
+        }
+    }
+    Ok(())
+}
+
+fn validate_point_2d(value: &LoroValue, label: &'static str) -> Result<(f64, f64)> {
+    let coords = value.as_list().ok_or(Error::Invalid(label))?;
+    let [x, y] = coords.as_slice() else {
+        return Err(Error::Invalid(label));
+    };
+    Ok((number(x)?, number(y)?))
+}
+
+fn validate_vertex_list(value: &LoroValue, min_len: usize) -> Result<usize> {
+    let pts = value.as_list().ok_or(Error::Invalid("shape vertices"))?;
+    if pts.len() < min_len {
+        return Err(Error::Invalid("shape vertex count"));
+    }
+    for pt in pts.iter() {
+        validate_point_2d(pt, "shape vertex")?;
+    }
+    Ok(pts.len())
+}
+
+fn validate_shape_geometry(
+    geometry: &LoroValue,
+    brush_val: &LoroValue,
+    fill: u32,
+    erased: &LoroMap,
+) -> Result<()> {
+    // `docs/ink_engine.md` §184: geometric shapes always use uniform-width borders.
+    if string(&brush_val["tip"])? != "uniform" {
+        return Err(Error::Invalid("shape brush tip must be uniform"));
+    }
+
+    let kind = string(&geometry["kind"])?;
+    let (domain_max, is_closed) = match kind {
+        "line" => {
+            exact_fields(geometry, &["kind", "start", "end"], "line geometry")?;
+            validate_point_2d(&geometry["start"], "line start")?;
+            validate_point_2d(&geometry["end"], "line end")?;
+            (1.0, false)
+        }
+        "arrow" => {
+            exact_fields(
+                geometry,
+                &["kind", "start", "end", "headStart", "headEnd", "wingScale"],
+                "arrow geometry",
+            )?;
+            validate_point_2d(&geometry["start"], "arrow start")?;
+            validate_point_2d(&geometry["end"], "arrow end")?;
+            for head in ["headStart", "headEnd"] {
+                choice(
+                    &geometry[head],
+                    &["none", "arrow", "triangle", "bar", "circle"],
+                    "arrow head style",
+                )?;
+            }
+            if number(&geometry["wingScale"])? <= 0.0 {
+                return Err(Error::Invalid("arrow wingScale"));
+            }
+            (1.0, false)
+        }
+        "polyline" => {
+            exact_fields(geometry, &["kind", "vertices"], "polyline geometry")?;
+            let count = validate_vertex_list(&geometry["vertices"], 2)?;
+            ((count - 1) as f64, false)
+        }
+        "polygon" => {
+            exact_fields(geometry, &["kind", "vertices"], "polygon geometry")?;
+            let count = validate_vertex_list(&geometry["vertices"], 3)?;
+            (count as f64, true)
+        }
+        "rectangle" => {
+            exact_fields(
+                geometry,
+                &[
+                    "kind",
+                    "center",
+                    "halfWidth",
+                    "halfHeight",
+                    "angle",
+                    "cornerRadius",
+                ],
+                "rectangle geometry",
+            )?;
+            validate_point_2d(&geometry["center"], "rectangle center")?;
+            let hw = number(&geometry["halfWidth"])?;
+            let hh = number(&geometry["halfHeight"])?;
+            let _angle = number(&geometry["angle"])?;
+            let radius = number(&geometry["cornerRadius"])?;
+            if hw <= 0.0 || hh <= 0.0 || radius < 0.0 || radius > hw.min(hh) {
+                return Err(Error::Invalid("rectangle dimensions"));
+            }
+            (8.0, true)
+        }
+        "ellipse" => {
+            exact_fields(
+                geometry,
+                &["kind", "center", "rx", "ry", "angle"],
+                "ellipse geometry",
+            )?;
+            validate_point_2d(&geometry["center"], "ellipse center")?;
+            let rx = number(&geometry["rx"])?;
+            let ry = number(&geometry["ry"])?;
+            let _angle = number(&geometry["angle"])?;
+            if rx <= 0.0 || ry <= 0.0 {
+                return Err(Error::Invalid("ellipse semi-axes"));
+            }
+            (std::f64::consts::TAU, true)
+        }
+        "arc" => {
+            exact_fields(
+                geometry,
+                &[
+                    "kind",
+                    "center",
+                    "rx",
+                    "ry",
+                    "angle",
+                    "startAngle",
+                    "sweepAngle",
+                ],
+                "arc geometry",
+            )?;
+            validate_point_2d(&geometry["center"], "arc center")?;
+            let rx = number(&geometry["rx"])?;
+            let ry = number(&geometry["ry"])?;
+            let _angle = number(&geometry["angle"])?;
+            let _start = number(&geometry["startAngle"])?;
+            let sweep = number(&geometry["sweepAngle"])?;
+            if rx <= 0.0 || ry <= 0.0 || sweep == 0.0 || sweep.abs() > std::f64::consts::TAU {
+                return Err(Error::Invalid("arc parameters"));
+            }
+            (1.0, false)
+        }
+        _ => return Err(Error::Invalid("shape geometry kind")),
+    };
+
+    if !is_closed && fill != 0 {
+        return Err(Error::Invalid("open shape cannot have fill"));
+    }
+
+    for (key, value) in erased
+        .get_value()
+        .as_map()
+        .ok_or(Error::Invalid("visibility masks"))?
+        .iter()
+    {
+        let ranges = read_ranges(value, Some(domain_max))?;
+        let full = ranges
+            == [InkRange {
+                start: 0.0,
+                end: domain_max,
+            }];
+        if key == "init" {
+            if !full {
+                return Err(Error::Invalid("whole-stroke mask"));
+            }
+        } else if let Some(target) = key.strip_prefix("replaced:") {
+            parse_id(target)?;
+            if !full {
+                return Err(Error::Invalid("whole-stroke mask"));
+            }
+        } else {
+            parse_id(key)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn page_for_ink(page: &LoroMap) -> Result<Page> {
-    let mut reader = Reader::default();
+    let mut reader = Reader::new();
     let result = reader.unit(page)?;
+    if let Some((feature, _)) = reader.unprojected_invalid {
+        return Err(Error::UnsupportedFeature(feature));
+    }
     if let Some(feature) = reader.unsupported {
         return Err(Error::UnsupportedFeature(feature));
     }
@@ -523,13 +1116,16 @@ pub fn ink_update(doc: &LoroDoc, container: &ContainerID) -> Result<Option<InkUp
     }))
 }
 
-pub fn view(doc: &LoroDoc) -> Result<NoteView> {
+/// Single-pass inspection of a `schemaVersion = 1` note document, shared by
+/// `NoteReplica` (full v1 validation) and `NoteDoc` (client editing view projection).
+pub fn inspect(doc: &LoroDoc) -> Result<InspectedNote> {
     let fields = doc.get_map("meta").get_value();
+    exact_fields(&fields, META_FIELDS, "note meta")?;
     let version = integer(&fields["schemaVersion"])?;
     if version != SCHEMA_VERSION {
         return Err(Error::UnsupportedSchema(version));
     }
-    let mut reader = Reader::default();
+    let mut reader = Reader::new();
     reader.template(&fields["defaultTemplate"])?;
     let default_canvas = Canvas::new(number(&fields["defaultPageHeight"])?)?;
     let doc_id = reader.entity_id(string(&fields["docId"])?)?;
@@ -539,14 +1135,97 @@ pub fn view(doc: &LoroDoc) -> Result<NoteView> {
             pages.push(page);
         }
     }
-    if let Some(feature) = reader.unsupported {
-        return Err(Error::UnsupportedFeature(feature));
-    }
-    Ok(NoteView {
+    reader.validate_outline(&doc.get_tree("outline"))?;
+    Ok(InspectedNote {
         doc_id,
         default_canvas,
         pages,
+        assets: reader.assets,
+        unsupported: reader.unsupported,
+        unprojected_invalid: reader.unprojected_invalid,
     })
+}
+
+pub fn validate_replica(doc: &LoroDoc) -> Result<(Uuid, NoteAssets)> {
+    inspect(doc)?.into_replica()
+}
+
+/// Lightweight asset-reference refresh for local unit/page mutations on an already-validated
+/// document: inspects only unit headers and Markdown image blocks, skipping all `ink` stroke lists.
+pub fn extract_note_assets(doc: &LoroDoc) -> Result<NoteAssets> {
+    let mut assets = NoteAssets::new();
+    for unit_res in maps(&doc.get_movable_list("units")) {
+        let unit = unit_res?;
+        let unit_id = id(&unit, "unitId")?;
+        let unit_visible = child_map(&unit, "hiddenBy")?.is_empty();
+        let fields = unit.get_value();
+        match string(&fields["kind"])? {
+            "pdfPage" => {
+                let hash = AssetHash::parse(string(&fields["source"]["hash"])?)?;
+                let usage = assets.entry(hash).or_default();
+                if unit_visible {
+                    usage.required = true;
+                } else {
+                    usage.hidden_refs.insert(HiddenRef {
+                        unit_id,
+                        block_id: None,
+                    });
+                }
+            }
+            "markdownSection" => {
+                let blocks = child_map(&unit, "blocks")?;
+                for key in blocks.keys() {
+                    let Some(ValueOrContainer::Container(Container::Map(block))) = blocks.get(&key)
+                    else {
+                        return Err(Error::Invalid("section block container"));
+                    };
+                    let bfields = block.get_value();
+                    if string(&bfields["kind"])? == "imageBlock" {
+                        let block_id = parse_id(&key)?;
+                        let hash = AssetHash::parse(string(&bfields["source"]["hash"])?)?;
+                        let block_visible =
+                            unit_visible && child_map(&block, "hiddenBy")?.is_empty();
+                        let usage = assets.entry(hash).or_default();
+                        if block_visible {
+                            usage.required = true;
+                        } else {
+                            usage.hidden_refs.insert(HiddenRef {
+                                unit_id,
+                                block_id: Some(block_id),
+                            });
+                        }
+                    }
+                }
+            }
+            "canvasPage" => {}
+            _ => return Err(Error::Invalid("page kind")),
+        }
+    }
+    Ok(assets)
+}
+
+/// Returns `true` if `container` is a `units` list or a unit/block `hiddenBy` map whose mutation
+/// could alter `NoteAssets` (as opposed to an `ink` / `erasedSpans` container).
+pub fn container_may_affect_assets(doc: &LoroDoc, container: &ContainerID) -> bool {
+    match doc.get_path_to_container(container).as_deref() {
+        Some([(_, Index::Key(root)), ..]) if root.as_str() == "units" => {
+            !matches!(
+                doc.get_path_to_container(container).as_deref(),
+                Some([.., (_, Index::Key(k))])
+                    if matches!(k.as_str(), "ink" | "erasedSpans")
+            ) && !matches!(
+                doc.get_path_to_container(container).as_deref(),
+                Some([.., (_, Index::Key(ink)), (_, Index::Seq(_)), (_, Index::Key(_))])
+                    if ink.as_str() == "ink"
+            )
+        }
+        _ => false,
+    }
+}
+
+pub fn view(doc: &LoroDoc) -> Result<NoteView> {
+    let (_, _, view) = inspect(doc)?.into_client_view()?;
+    Ok(view)
 }
 
 #[derive(Default)]
@@ -575,7 +1254,7 @@ pub fn read_masks(map: &LoroMap, points: &Points) -> Result<Masks> {
         .ok_or(Error::Invalid("visibility masks"))?
         .iter()
     {
-        let ranges = read_ranges(value, end)?;
+        let ranges = read_ranges(value, Some(end))?;
         let full = ranges == [InkRange { start: 0.0, end }];
         if !full && (points.iter().len() == 1 || key == "init" || key.starts_with("replaced:")) {
             return Err(Error::Invalid("whole-stroke mask"));

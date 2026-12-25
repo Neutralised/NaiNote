@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use loro::{ID, LoroDoc, LoroMap, UndoManager};
 
 use crate::{
-    Eraser, Error, InkRange, InkUpdate, NoteReplica, NoteView, PageKind, Pen, Points, Result,
-    Rotation, Uuid, VersionVector, ink::Gesture, schema,
+    AssetHash, Eraser, Error, InkRange, InkUpdate, NoteReplica, NoteView, PageKind, Pen, Points,
+    Result, Rotation, Uuid, VersionVector, ink::Gesture, schema,
 };
 
 /// Store this alongside the log position in the same local transaction.
@@ -149,8 +149,15 @@ impl NoteDoc {
     }
 
     pub fn add_page(&mut self, kind: PageKind) -> Result<Uuid> {
-        let affects_assets = matches!(kind, PageKind::Pdf(_));
-        self.edit(affects_assets, |doc| schema::append_page(doc, kind))
+        let asset = match &kind {
+            PageKind::Pdf(source) => Some(AssetHash::parse(source.hash())?),
+            PageKind::Canvas(_) => None,
+        };
+        let id = self.edit(false, |doc| schema::append_page(doc, kind))?;
+        if let Some(hash) = asset {
+            self.replica.require_asset(hash);
+        }
+        Ok(id)
     }
 
     /// Move to a zero-based position in the visible page sequence.

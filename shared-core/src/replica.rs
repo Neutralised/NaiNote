@@ -355,6 +355,11 @@ impl NoteReplica {
         }
     }
 
+    /// A newly appended visible page adds one reference without changing any hidden ones.
+    pub(crate) fn require_asset(&mut self, hash: AssetHash) {
+        self.assets.entry(hash).or_default().required = true;
+    }
+
     pub(crate) fn refresh_unit_assets(&mut self) -> Result<()> {
         self.assets = schema::extract_note_assets(&self.doc)?;
         Ok(())

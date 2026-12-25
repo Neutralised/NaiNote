@@ -381,6 +381,53 @@ fn typing_at_note_text_boundaries_extends_only_trailing_formatting() -> Result<(
 }
 
 #[test]
+fn appending_pdf_pages_preserves_hidden_references_across_undo_and_redo() -> Result<()> {
+    let mut note = NoteDoc::new()?;
+    let pdf = |hash: AssetHash, index| {
+        PdfSource::new(
+            hash.to_hex(),
+            index,
+            [0.0, 0.0, 600.0, 800.0],
+            1.0,
+            Rotation::Deg0,
+        )
+        .map(PageKind::Pdf)
+    };
+    let first = AssetHash::digest(b"first");
+    let second = AssetHash::digest(b"second");
+    let hidden = note.add_page(pdf(first, 0)?)?;
+    note.delete_page(hidden)?;
+    note.add_page(pdf(second, 0)?)?;
+    assert!(!note.replica().assets()[&first].required);
+    assert!(note.replica().assets()[&second].required);
+
+    note.add_page(pdf(first, 1)?)?;
+    let after = note.replica().assets().clone();
+    assert!(after[&first].required);
+    assert_eq!(
+        after[&first].hidden_refs,
+        [HiddenRef {
+            unit_id: hidden,
+            block_id: None
+        }]
+        .into()
+    );
+    assert_eq!(
+        &after,
+        NoteReplica::from_snapshot(&note.snapshot()?)?.assets()
+    );
+    assert!(note.undo()?);
+    assert!(!note.replica().assets()[&first].required);
+    assert_eq!(
+        note.replica().assets(),
+        NoteReplica::from_snapshot(&note.snapshot()?)?.assets()
+    );
+    assert!(note.redo()?);
+    assert_eq!(note.replica().assets(), &after);
+    Ok(())
+}
+
+#[test]
 fn note_doc_composes_replica_and_enforces_shape_topology_and_asset_extraction() -> Result<()> {
     let pdf_hash = AssetHash::parse(&"11".repeat(32))?;
     let img_visible_hash = AssetHash::parse(&"22".repeat(32))?;

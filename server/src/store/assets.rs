@@ -29,30 +29,7 @@ impl PgStore {
         user_id: Uuid,
         hashes: &[AssetHash],
     ) -> ApiResult<Vec<AssetHash>> {
-        if hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let raw_hashes: Vec<Vec<u8>> = hashes.iter().map(|h| h.as_bytes().to_vec()).collect();
-        let present_rows: Vec<(Vec<u8>,)> =
-            sqlx::query_as("SELECT hash FROM assets WHERE user_id = $1 AND hash = ANY($2)")
-                .bind(user_id)
-                .bind(&raw_hashes)
-                .fetch_all(&self.pool)
-                .await?;
-
-        let mut present = std::collections::HashSet::with_capacity(present_rows.len());
-        for (bytes,) in present_rows {
-            present.insert(parse_hash_bytes(&bytes)?);
-        }
-
-        let mut missing = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for &h in hashes {
-            if seen.insert(h) && !present.contains(&h) {
-                missing.push(h);
-            }
-        }
-        Ok(missing)
+        missing_assets(&self.pool, user_id, hashes).await
     }
 
     pub async fn get_asset(
@@ -516,6 +493,32 @@ impl PgStore {
         .await?;
         Ok(exists)
     }
+}
+
+pub(super) fn hash_slices(hashes: &[AssetHash]) -> Vec<&[u8]> {
+    hashes.iter().map(|h| h.as_bytes().as_slice()).collect()
+}
+
+/// Report each missing hash once in first-seen order. Export creation runs
+/// this query on its locked connection so the result remains valid until commit.
+pub(super) async fn missing_assets<'a>(
+    db: impl sqlx::Executor<'a, Database = Postgres>,
+    user_id: Uuid,
+    hashes: &[AssetHash],
+) -> ApiResult<Vec<AssetHash>> {
+    if hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let missing: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT r.hash FROM unnest($2::bytea[]) WITH ORDINALITY AS r(hash, pos)
+         WHERE NOT EXISTS (SELECT 1 FROM assets a WHERE a.user_id = $1 AND a.hash = r.hash)
+         GROUP BY r.hash ORDER BY min(r.pos)",
+    )
+    .bind(user_id)
+    .bind(hash_slices(hashes))
+    .fetch_all(db)
+    .await?;
+    missing.iter().map(|h| parse_hash_bytes(h)).collect()
 }
 
 /// Compute `C = A \ (P ∪ ⋃ N(D))` (`docs/server_storage_format.md` §清理附件):

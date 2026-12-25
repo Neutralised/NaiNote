@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use shared_core::{AssetHash, Uuid, WireVersion};
 use sqlx::{Postgres, Row, Transaction};
 
+use super::assets::{hash_slices, missing_assets};
 use super::{
     DeletionKind, PgStore, database_time, enqueue_deletion_tx, lock_user_exclusive,
     lock_user_shared, lookup_idempotency_tx, parse_hash_bytes, parse_wire_version,
@@ -25,7 +26,7 @@ pub(crate) struct CreateExportParams<'a> {
     pub title: &'a str,
     pub version: &'a WireVersion,
     pub snapshot: &'a [u8],
-    pub required: &'a [Vec<u8>],
+    pub required: &'a [AssetHash],
     pub deadline_after: Duration,
     pub replay_window: Duration,
 }
@@ -167,24 +168,9 @@ impl PgStore {
 
         // The shared account lock prevents release or GC between this check and
         // pinning. Reject missing originals before writing a potentially large snapshot.
-        if !p.required.is_empty() {
-            let missing: Vec<Vec<u8>> = sqlx::query_scalar(
-                "SELECT h FROM unnest($2::bytea[]) AS required(h)
-                 WHERE NOT EXISTS (SELECT 1 FROM assets WHERE user_id = $1 AND hash = h)
-                 ORDER BY h",
-            )
-            .bind(p.user_id)
-            .bind(p.required)
-            .fetch_all(&mut *tx)
-            .await?;
-            if !missing.is_empty() {
-                return Err(ApiError::MissingAssets(
-                    missing
-                        .iter()
-                        .map(|h| parse_hash_bytes(h))
-                        .collect::<ApiResult<_>>()?,
-                ));
-            }
+        let missing = missing_assets(&mut *tx, p.user_id, p.required).await?;
+        if !missing.is_empty() {
+            return Err(ApiError::MissingAssets(missing));
         }
         let job_id = Uuid::now_v7();
         sqlx::query(
@@ -209,7 +195,7 @@ impl PgStore {
             )
             .bind(job_id)
             .bind(p.user_id)
-            .bind(p.required)
+            .bind(hash_slices(p.required))
             .execute(&mut *tx)
             .await?;
         }

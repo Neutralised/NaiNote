@@ -91,7 +91,7 @@ async fn freeze_and_enqueue(
             .assets()
             .iter()
             .filter(|(_, usage)| usage.required)
-            .map(|(hash, _)| hash.as_bytes().to_vec())
+            .map(|(hash, _)| *hash)
             .collect();
         note.snapshot().map(|snapshot| (snapshot, required))
     })

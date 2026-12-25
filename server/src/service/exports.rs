@@ -121,7 +121,7 @@ async fn freeze_and_enqueue(
                 version: &req.version,
                 snapshot: &snapshot,
                 required: &required,
-                deadline_after: Duration::seconds(state.config.export_ttl_secs),
+                deadline_after: Duration::seconds(state.config.export_ttl_secs.into()),
                 replay_window: Duration::days(state.config.idempotency_retention_days),
             })
             .await?

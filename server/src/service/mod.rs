@@ -35,7 +35,7 @@ pub struct ServerConfig {
     pub max_replica_push_bytes: usize,
     pub upload_part_size: u64,
     pub upload_ttl_secs: i64,
-    pub export_ttl_secs: i64,
+    pub export_ttl_secs: u32,
     pub part_lease_secs: i64,
     pub worker_lease_secs: i64,
     pub late_write_recheck_secs: i64,

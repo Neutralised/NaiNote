@@ -342,6 +342,42 @@ async fn reject_malformed_or_unavailable_notes_before_enqueue() {
 }
 
 #[tokio::test]
+async fn export_json_distinguishes_invalid_data_from_media_type_and_accepts_extensions() {
+    run_test(|app| async move {
+        let (_, token) = account(&app, "json@example.com").await;
+        let note = NoteDoc::new().unwrap();
+        let id = note.id();
+        register_note(&app, &token, id).await;
+        let version = push_note(&app, &token, &note).await;
+        let body = json!({"requestId":"json", "version":version, "format":"pdf"});
+        let post = || {
+            app.client
+                .post(format!("{}/docs/{id}/exports", app.base_url))
+                .bearer_auth(&token)
+        };
+        let wrong_type = post()
+            .header("content-type", "text/plain")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_type.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let malformed = post()
+            .header("content-type", "application/json")
+            .body("{")
+            .send()
+            .await
+            .unwrap();
+        assert_error(malformed, StatusCode::BAD_REQUEST, "INVALID_DATA").await;
+        let mut extended = body.clone();
+        extended["extraField"] = json!(true);
+        let job = accepted(submit(&app, &token, id, &extended).await).await;
+        assert_eq!(accepted(submit(&app, &token, id, &body).await).await, job);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn missing_visible_original_is_retryable_and_hidden_only_pages_need_no_upload() {
     run_test(|app| async move {
         let (_, token) = account(&app, "assets@example.com").await;

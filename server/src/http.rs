@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -631,13 +632,19 @@ async fn create_export_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(doc_id): Path<String>,
-    request: Result<Json<CreateExportRequest>, axum::extract::rejection::JsonRejection>,
-) -> ApiResult<impl IntoResponse> {
+    request: Result<Json<CreateExportRequest>, JsonRejection>,
+) -> ApiResult<Response> {
     let auth = require_auth(&state, &headers).await?;
     let doc_id = parse_uuid_v7_param(&doc_id)?;
-    let Json(req) = request.map_err(|_| ApiError::InvalidData("export request".into()))?;
+    let req = match request {
+        Ok(Json(req)) => req,
+        Err(JsonRejection::JsonSyntaxError(_) | JsonRejection::JsonDataError(_)) => {
+            return Err(ApiError::InvalidData("export request".into()));
+        }
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
     let body = create_export(&state, auth.user_id, doc_id, req).await?;
-    Ok((StatusCode::ACCEPTED, Json(body)))
+    Ok((StatusCode::ACCEPTED, Json(body)).into_response())
 }
 
 async fn export_status_handler(

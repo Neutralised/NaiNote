@@ -16,7 +16,7 @@ use crate::store::{CreateExportParams, EXPORT_OPERATION, ExportFormat, ReplicaTa
 const MAX_WORKSPACE_RETRIES: usize = 8;
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateExportRequest {
     request_id: String,
     version: WireVersion,

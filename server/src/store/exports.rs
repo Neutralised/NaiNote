@@ -23,7 +23,7 @@ pub(crate) struct CreateExportParams<'a> {
     pub request_hash: AssetHash,
     pub format: ExportFormat,
     pub workspace_position: i64,
-    pub title: &'a str,
+    pub title: Option<&'a str>,
     pub version: &'a WireVersion,
     pub snapshot: &'a [u8],
     pub required: &'a [AssetHash],
@@ -192,6 +192,9 @@ impl PgStore {
         if stale_workspace {
             return Ok(None);
         }
+        // A concurrent purge removes the title from the workspace projection.
+        // Only interpret its absence after checking the locked note's final version.
+        let title = p.title.ok_or(ApiError::VersionChanged)?;
 
         // The shared account lock prevents release or GC between this check and
         // pinning. Reject missing originals before writing a potentially large snapshot.
@@ -208,7 +211,7 @@ impl PgStore {
         .bind(p.user_id)
         .bind(p.doc_id)
         .bind(p.format)
-        .bind(p.title)
+        .bind(title)
         .bind(sqlx::types::Json(p.version))
         .bind(p.snapshot)
         .bind(now + p.deadline_after)

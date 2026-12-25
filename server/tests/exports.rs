@@ -711,3 +711,58 @@ async fn edit_during_export_reloads_the_title_but_rejects_a_different_note_versi
     })
     .await;
 }
+
+#[tokio::test]
+async fn purge_during_snapshot_preparation_reports_the_final_version() {
+    use server::service::AppState;
+    use server::service::purge::purge_workspace;
+    use std::sync::Arc;
+
+    run_test(|app| async move {
+        let (user, token) = account(&app, "purge-race@example.com").await;
+        let note = NoteDoc::new().unwrap();
+        let id = note.id();
+        let mut workspace = register_note(&app, &token, id).await;
+        let version = push_note(&app, &token, &note).await;
+        let before = workspace.version();
+        workspace.trash_entry(id).unwrap();
+        let ws_version = app
+            .push_bytes(
+                &token,
+                "/workspace/push",
+                &workspace.updates_since(&before).unwrap(),
+            )
+            .await;
+        let body = json!({"requestId":"export-during-purge", "version":version, "format":"pdf"});
+        let purge = serde_json::from_value(json!({
+            "requestId":"purge", "targetId":id, "workspaceVersion":ws_version,
+            "members":[{"id":id,"kind":"note","parentId":null,"version":version}]
+        }))
+        .unwrap();
+
+        // The push warmed the note cache. Hold all CPU slots until the request
+        // is waiting to encode its snapshot, then purge from a second instance.
+        let cpu = &app.state.cpu_permits;
+        let held = cpu
+            .acquire_many(cpu.available_permits() as u32)
+            .await
+            .unwrap();
+        let owners = Arc::strong_count(cpu);
+        let (response, ()) = tokio::join!(submit(&app, &token, id, &body), async {
+            common::wait_until(std::time::Duration::from_secs(5), || async {
+                Arc::strong_count(cpu) > owners
+            })
+            .await;
+            let other = AppState::new(
+                common::default_test_config(),
+                app.state.store.clone(),
+                app.s3.clone(),
+            );
+            purge_workspace(&other, user, purge).await.unwrap();
+            drop(held);
+        });
+        let error = assert_error(response, StatusCode::GONE, "DOC_PURGED").await;
+        assert_eq!(error["finalVersion"], json!(version));
+    })
+    .await;
+}

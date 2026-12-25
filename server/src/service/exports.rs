@@ -104,10 +104,6 @@ async fn freeze_and_enqueue(
         else {
             unreachable!()
         };
-        let title = replica
-            .view()
-            .note_title(doc_id)
-            .ok_or(ApiError::VersionChanged)?;
         if let Some(body) = state
             .store
             .create_export(CreateExportParams {
@@ -117,7 +113,7 @@ async fn freeze_and_enqueue(
                 request_hash,
                 format: req.format,
                 workspace_position: meta.head_position,
-                title,
+                title: replica.view().note_title(doc_id),
                 version: &req.version,
                 snapshot: &snapshot,
                 required: &required,

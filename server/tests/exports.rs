@@ -63,26 +63,54 @@ async fn only_the_owner_can_read_result_metadata_and_failure_codes() {
         sqlx::query(
             "INSERT INTO exports (id, user_id, doc_id, format, status, deadline, object_key,
                                   size_bytes, sha256, expires_at, error_code)
-             VALUES ($1, $2, $3, 'markdown_zip', 'completed', now(), 'private/key', 7, $4, $5, NULL),
+             VALUES ($1, $2, $3, 'markdown_zip', 'completed', now(),
+                     'private/key', 7, $4, $5, NULL),
                     ($6, $2, $3, 'pdf', 'failed', now(), NULL, NULL, NULL, NULL, 'RENDER_FAILED')",
         )
-        .bind(completed).bind(user).bind(doc_id).bind(hash.as_bytes().as_slice())
-        .bind(expires_at).bind(failed).execute(app.state.store.pool()).await.unwrap();
+        .bind(completed)
+        .bind(user)
+        .bind(doc_id)
+        .bind(hash.as_bytes().as_slice())
+        .bind(expires_at)
+        .bind(failed)
+        .execute(app.state.store.pool())
+        .await
+        .unwrap();
 
-        assert_eq!(status(&app, &other, completed).await.status(), StatusCode::NOT_FOUND);
-        assert_eq!(status(&app, &token, Uuid::now_v7()).await.status(), StatusCode::NOT_FOUND);
-        assert_eq!(status(&app, "invalid", completed).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            status(&app, &other, completed).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(&app, &token, Uuid::now_v7()).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(&app, "invalid", completed).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
         let response = status(&app, &token, completed).await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.json::<Value>().await.unwrap(), json!({
-            "jobId": completed, "format": "markdown_zip", "status": "completed",
-            "size": 7, "hash": hash, "mediaType": "application/zip",
-            "expiresAt": expires_at.timestamp_millis(),
-        }));
-        assert_eq!(status(&app, &token, failed).await.json::<Value>().await.unwrap(), json!({
-            "jobId": failed, "format": "pdf", "status": "failed", "errorCode": "RENDER_FAILED",
-        }));
-    }).await;
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({
+                "jobId": completed, "format": "markdown_zip", "status": "completed",
+                "size": 7, "hash": hash, "mediaType": "application/zip",
+                "expiresAt": expires_at.timestamp_millis(),
+            })
+        );
+        assert_eq!(
+            status(&app, &token, failed)
+                .await
+                .json::<Value>()
+                .await
+                .unwrap(),
+            json!({
+                "jobId": failed, "format": "pdf", "status": "failed", "errorCode": "RENDER_FAILED",
+            })
+        );
+    })
+    .await;
 }
 
 async fn push_note(app: &TestApp, token: &str, note: &NoteDoc) -> shared_core::WireVersion {
@@ -354,13 +382,35 @@ async fn an_export_blocks_release_until_purge_cancels_it_and_deletes_its_output(
     let mut config = common::default_test_config();
     config.asset_protection_secs = 0;
     common::run_test_with_config(config, |app| async move {
-        let PinnedPage { user, token, mut workspace, id, page, hash, job, body, hidden_version } = hide_after_enqueue(&app).await;
-        let unused = app.state.store.list_unused_assets(user, Utc::now()).await.unwrap();
+        let PinnedPage {
+            user,
+            token,
+            mut workspace,
+            id,
+            page,
+            hash,
+            job,
+            body,
+            hidden_version,
+        } = hide_after_enqueue(&app).await;
+        let unused = app
+            .state
+            .store
+            .list_unused_assets(user, Utc::now())
+            .await
+            .unwrap();
         assert!(unused.is_empty());
-        let release = app.client.post(format!("{}/assets/release", app.base_url))
-            .bearer_auth(&token).json(&json!({
-                "requestId":"release", "assets":[{"hash":hash,"hiddenRefs":[{"docId":id,"unitId":page}]}]
-            })).send().await.unwrap();
+        let release = app
+            .client
+            .post(format!("{}/assets/release", app.base_url))
+            .bearer_auth(&token)
+            .json(&json!({
+                "requestId":"release",
+                "assets":[{"hash":hash,"hiddenRefs":[{"docId":id,"unitId":page}]}]
+            }))
+            .send()
+            .await
+            .unwrap();
         assert_error(release, StatusCode::CONFLICT, "VERSION_CHANGED").await;
 
         // Another attempt has produced an object, but has not published it yet.
@@ -368,31 +418,83 @@ async fn an_export_blocks_release_until_purge_cancels_it_and_deletes_its_output(
         let running = accepted(submit(&app, &token, id, &second).await).await;
         let key = format!("exports/{user}/{running}/{}", Uuid::now_v7());
         sqlx::query("UPDATE exports SET status = 'running', object_key = $2 WHERE id = $1")
-            .bind(running).bind(&key).execute(app.state.store.pool()).await.unwrap();
-        app.s3.put_object(&key, common::reference_pdf_bytes().into(), "application/pdf").await.unwrap();
+            .bind(running)
+            .bind(&key)
+            .execute(app.state.store.pool())
+            .await
+            .unwrap();
+        app.s3
+            .put_object(
+                &key,
+                common::reference_pdf_bytes().into(),
+                "application/pdf",
+            )
+            .await
+            .unwrap();
         let before = workspace.version();
         workspace.trash_entry(id).unwrap();
-        let ws_version = app.push_bytes(&token, "/workspace/push", &workspace.updates_since(&before).unwrap()).await;
-        assert_eq!(status(&app, &token, running).await.json::<Value>().await.unwrap()["status"], "running");
-        let purge = app.client.post(format!("{}/workspace/purge", app.base_url))
-            .bearer_auth(&token).json(&json!({
+        let ws_version = app
+            .push_bytes(
+                &token,
+                "/workspace/push",
+                &workspace.updates_since(&before).unwrap(),
+            )
+            .await;
+        assert_eq!(
+            status(&app, &token, running)
+                .await
+                .json::<Value>()
+                .await
+                .unwrap()["status"],
+            "running"
+        );
+        let purge = app
+            .client
+            .post(format!("{}/workspace/purge", app.base_url))
+            .bearer_auth(&token)
+            .json(&json!({
                 "requestId":"purge", "targetId":id, "workspaceVersion":ws_version,
                 "members":[{"id":id,"kind":"note","parentId":null,"version":hidden_version}]
-            })).send().await.unwrap();
+            }))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(purge.status(), StatusCode::OK);
         for cancelled in [job, running] {
-            let result = status(&app, &token, cancelled).await.json::<Value>().await.unwrap();
+            let result = status(&app, &token, cancelled)
+                .await
+                .json::<Value>()
+                .await
+                .unwrap();
             assert_eq!(result["status"], "cancelled");
         }
         assert_eq!(accepted(submit(&app, &token, id, &body).await).await, job);
         let fresh = json!({"requestId":"after-purge","version":hidden_version,"format":"pdf"});
-        assert_error(submit(&app, &token, id, &fresh).await, StatusCode::GONE, "DOC_PURGED").await;
-        app.state.store.run_periodic_maintenance(Utc::now(), 1).await.unwrap();
-        assert!(app.state.store.get_asset(user, hash).await.unwrap().is_none());
+        assert_error(
+            submit(&app, &token, id, &fresh).await,
+            StatusCode::GONE,
+            "DOC_PURGED",
+        )
+        .await;
+        app.state
+            .store
+            .run_periodic_maintenance(Utc::now(), 1)
+            .await
+            .unwrap();
+        assert!(
+            app.state
+                .store
+                .get_asset(user, hash)
+                .await
+                .unwrap()
+                .is_none()
+        );
         common::wait_until(std::time::Duration::from_secs(5), || async {
             app.s3.head_object(&key).await.unwrap().is_none()
-        }).await;
-    }).await;
+        })
+        .await;
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -434,6 +536,85 @@ async fn timed_out_exports_release_originals_and_keep_their_replay_result() {
                 "jobId":job, "format":"pdf", "status":"failed", "errorCode":"EXPORT_TIMEOUT"
             })
         );
+    })
+    .await;
+}
+
+/// Hold the replica lock until both HTTP requests are waiting. The edit goes
+/// first, so the export must reconcile a change made after its initial read.
+async fn submit_during_push(
+    app: &TestApp,
+    token: &str,
+    id: Uuid,
+    body: &Value,
+    target_doc: Option<Uuid>,
+    update: Vec<u8>,
+) -> Response {
+    let pool = app.state.store.pool();
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM replicas WHERE doc_id IS NOT DISTINCT FROM $1 FOR UPDATE")
+        .bind(target_doc)
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    let wait_for_blocked = |count: i64| async move {
+        common::wait_until(std::time::Duration::from_secs(5), || async {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT count(*) >= $1 FROM pg_stat_activity
+                 WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0",
+            )
+            .bind(count)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        })
+        .await;
+    };
+    let path = target_doc.map_or_else(
+        || "/workspace/push".to_owned(),
+        |id| format!("/docs/{id}/push"),
+    );
+    let (_, response, _) = tokio::join!(
+        app.push_bytes(token, &path, &update),
+        async {
+            wait_for_blocked(1).await;
+            submit(app, token, id, body).await
+        },
+        async {
+            wait_for_blocked(2).await;
+            gate.commit().await.unwrap();
+        },
+    );
+    response
+}
+
+#[tokio::test]
+async fn edit_during_export_reloads_the_title_but_rejects_a_different_note_version() {
+    run_test(|app| async move {
+        let (_, token) = account(&app, "race@example.com").await;
+        let mut note = NoteDoc::new().unwrap();
+        let id = note.id();
+        let mut workspace = register_note(&app, &token, id).await;
+        let version = push_note(&app, &token, &note).await;
+        let mut body = json!({"requestId":"rename", "version":version, "format":"pdf"});
+        let before = workspace.version();
+        workspace.rename(id, "信号与系统").unwrap();
+        let rename = workspace.updates_since(&before).unwrap();
+        let response = submit_during_push(&app, &token, id, &body, None, rename).await;
+        let job = accepted(response).await;
+        let title: String = sqlx::query_scalar("SELECT title FROM exports WHERE id = $1")
+            .bind(job)
+            .fetch_one(app.state.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(title, "信号与系统");
+
+        body["requestId"] = json!("note-edit");
+        let before = note.version();
+        note.add_page(Default::default()).unwrap();
+        let edit = note.updates_since(&before).unwrap();
+        let response = submit_during_push(&app, &token, id, &body, Some(id), edit).await;
+        assert_error(response, StatusCode::CONFLICT, "VERSION_CHANGED").await;
     })
     .await;
 }

@@ -34,10 +34,7 @@ pub async fn purge_workspace(
     user_id: Uuid,
     req: PurgeWorkspaceRequest,
 ) -> ApiResult<(u16, JsonValue)> {
-    let request_id = req.request_id.trim().to_owned();
-    if request_id.is_empty() || request_id.len() > 128 {
-        return Err(ApiError::InvalidData("requestId".into()));
-    }
+    let request_id = super::parse_request_id(&req.request_id)?;
     shared_core::require_v7(req.target_id)?;
 
     let mut sorted_members = req.members.clone();
@@ -55,7 +52,7 @@ pub async fn purge_workspace(
         .store
         .check_idempotency(
             user_id,
-            &request_id,
+            request_id,
             "workspace_purge",
             request_hash,
             Utc::now(),
@@ -68,7 +65,7 @@ pub async fn purge_workspace(
     let attempt_res = execute_purge_attempts(
         state,
         user_id,
-        &request_id,
+        request_id,
         request_hash,
         req.target_id,
         &sorted_members,
@@ -83,7 +80,7 @@ pub async fn purge_workspace(
             .store
             .check_idempotency(
                 user_id,
-                &request_id,
+                request_id,
                 "workspace_purge",
                 request_hash,
                 Utc::now(),

@@ -571,9 +571,11 @@ pub(crate) async fn lookup_idempotency_tx(
     };
 
     if expires_at <= now {
-        sqlx::query("DELETE FROM idempotency_keys WHERE user_id = $1 AND request_id = $2")
+        // A concurrent shared-lock request may already have replaced the expired entry.
+        sqlx::query("DELETE FROM idempotency_keys WHERE user_id = $1 AND request_id = $2 AND expires_at <= $3")
             .bind(user_id)
             .bind(request_id)
+            .bind(now)
             .execute(&mut **tx)
             .await?;
         return Ok(None);

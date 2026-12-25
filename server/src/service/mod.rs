@@ -12,9 +12,18 @@ use shared_core::{DEFAULT_PART_SIZE, Uuid, WireVersion};
 use tokio::sync::{Notify, Semaphore};
 
 use crate::cache::{CachedReplicaKind, ReplicaCache};
+use crate::error::{ApiError, ApiResult};
 use crate::object_store::{DEFAULT_S3_OPERATION_TIMEOUT_SECS, ObjectStore};
 use crate::store::PgStore;
 use crate::ws::EventHub;
+
+fn parse_request_id(raw: &str) -> ApiResult<&str> {
+    let id = raw.trim();
+    if id.is_empty() || id.len() > 128 || id.contains('\0') {
+        return Err(ApiError::InvalidData("requestId".into()));
+    }
+    Ok(id)
+}
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {

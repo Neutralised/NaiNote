@@ -23,24 +23,19 @@ pub enum WorkspaceEntryKind {
     Note,
 }
 
-impl WorkspaceEntryKind {
-    pub(crate) fn parse_name(self, value: &str) -> Result<&str> {
-        let name = value.trim();
-        if name.is_empty() {
-            return Err(Error::Invalid("empty workspace name"));
-        }
-        if self == Self::Folder {
-            return Ok(value);
-        }
-        if name.chars().nth(255).is_some()
-            || value
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-        {
-            return Err(Error::Invalid("note name"));
-        }
-        Ok(name)
+pub(crate) fn parse_entry_name(value: &str) -> Result<&str> {
+    let name = value.trim();
+    if name.is_empty() {
+        return Err(Error::Invalid("empty workspace name"));
     }
+    if name.chars().nth(255).is_some()
+        || value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err(Error::Invalid("workspace entry name"));
+    }
+    Ok(name)
 }
 
 /// Projected live entry (skipping `purged = true` nodes and promoting live children
@@ -400,7 +395,7 @@ impl WorkspaceReplica {
     // ---------------- Client Directory Editing Intentions ----------------
 
     pub fn create_folder(&mut self, parent_id: Option<Uuid>, name: &str) -> Result<Uuid> {
-        let name = WorkspaceEntryKind::Folder.parse_name(name)?;
+        let name = parse_entry_name(name)?;
         let parent_tree = self.resolve_live_folder_parent(parent_id)?;
         let folder_id = Uuid::now_v7();
         self.edit(|doc| {
@@ -418,7 +413,7 @@ impl WorkspaceReplica {
 
     pub fn create_note(&mut self, parent_id: Option<Uuid>, doc_id: Uuid, name: &str) -> Result<()> {
         schema::require_v7(doc_id)?;
-        let name = WorkspaceEntryKind::Note.parse_name(name)?;
+        let name = parse_entry_name(name)?;
         let parent_tree = self.resolve_live_folder_parent(parent_id)?;
         self.edit(|doc| {
             let tree = doc.get_tree("entries");
@@ -435,7 +430,7 @@ impl WorkspaceReplica {
 
     pub fn rename(&mut self, entry_id: Uuid, name: &str) -> Result<()> {
         let target = self.live_entry(entry_id)?;
-        let name = target.kind.parse_name(name)?;
+        let name = parse_entry_name(name)?;
         self.edit(|doc| {
             let meta = doc.get_tree("entries").get_meta(target.tree_id)?;
             meta.insert("name", name)?;
@@ -673,9 +668,7 @@ fn parse_entry_meta(
         }
         _ => return Err(Error::Invalid("workspace entry kind")),
     };
-    let name = kind
-        .parse_name(schema::string(&fields["name"])?)?
-        .to_owned();
+    let name = parse_entry_name(schema::string(&fields["name"])?)?.to_owned();
     let LoroValue::Bool(trashed) = fields["trashed"] else {
         return Err(Error::Invalid("workspace trashed flag"));
     };

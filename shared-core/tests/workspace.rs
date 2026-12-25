@@ -58,6 +58,31 @@ fn invalid_titles_do_not_advance_the_workspace() {
 }
 
 #[test]
+fn folder_names_are_trimmed_and_invalid_edits_leave_the_workspace_unchanged() -> Result<()> {
+    let mut tree = WorkspaceReplica::new_cloud()?;
+    let folder = tree.create_folder(None, "  课程  ")?;
+    assert_eq!(tree.view().get(folder).unwrap().name, "课程");
+    let name = "字".repeat(255);
+    tree.rename(folder, &format!("  {name}  "))?;
+    let before = tree.version();
+    for bad in [
+        "  ",
+        "a\nb",
+        "a\0b",
+        "a\t",
+        "a\u{2028}b",
+        "a\u{2029}b",
+        &"字".repeat(256),
+    ] {
+        assert!(tree.create_folder(None, bad).is_err());
+        assert!(tree.rename(folder, bad).is_err());
+        assert_eq!(tree.version(), before);
+    }
+    assert_eq!(tree.view().get(folder).unwrap().name, name);
+    Ok(())
+}
+
+#[test]
 fn legacy_workspace_resumes_only_its_exact_local_writer() -> Result<()> {
     // Exported by WorkspaceDoc at c837e7d, together with its persisted writer.
     let bytes = include_bytes!("../../tests/fixtures/legacy_c837e7d_workspace.loro");
@@ -115,20 +140,24 @@ fn flat_list_inherits_trash_and_restores_a_child_without_restoring_its_folder() 
 }
 
 #[test]
-fn invalid_remote_note_titles_cannot_enter_a_workspace() -> Result<()> {
+fn invalid_remote_names_cannot_enter_a_workspace() -> Result<()> {
     let mut replica = WorkspaceReplica::new_cloud()?;
-    let note = Uuid::now_v7();
-    replica.create_note(None, note, "original")?;
+    replica.create_note(None, Uuid::now_v7(), "note")?;
+    replica.create_folder(None, "folder")?;
     let version = replica.version();
-    let remote = LoroDoc::from_snapshot(&replica.snapshot()?)?;
-    let entries = remote.get_tree("entries");
-    entries
-        .get_meta(entries.roots()[0])?
-        .insert("name", "bad\ntitle")?;
-    let update = remote.export(ExportMode::updates(&version))?;
-    assert!(replica.merge_client(&update).is_err());
-    assert_eq!(replica.version(), version);
-    assert_eq!(replica.view().note_title(note), Some("original"));
-    assert!(WorkspaceReplica::from_snapshot(&remote.export(ExportMode::Snapshot)?).is_err());
+    let original = replica.view().clone();
+    let baseline = LoroDoc::from_snapshot(&replica.snapshot()?)?;
+    for node in baseline.get_tree("entries").roots() {
+        let remote = baseline.fork();
+        remote
+            .get_tree("entries")
+            .get_meta(node)?
+            .insert("name", "bad\ntitle")?;
+        let update = remote.export(ExportMode::updates(&version))?;
+        assert!(replica.merge_client(&update).is_err());
+        assert_eq!(replica.version(), version);
+        assert_eq!(replica.view(), &original);
+        assert!(WorkspaceReplica::from_snapshot(&remote.export(ExportMode::Snapshot)?).is_err());
+    }
     Ok(())
 }

@@ -59,7 +59,7 @@ impl WorkspaceDoc {
     }
 
     pub fn parse_title(value: &str) -> Result<&str> {
-        WorkspaceEntryKind::Note.parse_name(value)
+        crate::workspace::parse_entry_name(value)
     }
 
     pub fn add_note(&mut self, id: Uuid, name: &str) -> Result<WorkspaceEntry> {

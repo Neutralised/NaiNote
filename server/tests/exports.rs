@@ -6,6 +6,7 @@ use chrono::Utc;
 use common::{TestApp, run_test};
 use reqwest::{Response, StatusCode};
 use serde_json::{Value, json};
+use server::object_store::ObjectStore;
 use shared_core::{AssetHash, NoteDoc, Uuid, WorkspaceReplica};
 
 async fn account(app: &TestApp, email: &str) -> (Uuid, String) {
@@ -377,8 +378,37 @@ async fn hide_after_enqueue(app: &TestApp) -> PinnedPage {
 }
 
 #[tokio::test]
+async fn pinned_assets_block_standalone_deletion_but_allow_account_cascade() {
+    run_test(|app| async move {
+        let PinnedPage {
+            user, hash, job, ..
+        } = hide_after_enqueue(&app).await;
+        let store = &app.state.store;
+        let err = sqlx::query("DELETE FROM assets WHERE user_id = $1 AND hash = $2")
+            .bind(user)
+            .bind(hash.as_bytes().as_slice())
+            .execute(store.pool())
+            .await
+            .unwrap_err();
+        assert!(err.as_database_error().unwrap().is_foreign_key_violation());
+        assert!(store.get_asset(user, hash).await.unwrap().is_some());
+
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(store.get_asset(user, hash).await.unwrap().is_none());
+        assert!(matches!(
+            store.get_export(user, job).await,
+            Err(server::error::ApiError::NotFound)
+        ));
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn an_export_blocks_release_until_purge_cancels_it_and_deletes_its_output() {
-    use server::object_store::ObjectStore;
     let mut config = common::default_test_config();
     config.asset_protection_secs = 0;
     common::run_test_with_config(config, |app| async move {

@@ -513,6 +513,18 @@ impl PgStore {
         // Seal purged note replicas, collect their former asset references, and drop payloads.
         let mut former_hashes: Vec<Vec<u8>> = Vec::new();
         if !target_note_replica_ids.is_empty() {
+            super::exports::cancel_purged_exports_tx(
+                &mut tx,
+                params.user_id,
+                &params
+                    .expected_note_versions
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                params.recheck_window_secs,
+            )
+            .await?;
+
             let ref_rows: Vec<(Vec<u8>,)> =
                 sqlx::query_as("SELECT DISTINCT hash FROM asset_refs WHERE replica_id = ANY($1)")
                     .bind(&target_note_replica_ids)

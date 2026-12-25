@@ -305,3 +305,92 @@ async fn missing_visible_original_is_retryable_and_hidden_only_pages_need_no_upl
     })
     .await;
 }
+
+struct PinnedPage {
+    user: Uuid,
+    token: String,
+    workspace: WorkspaceReplica,
+    id: Uuid,
+    page: Uuid,
+    hash: AssetHash,
+    job: Uuid,
+    body: Value,
+    hidden_version: shared_core::WireVersion,
+}
+
+/// Submit an export, then remove the PDF from the live note's visible pages.
+async fn hide_after_enqueue(app: &TestApp) -> PinnedPage {
+    let (user, token) = account(app, "pinned@example.com").await;
+    let mut note = NoteDoc::new().unwrap();
+    let id = note.id();
+    let workspace = register_note(app, &token, id).await;
+    let pdf = common::reference_pdf_bytes();
+    let hash = AssetHash::digest(&pdf);
+    let original = shared_core::inspect_pdf(hash, &pdf).unwrap().remove(0);
+    let page = note.add_page(shared_core::PageKind::Pdf(original)).unwrap();
+    let version = push_note(app, &token, &note).await;
+    app.upload_complete_asset(&token, shared_core::MediaType::Pdf, &pdf)
+        .await;
+    let body = json!({"requestId":"pin", "version":version, "format":"pdf"});
+    let job = accepted(submit(app, &token, id, &body).await).await;
+    note.delete_page(page).unwrap();
+    let hidden_version = push_note(app, &token, &note).await;
+    PinnedPage {
+        user,
+        token,
+        workspace,
+        id,
+        page,
+        hash,
+        job,
+        body,
+        hidden_version,
+    }
+}
+
+#[tokio::test]
+async fn an_export_blocks_release_until_purge_cancels_it_and_deletes_its_output() {
+    use server::object_store::ObjectStore;
+    let mut config = common::default_test_config();
+    config.asset_protection_secs = 0;
+    common::run_test_with_config(config, |app| async move {
+        let PinnedPage { user, token, mut workspace, id, page, hash, job, body, hidden_version } = hide_after_enqueue(&app).await;
+        let unused = app.state.store.list_unused_assets(user, Utc::now()).await.unwrap();
+        assert!(unused.is_empty());
+        let release = app.client.post(format!("{}/assets/release", app.base_url))
+            .bearer_auth(&token).json(&json!({
+                "requestId":"release", "assets":[{"hash":hash,"hiddenRefs":[{"docId":id,"unitId":page}]}]
+            })).send().await.unwrap();
+        assert_error(release, StatusCode::CONFLICT, "VERSION_CHANGED").await;
+
+        // Another attempt has produced an object, but has not published it yet.
+        let second = json!({"requestId":"other", "format":"pdf", "version":hidden_version});
+        let running = accepted(submit(&app, &token, id, &second).await).await;
+        let key = format!("exports/{user}/{running}/{}", Uuid::now_v7());
+        sqlx::query("UPDATE exports SET status = 'running', object_key = $2 WHERE id = $1")
+            .bind(running).bind(&key).execute(app.state.store.pool()).await.unwrap();
+        app.s3.put_object(&key, common::reference_pdf_bytes().into(), "application/pdf").await.unwrap();
+        let before = workspace.version();
+        workspace.trash_entry(id).unwrap();
+        let ws_version = app.push_bytes(&token, "/workspace/push", &workspace.updates_since(&before).unwrap()).await;
+        assert_eq!(status(&app, &token, running).await.json::<Value>().await.unwrap()["status"], "running");
+        let purge = app.client.post(format!("{}/workspace/purge", app.base_url))
+            .bearer_auth(&token).json(&json!({
+                "requestId":"purge", "targetId":id, "workspaceVersion":ws_version,
+                "members":[{"id":id,"kind":"note","parentId":null,"version":hidden_version}]
+            })).send().await.unwrap();
+        assert_eq!(purge.status(), StatusCode::OK);
+        for cancelled in [job, running] {
+            let result = status(&app, &token, cancelled).await.json::<Value>().await.unwrap();
+            assert_eq!(result["status"], "cancelled");
+        }
+        assert_eq!(accepted(submit(&app, &token, id, &body).await).await, job);
+        let fresh = json!({"requestId":"after-purge","version":hidden_version,"format":"pdf"});
+        assert_error(submit(&app, &token, id, &fresh).await, StatusCode::GONE, "DOC_PURGED").await;
+        app.state.store.run_periodic_maintenance(Utc::now(), 1).await.unwrap();
+        assert!(app.state.store.get_asset(user, hash).await.unwrap().is_none());
+        common::wait_until(std::time::Duration::from_secs(5), || async {
+            app.s3.head_object(&key).await.unwrap().is_none()
+        }).await;
+    }).await;
+}

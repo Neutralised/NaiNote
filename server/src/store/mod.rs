@@ -394,6 +394,7 @@ pub struct PurgeWorkspaceParams<'a> {
     pub response_body: &'a JsonValue,
     pub idempotency_expires_at: DateTime<Utc>,
     pub protection_until: DateTime<Utc>,
+    pub recheck_window_secs: i64,
     pub now: DateTime<Utc>,
 }
 

@@ -489,10 +489,11 @@ impl PgStore {
     }
 
     /// Safety guard checked right before executing an outbox `DeleteObject`: returns `true`
-    /// if `object_key` is currently a published `assets` row or owned by an active upload.
+    /// if `object_key` belongs to a registered asset, an export, or an active upload.
     pub async fn is_protected_object_key(&self, object_key: &str) -> ApiResult<bool> {
         let (exists,): (bool,) = sqlx::query_as(
             "SELECT EXISTS(SELECT 1 FROM assets WHERE object_key = $1) \
+                 OR EXISTS(SELECT 1 FROM exports WHERE object_key = $1) \
                  OR EXISTS( \
                      SELECT 1 FROM uploads \
                      WHERE staging_object_key = $1 \

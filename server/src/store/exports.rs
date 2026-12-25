@@ -4,11 +4,11 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shared_core::{AssetHash, Uuid, WireVersion};
-use sqlx::Row;
+use sqlx::{Postgres, Row, Transaction};
 
 use super::{
-    PgStore, database_time, lock_user_shared, lookup_idempotency_tx, parse_hash_bytes,
-    parse_wire_version, save_idempotency_tx,
+    DeletionKind, PgStore, database_time, enqueue_deletion_tx, lock_user_shared,
+    lookup_idempotency_tx, parse_hash_bytes, parse_wire_version, save_idempotency_tx,
 };
 use crate::error::{ApiError, ApiResult};
 
@@ -236,4 +236,58 @@ impl PgStore {
             status,
         })
     }
+}
+
+/// The purge transaction already owns the account and all target replica locks.
+/// PostgreSQL 18 RETURNING OLD keeps the previous object keys for the deletion outbox.
+pub(super) async fn cancel_purged_exports_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    doc_ids: &[Uuid],
+    recheck_window_secs: i64,
+) -> ApiResult<()> {
+    let cancelled = sqlx::query_as(
+        "UPDATE exports
+         SET status = 'cancelled', title = NULL, version = NULL, snapshot = NULL,
+             object_key = NULL, size_bytes = NULL, sha256 = NULL, expires_at = NULL
+         WHERE user_id = $1 AND doc_id = ANY($2)
+           AND status IN ('queued', 'running', 'completed')
+         RETURNING OLD.id, OLD.object_key",
+    )
+    .bind(user_id)
+    .bind(doc_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    release_export_resources_tx(tx, user_id, cancelled, recheck_window_secs).await
+}
+
+async fn release_export_resources_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    jobs: Vec<(Uuid, Option<String>)>,
+    recheck_window_secs: i64,
+) -> ApiResult<()> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<_> = jobs.iter().map(|(id, _)| *id).collect();
+    sqlx::query("DELETE FROM export_asset_pins WHERE export_id = ANY($1)")
+        .bind(&ids)
+        .execute(&mut **tx)
+        .await?;
+    for (_, key) in jobs {
+        if let Some(key) = key {
+            enqueue_deletion_tx(
+                tx,
+                user_id,
+                &key,
+                DeletionKind::DeleteObject,
+                None,
+                None,
+                Some(recheck_window_secs),
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }

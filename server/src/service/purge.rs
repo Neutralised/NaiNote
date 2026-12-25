@@ -164,6 +164,7 @@ async fn execute_purge_attempts(
                 response_body: &response_body,
                 idempotency_expires_at: idempotency_expires,
                 protection_until,
+                recheck_window_secs: state.config.late_write_recheck_secs,
                 now,
             })
             .await?;
@@ -172,6 +173,7 @@ async fn execute_purge_attempts(
             IdempotentCommit::Replay { status_code, body } => return Ok((status_code, body)),
             IdempotentCommit::Executed(PurgeCommitOutcome::StaleWorkspace) => continue,
             IdempotentCommit::Executed(PurgeCommitOutcome::Committed) => {
+                state.deletion_worker_wake.notify_one();
                 for rep_id in note_replica_ids {
                     state.cache.remove(user_id, rep_id);
                 }

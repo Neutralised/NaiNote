@@ -823,10 +823,10 @@ async fn bucket_owner_sentinel_prevents_switched_empty_database_from_deleting_du
     .await;
 }
 
-/// Thin `ObjectStore` wrapper allowing a test to deterministically pause `stream_for_verification`
-/// for longer than `worker_lease_secs` to prove heartbeat renewal and `verifying`-stage cancellation.
+/// Pause verification or inject a single transient read error against a real S3 bucket.
 struct GatedObjectStore {
     inner: Arc<S3ObjectStore>,
+    fail_next_verification: AtomicBool,
     pause_verification: AtomicBool,
     entered_verification: Notify,
     release_verification: Notify,
@@ -836,6 +836,7 @@ impl GatedObjectStore {
     fn new(inner: Arc<S3ObjectStore>) -> Arc<Self> {
         Arc::new(Self {
             inner,
+            fail_next_verification: AtomicBool::new(false),
             pause_verification: AtomicBool::new(false),
             entered_verification: Notify::new(),
             release_verification: Notify::new(),
@@ -901,6 +902,9 @@ impl ObjectStore for GatedObjectStore {
         &self,
         key: &str,
     ) -> Result<VerifiedObjectStream, ObjectStoreError> {
+        if self.fail_next_verification.swap(false, Ordering::AcqRel) {
+            return Err(ObjectStoreError::Transient("interrupted GetObject".into()));
+        }
         let res = self.inner.stream_for_verification(key).await;
         if self.pause_verification.load(Ordering::Acquire) {
             self.entered_verification.notify_waiters();
@@ -923,6 +927,70 @@ impl ObjectStore for GatedObjectStore {
     ) -> Result<Vec<MultipartUploadEntry>, ObjectStoreError> {
         self.inner.list_multipart_uploads(prefix).await
     }
+}
+
+#[tokio::test]
+async fn verification_can_retry_after_the_last_multipart_completion_attempt() {
+    use server::service::uploads::{CreateUploadRequest, create_upload};
+
+    run_test_with_object_wrapper(
+        default_test_config(),
+        |s3| {
+            let gate = GatedObjectStore::new(s3);
+            gate.fail_next_verification.store(true, Ordering::Release);
+            gate
+        },
+        |app| async move {
+            let user = app
+                .create_user("retry@example.com", "retry-pass", 32 * 1024 * 1024)
+                .await;
+            let (_, token, _) = app.login_native("retry@example.com", "retry-pass").await;
+            let mut jpg = fixture_large_icc_jpeg_bytes();
+            jpg.resize(app.state.config.upload_part_size as usize + 1, 0);
+            let hash = AssetHash::digest(&jpg);
+            let size = jpg.len() as u64;
+            let upload = create_upload(
+                &app.state,
+                user,
+                CreateUploadRequest {
+                    hash,
+                    size,
+                    media_type: MediaType::Jpeg,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(upload.part_count, Some(2));
+            let id = upload.upload_id.unwrap();
+            let pool = app.state.store.pool();
+            // Recover after S3 assembled the object but the completion response was lost.
+            // The next claim is the fifth attempt. Only the first GetObject will fail.
+            let key: String =
+                sqlx::query_scalar("SELECT staging_object_key FROM uploads WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            app.s3
+                .put_object(&key, jpg.into(), "image/jpeg")
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE uploads SET status = 'completing', attempt_count = 4 WHERE id = $1",
+            )
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+
+            let result = app.wait_upload_terminal(&token, &id.to_string()).await;
+            assert_eq!(result["status"], "ready", "{result}");
+            assert_eq!(result["asset"]["hash"], hash.to_hex());
+            let quota = app.state.store.get_quota(user).await.unwrap();
+            assert_eq!((quota.used_bytes, quota.reserved_bytes), (size as i64, 0));
+        },
+    )
+    .await;
 }
 
 #[tokio::test]

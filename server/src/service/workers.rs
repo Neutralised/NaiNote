@@ -233,7 +233,11 @@ async fn handle_claimed_upload(state: &Arc<AppState>, mut task: ClaimedUploadTas
             .advance_upload_to_verifying(task.upload_id, task.lease_id, lease_secs)
             .await
         {
-            Ok(true) => task.status = "verifying".into(),
+            Ok(true) => {
+                task.status = "verifying".into();
+                // The current lease starts the first verification attempt.
+                task.attempt_count = 1;
+            }
             Ok(false) => {
                 // If the session was cancelled or expired while `CompleteMultipartUpload` was running,
                 // self-report late object cleanup so the newly assembled object cannot linger.

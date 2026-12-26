@@ -61,7 +61,7 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
         actions.pending[id] = true
         js("flush(${++detachTicket})")
     }
-    fun update(section: MarkdownSection, tools: BlockBrush, pick: () -> Unit) {
+    fun update(tools: BlockBrush, pick: () -> Unit) {
         attached = true
         choose = pick
         if (!ready) return
@@ -74,7 +74,12 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
             brush = tools
             js("brush(${!tools.tools.erasing},${tools.color.toLong() and 0xffffffffL},${tools.tools.brush.baseWidth})")
         }
-        if (section.content !== client.blocks || !reader.version.contentEquals(sentVersion)) publish(section, false)
+        // AndroidView may still hold the previous composition when the save callback
+        // acknowledges a patch. Never pair that stale section with the new version.
+        if (!reader.version.contentEquals(sentVersion)) {
+            val currentSection = reader.document?.units?.find { it.unitId == id } as? MarkdownSection ?: return
+            publish(currentSection, false)
+        }
     }
     private fun publish(section: MarkdownSection, ack: Boolean, patch: String? = null) {
         val reload = client.blocks !== section.content || sentVersion == null
@@ -157,8 +162,8 @@ internal fun EditorSurface(actions: Chapters, section: MarkdownSection) {
     }
     val brush = LocalBlockBrush.current
     val loaded = actions.ready[id]
-    AndroidView(factory = { editor.view }, modifier = Modifier.fillMaxWidth().height(420.dp).imePadding(),
+    AndroidView(factory = { editor.view }, modifier = Modifier.fillMaxWidth().imePadding().height(420.dp),
         onRelease = { editor.detach() }, update = {
-            if (loaded == true) editor.update(section, brush) { picker.launch(arrayOf("image/png", "image/jpeg", "image/webp")) }
+            if (loaded == true) editor.update(brush) { picker.launch(arrayOf("image/png", "image/jpeg", "image/webp")) }
         })
 }

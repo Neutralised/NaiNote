@@ -617,7 +617,7 @@ defineExpose({ flush, focus: () => editor?.focus() })
 .md .inline-preview img {
   filter: invert(1);
   max-width: 100%;
-  max-height: 32vh;
+  max-height: 8em;
   object-fit: contain;
 }
 .md .block-preview {

@@ -12,7 +12,6 @@ import app.nainote.data.pdf.MAX_PDF_BYTES
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.unit.dp
@@ -24,7 +23,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.window.Dialog
 import org.json.JSONArray
 import java.io.ByteArrayInputStream
@@ -119,23 +119,30 @@ internal fun ChapterLayout(root: File, blocks: JSONArray, done: (String, Int, In
                            cancel: () -> Unit) {
     val onDone by rememberUpdatedState(done)
     val onError by rememberUpdatedState(error)
+    val context = LocalContext.current
+    // Pagination only needs JavaScript and local assets. Keep it out of the
+    // dialog's view tree so it cannot take input focus or cover the controls.
+    DisposableEffect(root, blocks) {
+        val sink = PdfSink(root, { hash, count, warnings -> onDone(hash, count, warnings) }, { onError(it) })
+        val layout = WebView(context).apply {
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            settings.blockNetworkLoads = true
+            settings.javaScriptEnabled = true
+            webViewClient = LayoutClient(context.applicationContext, blocks)
+            addJavascriptInterface(sink, "NativeLayout")
+            loadUrl("$origin/layout.html")
+        }
+        onDispose {
+            sink.close()
+            layout.destroy()
+        }
+    }
     Dialog(onDismissRequest = cancel) {
         Surface {
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, modifier = Modifier.padding(16.dp)) {
                 Text("正在本机排版…", Modifier.weight(1f))
                 TextButton(onClick = cancel) { Text("取消") }
-                val sink = remember { PdfSink(root, { hash, count, warnings -> onDone(hash,count,warnings) }, { onError(it) }) }
-                AndroidView(modifier = Modifier.size(1.dp), factory = { context ->
-                    WebView(context).apply {
-                        settings.allowFileAccess = false
-                        settings.allowContentAccess = false
-                        settings.blockNetworkLoads = true
-                        settings.javaScriptEnabled = true
-                        webViewClient = LayoutClient(context.applicationContext, blocks)
-                        addJavascriptInterface(sink, "NativeLayout")
-                        loadUrl("$origin/layout.html")
-                    }
-                }, onRelease = { sink.close(); it.destroy() })
             }
         }
     }

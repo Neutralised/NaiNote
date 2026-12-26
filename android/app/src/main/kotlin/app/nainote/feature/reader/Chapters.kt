@@ -9,6 +9,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import app.nainote.data.core.PageOp
 import app.nainote.data.core.ReaderSession
@@ -113,6 +115,14 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
 internal fun ChapterCard(number: Int, section: MarkdownSection, note: NoteView, busy: Boolean) {
     val actions = LocalChapters.current ?: return
     val locked = busy || actions.pending[section.unitId] == true
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    // Release native focus before removing an AndroidView. Otherwise the system
+    // searches the LazyColumn for another focus target during applyChanges.
+    fun leaveEditor() {
+        keyboard?.hide()
+        focus.clearFocus(force = true)
+    }
     val expanded = actions.expanded(section)
     val fixed = actions.fixed(section)
     var confirm by remember(section) { mutableStateOf(false) }
@@ -121,8 +131,9 @@ internal fun ChapterCard(number: Int, section: MarkdownSection, note: NoteView, 
     Surface(Modifier.widthIn(max = 760.dp).fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
         Column(Modifier.padding(12.dp)) {
             Row(Modifier.horizontalScroll(rememberScrollState())) {
-                TextButton(enabled = !locked, onClick = { actions.toggle(section) }) { Text((if (number == 0) "篇首批注" else "第 $number 页批注") + if (expanded) " · 收起" else " · 展开") }
+                TextButton(enabled = !locked, onClick = { leaveEditor(); actions.toggle(section) }) { Text((if (number == 0) "篇首批注" else "第 $number 页批注") + if (expanded) " · 收起" else " · 展开") }
                 FilledTonalButton(onClick = {
+                    leaveEditor()
                     if (!expanded) actions.toggle(section)
                     when {
                         fixed -> actions.switch(section)
@@ -133,7 +144,7 @@ internal fun ChapterCard(number: Int, section: MarkdownSection, note: NoteView, 
                 }, enabled = !locked) { Text(if (fixed) "编辑 Markdown" else if (section.stale) "重新排版并手写" else "切换到手写") }
                 var moving by remember { mutableStateOf(false) }
                 Box {
-                    TextButton(enabled = !locked, onClick = { moving = true }) { Text("移动") }
+                    TextButton(enabled = !locked, onClick = { leaveEditor(); moving = true }) { Text("移动") }
                     DropdownMenu(moving, { moving = false }) {
                         for (i in 0..note.sheets.size) DropdownMenuItem({ Text(if (i == 0) "篇首" else "第 $i 页后") }, {
                             moving = false
@@ -141,7 +152,7 @@ internal fun ChapterCard(number: Int, section: MarkdownSection, note: NoteView, 
                         })
                     }
                 }
-                TextButton(enabled = !locked, onClick = { actions.send(edit("delete")) }) { Text("删除批注") }
+                TextButton(enabled = !locked, onClick = { leaveEditor(); actions.send(edit("delete")) }) { Text("删除批注") }
             }
             if (fixed) return@Column
             if (expanded) EditorSurface(actions, section)

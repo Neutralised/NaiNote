@@ -112,7 +112,9 @@ export function instant(o: Options): Surface {
   let frame = 0
   function image(tex: string, display: boolean, img = document.createElement('img')) {
     const key = display + tex
-    const result = formulas.get(key) ?? typeset(tex, display)
+    const result = formulas.get(key) ??
+      (editing?.display === display && previewSource === tex ? liveResult : undefined) ??
+      typeset(tex, display)
     img.alt = tex
     // MathJax uses 1000 SVG units per em. Intrinsic SVG ex sizes in <img>
     // are otherwise independent of the editor's font and accessibility zoom.
@@ -149,19 +151,19 @@ export function instant(o: Options): Surface {
     return f.display || view.state.doc.textContent.slice(f.from - 3, f.from - 1) === '\\(' ? 2 : 1
   }
   // Preserve the live widget across keystrokes and the following autosave projection.
-  let displayPreview: HTMLElement | undefined
+  let activePreview: HTMLElement | undefined
+  let liveResult: ReturnType<typeof typeset> | undefined
   let previewSource: string | undefined
   function previewFor(f: Formula, tex: string) {
-    if (f.display && displayPreview && previewSource === tex) return displayPreview
-    const preview = (f.display && displayPreview) || document.createElement('span')
+    if (activePreview && previewSource === tex) return activePreview
+    const preview = activePreview ?? document.createElement('span')
     if (!preview.className) {
       preview.className = f.display ? 'live-math block-preview' : 'live-math'
       preview.setAttribute('aria-label', '公式预览')
     }
-    if (f.display) {
-      displayPreview = preview
-      previewSource = tex
-    }
+    activePreview = preview
+    liveResult = undefined
+    previewSource = tex
     if (!tex.trim()) {
       f.last = undefined
       preview.textContent = '输入 LaTeX 公式'
@@ -171,7 +173,9 @@ export function instant(o: Options): Surface {
     preview.querySelector('mark')?.remove()
     try {
       // Update the same SVG image without detaching the preview or moving the caret.
-      f.last = image(tex, f.display, current).img
+      const rendered = image(tex, f.display, current)
+      liveResult = rendered.result
+      f.last = rendered.img
       f.last.removeAttribute('title')
       if (!current) preview.replaceChildren(f.last)
     } catch (e) {
@@ -197,9 +201,11 @@ export function instant(o: Options): Surface {
   // Only the active formula changes between frames. Neither its preview nor
   // diagnostic text enters the document, undo stack or sync payload.
   function present() {
-    resize.disconnect()
-    bubble?.remove()
-    bubble = undefined
+    if (bubble && bubble !== activePreview) {
+      resize.disconnect()
+      bubble.remove()
+      bubble = undefined
+    }
     visible = decorations
     if (editing) {
       const { from, to, display } = editing
@@ -229,9 +235,11 @@ export function instant(o: Options): Surface {
           if (from < to) active.push(Decoration.inline(from, to, { class: 'inline-source' }))
           bubble = preview
           bubble.classList.add('inline-preview')
-          o.root.append(bubble)
-          resize.observe(o.root)
-          resize.observe(bubble)
+          if (!bubble.isConnected) {
+            o.root.append(bubble)
+            resize.observe(o.root)
+            resize.observe(bubble)
+          }
         } else {
           active.push(
             Decoration.inline(start, end, { class: 'live-source block-source' }),
@@ -266,12 +274,18 @@ export function instant(o: Options): Surface {
   }
   function redraw() {
     cancelAnimationFrame(frame)
-    frame = requestAnimationFrame(present)
+    frame = requestAnimationFrame(() => {
+      // Transaction mapping already moved both widgets and the source span.
+      if (editing?.display && activePreview?.isConnected) {
+        previewFor(editing, view.state.doc.textContent.slice(editing.from - 1, editing.to - 1))
+      } else present()
+    })
   }
   function stopEditing() {
     if (!editing) return
     editing = undefined
-    displayPreview = undefined
+    activePreview = undefined
+    liveResult = undefined
     previewSource = undefined
     redraw()
   }
@@ -633,13 +647,14 @@ export function instant(o: Options): Surface {
       }
     })
     for (const key of formulas.keys()) if (!used.has(key)) formulas.delete(key)
-    decorations = DecorationSet.create(view.state.doc, items)
     if (
       editing &&
       !editing.display &&
       !items.some((d) => d.spec.inlineMath && d.from === editing!.from && d.to === editing!.to)
     )
-      editing = undefined
+      stopEditing()
+    // create consumes the input array, replacing nested decorations with null.
+    decorations = DecorationSet.create(view.state.doc, items)
     inlineAtCaret()
     cancelAnimationFrame(frame)
     present()

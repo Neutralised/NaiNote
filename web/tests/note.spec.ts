@@ -1076,3 +1076,30 @@ test('display math survives a saved empty pair, typing, Enter and full-row hit t
   }
   await expect(area).toContainText('下方正文')
 })
+
+test('inline formula stays editable across autosave and reopens with the new value', async ({page}) => {
+  await blank(page)
+  await page.getByText('＋ 篇首批注').click()
+  const area = page.getByLabel('即时编辑正文')
+  await area.focus()
+  await page.keyboard.insertText('给定一个长为$n$的序列')
+  await area.locator('.equation').click()
+  const saved = page.locator('.bar fieldset').evaluate(el => new Promise<void>(resolve => {
+    const observer = new MutationObserver(records => {
+      if (!records.some(record => record.oldValue !== null)) return
+      observer.disconnect()
+      resolve()
+    })
+    observer.observe(el, {attributeFilter: ['disabled'], attributeOldValue: true})
+  }))
+  await page.keyboard.insertText('n + 1')
+  await expect(page.locator('.inline-preview img')).toHaveAttribute('alt', 'n + 1')
+  await saved
+  await expect(page.locator('.md [role=alert]')).toHaveCount(0)
+  await expect(page.locator('.inline-preview img')).toBeVisible()
+  await page.keyboard.press('Control+End')
+  await expect(area.locator('img.equation')).toHaveAttribute('alt', 'n + 1')
+  await page.reload()
+  await page.locator('button.recent').first().click()
+  await expect(area.locator('img.equation')).toHaveAttribute('alt', 'n + 1')
+})

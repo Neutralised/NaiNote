@@ -45,7 +45,6 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
         }
     }
     val editors = mutableMapOf<String, ChapterEditor>()
-    val ready = mutableStateMapOf<String, Boolean>()
     val pending get() = reader.pendingChapters
     var focus by mutableStateOf<String?>(null)
     fun open(after: String?) {
@@ -59,7 +58,7 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
         reader.editPage(PageOp.Markdown(reader.version) { action.toString() }, onError = report) { report("批注已保存") }
     }
     fun release(id: String) {
-        if (pending[id]!=true) { ready.remove(id); editors.remove(id)?.close() }
+        if (pending[id] != true) editors.remove(id)?.close()
     }
     fun close() { editors.values.forEach { it.close() }; editors.clear() }
     @Composable
@@ -131,7 +130,7 @@ internal fun ChapterCard(number: Int, section: MarkdownSection, note: NoteView, 
     Surface(Modifier.widthIn(max = 760.dp).fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
         Column(Modifier.padding(12.dp)) {
             Row(Modifier.horizontalScroll(rememberScrollState())) {
-                TextButton(enabled = !locked, onClick = { leaveEditor(); actions.toggle(section) }) { Text((if (number == 0) "篇首批注" else "第 $number 页批注") + if (expanded) " · 收起" else " · 展开") }
+                TextButton(enabled = !locked, onClick = { leaveEditor(); actions.toggle(section) }) { Text((if (expanded) "▾ " else "▸ ") + (if (number == 0) "篇首批注" else "第 $number 页批注") + if (expanded) " · 收起" else " · 展开") }
                 FilledTonalButton(onClick = {
                     leaveEditor()
                     if (!expanded) actions.toggle(section)

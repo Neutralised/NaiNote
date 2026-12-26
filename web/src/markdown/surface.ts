@@ -11,6 +11,7 @@ import {
 } from '@codemirror/view'
 import { defaultKeymap } from '@codemirror/commands'
 import { markdown } from '@codemirror/lang-markdown'
+import { codeColors } from './code'
 import { typeset } from '../math'
 import { atomic, sourceOffset, type Document, type Selection } from './document'
 
@@ -74,6 +75,7 @@ export function instant(o: Options): Surface {
   const body = schema.node('body', null, o.doc.text ? schema.text(o.doc.text) : undefined)
   const doc = schema.node('doc', null, body)
   const range = (s: Selection) => TextSelection.create(doc, s.anchor + 1, s.head + 1)
+  const colors = codeColors()
   let decorations = DecorationSet.empty
   type Formula = { from: number; to: number; display: boolean; last?: HTMLImageElement }
   let editing: Formula | undefined
@@ -112,7 +114,8 @@ export function instant(o: Options): Surface {
   let frame = 0
   function image(tex: string, display: boolean, img = document.createElement('img')) {
     const key = display + tex
-    const result = formulas.get(key) ??
+    const result =
+      formulas.get(key) ??
       (editing?.display === display && previewSource === tex ? liveResult : undefined) ??
       typeset(tex, display)
     img.alt = tex
@@ -335,6 +338,18 @@ export function instant(o: Options): Surface {
           )
         )
           stopEditing()
+        const code = (event.target as Element).closest('.fenced')
+        if (code && code.textContent === '\n') {
+          event.preventDefault()
+          v.dispatch(
+            v.state.tr.setSelection(
+              TextSelection.create(v.state.doc, v.posAtDOM(code.firstChild!, 0)),
+            ),
+          )
+          v.focus()
+          document.getSelection()?.collapse(code.firstChild!, 0)
+          return true
+        }
         // Chromium snaps clicks below the last line into zero-size TeX source.
         // Put the caret past the closing delimiter without editing on click.
         if (
@@ -429,6 +444,14 @@ export function instant(o: Options): Surface {
         return true
       }
       if (e.key !== 'Enter') return false
+      const code = visible.find(v.state.selection.from, v.state.selection.to, (s) => s.code)[0]
+      if (code && (e.ctrlKey || e.metaKey)) {
+        const after = code.to + code.spec.fence
+        const tr = v.state.tr
+        if (tr.doc.textContent[after - 1] !== '\n') tr.insertText('\n', after, after)
+        v.dispatch(tr.setSelection(TextSelection.create(tr.doc, after + 1)).scrollIntoView())
+        return true
+      }
       if (editing && (e.ctrlKey || e.metaKey)) {
         finish()
         return true
@@ -545,7 +568,6 @@ export function instant(o: Options): Surface {
             b + 1,
             { class: cls, style, title },
             {
-              code: cls === 'fenced',
               display: cls === 'tex-source display-tex',
               inlineMath:
                 cls === 'tex-source' ? (projection.text.slice(a - 2, a) === '\\(' ? 2 : 1) : 0,
@@ -615,13 +637,51 @@ export function instant(o: Options): Surface {
         widget(end, o.object(i), 'object:' + b.id)
         return
       }
+      if (b.kind === 'codeBlock') {
+        // Include the closing line break so even an empty block owns a real caret stop.
+        const from = p.syntax[0][1],
+          to = p.syntax[1][0] + 1
+        const language = b.style.language ?? ''
+        inline(start, from, 'syntax fence')
+        inline(to, end, 'syntax fence')
+        items.push(
+          Decoration.inline(
+            from + 1,
+            to + 1,
+            { class: 'fenced', 'data-language': language },
+            { code: true, fence: end - to, inclusiveStart: true },
+          ),
+        )
+        const label = document.createElement('input')
+        label.className = 'code-language'
+        label.setAttribute('aria-label', '代码语言')
+        label.placeholder = '纯文本'
+        label.title = '代码语言 · Ctrl+Enter 离开代码块'
+        label.value = language
+        label.readOnly = !o.writable
+        label.onkeydown = (e) => {
+          if (e.isComposing) return
+          if (e.key === 'Escape') label.value = language
+          if (e.key === 'Escape' || e.key === 'Enter') label.blur()
+        }
+        label.onchange = () => {
+          if (!o.writable || label.value === language) return
+          const pos = view.posAtDOM(
+            label.parentNode!,
+            Array.prototype.indexOf.call(label.parentNode!.childNodes, label),
+          )
+          const code = decorations.find(pos - (end - to), pos, (s) => s.code)[0]
+          if (code)
+            view.dispatch(
+              view.state.tr.insertText(label.value, code.from - 1 - language.length, code.from - 1),
+            )
+        }
+        widget(end, label, `language:${b.id}:${language}:${end - to}`)
+        return
+      }
       for (const [a, z] of p.syntax) inline(a, z, 'syntax')
       if (b.kind === 'mathBlock') {
         equation(start + 2, end - 2, b.text, true)
-        return
-      }
-      if (b.kind === 'codeBlock') {
-        inline(p.syntax[0][1], p.syntax.at(-1)![0], 'fenced')
         return
       }
       if (b.style.level) inline(start, end, 'heading', `font-size:${30 - b.style.level * 2}px`)
@@ -658,6 +718,7 @@ export function instant(o: Options): Surface {
     inlineAtCaret()
     cancelAnimationFrame(frame)
     present()
+    colors.paint(view.dom)
   }
   refresh(o.doc)
   return {
@@ -699,6 +760,7 @@ export function instant(o: Options): Surface {
       cancelAnimationFrame(frame)
       resize.disconnect()
       bubble?.remove()
+      colors.clear()
       view.destroy()
     },
   }

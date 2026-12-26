@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.view.doOnDetach
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.nainote.data.core.PageOp
@@ -27,7 +28,7 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
     private val reader = actions.reader
     private val client = LayoutClient(context.applicationContext, requireNotNull(initial.content))
     private val main = Handler(Looper.getMainLooper())
-    private var ready = false
+    private var ready by mutableStateOf(false)
     private var closed = false
     private var attached = true
     private var detachTicket = 0
@@ -52,9 +53,14 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
         if (closed) return
         closed = true
         view.removeJavascriptInterface("NativeEditor")
-        view.destroy()
+        if (view.isAttachedToWindow) view.doOnDetach { view.destroy() } else view.destroy()
+    }
+    fun attach(): WebView {
+        attached = true
+        return view
     }
     fun detach() {
+        if (closed || !attached) return
         attached = false
         choose = null
         if (!ready) return actions.release(id)
@@ -62,7 +68,6 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
         js("flush(${++detachTicket})")
     }
     fun update(tools: BlockBrush, pick: () -> Unit) {
-        attached = true
         choose = pick
         if (!ready) return
         val current = reader.ink.canUndo to reader.ink.canRedo
@@ -100,7 +105,6 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
             this@ChapterEditor.ready = true
             val section = reader.document?.units?.find { it.unitId == id } as? MarkdownSection ?: return@ui
             publish(section, false)
-            actions.editors[id]?.let { actions.ready[id] = true }
         }
         @JavascriptInterface fun dirty(value: Boolean) = ui {
             if (value) actions.pending[id] = true else {
@@ -150,9 +154,9 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
 internal fun EditorSurface(actions: Chapters, section: MarkdownSection) {
     val context = LocalContext.current
     val id = section.unitId
-    val editor = remember(actions, id) { actions.editors.getOrPut(id) { ChapterEditor(context, actions, section) } }
     val scope = rememberCoroutineScope()
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val editor = actions.editors[id] ?: return@rememberLauncherForActivityResult
         if (uri == null) editor.picked(null) else scope.launch {
             try {
                 editor.picked(withContext(Dispatchers.IO) { importImage(context.applicationContext, uri) })
@@ -161,9 +165,16 @@ internal fun EditorSurface(actions: Chapters, section: MarkdownSection) {
         }
     }
     val brush = LocalBlockBrush.current
-    val loaded = actions.ready[id]
-    AndroidView(factory = { editor.view }, modifier = Modifier.fillMaxWidth().imePadding().height(420.dp),
-        onRelease = { editor.detach() }, update = {
-            if (loaded == true) editor.update(brush) { picker.launch(arrayOf("image/png", "image/jpeg", "image/webp")) }
-        })
+    // LazyColumn may retain a composition after releasing its AndroidView. Acquire
+    // the editor in factory, never remember a WebView past its owner's lifetime.
+    AndroidView(
+        factory = { actions.editors.getOrPut(id) { ChapterEditor(it, actions, section) }.attach() },
+        modifier = Modifier.fillMaxWidth().imePadding().height(420.dp),
+        onRelease = { view -> actions.editors[id]?.takeIf { it.view === view }?.detach() },
+        update = { view ->
+            actions.editors[id]?.takeIf { it.view === view }?.update(brush) {
+                picker.launch(arrayOf("image/png", "image/jpeg", "image/webp"))
+            }
+        },
+    )
 }

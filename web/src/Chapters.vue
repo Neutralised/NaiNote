@@ -86,6 +86,7 @@ onBeforeUnmount(() => {
       <details v-if="!s.deleted" open @toggle="flush">
         <summary>
           {{ index < 0 ? '篇首批注' : `第 ${index + 1} 页批注` }}
+          <span class="fold"></span>
         </summary>
         <ChapterMode
           :flush="flushAll"
@@ -170,8 +171,7 @@ onBeforeUnmount(() => {
           <div>
             <strong>{{
               r.blocks.find((b) => b.text.trim())?.text.slice(0, 48) || '空白批注'
-            }}</strong
-            ><small
+            }}</strong><small
               >{{
                 r.after ? `第 ${view.pages.findIndex((p) => p.id === r.after) + 1} 页后` : '篇首'
               }}
@@ -247,6 +247,12 @@ details {
   container-type: inline-size;
   margin-bottom: 8px;
   border: 1px solid var(--line);
+}
+summary .fold::after {
+  content: ' · 展开';
+}
+details[open] > summary .fold::after {
+  content: ' · 收起';
 }
 summary {
   cursor: pointer;

@@ -157,9 +157,20 @@ async function persist() {
       if (composing) return false
       if (editor.read() === submitted) {
         changed(false)
-        if (editor.read() !== doc.value.text)
-          mount(editor.selection(), host.value!.contains(document.activeElement))
-        else editor.refresh(doc.value)
+        if (editor.read() !== doc.value.text) {
+          let selection = editor.selection()
+          // The core normalizes adjacent fences to a block with one editable line.
+          const empty = doc.value.parts.find(
+            (p) =>
+              p.block.kind === 'codeBlock' &&
+              !p.block.text &&
+              selection.head === p.end - 1 &&
+              selection.head === selection.anchor,
+          )
+          if (empty && !mode.value)
+            selection = { anchor: empty.syntax[0][1], head: empty.syntax[0][1] }
+          mount(selection, host.value!.contains(document.activeElement))
+        } else editor.refresh(doc.value)
       }
     } catch (e) {
       issue.value = String(e)
@@ -718,15 +729,55 @@ defineExpose({ flush, focus: () => editor?.focus() })
   color: #096259;
   text-decoration: underline;
 }
-.md .code,
-.md .fenced {
+.md .code {
   background: #edf3f1;
   font-family: monospace;
 }
+.md .fence {
+  display: none;
+}
 .md .fenced {
+  display: block;
+  margin: 12px 0 6px;
+  padding: 10px 14px;
+  min-height: 48px;
+  border: 1px solid #e3e8ed;
+  border-radius: 5px;
+  background: #f8f8f9;
+  color: #1c222a;
+  font:
+    16px/1.6 Consolas,
+    'Liberation Mono',
+    monospace;
+  tab-size: 4;
+  white-space: pre-wrap;
+}
+.md .code-language {
   display: inline-block;
-  min-width: 90%;
-  padding: 10px;
+  width: min(10em, 50%);
+  margin-left: max(50%, 100% - 10em);
+  padding: 3px 8px;
+  font:
+    14px/1.5 Consolas,
+    monospace;
+  text-align: center;
+  color: #384646;
+  background: #f8f8f9;
+  border: 1px solid #edf0f2;
+  border-radius: 4px;
+  box-shadow: 0 1px 1px #20394642;
+}
+.md ::highlight(nn-keyword) {
+  color: #9907ac;
+}
+.md ::highlight(nn-string) {
+  color: #166749;
+}
+.md ::highlight(nn-value) {
+  color: #2043bc;
+}
+.md ::highlight(nn-comment) {
+  color: #626e80;
 }
 .md .equation {
   max-width: 100%;

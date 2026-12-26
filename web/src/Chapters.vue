@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { nextTick, ref, shallowRef } from 'vue'
 import { argbToCss } from './ink'
+import LayoutPreview from './LayoutPreview.vue'
 import Embedded from './Embedded.vue'
 import type { Client, Chapter, View, Paragraph, Edit, Intent } from './types'
 const props = defineProps<{
@@ -17,6 +18,7 @@ const props = defineProps<{
   save: (e: Edit) => Promise<boolean>
 }>()
 const emit = defineEmits<{ drawing: [boolean] }>()
+const preview = shallowRef<Chapter>()
 const kind = ref(''),
   content = ref(''),
   lang = ref(''),
@@ -133,6 +135,12 @@ function runs(b: Paragraph) {
 </script>
 <template>
   <div class="chapters">
+    <LayoutPreview
+      v-if="preview"
+      :blocks="preview.blocks"
+      :image="(key) => client.image(key)"
+      @close="preview = undefined"
+    />
     <template v-for="s in items" :key="s.id">
       <button v-if="s.deleted" :disabled="busy" @click="send({ op: 'restore', id: s.id })">
         恢复批注 · {{ s.blocks[0]?.text.slice(0, 18) }}
@@ -142,6 +150,7 @@ function runs(b: Paragraph) {
           {{ index < 0 ? '篇首批注' : `第 ${index + 1} 页批注` }}
         </summary>
         <div class="actions">
+          <button class="preview" :disabled="busy" @click="preview = s">预览整章排版</button>
           <select
             aria-label="移动批注"
             :value="s.after ?? ''"
@@ -375,6 +384,11 @@ summary {
 .quote {
   padding-left: 14px;
   border-left: 3px solid #72ad9e;
+}
+.preview {
+  margin-right: auto;
+  color: var(--green);
+  background: #e6f4ef;
 }
 .actions {
   justify-content: flex-end;

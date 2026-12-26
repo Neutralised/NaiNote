@@ -188,3 +188,30 @@ androidComponents.onVariants { variant ->
     variant.sources.jniLibs!!.addGeneratedSourceDirectory(buildSharedCore, BuildSharedCore::libs)
     variant.sources.kotlin!!.addGeneratedSourceDirectory(buildSharedCore, BuildSharedCore::bindings)
 }
+
+// Package the same offline typesetter as the browser and desktop. No network at runtime.
+abstract class BuildLayout : DefaultTask() {
+    @get:Inject abstract val processes: ExecOperations
+    @get:Internal abstract val web: DirectoryProperty
+    @get:InputFiles abstract val sources: ConfigurableFileCollection
+    @get:OutputDirectory abstract val assets: DirectoryProperty
+
+    @TaskAction fun build() {
+        processes.exec {
+            workingDir(web)
+            val pnpm = if (System.getProperty("os.name").startsWith("Windows")) "pnpm.cmd" else "pnpm"
+            commandLine(pnpm, "exec", "vite", "build", "--mode", "android", "--emptyOutDir",
+                "--outDir", assets.dir("layout").get().asFile.absolutePath)
+        }
+    }
+}
+val buildLayout = tasks.register<BuildLayout>("buildLayout") {
+    web.set(rootProject.layout.projectDirectory.dir("../web"))
+    sources.from(web.get().asFileTree.matching {
+        include("src/**", "layout.html", "vite.config.ts", "package.json", "pnpm-lock.yaml")
+    })
+    assets.set(layout.buildDirectory.dir("generated/layoutAssets"))
+}
+androidComponents.onVariants { variant ->
+    variant.sources.assets!!.addGeneratedSourceDirectory(buildLayout, BuildLayout::assets)
+}

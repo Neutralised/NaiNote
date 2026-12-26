@@ -360,3 +360,29 @@ fn hidden_ink_merges_and_image_limits_apply_before_mutation() -> Result<()> {
     assert_eq!(left.replica().markdown()?[0].blocks[1].ink.len(), 1);
     Ok(())
 }
+
+#[test]
+fn typesetting_preserves_math_delimiters_and_currency() -> Result<()> {
+    let mut n = NoteDoc::new()?;
+    apply(
+        &mut n,
+        Insert {
+            after: None,
+            text: r"$10 to $20, \$a and \$b
+$ x^2 $ and $y$
+$$a*b*c$$
+\[a*b*c\]
+\(a*b*c\)"
+                .into(),
+        },
+    )?;
+    let blocks = &n.replica().markdown()?[0].blocks;
+    assert_eq!(blocks[0].text, "$10 to $20, $a and $b");
+    assert!(blocks[0].spans.is_empty());
+    assert_eq!(blocks[1].text, "x^2 and y");
+    assert_eq!(blocks[1].spans.len(), 2);
+    assert_eq!(blocks[2].text, "$$a*b*c$$");
+    assert_eq!(blocks[3].text, r"\[a*b*c\]");
+    assert_eq!(blocks[4].text, r"\(a*b*c\)");
+    Ok(())
+}

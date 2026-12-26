@@ -253,8 +253,38 @@ fn insert_text(flow: &LoroText, pos: usize, text: &str, fresh: bool) -> Result<u
         ("*", "italic"),
     ];
     while !rest.is_empty() {
+        if let Some(tail) = rest.strip_prefix(r"\$") {
+            plain.push('$');
+            offset += 1;
+            rest = tail;
+            continue;
+        }
+        // Keep display math and backslash delimiters intact for the typesetter.
+        // Otherwise the inner $...$ or a pair of * operators becomes an inline mark.
+        if let Some(literal) = [("$$", "$$"), (r"\[", r"\]"), (r"\(", r"\)")]
+            .iter()
+            .find_map(|(open, close)| {
+                let (_, tail) = rest.strip_prefix(open)?.split_once(close)?;
+                Some(&rest[..rest.len() - tail.len()])
+            })
+        {
+            plain.push_str(literal);
+            offset += literal.chars().count();
+            rest = &rest[literal.len()..];
+            continue;
+        }
         let matched = tokens.iter().find_map(|&(token, mark)| {
             let (inner, tail) = rest.strip_prefix(token)?.split_once(token)?;
+            if mark == "math" {
+                // Accept balanced padding ($ x $), but not currency such as $10 to $20.
+                if inner.starts_with(char::is_whitespace) != inner.ends_with(char::is_whitespace)
+                    || inner.ends_with('\\')
+                    || tail.starts_with(|c: char| c.is_ascii_digit())
+                {
+                    return None;
+                }
+                return (!inner.trim().is_empty()).then_some((mark, inner.trim(), tail));
+            }
             (!inner.is_empty() && inner.trim() == inner).then_some((mark, inner, tail))
         });
         if let Some((mark, inner, tail)) = matched {

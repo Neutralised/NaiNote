@@ -106,12 +106,15 @@ internal class Chapters(private val reader: ReaderSession, private val report: (
 internal fun ChapterCard(number: Int, section: MarkdownSection, note: NoteView, busy: Boolean) {
     val actions = LocalChapters.current ?: return
     val blocks = section.content ?: return
+    var preview by remember(section.unitId) { mutableStateOf(false) }
+    if (preview) LayoutPreview(blocks) { preview = false }
     var expanded by rememberSaveable(section.unitId) { mutableStateOf(true) }
     fun edit(op: String) = JSONObject().put("op", op).put("id", section.unitId)
     Surface(Modifier.widthIn(max = 760.dp).fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
         Column(Modifier.padding(12.dp)) {
             Row(Modifier.horizontalScroll(rememberScrollState())) {
                 TextButton(onClick = { expanded = !expanded }) { Text((if (number == 0) "篇首批注" else "第 $number 页批注") + if (expanded) " · 收起" else " · 展开") }
+                FilledTonalButton(onClick = { preview = true }, enabled = !busy) { Text("预览整章排版") }
                 var moving by remember { mutableStateOf(false) }
                 Box {
                     TextButton(enabled = !busy, onClick = { moving = true }) { Text("移动") }

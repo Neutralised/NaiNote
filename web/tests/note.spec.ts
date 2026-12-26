@@ -697,4 +697,48 @@ test('embedded code, equation, local image and ink survive reopening', async ({p
  await expect(details.getByText('E=mc²')).toBeVisible()
  await expect(details.locator('img')).toBeVisible()
  await expect.poll(drawn).toBeTruthy()
+ await page.getByText('预览整章排版').click()
+ await expect(page.getByRole('dialog')).toContainText('1 / 2')
+ await page.getByText('返回原稿').click()
+ await expect.poll(drawn).toBeTruthy()
+})
+
+test('offline chapter preview paginates Chinese and equations without changing the note', async ({
+  page,
+  context,
+}) => {
+  await blank(page)
+  await page.getByText('＋ 页后批注').click()
+  await page.getByLabel('批注正文').fill(
+    String.raw`# 复习提纲
+价格 $10 到 $20，转义 \$a 与 \$b，` +
+      '`$code$`' +
+      String.raw`
+行内 $ x^2 $ 与 \(y=2\) 中文
+$$\frac{1}{2}$$
+\[\sqrt{x}\]
+` +
+      '复习笔记 '.repeat(600),
+  )
+  await page.getByText('保存批注', { exact: true }).click()
+  await page.evaluate(async () => {
+    await navigator.serviceWorker.ready
+    if (!navigator.serviceWorker.controller)
+      await new Promise((resolve) =>
+        navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }),
+      )
+  })
+  await context.setOffline(true)
+  await page.getByText('预览整章排版').click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('下一页', { timeout: 10000 })
+  await expect(dialog.locator('small')).toHaveCount(0)
+  expect((await dialog.getByLabel('PDF 页面').boundingBox())!.width).toBeGreaterThan(650)
+  await dialog.getByText('下一页').click()
+  await expect(dialog).toContainText('2 /')
+  await dialog.getByText('上一页').click()
+  await expect(dialog).toContainText('1 /')
+  await dialog.getByText('返回原稿').click()
+  await expect(page.getByText('复习提纲')).toBeVisible()
+  await expect(page.locator('.chapters details')).toHaveCount(1)
 })

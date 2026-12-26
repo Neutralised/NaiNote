@@ -99,6 +99,16 @@ internal fun InsertBlock(busy: Boolean, onSelect: (Boolean) -> Unit, insert: (JS
     if (issue.isNotEmpty()) Text(issue, color = MaterialTheme.colorScheme.error)
 }
 
+internal fun readImage(root: File, hash: String): Pair<ByteArray, JSONObject> {
+    require(hash.matches(Regex("[0-9a-f]{64}")))
+    val file = File(root, hash)
+    require(file.length() in 1L..IMAGE_LIMIT.toLong())
+    val data = file.readBytes()
+    val source = JSONObject(imageSource(data))
+    require(source.getString("hash") == hash)
+    return data to source
+}
+
 @Composable
 private fun LocalImage(hash: String, ratio: Float, alt: String) {
     val root = LocalContext.current.filesDir
@@ -106,12 +116,7 @@ private fun LocalImage(hash: String, ratio: Float, alt: String) {
     val image by produceState<ImageBitmap?>(null, hash) {
         value = withContext(Dispatchers.IO) {
             try {
-                require(hash.matches(Regex("[0-9a-f]{64}")))
-                val file = File(root, hash)
-                require(file.length() in 1L..IMAGE_LIMIT.toLong())
-                val data = file.readBytes()
-                val source = JSONObject(imageSource(data))
-                require(source.getString("hash") == hash)
+                val (data, source) = readImage(root, hash)
                 val options = BitmapFactory.Options()
                 val dimension = maxOf(source.getInt("width"), source.getInt("height"))
                 while (dimension / options.inSampleSize.coerceAtLeast(1) > 2048) options.inSampleSize = options.inSampleSize.coerceAtLeast(1) * 2

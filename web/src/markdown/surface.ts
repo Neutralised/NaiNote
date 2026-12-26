@@ -75,12 +75,153 @@ export function instant(o: Options): Surface {
   const doc = schema.node('doc', null, body)
   const range = (s: Selection) => TextSelection.create(doc, s.anchor + 1, s.head + 1)
   let decorations = DecorationSet.empty
-  let editing: { from: number; to: number } | undefined
-  const formulas = new Map<string, string>()
+  type Formula = { from: number; to: number; display: boolean; last?: HTMLImageElement }
+  let editing: Formula | undefined
+  let arrow = false
+  let visible = decorations
+  const formulas = new Map<string, ReturnType<typeof typeset>>()
+  let frame = 0
+  function image(tex: string, display: boolean) {
+    const key = display + tex
+    const result = formulas.get(key) ?? typeset(tex, display)
+    const img = document.createElement('img')
+    img.alt = tex
+    // MathJax uses 1000 SVG units per em. Intrinsic SVG ex sizes in <img>
+    // are otherwise independent of the editor's font and accessibility zoom.
+    img.style.width = `${result.w / 1000}em`
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(result.svg)
+    return { img, result, key }
+  }
+  function finish() {
+    if (!editing) return
+    const end = editing.to + delimiterSize(editing)
+    stopEditing()
+    view.dispatch(
+      view.state.tr.setSelection(TextSelection.create(view.state.doc, end)).scrollIntoView(),
+    )
+    view.focus()
+  }
+  function delimiterSize(f: Formula) {
+    return f.display || view.state.doc.textContent.slice(f.from - 3, f.from - 1) === '\\(' ? 2 : 1
+  }
+  function previewFor(f: Formula, tex: string) {
+    const preview = document.createElement('span')
+    preview.className = f.display ? 'live-math block-preview' : 'live-math'
+    preview.setAttribute('aria-label', '公式预览')
+    if (!tex.trim()) {
+      f.last = undefined
+      preview.textContent = '输入 LaTeX 公式'
+    } else {
+      try {
+        f.last = image(tex, f.display).img
+        preview.append(f.last)
+      } catch (e) {
+        if (f.last) {
+          const last = f.last.cloneNode() as HTMLImageElement
+          last.className = ''
+          last.title = '上一次可渲染的结果'
+          preview.append(last)
+        }
+        const message = document.createElement('mark')
+        message.className = 'math-error'
+        message.setAttribute('role', 'status')
+        message.textContent =
+          (f.last ? '上次预览 · ' : '') +
+          'Error: ' +
+          (e instanceof Error ? e.message : '公式无法排版')
+        preview.append(message)
+      }
+    }
+    return preview
+  }
+  // Only the active formula changes between frames. Neither its preview nor
+  // diagnostic text enters the document, undo stack or sync payload.
+  function present() {
+    visible = decorations
+    if (editing) {
+      const { from, to, display } = editing
+      const text = view.state.doc.textContent
+      const length = delimiterSize(editing)
+      const start = from - length,
+        end = to + length
+      if (end <= text.length + 1 && start >= 1) {
+        const tex = text.slice(from - 1, to - 1)
+        const preview = previewFor(editing, tex)
+        const inside = decorations
+          .find(start, end)
+          .filter(
+            (d) =>
+              d.from >= start &&
+              d.to <= end &&
+              (d.from !== d.to || (d.from > start && d.from < end)),
+          )
+        const active = [
+          Decoration.inline(start, end, {
+            class: display ? 'live-source block-source' : 'live-source',
+          }),
+          Decoration.widget(end, preview, {
+            side: 1,
+            ignoreSelection: true,
+            stopEvent: () => true,
+            key: `preview:${display}:${tex}`,
+          }),
+        ]
+        if (display) {
+          const done = document.createElement('button')
+          done.className = 'math-done'
+          done.textContent = '公式  ✓'
+          done.title = '完成公式编辑 (Ctrl+Enter)'
+          done.setAttribute('aria-label', '完成公式编辑')
+          done.onmousedown = (e) => e.preventDefault()
+          done.onclick = finish
+          active.push(
+            Decoration.widget(start, done, {
+              side: -1,
+              ignoreSelection: true,
+              stopEvent: () => true,
+              key: 'math-done',
+            }),
+          )
+        }
+        visible = decorations.remove(inside).add(view.state.doc, active)
+      }
+    }
+    view.setProps({ decorations: () => visible })
+  }
+  function redraw() {
+    cancelAnimationFrame(frame)
+    frame = requestAnimationFrame(present)
+  }
   function stopEditing() {
     if (!editing) return
     editing = undefined
-    view.dom.querySelectorAll('.editing-tex').forEach((n) => n.classList.remove('editing-tex'))
+    redraw()
+  }
+  function openDisplay(v: EditorView, from: number, to: number) {
+    if (editing || from !== to) return false
+    const text = v.state.doc.textContent
+    const at = from - 1
+    const open = text.slice(Math.max(0, at - 2), at)
+    if (
+      (open !== '$$' && open !== '\\[') ||
+      (at > 2 && text[at - 3] !== '\n') ||
+      (at < text.length && text[at] !== '\n')
+    )
+      return false
+    if (
+      decorations.find(from - 1, from, (s) => s.code).length ||
+      text
+        .slice(0, at)
+        .split('\n')
+        .filter((line) => line.startsWith('```')).length % 2
+    )
+      return false
+    const tr = v.state.tr.insertText('\n\n' + (open === '$$' ? '$$' : '\\]'), from, to)
+    tr.setSelection(TextSelection.create(tr.doc, from + 1))
+    v.dispatch(tr.scrollIntoView())
+    editing = { from, to: from + 2, display: true }
+    redraw()
+    return true
   }
   const view = new EditorView(o.root, {
     state: EditorState.create({ doc, selection: range(o.selection) }),
@@ -90,8 +231,30 @@ export function instant(o: Options): Surface {
       role: 'textbox',
       'aria-multiline': 'true',
     },
-    decorations: () => decorations,
+    decorations: () => visible,
     handleDOMEvents: {
+      pointerdown(v, event) {
+        arrow = false
+        if (editing && !(event.target as Element).closest('.live-source,.live-math,.math-done'))
+          stopEditing()
+        // Chromium snaps clicks below the last line into zero-size TeX source.
+        // Put the caret past the closing delimiter without editing on click.
+        if (
+          o.writable &&
+          event.target === v.dom &&
+          event.clientY >= v.dom.firstElementChild!.getBoundingClientRect().bottom
+        ) {
+          event.preventDefault()
+          v.dispatch(
+            v.state.tr.setSelection(
+              TextSelection.create(v.state.doc, v.state.doc.content.size - 1),
+            ),
+          )
+          v.focus()
+          return true
+        }
+        return false
+      },
       blur() {
         stopEditing()
         return false
@@ -106,14 +269,16 @@ export function instant(o: Options): Surface {
           // Android can update the native selection before ProseMirror sees selectionchange.
           // Use the input event's actual replacement range after IME confirmation.
           const target = e.getTargetRanges?.()[0]
+          const clamp = (p: number) => Math.max(1, Math.min(p, v.state.doc.content.size - 1))
           const from = target
-            ? v.posAtDOM(target.startContainer, target.startOffset)
+            ? clamp(v.posAtDOM(target.startContainer, target.startOffset))
             : v.state.selection.from
           const to = target
-            ? v.posAtDOM(target.endContainer, target.endOffset)
+            ? clamp(v.posAtDOM(target.endContainer, target.endOffset))
             : v.state.selection.to
           const text = e.data?.replace(/\r\n?/g, '\n') || '\n'
           e.preventDefault()
+          if (text === '\n' && openDisplay(v, from, to)) return true
           const tr = v.state.tr.insertText(text, from, to)
           v.dispatch(
             tr.setSelection(TextSelection.create(tr.doc, from + text.length)).scrollIntoView(),
@@ -125,6 +290,30 @@ export function instant(o: Options): Surface {
     },
     handleKeyDown(v, e) {
       if (e.isComposing || v.composing || !o.writable) return false
+      arrow = e.key.startsWith('Arrow') && !e.shiftKey
+      if (
+        arrow &&
+        !editing &&
+        v.state.selection.empty &&
+        (e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+      ) {
+        const head = v.state.selection.head
+        const left = e.key === 'ArrowLeft'
+        const block = decorations
+          .find(head - 2, head + 2, (s) => s.display)
+          .find((d) => (left ? d.to + 2 === head : d.from - 2 === head))
+        if (block) {
+          arrow = false
+          editing = { from: block.from, to: block.to, display: true }
+          v.dispatch(
+            v.state.tr
+              .setSelection(TextSelection.create(v.state.doc, left ? block.to : block.from))
+              .scrollIntoView(),
+          )
+          redraw()
+          return true
+        }
+      }
       // Chromium's native Ctrl+Home can clear the selection entirely when
       // the first DOM child is an uneditable attachment.
       if ((e.ctrlKey || e.metaKey) && (e.key === 'Home' || e.key === 'End')) {
@@ -137,6 +326,11 @@ export function instant(o: Options): Surface {
         return true
       }
       if (e.key !== 'Enter') return false
+      if (editing && (e.ctrlKey || e.metaKey)) {
+        finish()
+        return true
+      }
+      if (openDisplay(v, v.state.selection.from, v.state.selection.to)) return true
       v.dispatch(v.state.tr.insertText('\n').scrollIntoView())
       return true
     },
@@ -148,6 +342,32 @@ export function instant(o: Options): Surface {
     },
     handleDrop: () => true,
     dispatchTransaction(tr) {
+      const end = view.state.doc.content.size - 1
+      const { head, empty } = view.state.selection
+      // A collapsed display formula owns its whole line. Keep newly typed or pasted
+      // text outside it even if the next paragraph already exists.
+      if (
+        tr.docChanged &&
+        !editing &&
+        empty &&
+        head >= 5 &&
+        tr.mapping.map(head, -1) === head &&
+        tr.mapping.map(head, 1) > head &&
+        decorations.find(head - 2, head - 2, (s) => s.display).some((d) => d.to === head - 2) &&
+        tr.doc.textBetween(head, head + 1) !== '\n'
+      ) {
+        tr.insertText('\n', head, head)
+      }
+      if (
+        tr.docChanged &&
+        editing &&
+        empty &&
+        ((head === editing.from && tr.mapping.mapResult(head, -1).deleted) ||
+          (head === editing.to && tr.mapping.mapResult(head, 1).deleted))
+      ) {
+        view.updateState(view.state)
+        return
+      }
       if (
         tr.docChanged &&
         !objects.update(tr.doc.textContent, (p, side) => tr.mapping.map(p + 1, side) - 1)
@@ -155,25 +375,50 @@ export function instant(o: Options): Surface {
         view.updateState(view.state)
         return
       }
+      if (!editing && !arrow && !tr.docChanged && tr.selectionSet && tr.selection.empty) {
+        const pos = tr.selection.head
+        const block = decorations.find(pos - 1, pos + 1, (s) => s.display)[0]
+        if (block && block.to + 2 <= end)
+          tr.setSelection(TextSelection.create(tr.doc, block.to + 2))
+      }
       if (!tr.docChanged && tr.selectionSet && !tr.selection.eq(view.state.selection)) o.boundary()
-      if (tr.docChanged) decorations = decorations.map(tr.mapping, tr.doc)
+      if (tr.docChanged) {
+        const base = decorations
+        decorations = base.map(tr.mapping, tr.doc)
+        visible = visible === base ? decorations : visible.map(tr.mapping, tr.doc)
+      }
       if (editing) {
         editing = {
+          ...editing,
           from: tr.mapping.map(editing.from, -1),
           to: tr.mapping.map(editing.to, 1),
         }
-        if (tr.selection.from < editing.from || tr.selection.to > editing.to) stopEditing()
+        const len = delimiterSize(editing)
+        if (
+          tr.selection.from < editing.from ||
+          tr.selection.to > editing.to ||
+          editing.from <= len ||
+          editing.to + len > tr.doc.content.size - 1
+        )
+          stopEditing()
+        else if (tr.docChanged) redraw()
       }
       view.updateState(view.state.apply(tr))
       if (tr.docChanged) o.input(tr.doc.textContent)
-      else if (o.writable && !editing && tr.selectionSet && tr.selection.empty) {
+      else if (arrow && o.writable && !editing && tr.selectionSet && tr.selection.empty) {
+        arrow = false
         const { node } = view.domAtPos(tr.selection.head)
         const span = (node instanceof Element ? node : node.parentElement)?.closest('.tex-source')
         const img = span?.previousElementSibling
-        if (span && img?.classList.contains('equation')) {
+        if (span && img?.matches('.equation,.math-error')) {
           const from = view.posAtDOM(span, 0)
-          editing = { from, to: from + (span.textContent?.length ?? 0) }
-          img.classList.add('editing-tex')
+          editing = {
+            from,
+            to: from + (span.textContent?.length ?? 0),
+            display: img.classList.contains('display'),
+            last: img instanceof HTMLImageElement ? img : undefined,
+          }
+          redraw()
         }
       }
     },
@@ -183,7 +428,15 @@ export function instant(o: Options): Surface {
     const items: Decoration[] = []
     const used = new Set<string>()
     function inline(a: number, b: number, cls: string, style = '', title = '') {
-      if (a < b) items.push(Decoration.inline(a + 1, b + 1, { class: cls, style, title }))
+      if (a < b)
+        items.push(
+          Decoration.inline(
+            a + 1,
+            b + 1,
+            { class: cls, style, title },
+            { code: cls === 'fenced', display: cls === 'tex-source display-tex' },
+          ),
+        )
     }
     function widget(at: number, element: HTMLElement, key: string) {
       items.push(
@@ -196,40 +449,40 @@ export function instant(o: Options): Surface {
       )
     }
     function equation(a: number, b: number, tex: string, display: boolean) {
-      const img = document.createElement('img')
+      let element: HTMLElement
       try {
-        const key = display + tex
-        let svg = formulas.get(key)
-        if (!svg) {
-          svg = typeset(tex, display).svg
-          formulas.set(key, svg)
-        }
-        used.add(key)
-        img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg)
-      } catch {
-        inline(a, b, 'invalid-formula', '', '无法排版，点击修改公式')
-        return
+        const rendered = image(tex, display)
+        element = rendered.img
+        element.className = display ? 'equation display' : 'equation'
+        formulas.set(rendered.key, rendered.result)
+        used.add(rendered.key)
+      } catch (err) {
+        element = document.createElement('mark')
+        element.className = display ? 'math-error display' : 'math-error'
+        element.textContent = 'Error: ' + (err instanceof Error ? err.message : '公式无法排版')
       }
-      img.alt = tex
-      img.className = display ? 'equation display' : 'equation'
-      img.title = '点击编辑公式'
-      img.onmousedown = (e) => {
+      element.title = '点击编辑公式'
+      element.onmousedown = (e) => {
         e.preventDefault()
         if (!o.writable) return
         stopEditing()
         const pos = view.posAtDOM(
-          img.parentNode!,
-          Array.prototype.indexOf.call(img.parentNode!.childNodes, img),
+          element.parentNode!,
+          Array.prototype.indexOf.call(element.parentNode!.childNodes, element),
         )
         const tr = view.state.tr
         view.dispatch(tr.setSelection(TextSelection.create(tr.doc, pos, pos + tex.length)))
         view.focus()
-        editing = { from: pos, to: pos + tex.length }
-        img.classList.add('editing-tex')
+        editing = {
+          from: pos,
+          to: pos + tex.length,
+          display,
+          last: element instanceof HTMLImageElement ? element : undefined,
+        }
+        redraw()
       }
-      if (editing?.from === a + 1) img.classList.add('editing-tex')
-      inline(a, b, 'tex-source')
-      widget(a, img, `math:${display}:${tex}:${a}`)
+      inline(a, b, display ? 'tex-source display-tex' : 'tex-source')
+      widget(a, element, `math:${display}:${tex}:${a}`)
     }
     projection.parts.forEach((p, i) => {
       const { block: b, start, end } = p
@@ -272,7 +525,8 @@ export function instant(o: Options): Surface {
     })
     for (const key of formulas.keys()) if (!used.has(key)) formulas.delete(key)
     decorations = DecorationSet.create(view.state.doc, items)
-    view.setProps({ decorations: () => decorations })
+    cancelAnimationFrame(frame)
+    present()
   }
   refresh(o.doc)
   return {
@@ -304,9 +558,16 @@ export function instant(o: Options): Surface {
       view.dispatch(
         tr.setSelection(TextSelection.create(tr.doc, s.anchor + 1, s.head + 1)).scrollIntoView(),
       )
+      if (text.startsWith('\n$$') || (text.startsWith('$') && text.endsWith('$'))) {
+        editing = { from: s.anchor + 1, to: s.head + 1, display: text.startsWith('\n$$') }
+        redraw()
+      }
     },
     focus: () => view.focus(),
-    destroy: () => view.destroy(),
+    destroy: () => {
+      cancelAnimationFrame(frame)
+      view.destroy()
+    },
   }
 }
 class ObjectWidget extends WidgetType {

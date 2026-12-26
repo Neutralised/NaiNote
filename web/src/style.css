@@ -60,7 +60,7 @@ svg {
   flex: none;
 }
 strong,
-nav span {
+aside nav span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -168,11 +168,11 @@ footer span,
 .status {
   margin-left: auto;
 }
-nav {
+aside nav {
   overflow: auto;
   flex: 1;
 }
-nav button {
+aside nav button {
   width: 100%;
   justify-content: flex-start;
   text-align: left;
@@ -180,7 +180,7 @@ nav button {
   gap: 12px;
   margin-bottom: 3px;
 }
-nav p {
+aside nav p {
   font-size: 13px;
   color: var(--muted);
   padding: 10px;

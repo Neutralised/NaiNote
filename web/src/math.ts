@@ -2,6 +2,7 @@ import { mathjax } from 'mathjax-full/js/mathjax.js'
 import { TeX } from 'mathjax-full/js/input/tex.js'
 
 import 'mathjax-full/js/input/tex/ams/AmsConfiguration.js'
+import 'mathjax-full/js/input/tex/noundefined/NoUndefinedConfiguration.js'
 import { SVG } from 'mathjax-full/js/output/svg.js'
 import { liteAdaptor } from 'mathjax-full/js/adaptors/liteAdaptor.js'
 import { RegisterHTMLHandler } from 'mathjax-full/js/handlers/html.js'
@@ -9,7 +10,7 @@ const adaptor = liteAdaptor()
 RegisterHTMLHandler(adaptor)
 const math = mathjax.document('', {
   InputJax: new TeX({
-    packages: ['base', 'ams'],
+    packages: ['base', 'ams', 'noundefined'],
     maxBuffer: 8192,
     maxMacros: 500,
   }),
@@ -17,6 +18,8 @@ const math = mathjax.document('', {
 })
 export function typeset(tex: string, display: boolean) {
   const node = adaptor.tags(math.convert(tex, { display }), 'svg')[0]
+  const error = adaptor.tags(node, 'g').find((g) => adaptor.getAttribute(g, 'data-mjx-error'))
+  if (error) throw Error(String(adaptor.getAttribute(error, 'data-mjx-error')))
   const svg = adaptor.outerHTML(node)
   const [, top, w, h] = String(adaptor.getAttribute(node, 'viewBox')).split(/\s+/).map(Number)
   if (

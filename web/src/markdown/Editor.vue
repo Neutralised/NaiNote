@@ -1,6 +1,22 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import type { Client, Intent, Paragraph } from '../types'
+import Menu from './Menu.vue'
+import {
+  Bold,
+  Italic,
+  Highlighter,
+  Strikethrough,
+  Code,
+  Link2,
+  Image,
+  PenLine,
+  SquareCode,
+  Sigma,
+  Radical,
+  CodeXml,
+  TextCursorInput,
+} from 'lucide-vue-next'
 import Embedded from '../Embedded.vue'
 import { atomic, project, locate, visibleOffset, splice, type Selection } from './document'
 import { instant, source, type Surface } from './surface'
@@ -254,11 +270,13 @@ function chooseFile() {
   if (image) void embed(image)
   if (file.value) file.value.value = ''
 }
-function setParagraph(event: Event) {
-  const select = event.target as HTMLSelectElement
-  paragraph(select.value)
-  select.selectedIndex = 0
-}
+const formats = [
+  { name: '粗体', token: '**', icon: Bold },
+  { name: '斜体', token: '*', icon: Italic },
+  { name: '高亮', token: '==', icon: Highlighter },
+  { name: '删除线', token: '~~', icon: Strikethrough },
+  { name: '代码', token: '`', icon: Code },
+]
 function key(e: KeyboardEvent) {
   if (e.target instanceof HTMLInputElement) return
   if ((e.metaKey || e.ctrlKey) && ['z', 'y'].includes(e.key.toLowerCase())) {
@@ -285,38 +303,44 @@ defineExpose({ flush, focus: () => editor?.focus() })
 </script>
 <template>
   <section class="md" @keydown.capture="key">
-    <nav @mousedown.prevent>
-      <button :aria-pressed="!mode" @click="switchMode(false)">即时编辑</button
-      ><button :aria-pressed="mode" @click="switchMode(true)">源码</button>
+    <div class="md-bar" @mousedown.prevent>
       <template v-if="writable">
-        <select aria-label="段落样式" @mousedown.stop @change="setParagraph">
-          <option disabled selected>段落样式</option>
-          <option value="">正文</option>
-          <option v-for="n in 6" :key="n" :value="'#'.repeat(n) + ' '">标题 {{ n }}</option>
-          <option value="> ">引用</option>
-          <option value="- ">无序列表</option>
-          <option value="1. ">有序列表</option>
-          <option value="- [ ] ">任务</option>
-        </select>
-        <button
-          v-for="[name, token] in [
-            ['粗体', '**'],
-            ['斜体', '*'],
-            ['高亮', '=='],
-            ['删除线', '~~'],
-            ['代码', '`'],
-            ['行内公式', '$'],
-          ]"
-          :key="name"
-          @click="wrap(token, token, name)"
-        >
-          {{ name }}
-        </button>
-        <button @click="editField('link')">链接</button
-        ><button @click="wrap('\n```\n', '\n```\n', '代码')">代码块</button
-        ><button @click="wrap('\n$$', '$$\n', 'x^2')">独立公式</button>
-        <button @click="pickImage ? embed(true) : file?.click()">图片</button
-        ><input
+        <Menu label="段落">
+          <button @click="paragraph('')">正文</button>
+          <button v-for="n in 6" :key="n" @click="paragraph('#'.repeat(n) + ' ')">
+            标题 {{ n }}
+          </button>
+          <button
+            v-for="[name, prefix] in [
+              ['引用', '> '],
+              ['无序列表', '- '],
+              ['有序列表', '1. '],
+              ['任务', '- [ ] '],
+            ]"
+            :key="name"
+            @click="paragraph(prefix)"
+          >
+            {{ name }}
+          </button>
+        </Menu>
+        <Menu label="格式">
+          <button
+            v-for="{ name, token, icon } in formats"
+            :key="name"
+            @click="wrap(token, token, name)"
+          >
+            <component :is="icon" />{{ name }}
+          </button>
+        </Menu>
+        <Menu label="插入">
+          <button @click="wrap('$', '$', 'x')"><Radical />行内公式</button>
+          <button @click="wrap('\n$$', '$$\n', 'x^2')"><Sigma />独立公式</button>
+          <button @click="wrap('\n```\n', '\n```\n', '代码')"><SquareCode />代码块</button>
+          <button @click="editField('link')"><Link2 />链接</button>
+          <button @click="pickImage ? embed(true) : file?.click()"><Image />图片</button>
+          <button @click="embed()"><PenLine />手写块</button>
+        </Menu>
+        <input
           hidden
           ref="file"
           aria-label="图片原件"
@@ -324,9 +348,15 @@ defineExpose({ flush, focus: () => editor?.focus() })
           accept="image/png,image/jpeg,image/webp"
           @change="chooseFile"
         />
-        <button @click="embed()">手写块</button>
       </template>
-    </nav>
+      <button
+        class="md-switch"
+        :title="mode ? '返回即时编辑' : '切换到 Markdown 源码'"
+        @click="switchMode(!mode)"
+      >
+        <TextCursorInput v-if="mode" /><CodeXml v-else />{{ mode ? '即时编辑' : '源码' }}
+      </button>
+    </div>
     <form
       v-if="target !== undefined"
       @submit.prevent="confirmField"
@@ -373,46 +403,88 @@ defineExpose({ flush, focus: () => editor?.focus() })
   font:
     16px/1.75 system-ui,
     sans-serif;
-  color: #203b36;
   min-width: 0;
   overflow-wrap: anywhere;
+  container-type: inline-size;
+  --writing-height: clamp(230px, 54vh, 620px);
+  color: #26312f;
 }
-.md nav {
+.md-bar {
   display: flex;
-  gap: 4px;
   align-items: center;
-  flex-wrap: wrap;
-  border-block: 1px solid #dce8e5;
-  padding: 6px 0;
-}
-.md nav :is(button, select) {
-  font: inherit;
+  border-block: 1px solid #e8eeec;
+  padding: 3px 0;
+  color: #455854;
   font-size: 13px;
-  border: 0;
-  padding: 5px 8px;
-  border-radius: 6px;
-  color: #375d54;
-  background: #f1f6f5;
+  position: sticky;
+  top: 0;
+  background: white;
+  z-index: 3;
+}
+.md-switch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  margin-left: auto;
+  font: inherit;
+  color: #356b60;
   cursor: pointer;
+  background: none;
+  padding: 0 9px;
+  white-space: nowrap;
 }
-.md nav button[aria-pressed='true'] {
-  background: #196454;
-  color: white;
+.md-switch svg {
+  width: 17px;
+  height: 17px;
 }
-.md nav button:hover {
-  box-shadow: inset 0 0 0 1px #519887;
+.md form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 14px;
+  padding: 10px 2px;
+}
+.md form input {
+  max-width: 50cqw;
+  padding: 6px 8px;
+  border: 1px solid #d6e2df;
+  border-radius: 5px;
+}
+@container (max-width:340px) {
+  .md-bar .md-menu > button,
+  .md-switch {
+    padding: 0 5px;
+    gap: 2px;
+  }
+  .md-bar .md-menu:nth-child(3) .md-options {
+    left: -48px;
+  }
+}
+@container (max-width:238px) {
+  .md-bar .md-menu > button svg,
+  .md-switch svg {
+    display: none;
+  }
 }
 .md .editing-area {
-  padding: 14px 4px;
+  padding: clamp(14px, 3cqw, 30px) clamp(3px, 3cqw, 32px) 0;
   cursor: text;
-  min-height: 90px;
+}
+.md .ProseMirror:has(> div:only-child > br:only-child)::before {
+  content: '开始写作…';
+  color: #81918e;
+  position: absolute;
+  pointer-events: none;
 }
 .md .ProseMirror {
   position: relative;
   white-space: pre-wrap;
   outline: none;
-  min-height: 72px;
+  min-height: var(--writing-height);
   word-break: break-word;
+  caret-color: #00685c;
 }
 .md .syntax,
 .md .tex-source {
@@ -420,13 +492,85 @@ defineExpose({ flush, focus: () => editor?.focus() })
   line-height: 0;
   color: transparent;
 }
-.md .editing-tex + .tex-source {
-  font: 16px monospace !important;
-  color: #095e50;
-  background: #e8f5f3;
+.md .live-source {
+  font:
+    16px/1.55 Consolas,
+    monospace !important;
+  color: #182934 !important;
+  background: #f4f5f7;
+  white-space: pre-wrap;
 }
-.md img.equation.editing-tex {
-  display: none;
+.md .block-source {
+  display: block;
+  padding: 8px 66px 8px 12px;
+  border-radius: 5px 5px 0 0;
+  box-shadow: inset 0 0 0 1px #edf0f2;
+}
+.md .math-done {
+  float: right;
+  position: relative;
+  z-index: 1;
+  margin: 3px 5px 0 0;
+  border: 0;
+  background: transparent;
+  color: #46665e;
+  font: 13px system-ui;
+  cursor: pointer;
+  padding: 7px;
+}
+.md .live-math {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+  color: #647574;
+  font-size: 14px;
+  padding: 4px 10px;
+  max-width: 100%;
+  overflow: auto;
+}
+.md .live-math img {
+  font-size: 18px;
+  max-width: none;
+  flex: none;
+}
+.md .block-preview {
+  display: flex;
+  flex-direction: column;
+  align-items: safe center;
+  gap: 12px;
+  width: 100%;
+  min-height: 88px;
+  padding: 20px 12px;
+  border: 1px solid #e3e9eb;
+  border-top: 0;
+  border-radius: 0 0 5px 5px;
+  box-shadow: 0 1px 1px #1a344326;
+}
+.md .block-preview img,
+.md img.display {
+  font-size: 21px;
+}
+.md .math-error {
+  display: block;
+  max-width: 100%;
+  padding: 2px 6px;
+  background: #fff4a6;
+  color: #b32017;
+  font:
+    15px/1.5 Consolas,
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.md .math-error.display {
+  width: fit-content;
+  cursor: text;
+}
+.md img.display:hover {
+  outline: 1px solid #ccded9;
+  outline-offset: 5px;
+  border-radius: 2px;
 }
 .md .heading,
 .md .bold {
@@ -468,7 +612,6 @@ defineExpose({ flush, focus: () => editor?.focus() })
   display: block;
   margin: 8px auto;
 }
-.md .invalid-formula,
 .md [role='alert'] {
   color: #a34922;
 }
@@ -477,7 +620,10 @@ defineExpose({ flush, focus: () => editor?.focus() })
   cursor: default;
 }
 .md .cm-content {
-  min-height: 72px;
+  font:
+    15px/1.7 Consolas,
+    monospace;
+  min-height: var(--writing-height);
 }
 .md .cm-editor.cm-focused {
   outline: none;

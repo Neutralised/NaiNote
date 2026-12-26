@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount } from 'vue'
+import Menu from './markdown/Menu.vue'
+import { Ellipsis, Trash2 } from 'lucide-vue-next'
 import Editor from './markdown/Editor.vue'
 import ChapterMode from './ChapterMode.vue'
 import Paper from './Paper.vue'
@@ -98,33 +100,40 @@ onBeforeUnmount(() => {
             ><Paper v-bind="paperProps" :page="sheet" :pdf="pdf" :pens="pens.get(sheet.id)"
           /></template>
           <template #actions>
-            <select
-              aria-label="移动批注"
-              :value="s.after ?? ''"
-              :disabled="busy"
-              @change="
-                send({
-                  op: 'move',
-                  id: s.id,
-                  after: ($event.target as HTMLSelectElement).value || null,
-                })
-              "
-            >
-              <option value="">篇首</option>
-              <option v-for="(p, i) in view.pages" :key="p.id" :value="p.id">
-                第 {{ i + 1 }} 页后
-              </option>
-            </select>
-            <button :disabled="busy" @click="send({ op: 'delete', id: s.id })">删除批注</button>
+            <Menu label="批注选项" right>
+              <template #label><Ellipsis /></template>
+              <label
+                >移至<select
+                  aria-label="移动批注"
+                  :value="s.after ?? ''"
+                  :disabled="busy"
+                  @change="
+                    send({
+                      op: 'move',
+                      id: s.id,
+                      after: ($event.target as HTMLSelectElement).value || null,
+                    })
+                  "
+                >
+                  <option value="">篇首</option>
+                  <option v-for="(p, i) in view.pages" :key="p.id" :value="p.id">
+                    第 {{ i + 1 }} 页后
+                  </option>
+                </select></label
+              >
+              <button
+                v-for="r in s.removed"
+                :key="r.id"
+                :disabled="busy"
+                @click="send({ op: 'restoreBlock', id: s.id, target: r.id })"
+              >
+                恢复{{ kinds[r.kind] }}
+              </button>
+              <button class="danger" :disabled="busy" @click="send({ op: 'delete', id: s.id })">
+                <Trash2 />删除批注
+              </button>
+            </Menu>
           </template>
-          <button
-            v-for="r in s.removed"
-            :key="r.id"
-            :disabled="busy"
-            @click="send({ op: 'restoreBlock', id: s.id, target: r.id })"
-          >
-            恢复{{ kinds[r.kind] }}
-          </button>
           <Editor
             :ref="
               (el) => {
@@ -155,7 +164,7 @@ onBeforeUnmount(() => {
 </template>
 <style scoped>
 .chapters {
-  max-width: 820px;
+  max-width: 910px;
   width: 100%;
   margin: auto;
   color: #263b37;
@@ -168,13 +177,18 @@ onBeforeUnmount(() => {
 details {
   background: white;
   border-radius: 14px;
-  padding: 16px 22px;
+  padding: 10px clamp(10px, 2vw, 26px) 16px;
+  position: relative;
+  container-type: inline-size;
   margin-bottom: 8px;
   border: 1px solid var(--line);
 }
 summary {
   cursor: pointer;
-  color: var(--green);
-  font-weight: 600;
+  color: #536561;
+  width: fit-content;
+  font-size: 13px;
+  line-height: 38px;
+  font-weight: 500;
 }
 </style>

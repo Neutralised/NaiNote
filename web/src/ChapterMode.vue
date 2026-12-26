@@ -159,14 +159,26 @@ async function switchMode(rebuild = false) {
   display: flex;
   gap: 8px;
   align-items: center;
-  flex-wrap: wrap;
-  margin: 10px 0;
+  position: absolute;
+  right: clamp(10px, 2vw, 26px);
+  top: 10px;
+  color: #526862;
+  font-size: 13px;
+  height: 38px;
+  z-index: 5;
 }
 .switch {
   margin-right: auto;
   color: var(--green);
-  background: #e6f4ef;
-  font-weight: 600;
+  background: transparent;
+  font-weight: 500;
+}
+@container (max-width: 280px) {
+  .mode-row {
+    position: relative;
+    top: auto;
+    right: auto;
+  }
 }
 .fixed-page {
   padding: 8px;

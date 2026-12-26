@@ -50,7 +50,7 @@ const pdfIssue = ref('')
 let client: Client
 const {
   busy, retry, writing, writable, status, error, disabled, canStart, frozen, pensByPage,
-  run, waitForWork, saveAgain, pen, beginErase,
+  autosaving, run, waitForWork, saveAgain, pen, beginErase,
 } = useEditor(() => client, applyEdit, async () => {
   await show(await client.retry())
   entries.value = await readEntries()
@@ -472,7 +472,7 @@ async function saveChapter(action: Edit) {
   if (writable.value) await run(async () => {
     await applyEdit(await client.edit(action))
     ok = true
-  })
+  }, action.type === 'markdown' && action.edit.op === 'replace')
   return ok
 }
 const paperProps = computed(() => ({
@@ -593,7 +593,7 @@ onUnmounted(() => {
 })
 </script>
 <template>
-  <div class="app" :class="{ collapsed: !sidebar }">
+  <div class="app" :class="{ collapsed: !sidebar, autosaving }">
     <aside v-if="sidebar">
       <button class="brand" @click="leaveNote" :disabled="frozen || !ready">
         <img src="../src-tauri/icons/icon.png" alt="" />
@@ -670,7 +670,7 @@ onUnmounted(() => {
           @recover="recoverPdf"
         />
         <div class="status">
-          <Check v-if="current && writable && !frozen && !error" />
+          <Check v-if="current && writable && (!frozen || autosaving) && !error" />
           {{ status }}
         </div>
         <button v-if="current && !writable" class="primary" :disabled="frozen" @click="takeover">

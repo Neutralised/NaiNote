@@ -9,6 +9,10 @@ async function blank(page: Page, title = '线性代数', pages = 1) {
   await page.getByText('创建', { exact: true }).click()
   await expect(page.getByText('已保存到本机')).toBeVisible()
 }
+async function restoreDeleted(page: Page) {
+  await page.getByRole('button',{name:/批注回收站/}).click()
+  await page.getByRole('dialog',{name:'批注回收站'}).getByRole('button',{name:'恢复',exact:true}).first().click()
+}
 async function stroke(page: Page, vertical = false) {
   const box = (await page.getByLabel('手写画布').boundingBox())!
   const x = box.x + box.width / 2,
@@ -627,11 +631,13 @@ test('structured chapter survives task, undo, deletion and reopen', async ({ pag
   await expect(page.locator('.md .bold').filter({hasText:'复习'})).toBeVisible()
   await page.getByLabel('完成任务').click()
   await expect(page.getByLabel('完成任务')).toBeChecked()
-  await page.getByTitle('撤销', { exact: true }).click()
+  await page.getByLabel('撤销笔记操作').click()
   await expect(page.getByLabel('完成任务')).not.toBeChecked()
+  await page.getByLabel('重做笔记操作').click()
+  await expect(page.getByLabel('完成任务')).toBeChecked()
   await page.getByRole('button',{name:'批注选项'}).click()
   await page.getByText('删除批注').click()
-  await page.getByText(/恢复批注 ·/).click()
+  await restoreDeleted(page)
   await expect(page.getByLabel('完成任务')).toBeVisible()
   await page.reload()
   await page.locator('button.recent').first().click()
@@ -684,8 +690,9 @@ test('embedded code, equation, local image and ink survive reopening', async ({p
  const drawn=()=>block.evaluate((el:HTMLCanvasElement)=>el.getContext('2d')!.getImageData(0,0,el.width,el.height).data.some(x=>x>0))
  await expect.poll(drawn).toBeTruthy()
  await details.getByText('移除块').first().click()
- await details.getByRole('button',{name:'批注选项'}).click()
- await details.getByText('恢复手写块').click()
+ await expect(block).toHaveCount(0)
+ await expect(page.getByRole('button',{name:/批注回收站/})).toHaveCount(0)
+ await details.getByLabel('撤销笔记操作').click()
  await expect.poll(drawn).toBeTruthy()
  await page.reload();await page.locator('button.recent').first().click()
  await expect(details.locator('.fenced:not(.syntax)')).toContainText('**原样**')
@@ -860,7 +867,7 @@ test('editing a single formula leaves the other one rendered and uses host histo
   await blank(page)
   await page.getByText('＋ 页后批注').click()
   const editor=page.getByLabel('即时编辑正文')
-  await editor.focus();await page.keyboard.insertText(String.raw`甲 $x$ 和 \(y\)`)
+  await editor.focus();await page.keyboard.insertText(String.raw`甲 $x$ 和 \(y\) 完`)
   await expect(editor.locator('.equation')).toHaveCount(2)
   await editor.locator('.equation').first().click()
   await expect(editor.locator('.equation').last()).toBeVisible()
@@ -909,7 +916,7 @@ test('typing before leading ink and immediately deleting the chapter keeps the d
   await page.keyboard.insertText('新标题\n')
   await page.getByRole('button',{name:'批注选项'}).click()
   await page.getByText('删除批注').evaluate((b:HTMLElement)=>b.click())
-  await page.getByText(/恢复批注 ·/).click()
+  await restoreDeleted(page)
   await expect(area).toContainText('新标题')
   await expect(page.getByLabel('批注手写块')).toHaveCount(1)
 })
@@ -988,4 +995,84 @@ test('brackets and menu use the same display editor, including when fixing an er
   await page.keyboard.insertText('下一行')
   await expect(area.locator('img.display')).toHaveCount(2)
   await expect(area).toContainText('$$x^2$$\n下一行')
+})
+
+for (const formula of ['$n$', String.raw`\(n\)`]) {
+  test(`inline ${formula} has a visible caret on both delimiters in both directions`, async ({page}) => {
+    await blank(page)
+    await page.getByText('＋ 篇首批注').click()
+    const area = page.getByLabel('即时编辑正文')
+    await area.focus()
+    const text = `甲乙${formula}丙丁`
+    await page.keyboard.insertText(text)
+    await expect(area.locator('img.equation')).toBeVisible()
+    await page.keyboard.press('Control+Home')
+    for (let i = 0; i <= text.length * 2; i++) {
+      const at = Math.min(i, text.length * 2 - i)
+      await expect.poll(() => area.evaluate(el => {
+        const caret = getSelection()!.getRangeAt(0)
+        const prefix = caret.cloneRange()
+        prefix.selectNodeContents(el)
+        prefix.setEnd(caret.endContainer, caret.endOffset)
+        return [prefix.toString().length, caret.getBoundingClientRect().height > 0,
+          !!document.querySelector('.inline-preview img')]
+      })).toEqual([at, true, at >= 2 && at <= 2 + formula.length])
+      if(i < text.length * 2) await page.keyboard.press(i < text.length ? 'ArrowRight' : 'ArrowLeft')
+    }
+    await expect(area).toHaveText(text)
+  })
+}
+
+test('display math survives a saved empty pair, typing, Enter and full-row hit testing', async ({page}) => {
+  await blank(page)
+  await page.getByText('＋ 篇首批注').click()
+  const area = page.getByLabel('即时编辑正文')
+  await area.focus()
+  await page.keyboard.insertText('$$')
+  await page.keyboard.press('Enter')
+  const preview = area.locator('.block-preview')
+  await expect(preview).toBeVisible()
+  const frame = await preview.elementHandle()
+  await page.evaluate(() => {
+    const toolbar = document.querySelector('.bar fieldset')!
+    const state = {locks:0, dimmed:false}
+    Object.assign(window,{mathSave:state})
+    new MutationObserver(() => {
+      if (!toolbar.hasAttribute('disabled')) return
+      state.locks++
+      if (getComputedStyle(toolbar).opacity !== '1') state.dimmed = true
+    }).observe(toolbar,{attributes:true,attributeFilter:['disabled']})
+  })
+  const saved = (n:number) => expect.poll(() => page.evaluate(() =>
+    (window as unknown as {mathSave:{locks:number}}).mathSave.locks)).toBeGreaterThanOrEqual(n)
+  await saved(1)
+  await page.keyboard.insertText(String.raw`\sum_{i=1}^{n}\varphi(i)`)
+  await saved(2)
+  const svg = await preview.locator('img').elementHandle()
+  await page.keyboard.insertText('1')
+  await saved(3)
+  await expect(preview.locator('img')).toBeVisible()
+  expect(await frame!.evaluate(el => el.isConnected)).toBeTruthy()
+  expect(await svg!.evaluate(el => el.isConnected)).toBeTruthy()
+  expect(await page.evaluate(() => (window as unknown as {mathSave:{dimmed:boolean}}).mathSave.dimmed)).toBeFalsy()
+  await page.keyboard.press('Enter')
+  const row = area.locator('.display-row')
+  await expect(row.locator('img.display')).toBeVisible()
+  await page.keyboard.insertText('下方正文')
+  await expect(area).toContainText('$$\n下方正文')
+  expect(await area.evaluate(el=>getComputedStyle(el,'::before').content)).toBe('none')
+  await page.reload()
+  await page.locator('button.recent').first().click()
+  await expect(row).toBeVisible()
+  const box = (await row.boundingBox())!
+  expect(box.width).toBeCloseTo((await area.boundingBox())!.width,0)
+  for (const x of [3,box.width-3]) {
+    await row.hover({position:{x,y:box.height/2}})
+    await expect(row).toHaveCSS('background-color','rgb(244, 245, 247)')
+    await row.click({position:{x,y:box.height/2}})
+    await expect(preview).toBeVisible()
+    await page.keyboard.press('Control+Enter')
+    await expect(row).toBeVisible()
+  }
+  await expect(area).toContainText('下方正文')
 })

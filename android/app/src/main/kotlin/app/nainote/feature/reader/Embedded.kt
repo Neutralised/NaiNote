@@ -9,7 +9,6 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 
-internal val blockNames = mapOf("codeBlock" to "代码块", "mathBlock" to "公式块", "imageBlock" to "图片", "inkBlock" to "手写块")
 internal data class BlockBrush(val tools: InkTools, val color: Int)
 internal val LocalBlockBrush = staticCompositionLocalOf<BlockBrush> { error("missing brush") }
 private const val IMAGE_LIMIT = 20 * 1024 * 1024

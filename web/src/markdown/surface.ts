@@ -78,65 +78,128 @@ export function instant(o: Options): Surface {
   type Formula = { from: number; to: number; display: boolean; last?: HTMLImageElement }
   let editing: Formula | undefined
   let arrow = false
+  let bubble: HTMLElement | undefined
+  function positionBubble() {
+    if (!bubble) return
+    const source =
+      view.dom.querySelector('.inline-source') ?? view.dom.querySelector('.inline-delimiter')
+    if (!source) return
+    const host = o.root.getBoundingClientRect()
+    const box = source.getBoundingClientRect()
+    const center = (box.left + box.right) / 2 - host.left
+    const left = Math.max(
+      0,
+      Math.min(center - bubble.offsetWidth / 2, host.width - bubble.offsetWidth),
+    )
+    bubble.style.left = `${left}px`
+    bubble.style.setProperty('--pointer', `${center - left}px`)
+    bubble.style.top = `${box.bottom - host.top + 8}px`
+  }
+  const resize = new ResizeObserver(positionBubble)
+  function inlineAtCaret() {
+    if (!o.writable || editing?.display || !view.hasFocus() || !view.state.selection.empty) return
+    const pos = view.state.selection.head
+    const range = decorations
+      .find(pos - 2, pos + 2, (s) => s.inlineMath)
+      .find((d) => d.from - d.spec.inlineMath <= pos && pos <= d.to + d.spec.inlineMath)
+    if (!range) return
+    if (editing?.from === range.from && editing.to === range.to) return
+    editing = { from: range.from, to: range.to, display: false }
+    redraw()
+  }
   let visible = decorations
   const formulas = new Map<string, ReturnType<typeof typeset>>()
   let frame = 0
-  function image(tex: string, display: boolean) {
+  function image(tex: string, display: boolean, img = document.createElement('img')) {
     const key = display + tex
     const result = formulas.get(key) ?? typeset(tex, display)
-    const img = document.createElement('img')
     img.alt = tex
     // MathJax uses 1000 SVG units per em. Intrinsic SVG ex sizes in <img>
     // are otherwise independent of the editor's font and accessibility zoom.
     img.style.width = `${result.w / 1000}em`
+    img.style.aspectRatio = `${result.w} / ${result.h}`
     img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(result.svg)
     return { img, result, key }
   }
-  function finish() {
+  function finish(nextLine = false) {
     if (!editing) return
     const end = editing.to + delimiterSize(editing)
     stopEditing()
+    const tr = view.state.tr
+    if (nextLine && tr.doc.textContent[end - 1] !== '\n') tr.insertText('\n', end, end)
     view.dispatch(
-      view.state.tr.setSelection(TextSelection.create(view.state.doc, end)).scrollIntoView(),
+      tr.setSelection(TextSelection.create(tr.doc, nextLine ? end + 1 : end)).scrollIntoView(),
     )
     view.focus()
+  }
+  function finishLastLine(v: EditorView, from: number, to: number) {
+    if (!editing?.display) return false
+    if (from === editing.from && to === editing.to) from = to
+    if (from !== to) return false
+    const text = v.state.doc.textContent
+    if (
+      !text.slice(editing.from - 1, from - 1).trim() ||
+      text.slice(from - 1, editing.to - 1).trim()
+    )
+      return false
+    finish(true)
+    return true
   }
   function delimiterSize(f: Formula) {
     return f.display || view.state.doc.textContent.slice(f.from - 3, f.from - 1) === '\\(' ? 2 : 1
   }
+  // Preserve the live widget across keystrokes and the following autosave projection.
+  let displayPreview: HTMLElement | undefined
+  let previewSource: string | undefined
   function previewFor(f: Formula, tex: string) {
-    const preview = document.createElement('span')
-    preview.className = f.display ? 'live-math block-preview' : 'live-math'
-    preview.setAttribute('aria-label', '公式预览')
+    if (f.display && displayPreview && previewSource === tex) return displayPreview
+    const preview = (f.display && displayPreview) || document.createElement('span')
+    if (!preview.className) {
+      preview.className = f.display ? 'live-math block-preview' : 'live-math'
+      preview.setAttribute('aria-label', '公式预览')
+    }
+    if (f.display) {
+      displayPreview = preview
+      previewSource = tex
+    }
     if (!tex.trim()) {
       f.last = undefined
       preview.textContent = '输入 LaTeX 公式'
-    } else {
-      try {
-        f.last = image(tex, f.display).img
-        preview.append(f.last)
-      } catch (e) {
+      return preview
+    }
+    const current = preview.querySelector('img') ?? undefined
+    preview.querySelector('mark')?.remove()
+    try {
+      // Update the same SVG image without detaching the preview or moving the caret.
+      f.last = image(tex, f.display, current).img
+      f.last.removeAttribute('title')
+      if (!current) preview.replaceChildren(f.last)
+    } catch (e) {
+      if (!current) {
+        preview.replaceChildren()
         if (f.last) {
           const last = f.last.cloneNode() as HTMLImageElement
           last.className = ''
-          last.title = '上一次可渲染的结果'
           preview.append(last)
         }
-        const message = document.createElement('mark')
-        message.className = 'math-error'
-        message.setAttribute('role', 'status')
-        message.textContent =
-          (f.last ? '上次预览 · ' : '') +
-          'Error: ' +
-          (e instanceof Error ? e.message : '公式无法排版')
-        preview.append(message)
       }
+      const message = document.createElement('mark')
+      message.className = 'math-error'
+      message.setAttribute('role', 'status')
+      message.textContent =
+        (f.last ? '上次预览 · ' : '') +
+        'Error: ' +
+        (e instanceof Error ? e.message : '公式无法排版')
+      preview.append(message)
     }
     return preview
   }
   // Only the active formula changes between frames. Neither its preview nor
   // diagnostic text enters the document, undo stack or sync payload.
   function present() {
+    resize.disconnect()
+    bubble?.remove()
+    bubble = undefined
     visible = decorations
     if (editing) {
       const { from, to, display } = editing
@@ -155,25 +218,37 @@ export function instant(o: Options): Surface {
               d.to <= end &&
               (d.from !== d.to || (d.from > start && d.from < end)),
           )
-        const active = [
-          Decoration.inline(start, end, {
-            class: display ? 'live-source block-source' : 'live-source',
-          }),
-          Decoration.widget(end, preview, {
-            side: 1,
-            ignoreSelection: true,
-            stopEvent: () => true,
-            key: `preview:${display}:${tex}`,
-          }),
-        ]
-        if (display) {
+        const active: Decoration[] = []
+        if (!display) {
+          // Keep the preview outside contenteditable. Its caret stops must be exactly
+          // the same as in plain text, including both sides of the delimiters.
+          active.push(
+            Decoration.inline(start, from, { class: 'inline-delimiter' }),
+            Decoration.inline(to, end, { class: 'inline-delimiter' }),
+          )
+          if (from < to) active.push(Decoration.inline(from, to, { class: 'inline-source' }))
+          bubble = preview
+          bubble.classList.add('inline-preview')
+          o.root.append(bubble)
+          resize.observe(o.root)
+          resize.observe(bubble)
+        } else {
+          active.push(
+            Decoration.inline(start, end, { class: 'live-source block-source' }),
+            Decoration.widget(end, preview, {
+              side: 1,
+              ignoreSelection: true,
+              stopEvent: () => true,
+              key: 'display-preview',
+            }),
+          )
           const done = document.createElement('button')
           done.className = 'math-done'
           done.textContent = '公式  ✓'
-          done.title = '完成公式编辑 (Ctrl+Enter)'
           done.setAttribute('aria-label', '完成公式编辑')
           done.onmousedown = (e) => e.preventDefault()
-          done.onclick = finish
+          done.onclick = () => finish()
+          done.title = '完成公式编辑 (Ctrl+Enter)，Shift+Enter 在公式内换行'
           active.push(
             Decoration.widget(start, done, {
               side: -1,
@@ -187,6 +262,7 @@ export function instant(o: Options): Surface {
       }
     }
     view.setProps({ decorations: () => visible })
+    positionBubble()
   }
   function redraw() {
     cancelAnimationFrame(frame)
@@ -195,6 +271,8 @@ export function instant(o: Options): Surface {
   function stopEditing() {
     if (!editing) return
     editing = undefined
+    displayPreview = undefined
+    previewSource = undefined
     redraw()
   }
   function openDisplay(v: EditorView, from: number, to: number) {
@@ -209,7 +287,7 @@ export function instant(o: Options): Surface {
     )
       return false
     if (
-      decorations.find(from - 1, from, (s) => s.code).length ||
+      decorations.find(from - 2, from, (s) => s.code || s.display).length ||
       text
         .slice(0, at)
         .split('\n')
@@ -226,16 +304,22 @@ export function instant(o: Options): Surface {
   const view = new EditorView(o.root, {
     state: EditorState.create({ doc, selection: range(o.selection) }),
     editable: () => o.writable,
-    attributes: {
+    attributes: (state) => ({
+      'data-empty': String(state.doc.content.size === 2),
       'aria-label': '即时编辑正文',
       role: 'textbox',
       'aria-multiline': 'true',
-    },
+    }),
     decorations: () => visible,
     handleDOMEvents: {
       pointerdown(v, event) {
         arrow = false
-        if (editing && !(event.target as Element).closest('.live-source,.live-math,.math-done'))
+        if (
+          editing &&
+          !(event.target as Element).closest(
+            '.live-source,.live-math,.math-done,.inline-source,.inline-delimiter',
+          )
+        )
           stopEditing()
         // Chromium snaps clicks below the last line into zero-size TeX source.
         // Put the caret past the closing delimiter without editing on click.
@@ -253,6 +337,10 @@ export function instant(o: Options): Surface {
           v.focus()
           return true
         }
+        return false
+      },
+      focus() {
+        inlineAtCaret()
         return false
       },
       blur() {
@@ -278,6 +366,7 @@ export function instant(o: Options): Surface {
             : v.state.selection.to
           const text = e.data?.replace(/\r\n?/g, '\n') || '\n'
           e.preventDefault()
+          if (e.inputType === 'insertParagraph' && finishLastLine(v, from, to)) return true
           if (text === '\n' && openDisplay(v, from, to)) return true
           const tr = v.state.tr.insertText(text, from, to)
           v.dispatch(
@@ -330,6 +419,8 @@ export function instant(o: Options): Surface {
         finish()
         return true
       }
+      if (!e.shiftKey && finishLastLine(v, v.state.selection.from, v.state.selection.to))
+        return true
       if (openDisplay(v, v.state.selection.from, v.state.selection.to)) return true
       v.dispatch(v.state.tr.insertText('\n').scrollIntoView())
       return true
@@ -360,7 +451,7 @@ export function instant(o: Options): Surface {
       }
       if (
         tr.docChanged &&
-        editing &&
+        editing?.display &&
         empty &&
         ((head === editing.from && tr.mapping.mapResult(head, -1).deleted) ||
           (head === editing.to && tr.mapping.mapResult(head, 1).deleted))
@@ -388,15 +479,16 @@ export function instant(o: Options): Surface {
         visible = visible === base ? decorations : visible.map(tr.mapping, tr.doc)
       }
       if (editing) {
+        const len = delimiterSize(editing)
         editing = {
           ...editing,
           from: tr.mapping.map(editing.from, -1),
           to: tr.mapping.map(editing.to, 1),
         }
-        const len = delimiterSize(editing)
+        const padding = editing.display ? 0 : len
         if (
-          tr.selection.from < editing.from ||
-          tr.selection.to > editing.to ||
+          tr.selection.from < editing.from - padding ||
+          tr.selection.to > editing.to + padding ||
           editing.from <= len ||
           editing.to + len > tr.doc.content.size - 1
         )
@@ -405,11 +497,15 @@ export function instant(o: Options): Surface {
       }
       view.updateState(view.state.apply(tr))
       if (tr.docChanged) o.input(tr.doc.textContent)
-      else if (arrow && o.writable && !editing && tr.selectionSet && tr.selection.empty) {
+      else if (tr.selectionSet && tr.selection.empty && !editing) inlineAtCaret()
+      if (arrow && o.writable && !editing && tr.selectionSet && tr.selection.empty) {
         arrow = false
         const { node } = view.domAtPos(tr.selection.head)
         const span = (node instanceof Element ? node : node.parentElement)?.closest('.tex-source')
-        const img = span?.previousElementSibling
+        const previous = span?.previousElementSibling
+        const img = previous?.classList.contains('display-row')
+          ? previous.firstElementChild
+          : previous
         if (span && img?.matches('.equation,.math-error')) {
           const from = view.posAtDOM(span, 0)
           editing = {
@@ -434,7 +530,12 @@ export function instant(o: Options): Surface {
             a + 1,
             b + 1,
             { class: cls, style, title },
-            { code: cls === 'fenced', display: cls === 'tex-source display-tex' },
+            {
+              code: cls === 'fenced',
+              display: cls === 'tex-source display-tex',
+              inlineMath:
+                cls === 'tex-source' ? (projection.text.slice(a - 2, a) === '\\(' ? 2 : 1) : 0,
+            },
           ),
         )
     }
@@ -451,6 +552,7 @@ export function instant(o: Options): Surface {
     function equation(a: number, b: number, tex: string, display: boolean) {
       let element: HTMLElement
       try {
+        if (display && !tex.trim()) throw Error('输入 LaTeX 公式')
         const rendered = image(tex, display)
         element = rendered.img
         element.className = display ? 'equation display' : 'equation'
@@ -459,16 +561,23 @@ export function instant(o: Options): Surface {
       } catch (err) {
         element = document.createElement('mark')
         element.className = display ? 'math-error display' : 'math-error'
-        element.textContent = 'Error: ' + (err instanceof Error ? err.message : '公式无法排版')
+        element.textContent = !tex.trim()
+          ? '输入 LaTeX 公式'
+          : 'Error: ' + (err instanceof Error ? err.message : '公式无法排版')
       }
-      element.title = '点击编辑公式'
-      element.onmousedown = (e) => {
+      const hit = display ? document.createElement('span') : element
+      if (display) {
+        hit.className = 'display-row'
+        hit.append(element)
+      }
+      hit.title = '点击编辑公式'
+      hit.onmousedown = (e) => {
         e.preventDefault()
         if (!o.writable) return
         stopEditing()
         const pos = view.posAtDOM(
-          element.parentNode!,
-          Array.prototype.indexOf.call(element.parentNode!.childNodes, element),
+          hit.parentNode!,
+          Array.prototype.indexOf.call(hit.parentNode!.childNodes, hit),
         )
         const tr = view.state.tr
         view.dispatch(tr.setSelection(TextSelection.create(tr.doc, pos, pos + tex.length)))
@@ -482,7 +591,7 @@ export function instant(o: Options): Surface {
         redraw()
       }
       inline(a, b, display ? 'tex-source display-tex' : 'tex-source')
-      widget(a, element, `math:${display}:${tex}:${a}`)
+      widget(a, hit, `math:${display}:${tex}:${a}`)
     }
     projection.parts.forEach((p, i) => {
       const { block: b, start, end } = p
@@ -525,6 +634,13 @@ export function instant(o: Options): Surface {
     })
     for (const key of formulas.keys()) if (!used.has(key)) formulas.delete(key)
     decorations = DecorationSet.create(view.state.doc, items)
+    if (
+      editing &&
+      !editing.display &&
+      !items.some((d) => d.spec.inlineMath && d.from === editing!.from && d.to === editing!.to)
+    )
+      editing = undefined
+    inlineAtCaret()
     cancelAnimationFrame(frame)
     present()
   }
@@ -566,6 +682,8 @@ export function instant(o: Options): Surface {
     focus: () => view.focus(),
     destroy: () => {
       cancelAnimationFrame(frame)
+      resize.disconnect()
+      bubble?.remove()
       view.destroy()
     },
   }

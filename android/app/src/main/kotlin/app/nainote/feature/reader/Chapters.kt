@@ -2,6 +2,9 @@ package app.nainote.feature.reader
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -62,16 +65,34 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
         TextButton(enabled = !locked, onClick = { open(null) }) { Text("篇首批注") }
         val deleted = note.units.filterIsInstance<MarkdownSection>().filter { it.hiddenBy.isNotEmpty() }
         if (deleted.isNotEmpty()) {
-            var menu by remember { mutableStateOf(false) }
-            Box {
-                TextButton(enabled = !locked, onClick = { menu = true }) { Text("恢复批注") }
-                DropdownMenu(menu, { menu = false }) {
-                    deleted.forEach { s -> DropdownMenuItem({ Text(s.content?.optJSONObject(0)?.optString("text").orEmpty().take(24).ifBlank { "空白批注" }) }, {
-                        menu = false
-                        send(JSONObject().put("op", "restore").put("id", s.unitId))
-                    }) }
-                }
-            }
+            var browsing by remember { mutableStateOf(false) }
+            TextButton(onClick = { browsing = true }) { Text("批注回收站（${deleted.size}）") }
+            if (browsing) AlertDialog(
+                onDismissRequest = { browsing = false },
+                title = { Text("批注回收站") },
+                text = {
+                    LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                        items(deleted, key = { it.unitId }) { s ->
+                            val blocks = s.content
+                            val title = (0 until (blocks?.length() ?: 0)).firstNotNullOfOrNull { i ->
+                                blocks?.optJSONObject(i)?.optString("text")?.takeIf { it.isNotBlank() }
+                            } ?: "空白批注"
+                            val number = note.units.takeWhile { it.unitId != s.unitId }.count { it is WritingPage && it.hiddenBy.isEmpty() }
+                            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(title.take(48), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text((if (number == 0) "篇首" else "第 $number 页后") + " · ${blocks?.length() ?: 0} 个段落", style = MaterialTheme.typography.bodySmall)
+                                }
+                                TextButton(enabled = !locked, onClick = {
+                                    browsing = false
+                                    send(JSONObject().put("op", "restore").put("id", s.unitId))
+                                }) { Text("恢复") }
+                            }
+                        }
+                    }
+                },
+                confirmButton = { TextButton(onClick = { browsing = false }) { Text("关闭") } },
+            )
         }
         job?.let { (section, version) ->
             ChapterLayout(directory, requireNotNull(section.content), done = { hash, count, warnings ->
@@ -123,14 +144,6 @@ internal fun ChapterCard(number: Int, section: MarkdownSection, note: NoteView, 
                 TextButton(enabled = !locked, onClick = { actions.send(edit("delete")) }) { Text("删除批注") }
             }
             if (fixed) return@Column
-            if (expanded) section.removed?.let { removed ->
-                repeat(removed.length()) { i ->
-                    val item = removed.getJSONObject(i)
-                    TextButton(enabled = !locked, onClick = { actions.send(edit("restoreBlock").put("target", item.getString("id"))) }) {
-                        Text("恢复${blockNames[item.getString("kind")]}")
-                    }
-                }
-            }
             if (expanded) EditorSurface(actions, section)
         }
     }

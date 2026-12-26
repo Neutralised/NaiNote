@@ -68,7 +68,7 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer) {
         above: size,
         below: size * 0.3,
         paint(x, baseline) {
-          const color = attrs.link ? '#007060' : '#18302f'
+          const color = attrs.link ? '#007060' : '#26312f'
           if (attrs.highlight || attrs.code)
             doc
               .rect(x, baseline - size, advance, size * 1.3)
@@ -78,7 +78,7 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer) {
             baseline: 'alphabetic',
             oblique: !!attrs.italic,
             fill: true,
-            stroke: !!attrs.bold,
+            stroke: !!attrs.bold || heading,
             underline: !!attrs.link,
             strike: !!attrs.strikethrough,
           })
@@ -149,9 +149,11 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer) {
     if (a.math) return equation(value, false)
     text(value, a)
   }
+  let heading = false
   for (const block of blocks) {
     const { style, kind } = block
-    size = style.level ? 24 - 2 * style.level : kind === 'codeBlock' ? 10 : 12
+    heading = !!style.level
+    size = style.level ? (30 - 2 * style.level) * 0.75 : kind === 'codeBlock' ? 10 : 12
     indent = Math.min(150, (style.depth ?? 0) * 16 + (style.quoteDepth ? 16 : 0))
     if (kind === 'mathBlock') equation(block.text, true)
     else if (kind === 'codeBlock') text(block.text.replaceAll('\t', '    '), { code: true })

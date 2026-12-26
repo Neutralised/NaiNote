@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount } from 'vue'
+import { computed, ref, nextTick, onBeforeUnmount } from 'vue'
 import Menu from './markdown/Menu.vue'
-import { Ellipsis, Trash2 } from 'lucide-vue-next'
+import { Ellipsis, Trash2, X, RotateCcw } from 'lucide-vue-next'
 import Editor from './markdown/Editor.vue'
 import ChapterMode from './ChapterMode.vue'
 import Paper from './Paper.vue'
@@ -30,11 +30,15 @@ const props = defineProps<{
   save: (e: Edit) => Promise<boolean>
 }>()
 const emit = defineEmits<{ drawing: [boolean] }>()
-const kinds: Record<string, string> = {
-  codeBlock: '代码块',
-  mathBlock: '公式块',
-  imageBlock: '图片',
-  inkBlock: '手写块',
+const trash = ref<HTMLDialogElement>()
+const browsing = ref(false)
+const deleted = computed(() => (props.index === -1 ? props.items.filter((s) => s.deleted) : []))
+function browse() {
+  browsing.value = true
+  trash.value?.showModal()
+}
+async function restore(id: string) {
+  if (await send({ op: 'restore', id })) trash.value?.close()
 }
 const editors = new Map<string, InstanceType<typeof Editor>>()
 async function send(edit: Intent, version?: number[]) {
@@ -79,10 +83,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="chapters">
     <template v-for="s in items" :key="s.id">
-      <button v-if="s.deleted" :disabled="busy" @click="send({ op: 'restore', id: s.id })">
-        恢复批注 · {{ s.blocks[0]?.text.slice(0, 18) }}
-      </button>
-      <details v-else open @toggle="flush">
+      <details v-if="!s.deleted" open @toggle="flush">
         <summary>
           {{ index < 0 ? '篇首批注' : `第 ${index + 1} 页批注` }}
         </summary>
@@ -121,14 +122,6 @@ onBeforeUnmount(() => {
                   </option>
                 </select></label
               >
-              <button
-                v-for="r in s.removed"
-                :key="r.id"
-                :disabled="busy"
-                @click="send({ op: 'restoreBlock', id: s.id, target: r.id })"
-              >
-                恢复{{ kinds[r.kind] }}
-              </button>
               <button class="danger" :disabled="busy" @click="send({ op: 'delete', id: s.id })">
                 <Trash2 />删除批注
               </button>
@@ -143,6 +136,8 @@ onBeforeUnmount(() => {
             "
             :client="client"
             :writable="writable"
+            :undo="view.undo"
+            :redo="view.redo"
             :blocks="s.blocks"
             :version="view.entry.version"
             :error="error"
@@ -157,9 +152,37 @@ onBeforeUnmount(() => {
           />
         </ChapterMode></details
     ></template>
-    <button class="insert" :disabled="busy" @click="create">
-      ＋ {{ index < 0 ? '篇首批注' : '页后批注' }}
-    </button>
+    <div class="chapter-actions">
+      <button class="insert" :disabled="busy" @click="create">
+        ＋ {{ index < 0 ? '篇首批注' : '页后批注' }}
+      </button>
+      <button v-if="deleted.length" class="insert" @click="browse">
+        <Trash2 :size="15" />批注回收站（{{ deleted.length }}）
+      </button>
+    </div>
+    <dialog v-if="index === -1" ref="trash" @close="browsing = false" aria-label="批注回收站">
+      <div class="trash-head">
+        <strong>批注回收站</strong
+        ><button aria-label="关闭回收站" @click="trash?.close()"><X /></button>
+      </div>
+      <div v-if="browsing" class="trash-list">
+        <div v-for="r in deleted" :key="r.id" class="trash-row">
+          <div>
+            <strong>{{
+              r.blocks.find((b) => b.text.trim())?.text.slice(0, 48) || '空白批注'
+            }}</strong
+            ><small
+              >{{
+                r.after ? `第 ${view.pages.findIndex((p) => p.id === r.after) + 1} 页后` : '篇首'
+              }}
+              · {{ r.blocks.length }} 个段落</small
+            >
+          </div>
+          <button :disabled="busy" @click="restore(r.id)"><RotateCcw />恢复</button>
+        </div>
+      </div>
+      <p v-if="error" role="alert">{{ error }}</p>
+    </dialog>
   </div>
 </template>
 <style scoped>
@@ -169,8 +192,50 @@ onBeforeUnmount(() => {
   margin: auto;
   color: #263b37;
 }
+.chapter-actions,
+.trash-head,
+.trash-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.chapter-actions {
+  justify-content: center;
+  flex-wrap: wrap;
+}
+dialog {
+  width: min(470px, 94vw);
+  padding: 18px 22px;
+}
+.trash-list {
+  max-height: 55dvh;
+  overflow: auto;
+  margin-top: 10px;
+}
+.trash-row {
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+.trash-row div {
+  min-width: 0;
+}
+.trash-row strong,
+.trash-row small {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.trash-row small {
+  color: var(--muted);
+  margin-top: 4px;
+}
+.trash-row button {
+  color: var(--green);
+  background: var(--soft);
+}
 .insert {
-  margin: auto;
   color: var(--green);
   font-size: 13px;
 }

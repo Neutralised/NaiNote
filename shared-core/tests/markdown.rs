@@ -938,3 +938,41 @@ fn insert_before_leading_ink_preserves_identity_and_undo() -> Result<()> {
     assert_eq!(initial, n.replica().markdown()?);
     Ok(())
 }
+
+#[test]
+fn display_math_survives_autosave_before_typing() -> Result<()> {
+    use shared_core::markdown::SourcePoint;
+    for (open, close) in [("$$", "$$"), (r"\[", r"\]")] {
+        let mut note = NoteDoc::new()?;
+        apply(
+            &mut note,
+            Insert {
+                after: None,
+                text: format!("{open}\n\n{close}"),
+            },
+        )?;
+        let section = note.replica().markdown()?.remove(0);
+        assert_eq!(section.blocks.len(), 1);
+        let point = || SourcePoint {
+            block: 0,
+            offset: 3,
+        };
+        apply(
+            &mut note,
+            Replace {
+                id: section.id,
+                from: point(),
+                to: point(),
+                text: r"\sum_i i".into(),
+            },
+        )?;
+        let blocks = NoteReplica::from_snapshot(&note.snapshot()?)?
+            .markdown()?
+            .remove(0)
+            .blocks;
+        assert_eq!(blocks[0].kind, "mathBlock");
+        assert_eq!(blocks[0].id, section.blocks[0].id);
+        assert_eq!(blocks[0].text, "\n\\sum_i i\n");
+    }
+    Ok(())
+}

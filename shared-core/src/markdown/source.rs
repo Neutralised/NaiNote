@@ -340,7 +340,9 @@ pub(super) fn lines(mut text: &str) -> Vec<Line<'_>> {
         {
             if let Some((body, tail)) = text[open.len()..].split_once(close)
                 && (tail.is_empty() || tail.starts_with('\n'))
-                && !body.trim().is_empty()
+                // An editor may save the paired lines before the first TeX keystroke.
+                // Keep the body in one container so the next splice sees both delimiters.
+                && (!body.trim().is_empty() || (body.starts_with('\n') && body.ends_with('\n')))
             {
                 used = text.len() - tail.len();
                 block = Line::Math(body, open == r"\[");

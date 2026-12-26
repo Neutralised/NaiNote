@@ -13,6 +13,7 @@ const blocks = shallowRef<Paragraph[]>([]),
   version = shallowRef<number[]>([]),
   busy = ref(false),
   error = ref('')
+const historyState = ref({ undo: false, redo: false })
 const brush = ref({ pen: false, color: 0, width: 0.0045 })
 const editor = ref<InstanceType<typeof Editor>>()
 let finish: ((saved: boolean) => void) | undefined,
@@ -79,6 +80,7 @@ Object.assign(window, {
                 busy: busy.value,
                 error: error.value,
                 ...brush.value,
+                ...historyState.value,
                 onDirty: (v: boolean) => NativeEditor.dirty(v),
               }),
           }).mount('#app')
@@ -110,6 +112,9 @@ Object.assign(window, {
     const resolve = picked
     picked = undefined
     resolve?.(source)
+  },
+  noteHistory(undo: boolean, redo: boolean) {
+    historyState.value = { undo, redo }
   },
   brush(pen: boolean, color: number, width: number) {
     brush.value = { pen, color, width }

@@ -3,6 +3,8 @@ import { computed, nextTick, onMounted, onBeforeUnmount, ref, shallowRef, watch 
 import type { Client, Intent, Paragraph } from '../types'
 import Menu from './Menu.vue'
 import {
+  Undo2,
+  Redo2,
   Bold,
   Italic,
   Highlighter,
@@ -28,6 +30,8 @@ const props = defineProps<{
   client: Pick<Client, 'image'> & Partial<Pick<Client, 'importImage'>>
   send: (action: Intent, version: number[]) => Promise<boolean>
   retry?: () => Promise<boolean>
+  undo: boolean
+  redo: boolean
   busy: boolean
   pen: boolean
   color: number
@@ -305,6 +309,24 @@ defineExpose({ flush, focus: () => editor?.focus() })
   <section class="md" @keydown.capture="key">
     <div class="md-bar" @mousedown.prevent>
       <template v-if="writable">
+        <button
+          class="md-history"
+          aria-label="撤销笔记操作"
+          title="撤销笔记操作 (Ctrl+Z)"
+          :disabled="busy || (!dirty && !undo)"
+          @click="act({ op: 'undo' })"
+        >
+          <Undo2 />
+        </button>
+        <button
+          class="md-history"
+          aria-label="重做笔记操作"
+          title="重做笔记操作 (Ctrl+Y)"
+          :disabled="busy || dirty || !redo"
+          @click="act({ op: 'redo' })"
+        >
+          <Redo2 />
+        </button>
         <Menu label="段落">
           <button @click="paragraph('')">正文</button>
           <button v-for="n in 6" :key="n" @click="paragraph('#'.repeat(n) + ' ')">
@@ -452,33 +474,59 @@ defineExpose({ flush, focus: () => editor?.focus() })
   border: 1px solid #d6e2df;
   border-radius: 5px;
 }
-@container (max-width:340px) {
+@container (max-width:405px) {
   .md-bar .md-menu > button,
   .md-switch {
     padding: 0 5px;
     gap: 2px;
   }
-  .md-bar .md-menu:nth-child(3) .md-options {
+  .md-bar .md-menu:nth-child(5) .md-options {
     left: -48px;
   }
 }
-@container (max-width:238px) {
+@container (max-width:322px) {
   .md-bar .md-menu > button svg,
   .md-switch svg {
     display: none;
   }
 }
+@font-face {
+  font-family: NaiNoteBody;
+  src: url('@expo-google-fonts/noto-sans-sc/400Regular/NotoSansSC_400Regular.ttf')
+    format('truetype');
+  font-display: swap;
+}
+.md-history {
+  background: none;
+  border: 0;
+  padding: 0 7px;
+  min-height: 36px;
+  color: inherit;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+.md-history svg {
+  width: 17px;
+  height: 17px;
+}
+.md-history:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
 .md .editing-area {
+  position: relative;
   padding: clamp(14px, 3cqw, 30px) clamp(3px, 3cqw, 32px) 0;
   cursor: text;
 }
-.md .ProseMirror:has(> div:only-child > br:only-child)::before {
+.md .ProseMirror[data-empty='true']::before {
   content: '开始写作…';
   color: #81918e;
   position: absolute;
   pointer-events: none;
 }
 .md .ProseMirror {
+  font-family: NaiNoteBody, sans-serif;
   position: relative;
   white-space: pre-wrap;
   outline: none;
@@ -534,6 +582,44 @@ defineExpose({ flush, focus: () => editor?.focus() })
   max-width: none;
   flex: none;
 }
+.md .inline-source {
+  color: #963cb7;
+  caret-color: #132f28;
+}
+.md .inline-delimiter {
+  color: #8a9797;
+  caret-color: #132f28;
+}
+.md .inline-preview {
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+  background: #101112;
+  color: white;
+  padding: 10px 14px;
+  border-radius: 6px;
+  box-shadow: 0 2px 8px #0002;
+  overflow: visible;
+  width: max-content;
+  max-width: 100%;
+  flex-direction: column;
+}
+.md .inline-preview::before {
+  content: '';
+  position: absolute;
+  top: -5px;
+  left: clamp(9px, var(--pointer), 100% - 9px);
+  transform: translateX(-50%) rotate(45deg);
+  width: 10px;
+  height: 10px;
+  background: #101112;
+}
+.md .inline-preview img {
+  filter: invert(1);
+  max-width: 100%;
+  max-height: 32vh;
+  object-fit: contain;
+}
 .md .block-preview {
   display: flex;
   flex-direction: column;
@@ -567,10 +653,49 @@ defineExpose({ flush, focus: () => editor?.focus() })
   width: fit-content;
   cursor: text;
 }
-.md img.display:hover {
-  outline: 1px solid #ccded9;
-  outline-offset: 5px;
-  border-radius: 2px;
+.md .display-tex {
+  white-space: normal;
+}
+.md .display-row {
+  position: relative;
+  display: inline-flex;
+  vertical-align: middle;
+  margin: 22px 0 10px;
+  width: 100%;
+  justify-content: center;
+  align-items: center;
+  min-height: 44px;
+  padding: 6px 0;
+}
+.md [contenteditable='true'] .display-row {
+  cursor: text;
+  transition: background-color 190ms ease-out;
+}
+.md [contenteditable='true'] .display-row::after {
+  content: '公式  </>';
+  position: absolute;
+  top: 0;
+  right: 0;
+  transform: translateY(-100%);
+  background: #f4f5f7;
+  color: #647574;
+  padding: 1px 9px;
+  font: 12px/1.55 system-ui;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 190ms ease-out;
+}
+.md [contenteditable='true'] .display-row:hover {
+  background-color: #f4f5f7;
+}
+.md [contenteditable='true'] .display-row:hover::after {
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  .md [contenteditable='true'] .display-row,
+  .md [contenteditable='true'] .display-row::after {
+    transition: none;
+  }
 }
 .md .heading,
 .md .bold {
@@ -610,7 +735,7 @@ defineExpose({ flush, focus: () => editor?.focus() })
 }
 .md .display {
   display: block;
-  margin: 8px auto;
+  margin: 0 auto;
 }
 .md [role='alert'] {
   color: #a34922;

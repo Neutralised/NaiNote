@@ -31,6 +31,7 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
     private var closed = false
     private var attached = true
     private var detachTicket = 0
+    private var history: Pair<Boolean, Boolean>? = null
     private var brush: BlockBrush? = null
     private var authorizedImage: JSONObject? = null
     private var choose: (() -> Unit)? = null
@@ -64,6 +65,11 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
         attached = true
         choose = pick
         if (!ready) return
+        val current = reader.ink.canUndo to reader.ink.canRedo
+        if (history != current) {
+            history = current
+            js("noteHistory(${current.first},${current.second})")
+        }
         if (brush != tools) {
             brush = tools
             js("brush(${!tools.tools.erasing},${tools.color.toLong() and 0xffffffffL},${tools.tools.brush.baseWidth})")

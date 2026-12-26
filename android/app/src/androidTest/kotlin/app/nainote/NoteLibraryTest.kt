@@ -226,10 +226,14 @@ class NoteLibraryTest {
         val original = library().create("first")
         SQLiteDatabase.openDatabase(storage.context.getDatabasePath(storage.name).path, null,
             SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING).use { db ->
+            fun replicas() = db.rawQuery("SELECT replica FROM writers", null).use { cursor ->
+                buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) }
+            }
+            val before = replicas()
             db.execSQL("CREATE TRIGGER fail BEFORE UPDATE ON checkpoints WHEN NEW.replica='workspace' BEGIN SELECT RAISE(ABORT, 'test'); END")
             assertThrows(SQLiteException::class.java) { runBlocking { library().create("second") } }
             assertEquals(listOf(original), library().list())
-            assertEquals(2L, android.database.DatabaseUtils.longForQuery(db, "SELECT COUNT(*) FROM writers", null))
+            assertEquals(before, replicas())
             db.execSQL("DROP TRIGGER fail")
         }
         library().create("second")

@@ -1,5 +1,7 @@
 package app.nainote
 
+import app.nainote.data.pdf.PdfSource
+import app.nainote.data.pdf.ViewBox
 import android.content.Context
 import java.nio.file.Files
 import java.nio.file.AtomicMoveNotSupportedException

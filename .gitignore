@@ -29,6 +29,7 @@ pnpm-debug.log*
 **/build/
 local.properties
 *.iml
+hs_err_pid*.log
 .idea/
 captures/
 .externalNativeBuild/
@@ -70,3 +71,9 @@ Desktop.ini
 
 # Local CodeGraph index
 /.codegraph/
+
+/web/src-tauri/gen/
+/web/test-results/
+/web/playwright-report/
+/web/public/pdf/
+/web/dist-desktop/

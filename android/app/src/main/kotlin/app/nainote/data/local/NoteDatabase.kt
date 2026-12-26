@@ -34,7 +34,7 @@ internal class Head(@PrimaryKey val replica: String, val position: Long, val doc
 }
 
 @Entity(tableName = "assets")
-internal data class PdfAsset(@PrimaryKey val hash: String, val fileName: String, val length: Long, val pageCount: Int)
+internal data class PdfAsset(@PrimaryKey val hash: String, val length: Long, val pageCount: Int)
 
 @Entity(tableName = "note_stats")
 internal data class NoteStats(@PrimaryKey val docId: String, val modified: Long, val pages: Int, val pdf: Boolean)

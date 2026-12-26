@@ -1,0 +1,123 @@
+import { computed, ref, shallowReactive, watch } from 'vue'
+import type { Client, Edit, EditResult, EraseBatch, InkDelta, PenEdit } from './types'
+
+type Work = () => Promise<void>
+type Job = { run: Work; pen?: PenEdit }
+
+export function useEditor(client: () => Client, apply: (result: EditResult) => Promise<void>, reload: Work) {
+  const busy = ref(true)
+  const retry = ref(false)
+  const writing = ref(false)
+  const writable = ref(false)
+  const status = ref('准备本地存储…')
+  const error = ref('')
+  const queue = shallowReactive<Job[]>([])
+  const disabled = computed(() => busy.value || retry.value || !writable.value)
+  const canStart = () => !writing.value && !disabled.value
+  const frozen = computed(() => busy.value || retry.value || writing.value || queue.length > 0)
+  const pensByPage = computed(() => {
+    const groups = new Map<string, PenEdit[]>()
+    for (const { pen } of queue) {
+      if (!pen) continue
+      const group = groups.get(pen.page)
+      if (group) group.push(pen)
+      else groups.set(pen.page, [pen])
+    }
+    return groups
+  })
+
+  const saveFailed = (e: unknown) => String(e).includes('SAVE:')
+  function report(e: unknown) {
+    error.value = String(e)
+    retry.value = saveFailed(e)
+    status.value = retry.value ? '尚未保存' : '操作失败'
+  }
+
+  async function run(work: Work) {
+    if (frozen.value) return
+    busy.value = true
+    error.value = ''
+    status.value = '正在处理…'
+    try {
+      await work()
+    } catch (e) {
+      report(e)
+    } finally {
+      busy.value = false
+    }
+  }
+  async function waitForWork() {
+    if (busy.value) await new Promise<void>((resolve) => watch(busy, () => resolve(), { once: true }))
+  }
+
+  // Only the head can have reached the replica. Retry its save without replaying the edit.
+  async function drain() {
+    let persistOnly = retry.value
+    retry.value = false
+    error.value = ''
+    while (queue.length) {
+      try {
+        if (persistOnly) await apply(await client().retry())
+        else await queue[0].run()
+      } catch (e) {
+        report(e)
+        if (retry.value) return
+      }
+      persistOnly = false
+      queue.shift()
+    }
+  }
+  function enqueue(run: Work, pen?: PenEdit) {
+    queue.push({ run, pen })
+    if (queue.length === 1 && !retry.value) void drain()
+  }
+  function saveAgain() {
+    if (!retry.value || writing.value) return
+    if (queue.length) return drain()
+    retry.value = false
+    return run(reload)
+  }
+  async function save(action: Edit) {
+    status.value = '保存中…'
+    await apply(await client().edit(action))
+  }
+  function pen(action: PenEdit) {
+    enqueue(() => save(action), action)
+  }
+
+  // A single replica owns the live preview. Queue batches, cancellation and the final
+  // edit in pointer order, even when the next gesture has already started sampling.
+  function beginErase(restore: () => void) {
+    let failed = false
+    function batch(work: Work) {
+      enqueue(async () => {
+        if (failed) return
+        try {
+          await work()
+        } catch (e) {
+          if (!saveFailed(e)) {
+            failed = true
+            restore()
+            await client().cancelErase()
+          }
+          throw e
+        }
+      })
+    }
+    return {
+      preview(input: EraseBatch, paint: (deltas: InkDelta[]) => void) {
+        batch(async () => paint(await client().erasePreview(input)))
+      },
+      cancel(paint: (deltas: InkDelta[]) => void) {
+        batch(async () => paint(await client().cancelErase()))
+      },
+      finish(input: EraseBatch) {
+        batch(() => save({ type: 'erase', ...input }))
+      },
+    }
+  }
+  return {
+    busy, retry, writing, writable, status, error, disabled, canStart, frozen, pensByPage,
+    run, waitForWork, saveAgain, pen, beginErase,
+  }
+}

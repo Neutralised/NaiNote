@@ -1,0 +1,75 @@
+package app.nainote.data.pdf
+
+import android.graphics.Bitmap
+import android.os.ParcelFileDescriptor
+import java.io.File
+import java.io.IOException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+// PDFium is not thread-safe, including calls on different documents.
+private val engine = Mutex()
+internal object Pdfium {
+    init {
+        System.loadLibrary("pdfium")
+        System.loadLibrary("nainote_pdf")
+        init()
+    }
+    private external fun init()
+    external fun open(fd: Int, length: Int): Long
+    external fun count(handle: Long): Int
+    external fun close(handle: Long)
+    external fun load(handle: Long, index: Int, geometry: FloatArray)
+    external fun unload(handle: Long)
+    external fun link(handle: Long, x: Int, y: Int, rotation: Int, uri: ByteArray): Int
+    external fun draw(handle: Long, bitmap: Bitmap, x: Int, y: Int, width: Int, height: Int, rotation: Int)
+}
+
+internal suspend fun <T> File.withPdf(block: suspend (OpenPdf) -> T): T = withContext(Dispatchers.IO) {
+    ParcelFileDescriptor.open(this@withPdf, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+        val length = fd.statSize
+        if (length !in 1L..MAX_PDF_BYTES) throw IOException("Unsupported PDF size")
+        val pdf = engine.withLock { OpenPdf(Pdfium.open(fd.fd, length.toInt())) }
+        try {
+            block(pdf)
+        } finally {
+            withContext(NonCancellable) { pdf.close() }
+        }
+    }
+}
+
+internal class OpenPdf(private val handle: Long) {
+    val count = Pdfium.count(handle)
+    private var closed = false
+    private val warnings = mutableSetOf<Int>()
+
+    suspend fun close() = engine.withLock {
+        if (!closed) Pdfium.close(handle)
+        closed = true
+    }
+
+    suspend fun <T> read(index: Int, block: (Long, FloatArray) -> T): T = withContext(Dispatchers.IO) {
+        engine.withLock {
+            ensureActive()
+            if (closed || index !in 0 until count) throw IOException("PDF page unavailable")
+            val geometry = FloatArray(8)
+            Pdfium.load(handle, index, geometry)
+            try {
+                // PDFium may synthesize appearances after a page was first loaded.
+                if (geometry[7] != 0f) warnings.add(index)
+                if (index in warnings) geometry[7] = 1f
+                block(handle, geometry)
+            } finally {
+                Pdfium.unload(handle)
+            }
+        }
+    }
+
+    suspend fun source(hash: String, index: Int): PdfSource = read(index) { _, g ->
+        PdfSource(hash, index, ViewBox(g[2], g[3], g[4], g[5]), g[6].toInt())
+    }
+}

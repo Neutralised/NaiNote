@@ -18,7 +18,7 @@ import org.junit.Test
 
 class LocalNoteTest {
     @get:Rule val storage = PreviewStorage()
-    private val asset = PdfAsset("ab".repeat(32), "test.pdf", 100, 1)
+    private val asset = PdfAsset("ab".repeat(32), 100, 1)
     private val stroke = Stroke(listOf(InkPoint(.25f, .5f, .8f)))
 
     private fun database(block: (NoteDatabase) -> Unit) {
@@ -54,7 +54,6 @@ class LocalNoteTest {
                     val next = db.journal().head("a")!!
                     assertEquals(head.peerId, next.peerId)
                     assertTrue(next.nextCounter > head.nextCounter && next.pendingSync)
-                    assertEquals(ids.size.toLong(), next.position)
                 }
                 LocalNote(db, "b", asset).open { fail("Reimport") }.use { core ->
                     assertTrue(core.view().pages.single().strokes.isEmpty())

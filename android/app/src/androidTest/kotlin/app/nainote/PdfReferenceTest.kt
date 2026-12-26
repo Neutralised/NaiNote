@@ -1,5 +1,8 @@
 package app.nainote
 
+import app.nainote.feature.reader.renderPage
+import app.nainote.feature.reader.renderWindow
+import app.nainote.feature.reader.linkAt
 import android.graphics.Color
 import androidx.activity.compose.setContent
 import androidx.compose.ui.geometry.Offset
@@ -11,10 +14,10 @@ import app.nainote.feature.reader.PdfLink
 import org.junit.Rule
 import androidx.test.platform.app.InstrumentationRegistry
 import app.nainote.feature.reader.Page
-import app.nainote.feature.reader.PdfSource
+import app.nainote.data.pdf.PdfSource
 import app.nainote.feature.reader.PdfWindow
-import app.nainote.feature.reader.ViewBox
-import app.nainote.feature.reader.withPdf
+import app.nainote.data.pdf.ViewBox
+import app.nainote.data.pdf.withPdf
 import java.io.File
 import java.security.MessageDigest
 import kotlinx.coroutines.runBlocking

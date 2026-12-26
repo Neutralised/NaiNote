@@ -8,7 +8,7 @@
 #include <fpdf_doc.h>
 #include <fpdf_formfill.h>
 
-#define JNI(name) JNICALL Java_app_nainote_feature_reader_Pdfium_##name
+#define JNI(name) JNICALL Java_app_nainote_data_pdf_Pdfium_##name
 
 // Kotlin serializes all PDFium calls and keeps the read-only fd alive through close().
 typedef struct {

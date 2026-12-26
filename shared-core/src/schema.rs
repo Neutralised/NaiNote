@@ -6,8 +6,8 @@ use loro::{
 };
 
 use crate::{
-    AssetHash, Canvas, Error, HiddenRef, InkRange, InkUpdate, NoteAssets, NoteView, Page, PageKind,
-    PdfSource, Pen, Points, Result, Rotation, Stroke, Uuid,
+    AssetHash, Canvas, Error, HiddenRef, InkRange, NoteAssets, NoteView, Page, PageKind, PdfSource,
+    Pen, Points, Result, Rotation, Stroke, Uuid,
 };
 
 pub const SCHEMA_VERSION: i64 = 1;
@@ -1091,7 +1091,7 @@ pub fn page_for_ink(page: &LoroMap) -> Result<Page> {
     result.ok_or(Error::UnsupportedFeature("ink page"))
 }
 
-pub fn ink_update(doc: &LoroDoc, container: &ContainerID) -> Result<Option<InkUpdate>> {
+pub fn history_stroke(doc: &LoroDoc, container: &ContainerID) -> Result<Option<(Uuid, Stroke)>> {
     let Some(path) = doc.get_path_to_container(container) else {
         return Ok(None);
     };
@@ -1107,13 +1107,10 @@ pub fn ink_update(doc: &LoroDoc, container: &ContainerID) -> Result<Option<InkUp
     let Some(Container::Map(stroke)) = doc.get_container(stroke.clone()) else {
         return Err(Error::Invalid("history stroke"));
     };
-    let points = points(&stroke.get_value())?;
-    let masks = read_masks(&child_map(&stroke, "erasedSpans")?, &points)?;
-    Ok(Some(InkUpdate {
-        unit_id: id(&page, "unitId")?,
-        object_id: id(&stroke, "objectId")?,
-        visible: masks.visible_ranges(domain_end(&points)),
-    }))
+    let stroke = Reader::new()
+        .stroke(&stroke)?
+        .ok_or(Error::UnsupportedFeature("history stroke"))?;
+    Ok(Some((id(&page, "unitId")?, stroke)))
 }
 
 /// Single-pass inspection of a `schemaVersion = 1` note document, shared by

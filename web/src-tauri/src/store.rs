@@ -1,0 +1,454 @@
+use note_client::{Entry, Session, hash};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{
+    error::Error,
+    fs::{self, File},
+    io::Write,
+    path::PathBuf,
+};
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const COMPACT_EDITS: u32 = 128;
+const COMPACT_BYTES: usize = 2 * 1024 * 1024;
+
+pub struct Store {
+    _lock: File,
+    root: PathBuf,
+    db: Connection,
+    session: Option<Session>,
+    pending: bool,
+    log_bytes: usize,
+}
+impl Store {
+    pub fn open(root: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&root)?;
+        let lock = File::create(root.join("writer.lock"))?;
+        fs2::FileExt::try_lock_exclusive(&lock)?;
+        let db = Connection::open(root.join("notes.db"))?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY, entry TEXT NOT NULL, pending INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS records(id TEXT, pos INTEGER, data BLOB NOT NULL, size INTEGER NOT NULL, sha TEXT NOT NULL, PRIMARY KEY(id,pos));
+            CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY, data BLOB NOT NULL, pending INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS assets(hash TEXT PRIMARY KEY,size INTEGER NOT NULL);")?;
+        Ok(Self {
+            _lock: lock,
+            root,
+            db,
+            session: None,
+            pending: false,
+            log_bytes: 0,
+        })
+    }
+    pub fn import_pdf(&mut self, body: &[u8], now: f64) -> Result<String> {
+        if self.pending {
+            return Err("retry save first".into());
+        }
+        let end = body
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or("missing PDF metadata")?;
+        let seed = std::str::from_utf8(&body[..end])?;
+        let data = &body[end + 1..];
+        if data.is_empty() {
+            return Err("empty PDF".into());
+        }
+        let key = hash(data);
+        let session = Session::create(seed, now, Some(key.clone()))?;
+        let target = self.root.join(&key);
+        if !target.exists() || hash(&fs::read(&target)?) != key {
+            let temp = self.root.join("import.tmp");
+            let mut file = File::create(&temp)?;
+            file.write_all(data)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(temp, target)?;
+        }
+        self.session = Some(session);
+        self.pending = true;
+        self.finish(false)
+    }
+    fn size(&self, key: &str) -> Result<usize> {
+        Ok(self
+            .db
+            .query_row("SELECT size FROM assets WHERE hash=?1", [key], |r| r.get(0))?)
+    }
+    pub fn asset(&self, verify: bool) -> Result<Vec<u8>> {
+        let key = self
+            .session
+            .as_ref()
+            .and_then(|s| s.entry().asset.as_deref())
+            .ok_or("no asset")?;
+        let size = self.size(key)?;
+        let bytes = fs::read(self.root.join(key))?;
+        if bytes.len() != size || (verify && hash(&bytes) != key) {
+            return Err("PDF integrity check failed".into());
+        }
+        Ok(bytes)
+    }
+    fn load(&self, id: &str) -> Result<(Session, usize)> {
+        let header: String =
+            self.db
+                .query_row("SELECT entry FROM notes WHERE id=?1", [id], |r| r.get(0))?;
+        let entry: Entry = serde_json::from_str(&header)?;
+        if entry.id != id {
+            return Err("wrong note".into());
+        }
+        let mut stmt = self
+            .db
+            .prepare("SELECT pos,data,size,sha FROM records WHERE id=?1 ORDER BY pos")?;
+        let mut rows = stmt.query([id])?;
+        let mut logs = vec![];
+        let mut total = 0usize;
+        while let Some(row) = rows.next()? {
+            let data: Vec<u8> = row.get(1)?;
+            if row.get::<_, usize>(0)? != logs.len()
+                || row.get::<_, usize>(2)? != data.len()
+                || row.get::<_, String>(3)? != hash(&data)
+            {
+                return Err("damaged log".into());
+            }
+            if !logs.is_empty() {
+                total += data.len();
+            }
+            logs.push(data);
+        }
+        Ok((Session::recover(entry, logs)?, total))
+    }
+    fn directory(db: &Connection) -> Result<Vec<u8>> {
+        match db
+            .query_row("SELECT data FROM workspace WHERE id=1", [], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .optional()?
+        {
+            Some(data) if !data.is_empty() => Ok(data),
+            None if !db.query_row("SELECT EXISTS(SELECT 1 FROM notes)", [], |r| {
+                r.get::<_, bool>(0)
+            })? =>
+            {
+                Ok(vec![])
+            }
+            _ => Err("missing workspace".into()),
+        }
+    }
+    pub fn execute(&mut self, op: &str, arg: &str, now: f64) -> Result<String> {
+        if self.pending && op != "retry" {
+            return Err("retry save first".into());
+        }
+        match op {
+            "list" => {
+                let mut stmt = self.db.prepare("SELECT entry FROM notes")?;
+                let entries = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let directory = note_client::directory(&Self::directory(&self.db)?)?;
+                return Ok(format!("[[{}],{}]", entries.join(","), directory));
+            }
+            "directory" => {
+                let tx = self.db.transaction()?;
+                let data = note_client::change_directory(&Self::directory(&tx)?, arg)?;
+                tx.execute("INSERT OR REPLACE INTO workspace VALUES(1,?1,1)", [data])?;
+                tx.commit()?;
+                return Ok("null".into());
+            }
+            "create" => {
+                self.session = Some(Session::create(arg, now, None)?);
+                self.pending = true;
+            }
+            "close" => {
+                self.session = None;
+                self.log_bytes = 0;
+                return Ok("null".into());
+            }
+            "open" => {
+                let (session, total) = self.load(arg)?;
+                self.session = Some(session);
+                self.log_bytes = total;
+            }
+            "erase_preview" => {
+                return self
+                    .session
+                    .as_mut()
+                    .ok_or("open a note")?
+                    .erase_preview(arg);
+            }
+            "cancel_erase" => {
+                return self.session.as_mut().ok_or("open a note")?.cancel_erase();
+            }
+            "edit" => self.pending = self.session.as_mut().ok_or("open a note")?.edit(arg, now)?,
+            "retry" => (),
+            _ => return Err("unknown operation".into()),
+        }
+        self.finish(op == "edit")
+    }
+    fn finish(&mut self, edit: bool) -> Result<String> {
+        if self.pending {
+            self.save().map_err(|e| format!("SAVE: {e}"))?;
+            self.pending = false;
+            // The edit is already durably saved; skip failed background compaction.
+            let _ = self.maybe_compact();
+        }
+        let session = self.session.as_mut().ok_or("open a note")?;
+        if edit {
+            session.edit_view()
+        } else {
+            session.view()
+        }
+    }
+    fn save(&mut self) -> Result<()> {
+        let session = self.session.as_ref().ok_or("open a note")?;
+        let entry = session.entry();
+        let bytes = session.bytes();
+        let tx = self.db.transaction()?;
+        if entry.position == 0 {
+            if let Some(key) = &entry.asset {
+                let size = self.root.join(key).metadata()?.len();
+                tx.execute(
+                    "INSERT OR REPLACE INTO assets VALUES(?1,?2)",
+                    params![key, size],
+                )?;
+            }
+            let data = session.add_to(&Self::directory(&tx)?)?;
+            tx.execute("INSERT OR REPLACE INTO workspace VALUES(1,?1,1)", [data])?;
+        }
+        tx.execute(
+            "INSERT INTO records VALUES(?1,?2,?3,?4,?5)",
+            params![entry.id, entry.position, bytes, bytes.len(), hash(bytes)],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO notes VALUES(?1,?2,1)",
+            params![entry.id, serde_json::to_string(entry)?],
+        )?;
+        tx.commit()?;
+        self.log_bytes = if entry.position == 0 {
+            0
+        } else {
+            self.log_bytes + bytes.len()
+        };
+        Ok(())
+    }
+    fn maybe_compact(&mut self) -> Result<()> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
+        let entry = session.entry().clone();
+        if entry.position == 0 {
+            return Ok(());
+        }
+        if entry.position < COMPACT_EDITS && self.log_bytes < COMPACT_BYTES {
+            return Ok(());
+        }
+        let snap = session.snapshot()?;
+        let mut compacted = entry;
+        compacted.position = 0;
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM records WHERE id=?1", [&compacted.id])?;
+        tx.execute(
+            "INSERT INTO records VALUES(?1,0,?2,?3,?4)",
+            params![compacted.id, snap, snap.len(), hash(&snap)],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO notes VALUES(?1,?2,1)",
+            params![compacted.id, serde_json::to_string(&compacted)?],
+        )?;
+        tx.commit()?;
+        self.log_bytes = 0;
+        session.mark_compacted();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Store;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn desktop_reopen_keeps_the_directory_and_original_ink() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut host = Store::open(folder.path().into()).unwrap();
+        assert!(Store::open(folder.path().into()).is_err());
+        let first: Value = serde_json::from_str(
+            &host
+                .execute("create", r#"{"title":"A","pages":[]}"#, 1.)
+                .unwrap(),
+        )
+        .unwrap();
+        let id = first["entry"]["id"].as_str().unwrap();
+        let pen = json!({"type":"pen","page":first["pages"][0]["id"],"samples":[[0.1,0.2,0.2],[0.6,0.2,0.8]],"width":0.01,"color":2147483648u32});
+        let drawn: Value =
+            serde_json::from_str(&host.execute("edit", &pen.to_string(), 2.).unwrap()).unwrap();
+        host.execute(
+            "directory",
+            &json!({"type":"rename","title":"B","id":id}).to_string(),
+            3.,
+        )
+        .unwrap();
+        drop(host);
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let list: Value = serde_json::from_str(&host.execute("list", "", 4.).unwrap()).unwrap();
+        assert_eq!(list[1][0]["title"], "B");
+        let reopened: Value = serde_json::from_str(&host.execute("open", id, 5.).unwrap()).unwrap();
+        assert_eq!(reopened["pages"][0]["ink"][0], drawn["appended"]);
+        assert_eq!(reopened["pages"][0]["id"], drawn["page"]);
+        assert_eq!(reopened["entry"], drawn["entry"]);
+        assert_eq!(reopened["undo"], false);
+    }
+
+    #[test]
+    fn invalid_pdf_page_does_not_publish_an_original() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let pdf = include_bytes!("../../../docs/assets/pdf_reference.pdf");
+        let seed = json!({"title":"bad","pages":[{"bounds":[0,0,20,600],"unit":1,"rotation":0}]});
+        let body = [seed.to_string().as_bytes(), b"\n", pdf].concat();
+        assert!(host.import_pdf(&body, 1.).is_err());
+        assert!(!folder.path().join(note_client::hash(pdf)).exists());
+        assert_eq!(host.execute("list", "", 2.).unwrap(), "[[],[]]");
+    }
+
+    #[test]
+    fn missing_or_damaged_original_does_not_destroy_the_note() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let pdf = include_bytes!("../../../docs/assets/pdf_reference.pdf");
+        let seed =
+            json!({"title":"ref","pages":[{"bounds":[10.,20.,610.,820.],"unit":1.,"rotation":90}]});
+        let body = [seed.to_string().as_bytes(), b"\n", pdf].concat();
+        let view: Value = serde_json::from_str(&host.import_pdf(&body, 1.).unwrap()).unwrap();
+        let asset = view["entry"]["asset"].as_str().unwrap();
+        assert_eq!(view["pages"][0]["height"], 0.75);
+        assert_eq!(host.asset(false).unwrap(), pdf);
+        std::fs::write(folder.path().join(asset), vec![0; pdf.len()]).unwrap();
+        assert!(host.asset(false).is_ok());
+        assert!(host.asset(true).is_err());
+        std::fs::write(folder.path().join(asset), b"short").unwrap();
+        assert!(host.asset(false).is_err());
+        assert!(
+            host.execute("open", view["entry"]["id"].as_str().unwrap(), 2.)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_large_checkpoint_does_not_force_compaction_on_every_small_edit() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let note: Value = serde_json::from_str(
+            &host
+                .execute("create", r#"{"title":"Large","pages":[]}"#, 1.)
+                .unwrap(),
+        )
+        .unwrap();
+        let id = note["entry"]["id"].as_str().unwrap();
+        let mut seed = 42u32;
+        let mut sample = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed as f32 / u32::MAX as f32
+        };
+        let samples: Vec<_> = (0..200_000)
+            .map(|_| [sample(), sample(), sample()])
+            .collect();
+        let pen = json!({"type":"pen","page":note["pages"][0]["id"],"samples":samples,"width":0.004,"color":0xff305cb8u32});
+        let large: Value =
+            serde_json::from_str(&host.execute("edit", &pen.to_string(), 2.).unwrap()).unwrap();
+        assert_eq!(large["entry"]["position"], 0);
+        let add = r#"{"type":"add"}"#;
+        let first: Value = serde_json::from_str(&host.execute("edit", add, 3.).unwrap()).unwrap();
+        assert_eq!(first["entry"]["position"], 1);
+        host.execute("open", id, 4.).unwrap();
+        let next: Value = serde_json::from_str(&host.execute("edit", add, 5.).unwrap()).unwrap();
+        assert_eq!(next["entry"]["position"], 2);
+        assert_eq!(next["entry"]["pages"], 3);
+    }
+
+    #[test]
+    fn compaction_failure_rolls_back_and_subsequent_compaction_preserves_ink() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let first: Value = serde_json::from_str(
+            &host
+                .execute("create", r#"{"title":"Compact","pages":[]}"#, 1.)
+                .unwrap(),
+        )
+        .unwrap();
+        let id = first["entry"]["id"].as_str().unwrap().to_owned();
+        let page = first["pages"][0]["id"].as_str().unwrap().to_owned();
+
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let hit = Arc::new(AtomicBool::new(false));
+        let flag = hit.clone();
+        host.db
+            .create_scalar_function(
+                "mark_fault",
+                0,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                move |_| {
+                    flag.store(true, Ordering::Relaxed);
+                    Ok(0)
+                },
+            )
+            .unwrap();
+        // Inject a failure only when compaction attempts to replace the incremental log.
+        host.db
+            .execute_batch(
+                "CREATE TRIGGER fail_compact BEFORE INSERT ON notes
+                 WHEN json_extract(NEW.entry, '$.position') = 0
+                   AND EXISTS (SELECT 1 FROM records WHERE id = NEW.id AND pos = 0)
+                 BEGIN SELECT mark_fault(); SELECT RAISE(ABORT, 'fail_compact_writer'); END;",
+            )
+            .unwrap();
+        let mut committed = Vec::new();
+        for i in 1..=512usize {
+            let y = 0.05 + ((i % 160) as f64) * 0.005;
+            let pen = json!({
+                "type": "pen",
+                "page": page,
+                "samples": [[0.1, y, 0.5], [0.5, y, 0.5]],
+                "width": 0.004,
+                "color": 0xff305cb8u32
+            });
+            // Even when background compaction fails, the committed edit itself must succeed.
+            let view: Value = serde_json::from_str(
+                &host
+                    .execute("edit", &pen.to_string(), i as f64 + 1.)
+                    .unwrap(),
+            )
+            .unwrap();
+            committed.push(view["appended"].clone());
+            if hit.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        assert!(hit.load(Ordering::Relaxed));
+        host.db.execute_batch("DROP TRIGGER fail_compact;").unwrap();
+        drop(host);
+
+        // Reopening after a failed compaction must recover every committed stroke intact.
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let recovered: Value =
+            serde_json::from_str(&host.execute("open", &id, 600.).unwrap()).unwrap();
+        assert_eq!(recovered["pages"][0]["ink"].as_array().unwrap(), &committed);
+
+        // One more edit triggers compaction cleanly and preserves all strokes across reopen.
+        let pen = json!({
+            "type": "pen",
+            "page": page,
+            "samples": [[0.2, 0.9, 0.5], [0.6, 0.9, 0.5]],
+            "width": 0.004,
+            "color": 0xff305cb8u32
+        });
+        let last: Value =
+            serde_json::from_str(&host.execute("edit", &pen.to_string(), 601.).unwrap()).unwrap();
+        committed.push(last["appended"].clone());
+        assert_eq!(last["entry"]["position"], 0);
+        drop(host);
+
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let reopened: Value =
+            serde_json::from_str(&host.execute("open", &id, 602.).unwrap()).unwrap();
+        assert_eq!(reopened["pages"][0]["ink"].as_array().unwrap(), &committed);
+    }
+}

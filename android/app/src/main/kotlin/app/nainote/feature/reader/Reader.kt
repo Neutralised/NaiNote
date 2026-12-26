@@ -1,5 +1,9 @@
 package app.nainote.feature.reader
 
+import app.nainote.data.pdf.OpenPdf
+import app.nainote.data.pdf.PDF_CHANGED
+import app.nainote.data.pdf.matchesPdfHash
+import app.nainote.data.pdf.withPdf
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.widget.Toast

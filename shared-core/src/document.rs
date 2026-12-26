@@ -234,6 +234,22 @@ impl NoteDoc {
         self.edit(false, |doc| schema::append_stroke(doc, &ink, points, pen))
     }
 
+    /// Start a gesture and hand the renderer the same page samples used for hit testing.
+    pub fn begin_erase(
+        &mut self,
+        page: Uuid,
+        mode: Eraser,
+        radius: f64,
+    ) -> Result<Vec<crate::Stroke>> {
+        self.require_idle()?;
+        if !radius.is_finite() || radius <= 0. {
+            return Err(Error::Invalid("eraser radius"));
+        }
+        let source = schema::page_for_ink(&self.visible_page(page)?)?;
+        self.gesture = Some(Gesture::new(&source, mode, radius));
+        Ok(source.strokes)
+    }
+
     /// The optional viewport is [left, top, right, bottom] in intrinsic page units.
     /// Extend one gesture without writing to Loro until the final batch. A
     /// cancelled gesture restores the original projection and leaves redo intact.
@@ -246,17 +262,13 @@ impl NoteDoc {
         batch: &Points,
         finish: bool,
     ) -> Result<(Vec<InkUpdate>, usize)> {
-        if !radius.is_finite() || radius <= 0. {
-            return Err(Error::Invalid("eraser radius"));
-        }
         if let Some([l, t, r, b]) = window
             && (!(l < r && t < b) || ![l, t, r, b].iter().all(|v| v.is_finite()))
         {
             return Err(Error::Invalid("eraser window"));
         }
         if self.gesture.is_none() {
-            let source = schema::page_for_ink(&self.visible_page(page)?)?;
-            self.gesture = Some(Gesture::new(source, mode, radius));
+            self.begin_erase(page, mode, radius)?;
         }
         let gesture = self.gesture.as_mut().unwrap();
         if gesture.page != page || gesture.mode != mode || gesture.radius != radius {
@@ -386,6 +398,20 @@ impl NoteDoc {
     /// Read only the visibility maps changed by Loro's compensating operations.
     /// The editor uses this after seeding pages and clearing their history.
     pub fn ink_history(&mut self, redo: bool) -> Result<Vec<InkUpdate>> {
+        Ok(self
+            .stroke_history(redo)?
+            .into_iter()
+            .map(|(unit_id, stroke)| InkUpdate {
+                unit_id,
+                object_id: stroke.object_id,
+                visible: stroke.visible_ranges(),
+            })
+            .collect())
+    }
+
+    /// Undo or redo and project just the affected strokes for renderers that need geometry.
+    /// Page operations have no stroke changes.
+    pub fn stroke_history(&mut self, redo: bool) -> Result<Vec<(Uuid, crate::Stroke)>> {
         let before = self.writer_state();
         let moved = if redo { self.redo()? } else { self.undo()? };
         if !moved {
@@ -397,11 +423,11 @@ impl NoteDoc {
         let changed = doc.try_get_changed_containers_in(start, count)?;
         let mut updates = Vec::new();
         for container in changed {
-            if let Some(update) = schema::ink_update(doc, &container)? {
+            if let Some(update) = schema::history_stroke(doc, &container)? {
                 updates.push(update);
             }
         }
-        updates.sort_unstable_by_key(|u| u.object_id);
+        updates.sort_unstable_by_key(|(_, stroke)| stroke.object_id);
         Ok(updates)
     }
 

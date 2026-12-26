@@ -1,0 +1,66 @@
+export type Header = {
+  id: string
+  position: number
+  modified: number
+  pages: number
+  asset: string | null
+}
+export type Point = [number, number, number]
+export type Ink = { id: string; color: number; paths: Point[][] }
+export type InkDelta = { page: string; id: string; paths: Point[][] }
+export type EraseBatch = {
+  page: string
+  samples: Point[]
+  radius: number
+  partial: boolean
+  window?: [number, number, number, number]
+}
+export type Sheet = {
+  id: string
+  rotation: number
+  pdf: number | null
+  height: number
+  ink: Ink[]
+}
+export type View = { entry: Header; pages: Sheet[]; undo: boolean; redo: boolean }
+export type EditResult = View | (Pick<View, 'entry' | 'undo' | 'redo'> & (
+  | { page: string; appended: Ink }
+  | { changed: InkDelta[] }
+  | { added: Sheet }
+))
+export type Source = { bounds: number[]; unit: number; rotation: number }
+export type Seed = { title: string; pages: Source[]; blankPages?: number }
+export type Edit =
+  | { type: 'add' | 'undo' | 'redo' }
+  | { type: 'pen'; page: string; samples: Point[]; color: number; width: number }
+  | ({ type: 'erase' } & EraseBatch)
+export type PenEdit = Extract<Edit, { type: 'pen' }>
+export type DirectoryItem = { id: string; title: string; trashed: boolean }
+export type Entry = Header & DirectoryItem
+export type Change =
+  { type: 'rename'; id: string; title: string } | { type: 'trash'; id: string; trashed: boolean }
+export function catalog(headers: Header[], items: DirectoryItem[]): Entry[] {
+  const byId = new Map(items.map((n) => [n.id, n]))
+  if (headers.length !== items.length) throw Error('工作区与笔记数量不符')
+  return headers.map((head) => {
+    const item = byId.get(head.id)
+    if (!item) throw Error('工作区条目缺失')
+    return { ...head, ...item }
+  })
+}
+export interface Client {
+  change(action: Change): Promise<void>
+  list(): Promise<Entry[]>
+  create(seed: Seed, data?: File): Promise<View>
+  open(id: string): Promise<View>
+  edit(action: Edit): Promise<EditResult>
+  erasePreview(batch: EraseBatch): Promise<InkDelta[]>
+  cancelErase(): Promise<InkDelta[]>
+  retry(): Promise<View>
+  asset(key: string): Promise<Blob>
+  verifyAsset(key: string): Promise<void>
+  close(): void | Promise<void>
+  takeover(): Promise<void>
+  readonly writable: boolean
+}
+export type Events = { refresh: () => void; canYield: () => boolean; readOnly: () => void }

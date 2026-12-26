@@ -388,6 +388,36 @@ mod tests {
     }
 
     #[test]
+    fn repair_is_shared_without_changing_either_note() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let pdf = include_bytes!("../../../docs/assets/pdf_reference.pdf");
+        let mut seed =
+            json!({"title":"A","pages":[{"bounds":[0,0,600,800],"unit":1,"rotation":0}]});
+        let body = |seed: &Value| [seed.to_string().as_bytes(), b"\n", pdf].concat();
+        let first = host.import_pdf(&body(&seed), 1.).unwrap();
+        seed["title"] = json!("B");
+        let second = host.import_pdf(&body(&seed), 2.).unwrap();
+        let key = note_client::hash(pdf);
+        let before = host.execute("list", "", 3.).unwrap();
+        seed["pages"][0]["bounds"] = json!([0, 0, 20, 600]);
+        assert!(host.import_pdf(&body(&seed), 4.).is_err());
+        assert_eq!(host.asset(true).unwrap(), pdf);
+        std::fs::remove_file(folder.path().join(&key)).unwrap();
+        host.restore_asset(&key, pdf).unwrap();
+        drop(host);
+
+        let mut host = Store::open(folder.path().into()).unwrap();
+        assert_eq!(host.execute("list", "", 5.).unwrap(), before);
+        for view in [first, second] {
+            let note: Value = serde_json::from_str(&view).unwrap();
+            let id = note["entry"]["id"].as_str().unwrap();
+            assert_eq!(host.execute("open", id, 6.).unwrap(), view);
+            assert_eq!(host.asset(true).unwrap(), pdf);
+        }
+    }
+
+    #[test]
     fn missing_or_damaged_original_does_not_destroy_the_note() {
         let folder = tempfile::tempdir().unwrap();
         let mut host = Store::open(folder.path().into()).unwrap();

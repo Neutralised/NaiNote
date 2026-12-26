@@ -398,6 +398,20 @@ impl NoteDoc {
     /// Read only the visibility maps changed by Loro's compensating operations.
     /// The editor uses this after seeding pages and clearing their history.
     pub fn ink_history(&mut self, redo: bool) -> Result<Vec<InkUpdate>> {
+        Ok(self
+            .stroke_history(redo)?
+            .into_iter()
+            .map(|(unit_id, stroke)| InkUpdate {
+                unit_id,
+                object_id: stroke.object_id,
+                visible: stroke.visible_ranges(),
+            })
+            .collect())
+    }
+
+    /// Undo or redo and project just the affected strokes for renderers that need geometry.
+    /// Page operations have no stroke changes.
+    pub fn stroke_history(&mut self, redo: bool) -> Result<Vec<(Uuid, crate::Stroke)>> {
         let before = self.writer_state();
         let moved = if redo { self.redo()? } else { self.undo()? };
         if !moved {
@@ -409,11 +423,11 @@ impl NoteDoc {
         let changed = doc.try_get_changed_containers_in(start, count)?;
         let mut updates = Vec::new();
         for container in changed {
-            if let Some(update) = schema::ink_update(doc, &container)? {
+            if let Some(update) = schema::history_stroke(doc, &container)? {
                 updates.push(update);
             }
         }
-        updates.sort_unstable_by_key(|u| u.object_id);
+        updates.sort_unstable_by_key(|(_, stroke)| stroke.object_id);
         Ok(updates)
     }
 

@@ -100,7 +100,7 @@ function component(path: Path2D, tips: Point[]) {
   }
 }
 
-export function sameTips(a: Point[], b: Point[]): boolean {
+function sameTips(a: Point[], b: Point[]): boolean {
   if (a === b) return true
   if (a.length !== b.length) return false
   for (let i = 0; i < a.length; i++) {

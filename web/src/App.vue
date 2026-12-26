@@ -27,9 +27,9 @@ import {
   Pencil,
 } from 'lucide-vue-next'
 import { connect } from '@host'
-import type { Client, PenEdit, EditResult, Entry, EraseBatch, InkDelta, Sheet, View, Edit } from './types'
+import type { Client, PenEdit, EditResult, Entry, EraseBatch, InkDelta, View, Edit } from './types'
 import { loadPdf, inspect, type Pdf } from './pdf'
-import { argbToCss, sameTips } from './ink'
+import { argbToCss } from './ink'
 import { argbToHex8, COLOR_SLOTS, loadPalette, savePalette } from './palette'
 import ColorPicker from './ColorPicker.vue'
 import Paper from './Paper.vue'
@@ -133,25 +133,6 @@ let client: Client,
 async function list() {
   entries.value = (await client.list()).sort((a, b) => b.modified - a.modified)
 }
-function sameSheet(a: Sheet, b: Sheet): boolean {
-  if (
-    a.id !== b.id ||
-    a.rotation !== b.rotation ||
-    a.pdf !== b.pdf ||
-    a.height !== b.height ||
-    a.ink.length !== b.ink.length
-  )
-    return false
-  for (let i = 0; i < a.ink.length; i++) {
-    const sa = a.ink[i],
-      sb = b.ink[i]
-    if (sa.id !== sb.id || sa.color !== sb.color || sa.paths.length !== sb.paths.length) return false
-    for (let j = 0; j < sa.paths.length; j++) {
-      if (!sameTips(sa.paths[j], sb.paths[j])) return false
-    }
-  }
-  return true
-}
 let checkedPdf = false
 async function verifyPdf(manual = false) {
   const key = current.value?.entry.asset
@@ -168,18 +149,7 @@ async function verifyPdf(manual = false) {
   }
 }
 async function show(view: View) {
-  const prevView = current.value
-  const changed = prevView?.entry.id !== view.entry.id
-  if (!changed && prevView) {
-    const prevById = new Map(prevView.pages.map((p) => [p.id, p]))
-    view = {
-      ...view,
-      pages: view.pages.map((next) => {
-        const prev = prevById.get(next.id)
-        return prev && sameSheet(prev, next) ? prev : next
-      }),
-    }
-  }
+  const changed = current.value?.entry.id !== view.entry.id
   pageEls.length = view.pages.length
   current.value = view
   writable.value = client.writable
@@ -380,16 +350,17 @@ async function applyEdit(result: EditResult) {
   else {
     const { entry, undo, redo } = result
     const pages = current.value!.pages.slice()
-    if ('appended' in result) {
+    if ('added' in result) pages.push(result.added)
+    else if ('appended' in result) {
       const i = pages.findIndex((p) => p.id === result.page)
       pages[i] = { ...pages[i], ink: [...pages[i].ink, result.appended] }
-    } else if (result.erased.length) {
-      const i = pages.findIndex((p) => p.id === result.erased[0].page)
-      const hits = new Map(result.erased.map((d) => [d.id, d.paths]))
-      const ink = pages[i].ink.flatMap((stroke) => {
+    } else if (result.changed.length) {
+      const i = pages.findIndex((p) => p.id === result.changed[0].page)
+      const hits = new Map(result.changed.map((d) => [d.id, d.paths]))
+      // Hidden strokes keep their place so undo restores the original stacking order.
+      const ink = pages[i].ink.map((stroke) => {
         const paths = hits.get(stroke.id)
-        if (!paths) return [stroke]
-        return paths.length ? [{ ...stroke, paths }] : []
+        return paths ? { ...stroke, paths } : stroke
       })
       pages[i] = { ...pages[i], ink }
     }

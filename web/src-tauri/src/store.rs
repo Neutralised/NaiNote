@@ -358,7 +358,7 @@ mod tests {
         host.execute("open", id, 4.).unwrap();
         let next: Value = serde_json::from_str(&host.execute("edit", add, 5.).unwrap()).unwrap();
         assert_eq!(next["entry"]["position"], 2);
-        assert_eq!(next["pages"].as_array().unwrap().len(), 3);
+        assert_eq!(next["entry"]["pages"], 3);
     }
 
     #[test]

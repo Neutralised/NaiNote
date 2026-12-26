@@ -118,9 +118,18 @@ struct Sheet {
     ink: Vec<Ink>,
 }
 #[derive(Serialize)]
+#[serde(untagged)]
+enum Change {
+    Append { page: String, appended: Ink },
+    Ink { changed: Vec<InkDelta> },
+    Add { added: Sheet },
+    Full { pages: Vec<Sheet> },
+}
+#[derive(Serialize)]
 struct View<'a> {
     entry: &'a Entry,
-    pages: Vec<Sheet>,
+    #[serde(flatten)]
+    change: Change,
     undo: bool,
     redo: bool,
 }
@@ -131,9 +140,8 @@ pub struct Session {
     entry: Entry,
     pending: Vec<u8>,
     pub(crate) title: String,
-    appended: Option<(String, Stroke)>,
+    change: Option<Change>,
     preview: Option<ErasePreview>,
-    erased: Option<Vec<InkDelta>>,
 }
 
 impl Session {
@@ -186,9 +194,8 @@ impl Session {
             entry,
             pending,
             title,
-            appended: None,
+            change: None,
             preview: None,
-            erased: None,
         })
     }
     pub fn recover(entry: Entry, records: Vec<Vec<u8>>) -> Result<Self> {
@@ -216,9 +223,8 @@ impl Session {
             entry,
             pending: vec![],
             title: String::new(),
-            appended: None,
+            change: None,
             preview: None,
-            erased: None,
         })
     }
     fn erase(&mut self, batch: EraseBatch, finish: bool) -> Result<Vec<InkDelta>> {
@@ -279,22 +285,41 @@ impl Session {
         Ok(serde_json::to_string(&deltas)?)
     }
     pub fn edit(&mut self, action: &str, now: f64) -> Result<bool> {
-        self.appended = None;
-        self.erased = None;
         let before = self.doc.version();
-        let mut pages_changed = false;
-        match serde_json::from_str(action)? {
+        self.change = Some(match serde_json::from_str(action)? {
             Action::Add => {
-                self.doc.add_page(PageKind::default())?;
-                pages_changed = true;
+                let kind = PageKind::default();
+                let height = kind.height();
+                let id = self.doc.add_page(kind)?;
+                self.entry.pages += 1;
+                Change::Add {
+                    added: Sheet {
+                        id: id.to_string(),
+                        height,
+                        pdf: None,
+                        rotation: 0,
+                        ink: vec![],
+                    },
+                }
             }
-            Action::Undo => {
-                self.doc.undo()?;
-                pages_changed = true;
-            }
-            Action::Redo => {
-                self.doc.redo()?;
-                pages_changed = true;
+            action @ (Action::Undo | Action::Redo) => {
+                let strokes = self.doc.stroke_history(matches!(action, Action::Redo))?;
+                if strokes.is_empty() && self.doc.version() != before {
+                    let pages = self.pages()?;
+                    self.entry.pages = pages.len();
+                    Change::Full { pages }
+                } else {
+                    Change::Ink {
+                        changed: strokes
+                            .into_iter()
+                            .map(|(page, stroke)| InkDelta {
+                                page: page.to_string(),
+                                id: stroke.object_id.to_string(),
+                                paths: stroke.visible_paths().collect(),
+                            })
+                            .collect(),
+                    }
+                }
             }
             Action::Pen {
                 page,
@@ -305,20 +330,22 @@ impl Session {
                 let pen = Pen::new(color, width, Pen::default().thinning())?;
                 let points = points(samples)?;
                 let object_id = self.doc.add_stroke(parse_id(&page)?, points.clone(), pen)?;
-                self.appended = Some((
+                Change::Append {
                     page,
-                    Stroke {
+                    appended: Ink::from(&Stroke {
                         object_id,
                         points,
                         pen,
                         creation_undone: false,
                         erased_by: BTreeSet::new(),
                         partial_erases: BTreeMap::new(),
-                    },
-                ));
+                    }),
+                }
             }
-            Action::Erase(batch) => self.erased = Some(self.erase(batch, true)?),
-        }
+            Action::Erase(batch) => Change::Ink {
+                changed: self.erase(batch, true)?,
+            },
+        });
         if self.doc.version() == before {
             return Ok(false);
         }
@@ -326,9 +353,6 @@ impl Session {
         let writer = self.doc.writer_state();
         self.entry.position += 1;
         self.entry.modified = now;
-        if pages_changed {
-            self.entry.pages = self.doc.view()?.visible_pages().count();
-        }
         self.entry.peer = writer.peer_id().to_string();
         self.entry.next = writer.next_counter();
         self.entry.version = self.doc.version().encode();
@@ -351,45 +375,23 @@ impl Session {
         self.entry.position = 0;
         self.pending.clear();
     }
-    /// Ink edits only project affected strokes. Open and retry read the full view.
     pub fn edit_view(&mut self) -> Result<String> {
-        if let Some(erased) = self.erased.take() {
-            #[derive(Serialize)]
-            struct Erase<'a> {
-                entry: &'a Entry,
-                erased: Vec<InkDelta>,
-                undo: bool,
-                redo: bool,
-            }
-            return Ok(serde_json::to_string(&Erase {
-                entry: &self.entry,
-                erased,
-                undo: self.doc.can_undo(),
-                redo: self.doc.can_redo(),
-            })?);
+        match self.change.take() {
+            Some(change) => self.serialize(change),
+            None => self.view(),
         }
-        let Some((page, stroke)) = self.appended.take() else {
-            return self.view();
-        };
-        #[derive(Serialize)]
-        struct Append<'a> {
-            entry: &'a Entry,
-            page: String,
-            appended: Ink,
-            undo: bool,
-            redo: bool,
-        }
-        Ok(serde_json::to_string(&Append {
-            entry: &self.entry,
-            page,
-            appended: Ink::from(&stroke),
-            undo: self.doc.can_undo(),
-            redo: self.doc.can_redo(),
-        })?)
     }
     pub fn view(&self) -> Result<String> {
+        self.serialize(Change::Full {
+            pages: self.pages()?,
+        })
+    }
+    fn pages(&self) -> Result<Vec<Sheet>> {
         let note = self.doc.view()?;
-        let pages = note
+        // A retry or page history step can rebuild the view mid-session. Keep the
+        // original drawing order for strokes that undo/redo can still reveal.
+        let history = self.doc.can_undo() || self.doc.can_redo();
+        Ok(note
             .visible_pages()
             .map(|p| Sheet {
                 id: p.unit_id.to_string(),
@@ -399,12 +401,19 @@ impl Session {
                     PageKind::Pdf(src) => Some(src.page_index),
                     _ => None,
                 },
-                ink: p.visible_strokes().map(Ink::from).collect(),
+                ink: p
+                    .strokes
+                    .iter()
+                    .filter(|s| history || s.is_visible())
+                    .map(Ink::from)
+                    .collect(),
             })
-            .collect();
+            .collect())
+    }
+    fn serialize(&self, change: Change) -> Result<String> {
         Ok(serde_json::to_string(&View {
             entry: &self.entry,
-            pages,
+            change,
             undo: self.doc.can_undo(),
             redo: self.doc.can_redo(),
         })?)
@@ -520,7 +529,7 @@ mod tests {
         assert_eq!(session.entry().position, pos_after_pen + 1);
         let result: Value = serde_json::from_str(&session.edit_view().unwrap()).unwrap();
         assert!(result.get("pages").is_none());
-        assert_eq!(result["erased"], deltas);
+        assert_eq!(result["changed"], deltas);
         let after: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
         assert_eq!(
             after["pages"][0]["ink"][0]["paths"]
@@ -548,14 +557,46 @@ mod tests {
         assert!(session.edit(&batch(0.8), 3.).unwrap());
         let result: Value = serde_json::from_str(&session.edit_view().unwrap()).unwrap();
         assert!(result.get("pages").is_none());
-        let hits = result["erased"].as_array().unwrap();
+        let hits = result["changed"].as_array().unwrap();
         assert_eq!(hits.len(), 2);
         assert_ne!(hits[0]["id"], hits[1]["id"]);
         assert!(hits.iter().all(|hit| hit["paths"] == json!([])));
         assert!(!session.edit(&batch(0.8), 4.).unwrap());
         let empty: Value = serde_json::from_str(&session.edit_view().unwrap()).unwrap();
-        assert_eq!(empty["erased"], json!([]));
+        assert_eq!(empty["changed"], json!([]));
         assert!(empty.get("pages").is_none());
+    }
+
+    #[test]
+    fn history_restores_ink_after_undoing_an_added_page() {
+        let mut session = Session::create(r#"{"title":"Ink","pages":[]}"#, 1., None).unwrap();
+        let view: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
+        let page = &view["pages"][0]["id"];
+        let mut edit = |action: Value| -> Value {
+            assert!(session.edit(&action.to_string(), 2.).unwrap());
+            serde_json::from_str(&session.edit_view().unwrap()).unwrap()
+        };
+        let pen = edit(
+            json!({"type":"pen","page":page,"samples":[[0.5,0.5,0.5]],"width":0.01,"color":0xff305cb8u32}),
+        );
+        edit(
+            json!({"type":"erase","page":page,"samples":[[0.5,0.5,0.5]],"partial":false,"radius":0.04}),
+        );
+        let added = edit(json!({"type":"add"}));
+        let back = edit(json!({"type":"undo"}));
+        assert_eq!(back["entry"]["pages"], 1);
+        let ink = &pen["appended"];
+        assert_eq!(back["pages"][0]["ink"][0]["id"], ink["id"]);
+        let restored = edit(json!({"type":"undo"}));
+        assert_eq!(
+            restored["changed"],
+            json!([{"page":page,"id":ink["id"],"paths":ink["paths"]}])
+        );
+        assert_eq!(
+            edit(json!({"type":"redo"}))["changed"][0]["paths"],
+            json!([])
+        );
+        assert_eq!(edit(json!({"type":"redo"}))["pages"][1], added["added"]);
     }
 
     #[test]

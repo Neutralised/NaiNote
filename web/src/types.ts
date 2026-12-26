@@ -23,7 +23,11 @@ export type Sheet = {
   ink: Ink[]
 }
 export type View = { entry: Header; pages: Sheet[]; undo: boolean; redo: boolean }
-export type EditResult = View | (Pick<View, 'entry' | 'undo' | 'redo'> & ({ page: string; appended: Ink } | { erased: InkDelta[] }))
+export type EditResult = View | (Pick<View, 'entry' | 'undo' | 'redo'> & (
+  | { page: string; appended: Ink }
+  | { changed: InkDelta[] }
+  | { added: Sheet }
+))
 export type Source = { bounds: number[]; unit: number; rotation: number }
 export type Seed = { title: string; pages: Source[]; blankPages?: number }
 export type Edit =

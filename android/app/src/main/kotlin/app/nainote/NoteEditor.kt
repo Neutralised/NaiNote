@@ -25,6 +25,8 @@ import app.nainote.data.pdf.OpenPdf
 import app.nainote.feature.reader.PageManagerPanel
 import app.nainote.feature.reader.Chapters
 import app.nainote.feature.reader.LocalChapters
+import app.nainote.feature.reader.LocalBlockBrush
+import app.nainote.feature.reader.BlockBrush
 import app.nainote.feature.reader.Reader
 import app.nainote.feature.reader.WritingPage
 import kotlinx.coroutines.launch
@@ -101,7 +103,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
     else BoxWithConstraints(Modifier.fillMaxSize()) {
         val panelWidth = if (maxWidth < 600.dp) maxWidth * 0.72f else 300.dp
         Row(Modifier.fillMaxSize()) {
-            CompositionLocalProvider(LocalChapters provides chapters) {
+            CompositionLocalProvider(LocalChapters provides chapters, LocalBlockBrush provides BlockBrush(session, tools, palette[tools.brush.slot])) {
             Reader(
                 file = file,
                 note = currentDoc,

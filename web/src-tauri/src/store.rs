@@ -56,6 +56,23 @@ impl Store {
         self.pending = true;
         self.finish(false)
     }
+    pub fn import_image(&self, data: &[u8]) -> Result<String> {
+        let source = note_client::ImageSource::inspect(data)?;
+        self.publish(&source.hash, data, true)?;
+        Ok(serde_json::to_string(&source)?)
+    }
+    pub fn image(&self, key: &str) -> Result<Vec<u8>> {
+        note_client::AssetHash::parse(key)?;
+        let file = self.root.join(key);
+        if file.metadata()?.len() > note_client::MAX_IMAGE_BYTES {
+            return Err("image too large".into());
+        }
+        let bytes = fs::read(file)?;
+        if note_client::ImageSource::inspect(&bytes)?.hash != key {
+            return Err("image digest mismatch".into());
+        }
+        Ok(bytes)
+    }
     pub fn restore_asset(&self, key: &str, data: &[u8]) -> Result<()> {
         if self.asset_key()? != key {
             return Err("当前笔记的 PDF 原件已改变".into());
@@ -306,6 +323,20 @@ impl Store {
 mod tests {
     use super::Store;
     use serde_json::{Value, json};
+
+    #[test]
+    fn embedded_image_survives_restart_and_detects_damage() {
+        let folder = tempfile::tempdir().unwrap();
+        let host = Store::open(folder.path().into()).unwrap();
+        let bytes = include_bytes!("../icons/icon.png");
+        let source: Value = serde_json::from_str(&host.import_image(bytes).unwrap()).unwrap();
+        let key = source["hash"].as_str().unwrap();
+        drop(host);
+        let host = Store::open(folder.path().into()).unwrap();
+        assert_eq!(host.image(key).unwrap(), bytes);
+        std::fs::write(folder.path().join(key), b"broken").unwrap();
+        assert!(host.image(key).is_err());
+    }
 
     #[test]
     fn desktop_reopen_keeps_the_directory_and_original_ink() {

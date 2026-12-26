@@ -1,4 +1,6 @@
+export type ImageSource = { hash: string; width: number; height: number }
 export type Chapter = {
+  removed: { id: string; kind: string }[]
   id: string
   after: string | null
   deleted: boolean
@@ -9,8 +11,14 @@ export type Paragraph = {
   text: string
   kind: string
   checked: boolean
+  ink?: Ink[]
+  preview?: string
   style: {
     type?: string
+    language?: string
+    height?: number
+    source?: ImageSource
+    widthRatio?: number
     level?: number
     quoteDepth?: number
     listKind?: string
@@ -20,6 +28,7 @@ export type Paragraph = {
   spans: {
     start: number
     end: number
+    preview?: string
     attrs: Record<string, string | number | boolean>
   }[]
 }
@@ -102,6 +111,8 @@ export function catalog(headers: Header[], items: DirectoryItem[]): Entry[] {
   })
 }
 export interface Client {
+  importImage(file: File): Promise<ImageSource>
+  image(key: string): Promise<ArrayBuffer>
   change(action: Change): Promise<void>
   list(): Promise<Entry[]>
   create(seed: Seed, data?: File): Promise<View>

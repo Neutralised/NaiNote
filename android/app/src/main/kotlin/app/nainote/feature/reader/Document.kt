@@ -49,7 +49,8 @@ sealed interface Block {
 
 data class MarkdownSection(override val unitId: String, val blocks: List<Block>,
                            override val hiddenBy: Set<String> = emptySet(),
-                           val content: org.json.JSONArray? = null) : NoteUnit
+                           val content: org.json.JSONArray? = null,
+                           val removed: org.json.JSONArray? = null) : NoteUnit
 
 class NoteView(val units: List<NoteUnit>) {
     init {

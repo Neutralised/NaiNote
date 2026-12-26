@@ -163,7 +163,7 @@ pub fn inspect_image(bytes: &[u8]) -> Result<(MediaType, u32, u32)> {
     Ok((media_type, width, height))
 }
 
-fn check_dimensions(width: u32, height: u32) -> Result<()> {
+pub(crate) fn check_dimensions(width: u32, height: u32) -> Result<()> {
     if width == 0
         || height == 0
         || width > MAX_IMAGE_DIM

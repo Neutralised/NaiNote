@@ -1,6 +1,6 @@
 import { openDB, type DBSchema } from 'idb'
 import { MAX_PDF_BYTES } from './pdf'
-import init, { Session, directory, change_directory } from '../pkg/note_client'
+import init, { inspect_image, Session, directory, change_directory } from '../pkg/note_client'
 import {
   catalog,
   type Client,
@@ -246,6 +246,20 @@ export async function connect(events: Events): Promise<Client> {
       if (!file?.size || file.size > MAX_PDF_BYTES) throw Error('PDF 原件缺失或大小异常')
       const bytes = await file.arrayBuffer()
       if (mode !== 'open' && (await hash(bytes)) !== key) throw Error('PDF 原件校验失败')
+      return bytes
+    },
+    async importImage(file){
+      if (!file.size||file.size>20*1024*1024)throw Error('图片大小应在 20 MiB 以内')
+      const bytes=await file.arrayBuffer()
+      const source=JSON.parse(inspect_image(new Uint8Array(bytes)))
+      await db.put('assets',new File([bytes],source.hash),source.hash)
+      return source
+    },
+    async image(key){
+      const file=await db.get('assets',key)
+      if (!file?.size||file.size>20*1024*1024) throw Error('图片原件缺失')
+      const bytes=await file.arrayBuffer()
+      if(JSON.parse(inspect_image(new Uint8Array(bytes))).hash!==key)throw Error('图片校验失败')
       return bytes
     },
     async restoreAsset(key, file) {

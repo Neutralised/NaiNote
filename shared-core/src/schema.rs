@@ -62,7 +62,7 @@ const BRUSH_FIELDS: &[&str] = &[
 ];
 const OUTLINE_NODE_FIELDS: &[&str] = &["bookmarkId", "hiddenBy", "title", "target"];
 
-fn blank_paper() -> LoroValue {
+pub(crate) fn blank_paper() -> LoroValue {
     loro_value!({
         "pattern": "blank", "paperColor": 0xffff_ffffu32, "lineColor": 0xffdd_ddddu32,
         "spacing": 0.04, "topMargin": 0.0
@@ -499,14 +499,7 @@ impl Reader {
                 for key in blocks.keys() {
                     block_ids.push((key.to_string(), self.entity_id(&key)?));
                 }
-                let inner = self.validate_markdown_section(
-                    unit_id,
-                    unit_visible,
-                    &flow,
-                    &blocks,
-                    &block_ids,
-                );
-                inner?;
+                self.validate_markdown_section(unit_id, unit_visible, &flow, &blocks, &block_ids)?;
                 return Ok(None);
             }
             _ => return Err(Error::Invalid("page kind")),
@@ -664,9 +657,7 @@ impl Reader {
                 let hash = AssetHash::parse(string(&source["hash"])?)?;
                 let w = unsigned(&source["width"])?;
                 let h = unsigned(&source["height"])?;
-                if w == 0 || h == 0 {
-                    return Err(Error::Invalid("imageBlock dimensions"));
-                }
+                crate::media::check_dimensions(w, h)?;
                 let ratio = number(&fields["widthRatio"])?;
                 if !(0.1..=1.0).contains(&ratio) {
                     return Err(Error::Invalid("imageBlock widthRatio"));
@@ -1091,6 +1082,20 @@ pub fn page_for_ink(page: &LoroMap) -> Result<Page> {
         return Err(Error::UnsupportedFeature(feature));
     }
     result.ok_or(Error::UnsupportedFeature("ink page"))
+}
+
+pub(crate) fn block_strokes(block: &LoroMap) -> Result<Vec<Stroke>> {
+    let mut reader = Reader::new();
+    let mut strokes = Vec::new();
+    for map in maps(&ink(block)?) {
+        if let Some(stroke) = reader.stroke(&map?)? {
+            strokes.push(stroke);
+        }
+    }
+    if let Some(feature) = reader.unsupported {
+        return Err(Error::UnsupportedFeature(feature));
+    }
+    Ok(strokes)
 }
 
 pub fn history_stroke(doc: &LoroDoc, container: &ContainerID) -> Result<Option<(Uuid, Stroke)>> {

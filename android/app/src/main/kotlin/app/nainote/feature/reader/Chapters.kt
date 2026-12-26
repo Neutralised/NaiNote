@@ -35,7 +35,10 @@ internal class Chapters(private val reader: ReaderSession, private val report: (
         draft = Draft(after, section, index, reader.version)
     }
     fun send(action: JSONObject, version: ByteArray = reader.version) {
-        reader.editPage(PageOp.Markdown(version, action.toString()), onError = {
+        enqueue(version) { action }
+    }
+    fun enqueue(version: ByteArray = reader.version, build: () -> JSONObject) {
+        reader.editPage(PageOp.Markdown(version) { build().toString() }, onError = {
             message = it
             report(it)
         }) {
@@ -60,7 +63,9 @@ internal class Chapters(private val reader: ReaderSession, private val report: (
             }
         }
         val d = draft ?: return
-        val original = d.section?.content?.getJSONObject(d.index)?.getString("text")
+        val block = d.section?.content?.getJSONObject(d.index)
+        val original = block?.getString("text")
+        var inserting by remember(d) { mutableStateOf(false) }
         var text by remember(d) { mutableStateOf(TextFieldValue(original.orEmpty())) }
         var link by remember(d) { mutableStateOf("") }
         var remove by remember(d) { mutableStateOf(false) }
@@ -68,9 +73,9 @@ internal class Chapters(private val reader: ReaderSession, private val report: (
         AlertDialog(onDismissRequest = { if (!busy) draft = null }, title = { Text(if (original == null) "新建批注" else "编辑段落") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
-                    OutlinedTextField(text, { text = it }, enabled = !busy, label = { Text("批注正文") }, minLines = 3, maxLines = 8,
+                    OutlinedTextField(text, { text = it }, enabled = !busy && !inserting, label = { Text("批注正文") }, minLines = 3, maxLines = 8,
                         placeholder = { Text("# 标题、**粗体**、- [ ] 任务，换行分段") })
-                    if (original != null && text.text == original) {
+                    if (block?.getString("kind") == "textBlock" && text.text == original) {
                         Row(Modifier.horizontalScroll(rememberScrollState())) {
                             if (d.index > 0) TextButton(enabled = !busy, onClick = { send(edit("join"), d.version) }) { Text("退格合段") }
                             styles.forEach { (key, label) -> TextButton(enabled = !busy, onClick = { send(edit("style").put("style", key), d.version) }) { Text(label) } }
@@ -84,11 +89,14 @@ internal class Chapters(private val reader: ReaderSession, private val report: (
                             }) { Text(label) } }
                         }
                         OutlinedTextField(link, { link = it }, label = { Text("链接地址") })
+                        InsertBlock(busy, { inserting = it }) { content ->
+                            send(edit("embed").put("offset", text.selection.min).put("content", content), d.version)
+                        }
                     }
                     if (message.isNotEmpty()) Text(message, color = MaterialTheme.colorScheme.error)
                     if (reader.saveError != null) TextButton(onClick = reader::retrySave) { Text("保存失败，点击重试") }
                 }
-            }, confirmButton = { TextButton(enabled = !busy, onClick = {
+            }, confirmButton = { TextButton(enabled = !busy && !(inserting && text.text == original), onClick = {
                 send(edit(if (original == null) "insert" else "write").put("text", text.text).put("after", d.after), d.version)
             }) { Text("保存批注") } }, dismissButton = { TextButton(enabled = !busy, onClick = { draft = null }) { Text("取消") } })
     }
@@ -116,8 +124,24 @@ internal fun ChapterCard(number: Int, section: MarkdownSection, note: NoteView, 
                 }
                 TextButton(enabled = !busy, onClick = { actions.send(edit("delete")) }) { Text("删除批注") }
             }
+            if (expanded) section.removed?.let { removed ->
+                repeat(removed.length()) { i ->
+                    val item = removed.getJSONObject(i)
+                    TextButton(enabled = !busy, onClick = { actions.send(edit("restoreBlock").put("target", item.getString("id"))) }) {
+                        Text("恢复${blockNames[item.getString("kind")]}")
+                    }
+                }
+            }
             if (expanded) repeat(blocks.length()) { i ->
                 val b = blocks.getJSONObject(i)
+                if (b.getString("kind") != "textBlock") {
+                    key(b.getString("id")) {
+                        Embedded(b, busy, { actions.open(null, section, i) }) { build ->
+                            actions.enqueue { build().put("block", i).put("id", section.unitId) }
+                        }
+                    }
+                    return@repeat
+                }
                 val style = b.getJSONObject("style")
                 val level = style.optInt("level")
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -137,11 +161,16 @@ internal fun ChapterCard(number: Int, section: MarkdownSection, note: NoteView, 
 }
 
 private fun richText(b: JSONObject) = buildAnnotatedString {
-    append(b.getString("text"))
+    val text = b.getString("text")
+    var pos = 0
     val spans = b.getJSONArray("spans")
     repeat(spans.length()) { i ->
         val s = spans.getJSONObject(i)
         val a = s.getJSONObject("attrs")
+        append(text.substring(pos, s.getInt("start")))
+        pos = s.getInt("end")
+        val start = length
+        append(s.optString("preview", text.substring(s.getInt("start"), pos)))
         addStyle(SpanStyle(
             fontWeight = if (a.has("bold")) FontWeight.Bold else null,
             fontStyle = if (a.has("italic")) FontStyle.Italic else null,
@@ -152,6 +181,7 @@ private fun richText(b: JSONObject) = buildAnnotatedString {
                 a.has("link") -> TextDecoration.Underline
                 else -> null
             }
-        ), s.getInt("start"), s.getInt("end"))
+        ), start, length)
     }
+    append(text.substring(pos))
 }

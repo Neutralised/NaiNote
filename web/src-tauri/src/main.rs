@@ -16,6 +16,24 @@ fn notes(host: Host<'_>, op: String, arg: String, now: f64) -> Result<String, St
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
+fn import_image(host: Host<'_>, request: Request<'_>) -> Result<String, String> {
+    let InvokeBody::Raw(data) = request.body() else {
+        return Err("expected image bytes".into());
+    };
+    host.lock()
+        .unwrap()
+        .import_image(data)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn image(host: Host<'_>, key: String) -> Result<Response, String> {
+    host.lock()
+        .unwrap()
+        .image(&key)
+        .map(Response::new)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
 fn import_pdf(host: Host<'_>, request: Request<'_>) -> Result<String, String> {
     let InvokeBody::Raw(data) = request.body() else {
         return Err("expected PDF bytes".into());
@@ -59,6 +77,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             notes,
+            import_image,
+            image,
             import_pdf,
             restore_asset,
             asset

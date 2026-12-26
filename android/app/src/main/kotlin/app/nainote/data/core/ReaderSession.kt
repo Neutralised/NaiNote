@@ -26,7 +26,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
 
 internal sealed interface PageOp {
-    class Markdown(val version: ByteArray, val edit: String) : PageOp
+    class Markdown(val version: ByteArray, val encode: () -> String) : PageOp
     data object AddBlank : PageOp
     class Rotate(val unitId: String, val degrees: Int) : PageOp
     class Move(val unitId: String, val to: Int) : PageOp
@@ -142,7 +142,7 @@ internal class ReaderSession {
                     is Command.PageAction -> {
                         try {
                             when (val op = command.op) {
-                                is PageOp.Markdown -> core.editMarkdown(op.version, op.edit)
+                                is PageOp.Markdown -> core.editMarkdown(op.version, op.encode())
                                 PageOp.AddBlank -> core.addBlankPage()
                                 is PageOp.Rotate -> core.setRotation(op.unitId, op.degrees)
                                 is PageOp.Move -> core.movePage(op.unitId, op.to.toUInt())
@@ -224,7 +224,7 @@ internal class ReaderSession {
             List(data.length()) { data.getJSONObject(it) }.groupBy { if (it.isNull("after")) null else it.getString("after") }
         }
         fun List<org.json.JSONObject>?.sections() = orEmpty().map { s ->
-            MarkdownSection(s.getString("id"), emptyList(), if (s.getBoolean("deleted")) setOf("deleted") else emptySet(), s.getJSONArray("blocks"))
+            MarkdownSection(s.getString("id"), emptyList(), if (s.getBoolean("deleted")) setOf("deleted") else emptySet(), s.getJSONArray("blocks"), s.getJSONArray("removed"))
         }
         if (template == null) return NoteView(buildList {
             addAll(chapters[null].sections())

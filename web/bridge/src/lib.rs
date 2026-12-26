@@ -12,6 +12,7 @@ use std::error::Error;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+pub use shared_core::{AssetHash, MAX_IMAGE_BYTES, markdown::ImageSource};
 pub fn hash(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
@@ -560,6 +561,11 @@ impl Session {
 mod browser {
     use super::*;
     use wasm_bindgen::prelude::*;
+    #[wasm_bindgen]
+    pub fn inspect_image(bytes: &[u8]) -> std::result::Result<String, String> {
+        let source = ImageSource::inspect(bytes).map_err(|e| e.to_string())?;
+        serde_json::to_string(&source).map_err(|e| e.to_string())
+    }
     #[wasm_bindgen]
     impl Session {
         pub fn new_note(

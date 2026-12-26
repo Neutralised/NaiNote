@@ -407,13 +407,13 @@ async function applyEdit(result: EditResult) {
     await show({ ...result, pages })
   } else {
     const { entry, undo, redo } = result
-    const pages = current.value!.pages.slice()
-    if ('sections' in result) current.value = { ...current.value!, sections:result.sections }
-    else if ('added' in result) pages.push(result.added)
+    const pages = 'sections' in result ? current.value!.pages : current.value!.pages.slice()
+    const sections = 'sections' in result ? result.sections : current.value!.sections
+    if ('added' in result) pages.push(result.added)
     else if ('appended' in result) {
       const i = pages.findIndex((p) => p.id === result.page)
       pages[i] = { ...pages[i], ink: [...pages[i].ink, result.appended] }
-    } else if (result.changed.length) {
+    } else if ('changed' in result && result.changed.length) {
       const i = pages.findIndex((p) => p.id === result.changed[0].page)
       const hits = new Map(result.changed.map((d) => [d.id, d.paths]))
       // Hidden strokes keep their place so undo restores the original stacking order.
@@ -423,7 +423,7 @@ async function applyEdit(result: EditResult) {
       })
       pages[i] = { ...pages[i], ink }
     }
-    current.value = { ...current.value!, pages, entry, undo, redo }
+    current.value = { ...current.value!, pages, sections, entry, undo, redo }
   }
   entries.value = [
     { ...selected.value!, ...result.entry },
@@ -443,6 +443,17 @@ async function saveChapter(action: Edit) {
   })
   return ok
 }
+const chapterProps = computed(() => ({
+  client,
+  pen: tool.value === 'pen',
+  width: width.value * 0.0045,
+  color: activeColor.value,
+  view: current.value!,
+  save: saveChapter,
+  retry: retry.value ? retryChapter : undefined,
+  busy: frozen.value || !writable.value,
+  error: error.value,
+}))
 const byPage = computed(() => {
   const map = new Map<string|null, View['sections']>()
   for (const s of current.value?.sections ?? []) {
@@ -804,31 +815,31 @@ onUnmounted(() => {
               </div>
             </div>
             <div ref="pageWrap" :style="{ width: zoom + '%' }" class="page-wrap">
-              <Chapters :items="byPage.get(null) ?? []" :view="current" :index="-1" :save="saveChapter" :retry="retry ? retryChapter : undefined" :busy="frozen || !writable" :error="error" />
+              <Chapters v-bind="chapterProps" @drawing="writing = $event" :items="byPage.get(null) ?? []" :index="-1" />
               <template v-for="(p,i) in current.pages" :key="p.id">
-              <div
-                class="page-slot"
-              >
-                <Paper
-                  :page="p"
-                  :pdf="pdf"
-                  :color="activeColor"
-                  :width="width"
-                  :eraser-diameter="eraserDiameter"
-                  :zoom="zoom"
-                  :reader-el="reader"
-                  :disabled="disabled"
-                  :can-start="canStart"
-                  :pens="pensByPage.get(p.id)"
-                  @pdf-error="diagnosePdf()"
-                  :tool="tool"
-                  :begin-erase="beginErase"
-                  @drawing="writing = $event"
-                  @pen="pen"
-                  @jump="(idx) => go(current!.pages.findIndex((s) => s.pdf === idx))"
-                />
-              </div>
-              <Chapters :items="byPage.get(p.id) ?? []" :view="current" :index="i" :save="saveChapter" :retry="retry ? retryChapter : undefined" :busy="frozen || !writable" :error="error" />
+                <div
+                    class="page-slot"
+                >
+                  <Paper
+                    :page="p"
+                    :pdf="pdf"
+                    :color="activeColor"
+                    :width="width"
+                    :eraser-diameter="eraserDiameter"
+                    :zoom="zoom"
+                    :reader-el="reader"
+                    :disabled="disabled"
+                    :can-start="canStart"
+                    :pens="pensByPage.get(p.id)"
+                    @pdf-error="diagnosePdf()"
+                    :tool="tool"
+                    :begin-erase="beginErase"
+                    @drawing="writing = $event"
+                    @pen="pen"
+                    @jump="(idx) => go(current!.pages.findIndex((s) => s.pdf === idx))"
+                  />
+                </div>
+                <Chapters v-bind="chapterProps" @drawing="writing = $event" :items="byPage.get(p.id) ?? []" :index="i" />
               </template>
             </div>
           </div>

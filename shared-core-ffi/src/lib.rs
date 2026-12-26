@@ -614,3 +614,9 @@ pub fn version_at_most(left: Vec<u8>, right: Vec<u8>) -> Result<bool> {
     let b = VersionVector::decode(&right).map_err(|_| Error::Invalid("version vector"))?;
     Ok(version_leq(&a, &b))
 }
+
+#[uniffi::export]
+pub fn image_source(data: Vec<u8>) -> Result<String> {
+    let source = shared_core::markdown::ImageSource::inspect(&data)?;
+    serde_json::to_string(&source).map_err(|_| Error::Invalid("image source").into())
+}

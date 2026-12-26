@@ -33,6 +33,11 @@ export async function connect(_events: Events): Promise<Client> {
     retry: () => call('retry'),
     asset: (_, mode = 'open') =>
       invoke<ArrayBuffer>('asset', { verify: mode !== 'open', checkOnly: mode === 'check' }),
+    async importImage(file){
+      if(!file.size||file.size>20*1024*1024)throw Error('图片大小应在 20 MiB 以内')
+      return JSON.parse(await invoke<string>('import_image',await file.arrayBuffer()))
+    },
+    image:key=>invoke<ArrayBuffer>('image',{key}),
     async restoreAsset(key, file) {
       if (!file.size) throw Error('PDF 文件为空')
       if (file.size > MAX_PDF_BYTES) throw Error('PDF 超过 200 MiB 上限')

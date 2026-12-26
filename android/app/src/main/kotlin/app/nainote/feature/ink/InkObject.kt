@@ -29,6 +29,15 @@ internal class InkPen {
     // A single nonzero-winding fill blends translucent ink once, even across erased parts.
     private val outline by lazy { Path() }
 
+    // The same core tip projection as the web canvas, grouped for single-alpha fills.
+    fun drawTips(canvas: Canvas, paths: List<List<Tip>>, color: Int) = paintStroke(canvas, color) { path ->
+        for (points in paths) if (points.isNotEmpty()) {
+            draw(canvas, points, path, 0, null) { points[it].radius }
+        }
+    }
+
+    data class Tip(override val x: Float, override val y: Float, val radius: Float) : Position
+
     fun preview(canvas: Canvas, points: List<InkPoint>, brush: Brush, color: Int, start: Int = 0) {
         if (points.size <= start) return
         paintStroke(canvas, color) { path ->
@@ -53,12 +62,12 @@ internal class InkPen {
         canvas.drawPath(outline, paint)
     }
 
-    private fun disk(canvas: Canvas, path: Path?, point: InkPoint, radius: Float) {
+    private fun disk(canvas: Canvas, path: Path?, point: Position, radius: Float) {
         if (path == null) canvas.drawCircle(point.x, point.y, radius, paint)
         else path.addCircle(point.x, point.y, radius, Path.Direction.CCW)
     }
 
-    private inline fun draw(canvas: Canvas, points: List<InkPoint>, path: Path?, start: Int, clip: RectF?, radius: (Int) -> Float) {
+    private inline fun draw(canvas: Canvas, points: List<Position>, path: Path?, start: Int, clip: RectF?, radius: (Int) -> Float) {
         val next = maxOf(1, start)
         var previousRadius = radius(next - 1)
         val first = points.first()

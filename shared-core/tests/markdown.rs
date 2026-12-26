@@ -211,3 +211,152 @@ fn pasted_lines_do_not_inherit_bold_from_split() -> Result<()> {
     assert_eq!(n.replica().markdown()?[0].blocks[0].text, "甲乙");
     Ok(())
 }
+#[test]
+fn embedded_blocks_keep_assets_and_ink_through_history() -> Result<()> {
+    use shared_core::markdown::{EmbedContent::*, ImageSource};
+    let mut n = NoteDoc::new()?;
+    apply(
+        &mut n,
+        Insert {
+            after: None,
+            text: "甲乙".into(),
+        },
+    )?;
+    let id = n.replica().markdown()?[0].id;
+    let hash = shared_core::AssetHash::digest(b"original");
+    for content in [
+        CodeBlock {
+            language: "rust".into(),
+            text: "one\ntwo".into(),
+        },
+        MathBlock {
+            text: "e=mc^2".into(),
+        },
+        ImageBlock {
+            source: ImageSource {
+                hash: hash.to_hex(),
+                width: 12,
+                height: 13,
+            },
+            text: "图".into(),
+        },
+        InkBlock,
+    ] {
+        apply(
+            &mut n,
+            Embed {
+                id,
+                block: 0,
+                offset: 1,
+                content,
+            },
+        )?;
+        NoteDoc::from_snapshot(&n.snapshot()?)?;
+    }
+    apply(
+        &mut n,
+        Draw {
+            id,
+            block: 1,
+            samples: vec![[0.2, 0.1, 0.5], [0.5, 0.2, 0.6]],
+            color: 0x82335577,
+            width: 0.0045,
+        },
+    )?;
+    assert!(n.stroke_history(false)?.is_empty());
+    assert!(n.replica().markdown()?[0].blocks[1].ink.is_empty());
+    assert!(n.redo()?);
+    apply(
+        &mut n,
+        Resize {
+            id,
+            block: 1,
+            size: 0.2,
+        },
+    )?;
+    let view = n.replica().markdown()?;
+    let blocks = &view[0].blocks;
+    assert_eq!(blocks[1].ink[0].paths[0].len(), 2);
+    assert_eq!(blocks[8].text, "乙");
+    assert_eq!(blocks[7].text, "one\ntwo");
+    let image = blocks[3].id.unwrap();
+    assert!(n.replica().assets()[&hash].required);
+    apply(&mut n, RemoveBlock { id, block: 3 })?;
+    assert!(!n.replica().assets()[&hash].required);
+    assert_eq!(n.replica().markdown()?[0].removed[0].id, image);
+    apply(&mut n, RestoreBlock { id, target: image })?;
+    assert!(n.replica().assets()[&hash].required);
+    assert_eq!(
+        NoteDoc::from_snapshot(&n.snapshot()?)?
+            .replica()
+            .markdown()?,
+        view
+    );
+    Ok(())
+}
+#[test]
+fn hidden_ink_merges_and_image_limits_apply_before_mutation() -> Result<()> {
+    use shared_core::markdown::{EmbedContent, ImageSource};
+    let mut left = NoteDoc::new()?;
+    apply(
+        &mut left,
+        Insert {
+            after: None,
+            text: "$E=mc^2$".into(),
+        },
+    )?;
+    let section = left.replica().markdown()?.remove(0);
+    assert_eq!(section.blocks[0].spans[0].preview.as_deref(), Some("E=mc²"));
+    let id = section.id;
+    let before = left.version();
+    for (width, height) in [(32769, 1), (20000, 20000)] {
+        let source = ImageSource {
+            hash: "0".repeat(64),
+            width,
+            height,
+        };
+        assert!(
+            apply(
+                &mut left,
+                Embed {
+                    id,
+                    block: 0,
+                    offset: 0,
+                    content: EmbedContent::ImageBlock {
+                        source,
+                        text: String::new()
+                    }
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(left.version(), before);
+    }
+    apply(
+        &mut left,
+        Embed {
+            id,
+            block: 0,
+            offset: 0,
+            content: EmbedContent::InkBlock,
+        },
+    )?;
+    let mut right = NoteDoc::from_snapshot(&left.snapshot()?)?;
+    let base = left.version();
+    apply(&mut left, RemoveBlock { id, block: 1 })?;
+    apply(
+        &mut right,
+        Draw {
+            id,
+            block: 1,
+            samples: vec![[0.1, 0.2, 0.5]],
+            width: 0.003,
+            color: 0xff000000,
+        },
+    )?;
+    left.merge(&right.updates_since(&base)?)?;
+    let target = left.replica().markdown()?[0].removed[0].id;
+    apply(&mut left, RestoreBlock { id, target })?;
+    assert_eq!(left.replica().markdown()?[0].blocks[1].ink.len(), 1);
+    Ok(())
+}

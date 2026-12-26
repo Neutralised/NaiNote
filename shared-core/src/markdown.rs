@@ -12,6 +12,12 @@ pub struct Section {
     pub after: Option<Uuid>,
     pub deleted: bool,
     pub blocks: Vec<Block>,
+    pub removed: Vec<Removed>,
+}
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Removed {
+    pub id: Uuid,
+    pub kind: String,
 }
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Block {
@@ -19,20 +25,58 @@ pub struct Block {
     pub id: Option<Uuid>,
     pub kind: String,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
     pub style: Value,
     pub checked: bool,
     pub spans: Vec<Span>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ink: Vec<Trace>,
+}
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Trace {
+    pub id: Uuid,
+    pub color: u32,
+    pub paths: Vec<Vec<[f64; 3]>>,
 }
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Span {
     pub start: usize,
     pub end: usize,
     pub attrs: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum Edit {
+    Embed {
+        id: Uuid,
+        block: usize,
+        offset: usize,
+        content: EmbedContent,
+    },
+    RemoveBlock {
+        id: Uuid,
+        block: usize,
+    },
+    RestoreBlock {
+        id: Uuid,
+        target: Uuid,
+    },
+    Resize {
+        id: Uuid,
+        block: usize,
+        size: f64,
+    },
+    Draw {
+        id: Uuid,
+        block: usize,
+        samples: Vec<[f32; 3]>,
+        color: u32,
+        width: f32,
+    },
     Insert {
         after: Option<Uuid>,
         text: String,
@@ -77,6 +121,80 @@ pub enum Edit {
     },
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum EmbedContent {
+    CodeBlock { language: String, text: String },
+    MathBlock { text: String },
+    ImageBlock { source: ImageSource, text: String },
+    InkBlock,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ImageSource {
+    pub hash: String,
+    pub width: u32,
+    pub height: u32,
+}
+impl ImageSource {
+    pub fn inspect(bytes: &[u8]) -> Result<Self> {
+        let (_, width, height) = crate::inspect_image(bytes)?;
+        Ok(Self {
+            hash: crate::AssetHash::digest(bytes).to_hex(),
+            width,
+            height,
+        })
+    }
+}
+fn insert_embed(
+    doc: &loro::LoroDoc,
+    flow: &LoroText,
+    blocks: &LoroMap,
+    pos: usize,
+    content: EmbedContent,
+) -> Result<()> {
+    let id = Uuid::now_v7().to_string();
+    let m = blocks.insert_container(&id, LoroMap::new())?;
+    let hidden = m.insert_container("hiddenBy", LoroMap::new())?;
+    hidden.insert("init", true)?;
+    let field = |key: &str, text: String| -> Result<()> {
+        let value = m.insert_container(key, LoroText::new())?;
+        if !text.is_empty() {
+            value.insert(0, &text)?;
+        }
+        Ok(())
+    };
+    match content {
+        EmbedContent::CodeBlock { language, text } => {
+            m.insert("kind", "codeBlock")?;
+            m.insert("language", language)?;
+            field("code", text)?;
+        }
+        EmbedContent::MathBlock { text } => {
+            m.insert("kind", "mathBlock")?;
+            field("latex", text)?;
+        }
+        EmbedContent::ImageBlock { source, text } => {
+            m.insert("kind", "imageBlock")?;
+            let value =
+                loro_value!({"hash":source.hash,"width":source.width,"height":source.height});
+            m.insert("source", value)?;
+            m.insert("widthRatio", 1.0)?;
+            field("alt", text)?;
+        }
+        EmbedContent::InkBlock => {
+            m.insert("kind", "inkBlock")?;
+            m.insert("height", 0.5)?;
+            m.insert("template", schema::blank_paper())?;
+            m.insert_container("ink", loro::LoroMovableList::new())?;
+        }
+    }
+    flow.insert(pos, "\u{fffc}")?;
+    flow.mark(pos..pos + 1, "blockId", id)?;
+    let right = marker(flow, blocks, pos + 1, "paragraph", false)?;
+    schema::reveal(doc, hidden)?;
+    right.delete("init")?;
+    Ok(())
+}
 fn paragraph() -> LoroValue {
     loro_value!({"type":"paragraph","quoteDepth":0})
 }
@@ -217,9 +335,11 @@ impl Projected {
                 id,
                 kind: "textBlock".into(),
                 text: String::new(),
+                preview: None,
                 style: json!({"type":"paragraph","quoteDepth":0}),
                 checked: false,
                 spans: vec![],
+                ink: vec![],
             },
             marker: pos,
             ranges: vec![],
@@ -250,7 +370,7 @@ impl Projected {
         out
     }
 }
-fn project(unit: &LoroMap) -> Result<Vec<Projected>> {
+fn project(unit: &LoroMap, mut removed: Option<&mut Vec<Removed>>) -> Result<Vec<Projected>> {
     let flow = schema::child_text(unit, "flow")?;
     let blocks = schema::child_map(unit, "blocks")?;
     let rich = flow.get_richtext_value();
@@ -283,20 +403,45 @@ fn project(unit: &LoroMap) -> Result<Vec<Projected>> {
                             b.text = schema::child_text(&m, "code")?.to_string();
                             b.style = json!({"language":schema::string(&fields["language"])?});
                         }
-                        "mathBlock" => b.text = schema::child_text(&m, "latex")?.to_string(),
+                        "mathBlock" => {
+                            b.text = schema::child_text(&m, "latex")?.to_string();
+                            b.preview =
+                                crate::math_preview::preview(&b.text).filter(|v| v != &b.text);
+                        }
                         "imageBlock" => {
                             b.text = schema::child_text(&m, "alt")?.to_string();
                             b.style = json!({"source":fields["source"].to_json_value(),"widthRatio":fields["widthRatio"].to_json_value()});
                         }
                         "inkBlock" => {
+                            if removed.is_some() {
+                                b.ink = schema::block_strokes(&m)?
+                                    .into_iter()
+                                    .map(|s| Trace {
+                                        id: s.object_id,
+                                        color: s.pen.color,
+                                        paths: s.visible_paths().collect(),
+                                    })
+                                    .filter(|t| !t.paths.is_empty())
+                                    .collect();
+                            }
                             b.style = json!({"height":fields["height"].to_json_value(),"template":fields["template"].to_json_value()})
                         }
                         _ => return Err(Error::Invalid("block kind")),
                     }
                 }
                 output.push(item);
-            } else if let Some(last) = output.last_mut() {
-                last.end = pos + 1;
+            } else {
+                if let Some(last) = output.last_mut() {
+                    last.end = pos + 1;
+                }
+                if let Some(deleted) = removed.as_deref_mut()
+                    && schema::child_map(&m, "hiddenBy")?.get("init").is_none()
+                {
+                    let kind = schema::string(&m.get_value()["kind"])?.to_owned();
+                    if kind != "textBlock" {
+                        deleted.push(Removed { id, kind });
+                    }
+                }
             }
             pos += 1;
             continue;
@@ -315,13 +460,18 @@ fn project(unit: &LoroMap) -> Result<Vec<Projected>> {
         if let Some(a) = attrs.filter(|a| !a.is_empty()) {
             let attrs = Value::Object(
                 a.iter()
-                    .filter(|(_, v)| !v.is_null())
+                    .filter(|(_, v)| !v.is_null() && **v != LoroValue::Bool(false))
                     .map(|(k, v)| (k.to_string(), v.to_json_value()))
                     .collect(),
             );
             p.block.spans.push(Span {
                 start,
                 end: p.utf16,
+                preview: if attrs["math"] == true && attrs["code"] != true {
+                    crate::math_preview::preview(insert).filter(|v| v != insert)
+                } else {
+                    None
+                },
                 attrs,
             });
         }
@@ -345,11 +495,16 @@ impl NoteReplica {
             let deleted = !masks.is_empty();
             let id = schema::id(&unit, "unitId")?;
             if schema::string(&unit.get_value()["kind"])? == "markdownSection" {
+                let mut removed = vec![];
                 sections.push(Section {
                     id,
                     after,
                     deleted,
-                    blocks: project(&unit)?.into_iter().map(|p| p.block).collect(),
+                    blocks: project(&unit, Some(&mut removed))?
+                        .into_iter()
+                        .map(|p| p.block)
+                        .collect(),
+                    removed,
                 });
             } else if !deleted {
                 after = Some(id)
@@ -547,7 +702,30 @@ impl NoteDoc {
                     Ok(())
                 });
             }
-            Write { id, block, .. }
+            RestoreBlock { id, target } => {
+                let unit = self.unit(*id)?;
+                if !section(&unit)?.is_empty() {
+                    return Err(Error::HiddenPage(*id));
+                }
+                let block = record(&schema::child_map(&unit, "blocks")?, *target)?;
+                let hidden = schema::child_map(&block, "hiddenBy")?;
+                if hidden.get("init").is_some()
+                    || schema::string(&block.get_value()["kind"])? == "textBlock"
+                {
+                    return Err(Error::Invalid("hidden embed"));
+                }
+                return self.edit(true, |_| {
+                    for key in hidden.keys() {
+                        hidden.delete(&key)?;
+                    }
+                    Ok(())
+                });
+            }
+            Draw { id, block, .. }
+            | RemoveBlock { id, block }
+            | Resize { id, block, .. }
+            | Embed { id, block, .. }
+            | Write { id, block, .. }
             | Mark { id, block, .. }
             | Style { id, block, .. }
             | Check { id, block, .. }
@@ -559,12 +737,84 @@ impl NoteDoc {
         }
         let flow = schema::child_text(&unit, "flow")?;
         let blocks = schema::child_map(&unit, "blocks")?;
-        let projected = project(&unit)?;
+        let projected = project(&unit, None)?;
         let p = projected
             .get(index)
             .ok_or(Error::Invalid("section block"))?;
         if p.block.kind != "textBlock" {
-            return Err(Error::Invalid("expected text block"));
+            let m = record(&blocks, p.block.id.ok_or(Error::Invalid("embed"))?)?;
+            return self.edit(matches!(edit, RemoveBlock { .. }), |doc| {
+                match (p.block.kind.as_str(), edit) {
+                    (_, RemoveBlock { .. }) => {
+                        schema::child_map(&m, "hiddenBy")?
+                            .insert(&Uuid::now_v7().to_string(), true)?;
+                        Ok(())
+                    }
+                    ("imageBlock", Resize { size, .. }) if (0.1..=1.).contains(&size) => {
+                        m.insert("widthRatio", size)?;
+                        Ok(())
+                    }
+                    ("inkBlock", Resize { size, .. }) if (0.15..=4.).contains(&size) => {
+                        m.insert("height", size)?;
+                        Ok(())
+                    }
+                    (
+                        "inkBlock",
+                        Draw {
+                            samples,
+                            color,
+                            width,
+                            ..
+                        },
+                    ) => {
+                        let points = crate::Points::new(
+                            &samples
+                                .into_iter()
+                                .map(|[u, v, pressure]| crate::InkPoint { u, v, pressure })
+                                .collect::<Vec<_>>(),
+                        )?;
+                        schema::append_stroke(
+                            doc,
+                            &schema::ink(&m)?,
+                            points,
+                            crate::Pen::new(color, width, crate::Pen::default().thinning())?,
+                        )?;
+                        Ok(())
+                    }
+                    (kind, Write { text, .. }) => {
+                        let key = match kind {
+                            "codeBlock" => "code",
+                            "mathBlock" => "latex",
+                            "imageBlock" => "alt",
+                            _ => return Err(Error::Invalid("embed text")),
+                        };
+                        let field = schema::child_text(&m, key)?;
+                        let (a, b, part) = diff(&p.block.text, &text);
+                        if b > a {
+                            field.delete(a, b - a)?;
+                        }
+                        if !part.is_empty() {
+                            field.insert(a, part)?;
+                        }
+                        Ok(())
+                    }
+                    _ => Err(Error::Invalid("embed operation")),
+                }
+            });
+        }
+        if let Embed {
+            offset, content, ..
+        } = edit
+        {
+            let pos = p.raw(boundary(&p.block.text, offset)?);
+            if let EmbedContent::ImageBlock { source, .. } = &content {
+                crate::AssetHash::parse(&source.hash)?;
+                crate::media::check_dimensions(source.width, source.height)?;
+            }
+            let refresh = matches!(content, EmbedContent::ImageBlock { .. });
+            return self.edit(refresh, |doc| {
+                insert_embed(doc, &flow, &blocks, pos, content)
+            });
         }
         let current = || {
             record(

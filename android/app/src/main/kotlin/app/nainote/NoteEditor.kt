@@ -47,6 +47,12 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
 
     val busy = reader.pageBusy || session.busy || session.editing || reader.saveError != null
     val chapters = remember(reader) { Chapters(reader, report) }
+    DisposableEffect(chapters) { onDispose { chapters.close() } }
+    LaunchedEffect(chapters.focus) {
+        val id = chapters.focus ?: return@LaunchedEffect
+        val index = reader.document?.let { chapters.display(it).indexOfFirst { item -> item.unitId == id } } ?: -1
+        if (index >= 0) listState.scrollToItem(index)
+    }
     val scrollToSheet: (NoteView, Int) -> Unit = { doc, sheetIndex ->
         val sheet = doc.sheets.getOrNull(sheetIndex)
         val itemIndex = if (sheet != null) chapters.display(doc).indexOfFirst { it.unitId == sheet.unitId } else -1
@@ -75,7 +81,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
             report(if (index >= 0) "第 ${index + 1} 页 · $action" else action)
         },
         select = select,
-        pageBusy = reader.pageBusy,
+        pageBusy = reader.pageBusy || chapters.pending.isNotEmpty(),
         pagesOpen = showPages,
         onAddBlank = if (currentDoc != null) addBlank else null,
         onManagePages = if (currentDoc != null) { { showPages = !showPages } } else null,
@@ -85,14 +91,14 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
         Text(status, Modifier.weight(1f).padding(end = 8.dp)
             .horizontalScroll(rememberScrollState()), maxLines = 1,
             style = MaterialTheme.typography.labelMedium)
-        if (currentDoc != null) chapters.Controls(currentDoc, busy)
+        if (currentDoc != null) chapters.Controls(currentDoc, busy || chapters.pending.isNotEmpty())
         when {
             reader.saveError != null -> TextButton(onClick = reader::retrySave) {
                 Text("保存失败，点击重试", color = MaterialTheme.colorScheme.error)
             }
             currentDoc != null -> Text(when {
                 session.editing -> "编辑中"
-                session.busy || reader.pageBusy -> "保存中"
+                session.busy || reader.pageBusy || chapters.pending.isNotEmpty() -> "保存中"
                 else -> "已保存到本机"
             },
                 style = MaterialTheme.typography.labelMedium)
@@ -103,7 +109,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
     else BoxWithConstraints(Modifier.fillMaxSize()) {
         val panelWidth = if (maxWidth < 600.dp) maxWidth * 0.72f else 300.dp
         Row(Modifier.fillMaxSize()) {
-            CompositionLocalProvider(LocalChapters provides chapters, LocalBlockBrush provides BlockBrush(session, tools, palette[tools.brush.slot])) {
+            CompositionLocalProvider(LocalChapters provides chapters, LocalBlockBrush provides BlockBrush(tools, palette[tools.brush.slot])) {
             Reader(
                 file = file,
                 note = currentDoc,

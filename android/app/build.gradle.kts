@@ -208,7 +208,7 @@ abstract class BuildLayout : DefaultTask() {
 val buildLayout = tasks.register<BuildLayout>("buildLayout") {
     web.set(rootProject.layout.projectDirectory.dir("../web"))
     sources.from(web.get().asFileTree.matching {
-        include("src/**", "layout.html", "vite.config.ts", "package.json", "pnpm-lock.yaml")
+        include("src/**", "layout.html", "editor.html", "vite.config.ts", "package.json", "pnpm-lock.yaml")
     })
     assets.set(layout.buildDirectory.dir("generated/layoutAssets"))
 }

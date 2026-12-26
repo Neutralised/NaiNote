@@ -3,9 +3,11 @@ import { ref, watch, watchEffect, onUnmounted } from 'vue'
 import type { Client, Paragraph, Intent, Point } from './types'
 import { buildStroke, draw, drawPreviewSegment, pageSpace } from './ink'
 const props = defineProps<{
+  index: number
+  count: number
   save: (edit: Intent) => Promise<boolean>
   block: Paragraph
-  client: Client
+  client: Pick<Client, 'image'>
   busy: boolean
   pen: boolean
   width: number
@@ -92,10 +94,6 @@ onUnmounted(() => end(false))
 </script>
 <template>
   <section>
-    <pre
-      v-if="block.kind === 'codeBlock'"
-    ><small>{{block.style.language}}</small><code>{{block.text}}</code></pre>
-    <div class="math" v-if="block.kind === 'mathBlock'">{{ block.preview ?? block.text }}</div>
     <figure v-if="block.style.source">
       <img
         v-if="url"
@@ -130,8 +128,22 @@ onUnmounted(() => end(false))
         :max="block.style.height ? 4 : 1"
         step="0.05"
         :value="block.style.height ?? block.style.widthRatio"
-        @change="save({ op: 'resize', size: ($event.target as HTMLInputElement).valueAsNumber })"
+        @change="
+          save({
+            op: 'resize',
+            size: ($event.target as HTMLInputElement).valueAsNumber,
+          })
+        "
       />
+      <button :disabled="busy || index === 0" @click="save({ op: 'moveBlock', before: index - 1 })">
+        上移
+      </button>
+      <button
+        :disabled="busy || index + 1 === count"
+        @click="save({ op: 'moveBlock', before: index + 2 })"
+      >
+        下移
+      </button>
       <button v-if="!block.style.height" :disabled="busy" @click="emit('edit')">编辑内容</button
       ><button :disabled="busy" @click="save({ op: 'removeBlock' })">移除块</button>
     </footer>
@@ -147,20 +159,6 @@ canvas {
   display: block;
   background: white;
   outline: 1px dashed #b5c9c5;
-}
-pre,
-.math {
-  padding: 14px;
-  overflow: auto;
-  background: #f5f8f7;
-  border-radius: 9px;
-}
-.math {
-  text-align: center;
-  font:
-    italic 22px Georgia,
-    serif;
-  white-space: pre-wrap;
 }
 footer {
   display: flex;

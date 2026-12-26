@@ -188,6 +188,9 @@ impl DeletedSheet {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Change {
+    Source {
+        patch: shared_core::markdown::Patch,
+    },
     Markdown {
         sections: Vec<Chapter>,
     },
@@ -393,10 +396,14 @@ impl Session {
             },
             Action::Markdown { version, edit } => {
                 let vv = shared_core::VersionVector::decode(&version)?;
-                self.doc
-                    .edit_markdown(&shared_core::WireVersion::from_vv(&vv)?, edit)?;
-                Change::Markdown {
-                    sections: self.chapters()?,
+                match self
+                    .doc
+                    .edit_markdown_with_patch(&shared_core::WireVersion::from_vv(&vv)?, edit)?
+                {
+                    Some(patch) => Change::Source { patch },
+                    None => Change::Markdown {
+                        sections: self.chapters()?,
+                    },
                 }
             }
             Action::Add => {

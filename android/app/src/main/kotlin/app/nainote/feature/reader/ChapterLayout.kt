@@ -29,16 +29,17 @@ import androidx.compose.ui.window.Dialog
 import org.json.JSONArray
 import java.io.ByteArrayInputStream
 
-private const val origin = "https://appassets.androidplatform.net"
+internal const val origin = "https://appassets.androidplatform.net"
 
 // Only the selected chapter and its verified local images are visible to this WebView.
-private class LayoutClient(private val app: Context, private val blocks: JSONArray) : WebViewClient() {
+internal class LayoutClient(private val app: Context, @Volatile var blocks: JSONArray) : WebViewClient() {
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
 
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
         fun missing() = WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(byteArrayOf()))
         val path = request.url.encodedPath ?: return missing()
         if (request.url.toString() != origin + path || request.method != "GET") return missing()
+        val blocks = this.blocks
         return try {
             when {
                 path == "/chapter" -> WebResourceResponse("application/json", "utf-8", blocks.toString().byteInputStream())
@@ -49,7 +50,7 @@ private class LayoutClient(private val app: Context, private val blocks: JSONArr
                     }) return missing()
                     WebResourceResponse("application/octet-stream", null, readImage(app.filesDir, hash).first.inputStream())
                 }
-                path == "/layout.html" || path.matches(Regex("/assets/[a-zA-Z0-9_.-]+")) -> {
+                path == "/editor.html" || path == "/layout.html" || path.matches(Regex("/assets/[a-zA-Z0-9_.-]+")) -> {
                     val mime = when (path.substringAfterLast('.')) {
                         "html" -> "text/html"
                         "js", "mjs" -> "text/javascript"
@@ -78,6 +79,7 @@ private class PdfSink(private val root: File, private val done: (String, Int, In
 
     @JavascriptInterface @Synchronized fun append(chunk: String): Boolean {
         if (closed || chunk.length > 44000) return false
+
         return try {
             val data = Base64.decode(chunk, Base64.NO_WRAP)
             length += data.size

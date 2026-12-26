@@ -20,7 +20,12 @@
     ]
   },
   "dependencies": {
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/lang-markdown": "^6.5.3",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.5",
     "@expo-google-fonts/noto-sans-sc": "0.4.4",
+    "@milkdown/prose": "7.27.0",
     "@pdfmake/svg-to-pdfkit": "0.2.0",
     "@tauri-apps/api": "~2.10.0",
     "idb": "^8.0.4",

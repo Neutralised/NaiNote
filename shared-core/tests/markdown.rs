@@ -306,7 +306,7 @@ fn hidden_ink_merges_and_image_limits_apply_before_mutation() -> Result<()> {
         },
     )?;
     let section = left.replica().markdown()?.remove(0);
-    assert_eq!(section.blocks[0].spans[0].preview.as_deref(), Some("E=mc²"));
+    assert_eq!(section.blocks[0].spans[0].attrs["math"], true);
     let id = section.id;
     let before = left.version();
     for (width, height) in [(32769, 1), (20000, 20000)] {
@@ -376,14 +376,27 @@ $$a*b*c$$
                 .into(),
         },
     )?;
-    let blocks = &n.replica().markdown()?[0].blocks;
+    let blocks = &NoteReplica::from_snapshot(&n.snapshot()?)?.markdown()?[0].blocks;
     assert_eq!(blocks[0].text, "$10 to $20, $a and $b");
-    assert!(blocks[0].spans.is_empty());
-    assert_eq!(blocks[1].text, "x^2 and y");
+    assert!(blocks[0].spans.iter().all(|s| s.attrs["math"] != true));
+    assert_eq!(blocks[1].text, " x^2  and y");
     assert_eq!(blocks[1].spans.len(), 2);
-    assert_eq!(blocks[2].text, "$$a*b*c$$");
-    assert_eq!(blocks[3].text, r"\[a*b*c\]");
-    assert_eq!(blocks[4].text, r"\(a*b*c\)");
+    assert_eq!(blocks[2].kind, "mathBlock");
+    assert_eq!(blocks[3].kind, "mathBlock");
+    assert_eq!(blocks[4].spans[0].attrs["math"], true);
+    assert_eq!(
+        blocks
+            .iter()
+            .map(|b| b.markdown_source().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            r"$10 to $20, \$a and \$b",
+            "$ x^2 $ and $y$",
+            "$$a*b*c$$",
+            r"\[a*b*c\]",
+            r"\(a*b*c\)"
+        ]
+    );
     Ok(())
 }
 
@@ -505,5 +518,423 @@ fn offline_chapter_layers_converge_and_survive_reflow() -> Result<()> {
         a.add_stroke(sheets[0].unit_id, points, Pen::default())
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn layout_digest_tracks_content_across_reopen_and_undo() -> Result<()> {
+    let mut note = NoteDoc::new()?;
+    for _ in 0..2 {
+        apply(
+            &mut note,
+            Insert {
+                after: None,
+                text: "# 数学\n$ x^2 $".into(),
+            },
+        )?;
+    }
+    let sections = note.replica().markdown()?;
+    assert_ne!(sections[0].blocks[0].id, sections[1].blocks[0].id);
+    let digest = sections[0].source_hash;
+    assert_eq!(sections[1].source_hash, digest);
+    apply(
+        &mut note,
+        Style {
+            id: sections[0].id,
+            block: 0,
+            style: "paragraph".into(),
+        },
+    )?;
+    assert_ne!(note.replica().markdown()?[0].source_hash, digest);
+    assert!(note.undo()?);
+    assert_eq!(
+        NoteReplica::from_snapshot(&note.snapshot()?)?.markdown()?[0].source_hash,
+        digest
+    );
+    Ok(())
+}
+
+#[test]
+fn concurrent_embed_moves_converge_without_copying_ink() -> Result<()> {
+    use shared_core::markdown::EmbedContent;
+    let mut note = NoteDoc::new()?;
+    apply(
+        &mut note,
+        Insert {
+            after: None,
+            text: "甲乙".into(),
+        },
+    )?;
+    let id = note.replica().markdown()?[0].id;
+    apply(
+        &mut note,
+        Embed {
+            id,
+            block: 0,
+            offset: 1,
+            content: EmbedContent::InkBlock,
+        },
+    )?;
+    let initial = note.replica().markdown()?;
+    let block = initial[0].blocks[1].id;
+    let mut peer = NoteDoc::from_snapshot(&note.snapshot()?)?;
+    let base = note.version();
+    apply(
+        &mut note,
+        MoveBlock {
+            id,
+            block: 1,
+            before: 0,
+        },
+    )?;
+    assert_eq!(note.replica().markdown()?[0].blocks[0].id, block);
+    assert!(note.undo()?);
+    assert_eq!(note.replica().markdown()?, initial);
+    assert!(note.redo()?);
+    apply(
+        &mut peer,
+        MoveBlock {
+            id,
+            block: 1,
+            before: 3,
+        },
+    )?;
+    apply(
+        &mut peer,
+        Draw {
+            id,
+            block: 2,
+            samples: vec![[0.2, 0.2, 0.5]],
+            color: 0xff112233,
+            width: 0.01,
+        },
+    )?;
+    let delta = note.updates_since(&base)?;
+    note.merge(&peer.updates_since(&base)?)?;
+    peer.merge(&delta)?;
+    let view = NoteReplica::from_snapshot(&note.snapshot()?)?.markdown()?;
+    assert_eq!(view, peer.replica().markdown()?);
+    let blocks = &view[0].blocks;
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks.iter().filter(|b| b.id == block).count(), 1);
+    assert_eq!(blocks.iter().find(|b| b.id == block).unwrap().ink.len(), 1);
+    assert!(blocks[0].id == block || blocks[2].id == block);
+    Ok(())
+}
+
+#[test]
+fn source_splice_roundtrips_and_keeps_the_other_writers_suffix() -> Result<()> {
+    use shared_core::markdown::SourcePoint;
+    let mut note = NoteDoc::new()?;
+    apply(
+        &mut note,
+        Insert {
+            after: None,
+            text: "😀甲乙丙\n末段".into(),
+        },
+    )?;
+    let initial = note.replica().markdown()?;
+    let id = initial[0].id;
+    let mut peer = NoteDoc::from_snapshot(&note.snapshot()?)?;
+    let base = note.version();
+    let point = |block, offset| SourcePoint { block, offset };
+    let insert = |offset, text: &str| Replace {
+        id,
+        from: point(0, offset),
+        to: point(0, offset),
+        text: text.into(),
+    };
+    assert!(apply(&mut note, insert(1, "坏")).is_err());
+    apply(
+        &mut note,
+        insert(3, "\n\\[\nx^2\n\\]\n```rs\nlet x = \"$x$\";\n```\n"),
+    )?;
+    let saved = note.replica().markdown()?;
+    let blocks = &saved[0].blocks;
+    assert_eq!(blocks.len(), 5);
+    assert_eq!(blocks[0].id, initial[0].blocks[0].id);
+    assert_eq!(blocks[4].id, initial[0].blocks[1].id);
+    assert_eq!(blocks[1].markdown_source().unwrap(), "\\[\nx^2\n\\]");
+    assert_eq!(
+        blocks[2].markdown_source().unwrap(),
+        "```rs\nlet x = \"$x$\";\n```"
+    );
+    assert_eq!(blocks[3].text, "乙丙");
+    assert!(note.undo()?);
+    assert_eq!(initial, note.replica().markdown()?);
+    assert!(note.redo()?);
+    apply(&mut peer, insert(4, "X"))?;
+    let delta = note.updates_since(&base)?;
+    note.merge(&peer.updates_since(&base)?)?;
+    peer.merge(&delta)?;
+    let joined = NoteReplica::from_snapshot(&note.snapshot()?)?.markdown()?;
+    assert_eq!(joined, peer.replica().markdown()?);
+    assert_eq!(joined[0].blocks[3].text, "乙X丙");
+    apply(
+        &mut note,
+        Replace {
+            id,
+            from: point(0, 2),
+            to: point(3, 2),
+            text: r"[链接](https://example.org) \( y \) ".into(),
+        },
+    )?;
+    let opened = NoteReplica::from_snapshot(&note.snapshot()?)?.markdown()?;
+    assert_eq!(opened[0].blocks.len(), 2);
+    assert_eq!(
+        opened[0].blocks[0].markdown_source().unwrap(),
+        r"😀[链接](https://example.org) \( y \) 丙"
+    );
+    assert!(note.undo()?);
+    assert_eq!(joined, note.replica().markdown()?);
+    Ok(())
+}
+
+#[test]
+fn syntax_only_changes_keep_layout_and_reopen_exactly() -> Result<()> {
+    use shared_core::markdown::SourcePoint;
+    let mut note = NoteDoc::new()?;
+    let original = r"$a$$b$$c$ 和 \(d\)\(e\) `\$x$` \$ \*文字\*
+$$
+x^2
+$$
+$$unfinished
+\(not *closed*
+[](/relative)
+~~~unknown";
+    apply(
+        &mut note,
+        Insert {
+            after: None,
+            text: original.into(),
+        },
+    )?;
+    let initial = NoteReplica::from_snapshot(&note.snapshot()?)?
+        .markdown()?
+        .remove(0);
+    let source = |s: &shared_core::markdown::Section| {
+        s.blocks
+            .iter()
+            .map(|b| b.markdown_source().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(source(&initial), original);
+    let id = initial.id;
+    let edit = Replace {
+        id,
+        from: SourcePoint {
+            block: 1,
+            offset: 0,
+        },
+        to: SourcePoint {
+            block: 1,
+            offset: 9,
+        },
+        text: "\\[\nx^2\n\\]".into(),
+    };
+    apply(&mut note, edit)?;
+    let saved = NoteReplica::from_snapshot(&note.snapshot()?)?
+        .markdown()?
+        .remove(0);
+    assert_eq!(saved.source_hash, initial.source_hash);
+    assert_eq!(saved.blocks[1].id, initial.blocks[1].id);
+    assert_eq!(saved.blocks[1].markdown_source().unwrap(), "\\[\nx^2\n\\]");
+    assert!(note.undo()?);
+    assert_eq!(note.replica().markdown()?[0], initial);
+    Ok(())
+}
+
+#[test]
+fn reject_unknown_syntax_and_dangling_move_targets() -> Result<()> {
+    use loro::{Container, ExportMode, LoroDoc, ValueOrContainer};
+    use shared_core::markdown::EmbedContent;
+    let mut n = NoteDoc::new()?;
+    apply(
+        &mut n,
+        Insert {
+            after: None,
+            text: "$$x$$\n甲".into(),
+        },
+    )?;
+    let id = n.replica().markdown()?[0].id;
+    apply(
+        &mut n,
+        Embed {
+            id,
+            block: 1,
+            offset: 1,
+            content: EmbedContent::InkBlock,
+        },
+    )?;
+    let saved = n.replica().markdown()?;
+    let snapshot = n.snapshot()?;
+    let base = n.version();
+    for (index, key, value) in [
+        (0, "delimiter", "unknown".into()),
+        (2, "position", shared_core::Uuid::now_v7().to_string()),
+    ] {
+        let raw = LoroDoc::from_snapshot(&snapshot)?;
+        let Some(ValueOrContainer::Container(Container::Map(unit))) =
+            raw.get_movable_list("units").get(0)
+        else {
+            panic!()
+        };
+        let Some(ValueOrContainer::Container(Container::Map(blocks))) = unit.get("blocks") else {
+            panic!()
+        };
+        let Some(ValueOrContainer::Container(Container::Map(record))) =
+            blocks.get(&saved[0].blocks[index].id.unwrap().to_string())
+        else {
+            panic!()
+        };
+        record.insert(key, value)?;
+        assert!(matches!(
+            NoteReplica::from_snapshot(&raw.export(ExportMode::Snapshot)?),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            n.merge(&raw.export(ExportMode::updates(&base))?),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(n.replica().markdown()?, saved);
+    }
+    Ok(())
+}
+#[test]
+fn closing_a_multiline_block_after_reopening_preserves_its_neighbours() -> Result<()> {
+    use shared_core::markdown::SourcePoint;
+    for (open, close, kind) in [
+        ("```rs", "```", "codeBlock"),
+        ("$$", "$$", "mathBlock"),
+        (r"\[", r"\]", "mathBlock"),
+    ] {
+        let mut n = NoteDoc::new()?;
+        apply(
+            &mut n,
+            Insert {
+                after: None,
+                text: format!("首\n{open}\nx\n\n末"),
+            },
+        )?;
+        let initial = n.replica().markdown()?;
+        let mut n = NoteDoc::from_snapshot(&n.snapshot()?)?;
+        let point = || SourcePoint {
+            block: 3,
+            offset: 0,
+        };
+        apply(
+            &mut n,
+            Replace {
+                id: initial[0].id,
+                from: point(),
+                to: point(),
+                text: close.into(),
+            },
+        )?;
+        let current = n.replica().markdown()?;
+        let blocks = &current[0].blocks;
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0], initial[0].blocks[0]);
+        assert_eq!(blocks[2], initial[0].blocks[4]);
+        assert_eq!(blocks[1].kind, kind);
+        assert_eq!(
+            blocks[1].markdown_source(),
+            Some(format!("{open}\nx\n{close}"))
+        );
+        assert!(n.undo()?);
+        assert_eq!(n.replica().markdown()?, initial);
+    }
+    Ok(())
+}
+
+#[test]
+fn offline_append_preserves_concurrent_formatting() -> Result<()> {
+    use shared_core::markdown::SourcePoint;
+    let mut a = NoteDoc::new()?;
+    apply(
+        &mut a,
+        Insert {
+            after: None,
+            text: "**重点** 普通文字\n3. ``a`b``".into(),
+        },
+    )?;
+    let id = a.replica().markdown()?[0].id;
+    let mut b = NoteDoc::from_snapshot(&a.snapshot()?)?;
+    let base = a.version();
+    let replace = |block, start, end, text: &str| Replace {
+        id,
+        from: SourcePoint {
+            block,
+            offset: start,
+        },
+        to: SourcePoint { block, offset: end },
+        text: text.into(),
+    };
+    apply(&mut a, replace(0, 7, 9, "**普通**"))?;
+    apply(&mut b, replace(0, 11, 11, "。"))?;
+    let delta = a.updates_since(&base)?;
+    a.merge(&b.updates_since(&base)?)?;
+    b.merge(&delta)?;
+    assert_eq!(a.replica().markdown()?, b.replica().markdown()?);
+    apply(&mut a, replace(1, 10, 10, "!"))?;
+    let sections = NoteReplica::from_snapshot(&a.snapshot()?)?.markdown()?;
+    let blocks = &sections[0].blocks;
+    assert_eq!(
+        blocks[0].markdown_source().unwrap(),
+        "**重点** **普通**文字。"
+    );
+    assert_eq!(blocks[1].style["start"], 3);
+    assert_eq!(blocks[1].markdown_source().unwrap(), "3. ``a`b``!");
+    Ok(())
+}
+#[test]
+fn insert_before_leading_ink_preserves_identity_and_undo() -> Result<()> {
+    use shared_core::markdown::{EmbedContent, SourcePoint};
+    let mut n = NoteDoc::new()?;
+    apply(
+        &mut n,
+        Insert {
+            after: None,
+            text: "正文".into(),
+        },
+    )?;
+    let id = n.replica().markdown()?[0].id;
+    apply(
+        &mut n,
+        Embed {
+            id,
+            block: 0,
+            offset: 0,
+            content: EmbedContent::InkBlock,
+        },
+    )?;
+    apply(
+        &mut n,
+        MoveBlock {
+            id,
+            block: 1,
+            before: 0,
+        },
+    )?;
+    let initial = n.replica().markdown()?;
+    let point = || SourcePoint {
+        block: 0,
+        offset: 0,
+    };
+    apply(
+        &mut n,
+        Replace {
+            id,
+            from: point(),
+            to: point(),
+            text: "标题\n".into(),
+        },
+    )?;
+    let sections = n.replica().markdown()?;
+    assert_eq!(sections[0].blocks[0].text, "标题");
+    assert_eq!(sections[0].blocks[1..], initial[0].blocks);
+    assert!(n.undo()?);
+    assert_eq!(initial, n.replica().markdown()?);
     Ok(())
 }

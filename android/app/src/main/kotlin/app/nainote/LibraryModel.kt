@@ -168,7 +168,7 @@ class LibraryModel @JvmOverloads constructor(
         val note = editor ?: return
         if (note.reader.saveError != null) {
             if (!discardUnsaved) return
-        } else if (note.reader.ink.busy || note.reader.ink.editing || note.reader.pageBusy) return
+        } else if (note.reader.ink.busy || note.reader.ink.editing || note.reader.pendingChapters.isNotEmpty() || note.reader.pageBusy) return
         busy = true
         editor = null
         note.reader.close()

@@ -303,7 +303,11 @@ private fun ChapterPaper(page: WritingPage, section: MarkdownSection, background
             background?.missing == true -> {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("底图暂缺，仍可手写")
-                    TextButton(enabled = !busy && !section.stale, onClick = { actions.start(section) }) { Text("重新排版") }
+                    var confirm by remember(section) { mutableStateOf(false) }
+                    TextButton(enabled = !busy, onClick = {
+                        if (section.stale) confirm = true else actions.start(section)
+                    }) { Text("重新排版") }
+                    if (confirm) ReflowConfirmation(actions, section) { confirm = false }
                 }
                 PaperSurface(page, zoom, ordinal, overlay)
             }

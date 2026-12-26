@@ -260,8 +260,8 @@ async function refresh() {
     if (refreshPending) void refresh()
   }
 }
-function open(id: string) {
-  if (id === current.value?.entry.id) return
+async function open(id: string) {
+  if (id === current.value?.entry.id || !(await flushChapters())) return
   void run(async () => {
     try {
       await show(await client.open(id))
@@ -306,7 +306,8 @@ function slotTitle(index: number): string {
   const name = value === def.defaultArgb ? def.label : `色位 ${index + 1} · #${argbToHex8(value)}`
   return tool.value === 'pen' && slot.value === index ? `${name}（再次点击调色）` : name
 }
-function create(file?: File) {
+async function create(file?: File) {
+  if (!(await flushChapters())) return
   void run(async () => {
     const name = (file ? file.name.replace(/\.pdf$/i, '') : title.value).trim() || '未命名笔记'
     const pages = file ? await inspect(file) : []
@@ -365,7 +366,8 @@ function takeover() {
     await show(await client.open(current.value!.entry.id))
   })
 }
-function toggleTrash(n: Entry) {
+async function toggleTrash(n: Entry) {
+  if (!(await flushChapters())) return
   void run(async () => {
     await client.change({ type: 'trash', id: n.id, trashed: !n.trashed })
     entries.value = await readEntries()
@@ -417,7 +419,16 @@ async function applyEdit(result: EditResult) {
       : 'sections' in result
         ? current.value!.pages
         : current.value!.pages.slice()
-    const sections = 'sections' in result ? result.sections : current.value!.sections
+    let sections = 'sections' in result ? result.sections : current.value!.sections
+    if ('patch' in result) {
+      const { id, start, deleteCount, blocks, removed, sourceHash } = result.patch
+      sections = sections.map((chapter) => {
+        if (chapter.id !== id) return chapter
+        const next = chapter.blocks.slice()
+        next.splice(start, deleteCount, ...blocks)
+        return { ...chapter, blocks: next, removed, sourceHash }
+      })
+    }
     if ('added' in result) pages.push(result.added)
     else if ('appended' in result) {
       const i = pages.findIndex((p) => p.id === result.page)
@@ -449,6 +460,9 @@ async function applyEdit(result: EditResult) {
   ]
   status.value = '已保存到本机'
 }
+async function retryAll() {
+  if (await retryChapter()) await flushChapters()
+}
 async function retryChapter() {
   await saveAgain()
   return !retry.value && !error.value
@@ -474,7 +488,13 @@ const paperProps = computed(() => ({
   onDrawing: (value: boolean) => (writing.value = value),
   onPen: pen,
 }))
+const dirtyChapters=new Set<string>()
+const flushers=new Set<()=>Promise<boolean>>()
+function register(flush:()=>Promise<boolean>){flushers.add(flush);return ()=>{flushers.delete(flush)}}
+async function flushChapters(){for(const flush of flushers)if(!await flush())return false;return true}
+async function leaveNote(){if(await flushChapters())await run(home)}
 const chapterProps = computed(() => ({
+  register, dirtyChapters, writable:writable.value, flushAll:flushChapters,
   paperProps: paperProps.value,
   frozen: frozen.value,
   pens: pensByPage.value,
@@ -500,7 +520,8 @@ const byPage = computed(() => {
   }
   return map
 })
-function edit(action: Edit) {
+async function edit(action: Edit) {
+  if (!await flushChapters())return
   if (!writable.value) return
   void run(async () => {
     await applyEdit(await client.edit(action))
@@ -525,6 +546,7 @@ function key(e: KeyboardEvent) {
     return
   }
   if (
+    (e.target instanceof HTMLElement && e.target.isContentEditable) ||
     e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement ||
     document.querySelector('dialog[open]') ||
     frozen.value ||
@@ -539,7 +561,7 @@ function key(e: KeyboardEvent) {
   }
 }
 function leave(e: BeforeUnloadEvent) {
-  if (frozen.value) e.preventDefault()
+  if (frozen.value||dirtyChapters.size) {void flushChapters();e.preventDefault()}
 }
 onMounted(async () => {
   window.addEventListener('resize', alignPage)
@@ -548,7 +570,7 @@ onMounted(async () => {
   try {
     client = await connect({
       refresh,
-      canYield: () => !frozen.value && !document.querySelector('dialog[open]'),
+      canYield: () => !dirtyChapters.size && !frozen.value && !document.querySelector('dialog[open]'),
       readOnly: () => {
         writable.value = false
         status.value = '当前标签页只读'
@@ -573,7 +595,7 @@ onUnmounted(() => {
 <template>
   <div class="app" :class="{ collapsed: !sidebar }">
     <aside v-if="sidebar">
-      <button class="brand" @click="run(home)" :disabled="frozen || !ready">
+      <button class="brand" @click="leaveNote" :disabled="frozen || !ready">
         <img src="../src-tauri/icons/icon.png" alt="" />
         NaiNote
       </button>
@@ -657,7 +679,7 @@ onUnmounted(() => {
       </header>
       <div role="alert" v-if="alertMessage">
         {{ alertMessage }}
-        <button v-if="retry" :disabled="writing" @click="saveAgain">重试保存</button>
+        <button v-if="retry" :disabled="writing" @click="retryAll">重试保存</button>
         <button v-else @click="error = ''"><X /></button>
       </div>
       <div v-if="!current" class="library">

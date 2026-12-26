@@ -71,7 +71,7 @@ fun LibraryScreen(model: LibraryModel, router: PenRouter, samples: (() -> Unit)?
                         dismissButton = { TextButton({ confirm = false }) { Text("继续编辑") } }
                     )
                     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = leave, enabled = failed || (!note.reader.ink.busy && !note.reader.ink.editing && !note.reader.pageBusy)) {
+                        TextButton(onClick = leave, enabled = failed || (!note.reader.ink.busy && !note.reader.ink.editing && note.reader.pendingChapters.isEmpty() && !note.reader.pageBusy)) {
                             Text("返回笔记库")
                         }
                         Text(note.entry.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,

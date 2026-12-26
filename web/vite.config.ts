@@ -40,7 +40,7 @@ export default defineConfig(({ mode }) => ({
   },
   server: { port: 5173, strictPort: true },
   build: {
-    rollupOptions: mode === 'android' ? { input: 'layout.html' } : undefined,
+    rollupOptions: mode === 'android' ? { input: ['layout.html','editor.html'] } : undefined,
     target: 'es2022',
     outDir: mode === 'desktop' ? 'dist-desktop' : 'dist',
   },

@@ -4,6 +4,7 @@ import { layoutChapter } from './layout'
 import { loadPdf, type Pdf } from './pdf'
 import type { Chapter, Client, Edit } from './types'
 const props = defineProps<{
+  flush: () => Promise<boolean>
   chapter: Chapter
   client: Client
   version: number[]
@@ -50,6 +51,7 @@ async function clearOverflow(page: string) {
   if (confirm('删除这张余页及其笔迹？可以撤销。')) await props.save({ type: 'clearOverflow', page })
 }
 async function switchMode(rebuild = false) {
+  if (!(await props.flush())) return
   const { chapter, version } = props
   if (active.value && !rebuild) {
     writing.value = false

@@ -22,7 +22,6 @@ mod history;
 mod ink;
 pub mod layout;
 pub mod markdown;
-mod math_preview;
 pub mod media;
 mod model;
 pub mod protocol;

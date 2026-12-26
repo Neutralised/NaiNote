@@ -82,7 +82,7 @@ fn legacy_blank_paper_e0() -> LoroValue {
 /// whereas `blockId`, `link`, `code`, and `math` do not expand at either boundary (`None`).
 pub fn configure_note_text_styles(doc: &LoroDoc) {
     let mut styles = StyleConfigMap::new();
-    for non_expanding in ["blockId", "link", "code", "math"] {
+    for non_expanding in ["blockId", "link", "code", "math", "mdSyntax", "moveId"] {
         styles.insert(
             non_expanding.into(),
             StyleConfig {
@@ -572,6 +572,7 @@ impl Reader {
         block_ids: &[(String, Uuid)],
     ) -> Result<()> {
         let mut marker_ids = HashSet::new();
+        let mut positions = HashSet::new();
         let richtext = flow.get_richtext_value();
         let deltas = richtext
             .as_list()
@@ -586,6 +587,12 @@ impl Reader {
                     .as_map()
                     .ok_or(Error::Invalid("flow attributes"))?;
                 self.validate_inline_attributes(attrs)?;
+                if let Some(value) = attrs.get("moveId").filter(|v| !v.is_null()) {
+                    if text != "\u{fffc}" || attrs.get("blockId").is_some_and(|v| !v.is_null()) {
+                        return Err(Error::Invalid("move marker"));
+                    }
+                    positions.insert(self.entity_id(string(value)?)?);
+                }
                 if let Some(block_id_val) = attrs.get("blockId")
                     && !block_id_val.is_null()
                 {
@@ -606,6 +613,11 @@ impl Reader {
             let Some(ValueOrContainer::Container(Container::Map(block))) = blocks.get(key) else {
                 return Err(Error::Invalid("section block container"));
             };
+            if let Some(position) = block.get_value().as_map().and_then(|m| m.get("position"))
+                && !positions.remove(&parse_id(string(position)?)?)
+            {
+                return Err(Error::Invalid("missing or shared move marker"));
+            }
             self.validate_block(unit_id, section_visible, *block_id, &block)?;
         }
 
@@ -621,7 +633,7 @@ impl Reader {
                 continue;
             }
             match key.as_str() {
-                "blockId" => {
+                "blockId" | "moveId" => {
                     parse_id(string(val)?)?;
                 }
                 "bold" | "italic" | "strikethrough" | "code" | "math" => {
@@ -629,6 +641,11 @@ impl Reader {
                         return Err(Error::Invalid("inline bool attribute"));
                     }
                 }
+                "mdSyntax" => choice(
+                    val,
+                    &["escape", "paren", "adjacentDollar", "adjacentParen"],
+                    "inline Markdown syntax",
+                )?,
                 "highlight" => {
                     unsigned(val)?;
                 }
@@ -683,13 +700,33 @@ impl Reader {
                 child_text(block, "code")?;
             }
             "mathBlock" => {
-                exact_fields(&fields, &["kind", "hiddenBy", "latex"], "mathBlock fields")?;
+                if let Some(delimiter) = fields.as_map().and_then(|m| m.get("delimiter")) {
+                    exact_fields(
+                        &fields,
+                        &["kind", "hiddenBy", "latex", "delimiter"],
+                        "mathBlock fields",
+                    )?;
+                    choice(delimiter, &["brackets"], "display math delimiter")?;
+                } else {
+                    exact_fields(&fields, &["kind", "hiddenBy", "latex"], "mathBlock fields")?;
+                }
                 child_text(block, "latex")?;
             }
             "imageBlock" => {
                 exact_fields(
                     &fields,
-                    &["kind", "hiddenBy", "source", "widthRatio", "alt"],
+                    if fields.as_map().is_some_and(|m| m.contains_key("position")) {
+                        &[
+                            "kind",
+                            "hiddenBy",
+                            "source",
+                            "widthRatio",
+                            "alt",
+                            "position",
+                        ]
+                    } else {
+                        &["kind", "hiddenBy", "source", "widthRatio", "alt"]
+                    },
                     "imageBlock fields",
                 )?;
                 let source = &fields["source"];
@@ -715,7 +752,11 @@ impl Reader {
             "inkBlock" => {
                 exact_fields(
                     &fields,
-                    &["kind", "hiddenBy", "height", "template", "ink"],
+                    if fields.as_map().is_some_and(|m| m.contains_key("position")) {
+                        &["kind", "hiddenBy", "height", "template", "ink", "position"]
+                    } else {
+                        &["kind", "hiddenBy", "height", "template", "ink"]
+                    },
                     "inkBlock fields",
                 )?;
                 let height = number(&fields["height"])?;

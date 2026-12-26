@@ -15,7 +15,7 @@ export type Paragraph = {
   kind: string
   checked: boolean
   ink?: Ink[]
-  preview?: string
+  syntax?: string
   style: {
     type?: string
     language?: string
@@ -28,10 +28,11 @@ export type Paragraph = {
     start?: number
     depth?: number
   }
+  delimiters?: [number, string][]
   spans: {
     start: number
     end: number
-    preview?: string
+    syntax?: string
     attrs: Record<string, string | number | boolean>
   }[]
 }
@@ -80,6 +81,12 @@ export type EditResult = Pick<View, 'entry' | 'undo' | 'redo'> & (
   | { page: string; appended: Ink }
   | { changed: InkDelta[] }
   | { added: Sheet }
+  | {
+      patch: Pick<Chapter, 'id' | 'sourceHash' | 'removed' | 'blocks'> & {
+        start: number
+        deleteCount: number
+      }
+    }
   | { sections: Chapter[] }
 )
 export type Source = { bounds: number[]; unit: number; rotation: number }

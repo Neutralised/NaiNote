@@ -1,0 +1,31 @@
+import { mathjax } from 'mathjax-full/js/mathjax.js'
+import { TeX } from 'mathjax-full/js/input/tex.js'
+
+import 'mathjax-full/js/input/tex/ams/AmsConfiguration.js'
+import { SVG } from 'mathjax-full/js/output/svg.js'
+import { liteAdaptor } from 'mathjax-full/js/adaptors/liteAdaptor.js'
+import { RegisterHTMLHandler } from 'mathjax-full/js/handlers/html.js'
+const adaptor = liteAdaptor()
+RegisterHTMLHandler(adaptor)
+const math = mathjax.document('', {
+  InputJax: new TeX({
+    packages: ['base', 'ams'],
+    maxBuffer: 8192,
+    maxMacros: 500,
+  }),
+  OutputJax: new SVG({ fontCache: 'none' }),
+})
+export function typeset(tex: string, display: boolean) {
+  const node = adaptor.tags(math.convert(tex, { display }), 'svg')[0]
+  const svg = adaptor.outerHTML(node)
+  const [, top, w, h] = String(adaptor.getAttribute(node, 'viewBox')).split(/\s+/).map(Number)
+  if (
+    !Number.isFinite(top + w + h) ||
+    !(w > 0 && h > 0) ||
+    svg.includes('data-mml-node="merror"') ||
+    svg.includes('<text')
+  ) {
+    throw Error('公式无法排版')
+  }
+  return { svg, top, w, h }
+}

@@ -30,6 +30,8 @@ pub enum CoreError {
     HiddenPage { id: String },
     #[error("unknown stroke {id}")]
     StrokeNotFound { id: String },
+    #[error("target version or scope changed")]
+    VersionChanged,
     #[error("core failure: {reason}")]
     Failure { reason: String },
 }
@@ -58,9 +60,7 @@ impl From<Error> for CoreError {
             Error::FileTooLarge { size, limit } => Self::Invalid {
                 reason: format!("file size {size} exceeds limit {limit}"),
             },
-            Error::VersionChanged => Self::Failure {
-                reason: error.to_string(),
-            },
+            Error::VersionChanged => Self::VersionChanged,
             Error::Loro(_) | Error::Encode(_) => Self::Failure {
                 reason: error.to_string(),
             },
@@ -322,12 +322,15 @@ impl NoteSession {
         serde_json::to_string(&self.doc()?.replica().markdown()?)
             .map_err(|_| Error::Invalid("section projection").into())
     }
-    pub fn edit_markdown(&self, version: Vec<u8>, edit: String) -> Result<()> {
+    pub fn edit_markdown(&self, version: Vec<u8>, edit: String) -> Result<Option<String>> {
         let vv = VersionVector::decode(&version).map_err(|_| Error::Invalid("version vector"))?;
         let action = serde_json::from_str(&edit).map_err(|_| Error::Invalid("section edit"))?;
-        Ok(self
-            .doc()?
-            .edit_markdown(&WireVersion::from_vv(&vv)?, action)?)
+        self.doc()?
+            .edit_markdown_with_patch(&WireVersion::from_vv(&vv)?, action)?
+            .map(|patch| {
+                serde_json::to_string(&patch).map_err(|_| Error::Invalid("section patch").into())
+            })
+            .transpose()
     }
     pub fn version(&self) -> Result<Vec<u8>> {
         Ok(self.doc()?.version().encode())

@@ -1,31 +1,9 @@
 import PDFDocument from 'pdfkit'
 import svgToPdf from '@pdfmake/svg-to-pdfkit'
-import { mathjax } from 'mathjax-full/js/mathjax.js'
-import { TeX } from 'mathjax-full/js/input/tex.js'
-import { FindTeX } from 'mathjax-full/js/input/tex/FindTeX.js'
-import 'mathjax-full/js/input/tex/ams/AmsConfiguration.js'
-import { SVG } from 'mathjax-full/js/output/svg.js'
-import { liteAdaptor } from 'mathjax-full/js/adaptors/liteAdaptor.js'
-import { RegisterHTMLHandler } from 'mathjax-full/js/handlers/html.js'
+import { typeset } from './math'
 import { buildStroke, draw, pageSpace } from './ink'
 import type { Paragraph } from './types'
 
-const adaptor = liteAdaptor()
-RegisterHTMLHandler(adaptor)
-const math = mathjax.document('', {
-  InputJax: new TeX({
-    packages: ['base', 'ams'],
-    maxBuffer: 8192,
-    maxMacros: 500,
-  }),
-  OutputJax: new SVG({ fontCache: 'none' }),
-})
-const delimiters = new FindTeX({
-  inlineMath: [['\\(', '\\)']],
-  processEnvironments: false,
-  processRefs: false,
-  processEscapes: false,
-})
 const margin = 48,
   width = 595 - 2 * margin,
   bottom = 842 - margin
@@ -143,17 +121,7 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer) {
   }
   function prepareEquation(tex: string, display: boolean): Box | undefined {
     try {
-      const node = adaptor.tags(math.convert(tex, { display }), 'svg')[0]
-      const svg = adaptor.outerHTML(node)
-      const [, top, w, h] = String(adaptor.getAttribute(node, 'viewBox')).split(/\s+/).map(Number)
-      if (
-        !Number.isFinite(top + w + h) ||
-        !(w > 0 && h > 0) ||
-        svg.includes('data-mml-node="merror"') ||
-        svg.includes('<text')
-      ) {
-        return
-      }
+      const { svg, top, w, h } = typeset(tex, display)
       const scale = Math.min(
         (size * (display ? 1.25 : 1)) / 1000,
         (width - indent) / w,
@@ -179,13 +147,7 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer) {
   function prose(value: string, a: Attributes = {}) {
     if (a.code) return text(value, a)
     if (a.math) return equation(value, false)
-    let start = 0
-    for (const match of delimiters.findMath([value])) {
-      text(value.slice(start, match.start.n), a)
-      equation(match.math, match.display)
-      start = match.end.n!
-    }
-    text(value.slice(start), a)
+    text(value, a)
   }
   for (const block of blocks) {
     const { style, kind } = block

@@ -27,7 +27,9 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
 
 internal sealed interface PageOp {
-    class Markdown(val version: ByteArray, val encode: () -> String) : PageOp
+    class Markdown(val version: ByteArray, val encode: () -> String) : PageOp {
+        var patch: String? = null
+    }
     class ClearOverflow(val unitId: String) : PageOp
     data object AddBlank : PageOp
     class Rotate(val unitId: String, val degrees: Int) : PageOp
@@ -52,7 +54,8 @@ internal class ReaderSession {
         if (it is Command.Snapshot) it.result.cancel()
     })
     private val retry = Channel<Unit>(Channel.CONFLATED)
-    var version = byteArrayOf()
+    val pendingChapters = androidx.compose.runtime.mutableStateMapOf<String, Boolean>()
+    var version by mutableStateOf(byteArrayOf())
         private set
     lateinit var layoutDirectory: java.io.File
         private set
@@ -91,7 +94,7 @@ internal class ReaderSession {
         onError: (String) -> Unit = {},
         onDone: (NoteView) -> Unit = {},
     ) {
-        if (!opened || closing || ink.paused || ink.editing || ink.busy || pageBusy || saveError != null) return
+        if (!opened || closing || ink.paused || ink.editing || ink.busy || pageBusy || saveError != null) { onError("请等待当前编辑保存后重试"); return }
         pageBusy = true
         ink.paused = true
         val result = commands.trySend(Command.PageAction(op, onDone, onError))
@@ -147,8 +150,9 @@ internal class ReaderSession {
                     is Command.PageAction -> {
                         try {
                             var cleared: InkDelta? = null
+                            var patch: String? = null
                             when (val op = command.op) {
-                                is PageOp.Markdown -> core.editMarkdown(op.version, op.encode())
+                                is PageOp.Markdown -> patch = core.editMarkdown(op.version, op.encode())
                                 is PageOp.ClearOverflow -> cleared = core.clearOverflow(op.unitId)
                                 PageOp.AddBlank -> core.addBlankPage()
                                 is PageOp.Rotate -> core.setRotation(op.unitId, op.degrees)
@@ -156,7 +160,8 @@ internal class ReaderSession {
                                 is PageOp.Delete -> core.deletePage(op.unitId)
                                 is PageOp.Restore -> core.restorePage(op.unitId)
                             }
-                            val nextView = core.project(template, loadInk = false)
+                            val nextView = patch?.let { requireNotNull(document).applyPatch(org.json.JSONObject(it)) }
+                                ?: core.project(template, loadInk = false)
                             val commit = local.prepare(core, nextView.sheets.size)
                             if (commit != null && !save(commit)) return@withContext
                             val nextVersion = local.version
@@ -171,6 +176,7 @@ internal class ReaderSession {
                                 ink.syncHistory(canUndo, canRedo)
                                 pageBusy = false
                                 if (!closing) ink.paused = false
+                                (command.op as? PageOp.Markdown)?.patch = patch
                                 command.accept(nextView)
                             }
                         } catch (error: CoreException) {
@@ -211,6 +217,20 @@ internal class ReaderSession {
         }
     }
 
+    private fun NoteView.applyPatch(delta: org.json.JSONObject) = NoteView(units.map { item ->
+        if (item !is MarkdownSection || item.unitId != delta.getString("id")) return@map item
+        val previous = requireNotNull(item.content)
+        val start = delta.getInt("start")
+        val changed = delta.getJSONArray("blocks")
+        val next = org.json.JSONArray()
+        repeat(start) { next.put(previous.getJSONObject(it)) }
+        repeat(changed.length()) { next.put(changed.getJSONObject(it)) }
+        for (i in start + delta.getInt("deleteCount") until previous.length()) next.put(previous.getJSONObject(i))
+        val hash = delta.getString("sourceHash")
+        item.copy(content = next, sourceHash = hash, removed = delta.getJSONArray("removed"),
+            stale = item.layoutSource != null && hash != item.layoutSource)
+    })
+
     // Build the cache off-thread, before the UI can access any of its pages.
     private fun NoteSession.project(template: NoteView?, loadInk: Boolean): NoteView {
         val source = if (loadInk) view().pages else pageLayout()
@@ -241,7 +261,7 @@ internal class ReaderSession {
             MarkdownSection(id, emptyList(), if (s.getBoolean("deleted")) setOf("deleted") else emptySet(),
                 s.getJSONArray("blocks"), s.getJSONArray("removed"), hash,
                 layout != null && hash != layout.getString("sourceHash"),
-                if (layout == null) emptyList() else chapterPages(id, loadInk).map(::projectSheet))
+                if (layout == null) emptyList() else chapterPages(id, loadInk).map(::projectSheet), layout?.getString("sourceHash"))
         }
         if (template == null) return NoteView(buildList {
             addAll(chapters[null].sections())

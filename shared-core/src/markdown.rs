@@ -29,10 +29,12 @@ pub struct Block {
     pub kind: String,
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub preview: Option<String>,
+    pub syntax: Option<String>,
     pub style: Value,
     pub checked: bool,
     pub spans: Vec<Span>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub delimiters: Vec<(usize, String)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ink: Vec<Trace>,
 }
@@ -48,12 +50,18 @@ pub struct Span {
     pub end: usize,
     pub attrs: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub preview: Option<String>,
+    pub syntax: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum Edit {
+    Replace {
+        id: Uuid,
+        from: SourcePoint,
+        to: SourcePoint,
+        text: String,
+    },
     Publish {
         id: Uuid,
         hash: crate::AssetHash,
@@ -66,6 +74,12 @@ pub enum Edit {
         block: usize,
         offset: usize,
         content: EmbedContent,
+    },
+    MoveBlock {
+        id: Uuid,
+        block: usize,
+        /// Gap before a visible block, or the end of the chapter.
+        before: usize,
     },
     RemoveBlock {
         id: Uuid,
@@ -162,6 +176,18 @@ fn insert_embed(
     pos: usize,
     content: EmbedContent,
 ) -> Result<()> {
+    let (hidden, _) = embed_marker(flow, blocks, pos, content)?;
+    let right = marker(flow, blocks, pos + 1, "paragraph", false)?;
+    schema::reveal(doc, hidden)?;
+    right.delete("init")?;
+    Ok(())
+}
+fn embed_marker(
+    flow: &LoroText,
+    blocks: &LoroMap,
+    pos: usize,
+    content: EmbedContent,
+) -> Result<(LoroMap, LoroMap)> {
     let id = Uuid::now_v7().to_string();
     let m = blocks.insert_container(&id, LoroMap::new())?;
     let hidden = m.insert_container("hiddenBy", LoroMap::new())?;
@@ -200,10 +226,7 @@ fn insert_embed(
     }
     flow.insert(pos, "\u{fffc}")?;
     flow.mark(pos..pos + 1, "blockId", id)?;
-    let right = marker(flow, blocks, pos + 1, "paragraph", false)?;
-    schema::reveal(doc, hidden)?;
-    right.delete("init")?;
-    Ok(())
+    Ok((hidden, m))
 }
 fn paragraph() -> LoroValue {
     loro_value!({"type":"paragraph","quoteDepth":0})
@@ -217,6 +240,15 @@ fn style(name: &str) -> Result<LoroValue> {
         }
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
             loro_value!({"type":"heading","level":(name.as_bytes()[1]-b'0') as i64})
+        }
+        token if token.ends_with('.') => {
+            let start = token[..token.len() - 1]
+                .parse::<i64>()
+                .map_err(|_| Error::Invalid("ordered start"))?;
+            if start < 0 {
+                return Err(Error::Invalid("ordered start"));
+            }
+            loro_value!({"type":"listItem","listKind":"ordered","depth":0,"start":start})
         }
         _ => return Err(Error::Invalid("paragraph style")),
     })
@@ -240,6 +272,12 @@ fn prefix(line: &str) -> (&str, &str, bool) {
             return (kind, body, token == "- [x] ");
         }
     }
+    if let Some((digits, body)) = line.split_once(". ")
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.parse::<i64>().is_ok()
+    {
+        return (&line[..digits.len() + 1], body, false);
+    }
     ("paragraph", line, false)
 }
 fn record(blocks: &LoroMap, id: Uuid) -> Result<LoroMap> {
@@ -248,96 +286,11 @@ fn record(blocks: &LoroMap, id: Uuid) -> Result<LoroMap> {
         _ => Err(Error::Invalid("block record")),
     }
 }
-// Parse inline shortcuts only in newly inserted text, never reparse existing CRDT runs.
-fn insert_text(flow: &LoroText, pos: usize, text: &str, fresh: bool) -> Result<usize> {
-    let mut plain = String::new();
-    let mut marks = vec![];
-    let mut rest = text;
-    let mut offset = 0;
-    let tokens = [
-        ("**", "bold"),
-        ("~~", "strikethrough"),
-        ("==", "highlight"),
-        ("`", "code"),
-        ("$", "math"),
-        ("*", "italic"),
-    ];
-    while !rest.is_empty() {
-        if let Some(tail) = rest.strip_prefix(r"\$") {
-            plain.push('$');
-            offset += 1;
-            rest = tail;
-            continue;
-        }
-        // Keep display math and backslash delimiters intact for the typesetter.
-        // Otherwise the inner $...$ or a pair of * operators becomes an inline mark.
-        if let Some(literal) = [("$$", "$$"), (r"\[", r"\]"), (r"\(", r"\)")]
-            .iter()
-            .find_map(|(open, close)| {
-                let (_, tail) = rest.strip_prefix(open)?.split_once(close)?;
-                Some(&rest[..rest.len() - tail.len()])
-            })
-        {
-            plain.push_str(literal);
-            offset += literal.chars().count();
-            rest = &rest[literal.len()..];
-            continue;
-        }
-        let matched = tokens.iter().find_map(|&(token, mark)| {
-            let (inner, tail) = rest.strip_prefix(token)?.split_once(token)?;
-            if mark == "math" {
-                // Accept balanced padding ($ x $), but not currency such as $10 to $20.
-                if inner.starts_with(char::is_whitespace) != inner.ends_with(char::is_whitespace)
-                    || inner.ends_with('\\')
-                    || tail.starts_with(|c: char| c.is_ascii_digit())
-                {
-                    return None;
-                }
-                return (!inner.trim().is_empty()).then_some((mark, inner.trim(), tail));
-            }
-            (!inner.is_empty() && inner.trim() == inner).then_some((mark, inner, tail))
-        });
-        if let Some((mark, inner, tail)) = matched {
-            let end = offset + inner.chars().count();
-            marks.push((pos + offset..pos + end, mark));
-            plain.push_str(inner);
-            offset = end;
-            rest = tail;
-        } else {
-            let ch = rest.chars().next().unwrap();
-            plain.push(ch);
-            offset += 1;
-            rest = &rest[ch.len_utf8()..];
-        }
-    }
-    if offset > 0 {
-        flow.insert(pos, &plain)?;
-        if fresh {
-            for key in [
-                "bold",
-                "italic",
-                "strikethrough",
-                "highlight",
-                "code",
-                "math",
-                "link",
-            ] {
-                flow.unmark(pos..pos + offset, key)?;
-            }
-        }
-    }
-    for (range, key) in marks {
-        flow.mark(
-            range,
-            key,
-            if key == "highlight" {
-                LoroValue::from(0xffffdf80u32)
-            } else {
-                LoroValue::Bool(true)
-            },
-        )?;
-    }
-    Ok(offset)
+mod source;
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct SourcePoint {
+    pub block: usize,
+    pub offset: usize,
 }
 fn marker(
     flow: &LoroText,
@@ -375,9 +328,10 @@ impl Projected {
                 id,
                 kind: "textBlock".into(),
                 text: String::new(),
-                preview: None,
+                syntax: None,
                 style: json!({"type":"paragraph","quoteDepth":0}),
                 checked: false,
+                delimiters: vec![],
                 spans: vec![],
                 ink: vec![],
             },
@@ -413,20 +367,49 @@ impl Projected {
 fn project(unit: &LoroMap, mut removed: Option<&mut Vec<Removed>>) -> Result<Vec<Projected>> {
     let flow = schema::child_text(unit, "flow")?;
     let blocks = schema::child_map(unit, "blocks")?;
+    let mut positions = std::collections::HashMap::new();
+    let mut relocated = std::collections::HashSet::new();
     let rich = flow.get_richtext_value();
+    let deltas = rich.as_list().ok_or(Error::Invalid("flow"))?;
+    if deltas.iter().any(|d| {
+        d.as_map()
+            .and_then(|m| m.get("attributes"))
+            .and_then(|a| a.as_map())
+            .is_some_and(|a| a.contains_key("moveId"))
+    }) {
+        for key in blocks.keys() {
+            let id = crate::parse_id(&key)?;
+            if let Some(ValueOrContainer::Value(value)) = record(&blocks, id)?.get("position") {
+                positions.insert(schema::string(&value)?.to_owned(), id);
+                relocated.insert(id);
+            }
+        }
+    }
     let mut output: Vec<Projected> = vec![];
     let mut pos = 0;
-    for delta in rich.as_list().ok_or(Error::Invalid("flow"))?.iter() {
+    for delta in deltas.iter() {
         let insert = schema::string(&delta["insert"])?;
         let attrs = delta
             .as_map()
             .and_then(|d| d.get("attributes"))
             .and_then(|a| a.as_map());
-        if let Some(value) = attrs
-            .and_then(|a| a.get("blockId"))
-            .filter(|v| !v.is_null())
-        {
-            let id = crate::parse_id(schema::string(value)?)?;
+        let attr = |key: &str| attrs.and_then(|a| a.get(key)).filter(|v| !v.is_null());
+        let original = attr("blockId");
+        let moved = attr("moveId");
+        if original.is_some() || moved.is_some() {
+            let active = if let Some(value) = original {
+                let id = crate::parse_id(schema::string(value)?)?;
+                (!relocated.contains(&id)).then_some(id)
+            } else {
+                positions.get(schema::string(moved.unwrap())?).copied()
+            };
+            let Some(id) = active else {
+                pos += 1;
+                if let Some(last) = output.last_mut() {
+                    last.end = pos;
+                }
+                continue;
+            };
             let m = record(&blocks, id)?;
             if schema::child_map(&m, "hiddenBy")?.is_empty() {
                 let mut item = Projected::new(Some(id), pos);
@@ -445,8 +428,12 @@ fn project(unit: &LoroMap, mut removed: Option<&mut Vec<Removed>>) -> Result<Vec
                         }
                         "mathBlock" => {
                             b.text = schema::child_text(&m, "latex")?.to_string();
-                            b.preview =
-                                crate::math_preview::preview(&b.text).filter(|v| v != &b.text);
+                            b.syntax = fields
+                                .as_map()
+                                .and_then(|m| m.get("delimiter"))
+                                .map(schema::string)
+                                .transpose()?
+                                .map(str::to_owned);
                         }
                         "imageBlock" => {
                             b.text = schema::child_text(&m, "alt")?.to_string();
@@ -498,20 +485,24 @@ fn project(unit: &LoroMap, mut removed: Option<&mut Vec<Removed>>) -> Result<Vec
         p.utf16 += insert.encode_utf16().count();
         p.block.text.push_str(insert);
         if let Some(a) = attrs.filter(|a| !a.is_empty()) {
-            let attrs = Value::Object(
+            let mut attrs = Value::Object(
                 a.iter()
                     .filter(|(_, v)| !v.is_null() && **v != LoroValue::Bool(false))
                     .map(|(k, v)| (k.to_string(), v.to_json_value()))
                     .collect(),
             );
+            let syntax = attrs
+                .as_object_mut()
+                .unwrap()
+                .remove("mdSyntax")
+                .and_then(|v| v.as_str().map(str::to_owned));
+            if syntax.is_none() && attrs.as_object().unwrap().is_empty() {
+                continue;
+            }
             p.block.spans.push(Span {
+                syntax,
                 start,
                 end: p.utf16,
-                preview: if attrs["math"] == true && attrs["code"] != true {
-                    crate::math_preview::preview(insert).filter(|v| v != insert)
-                } else {
-                    None
-                },
                 attrs,
             });
         }
@@ -519,11 +510,36 @@ fn project(unit: &LoroMap, mut removed: Option<&mut Vec<Removed>>) -> Result<Vec
     if output.is_empty() {
         output.push(Projected::new(None, pos));
     }
+    for p in &mut output {
+        p.block.delimiters = p.block.delimiters();
+    }
     Ok(output)
 }
+// Hash the typesetter's inputs, not editor identities or display-only previews.
+// Stream the JSON into SHA-256 so embedded ink needs no second chapter-sized buffer.
 fn fingerprint(blocks: &[Block]) -> Result<crate::AssetHash> {
-    let bytes = serde_json::to_vec(blocks).map_err(|_| Error::Invalid("chapter content"))?;
-    Ok(crate::AssetHash::digest(&bytes))
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for block in blocks {
+        let spans = block
+            .spans
+            .iter()
+            .filter(|s| s.attrs.as_object().is_some_and(|a| !a.is_empty()))
+            .map(|s| (s.start, s.end, &s.attrs))
+            .collect::<Vec<_>>();
+        let ink = block
+            .ink
+            .iter()
+            .map(|t| (t.color, &t.paths))
+            .collect::<Vec<_>>();
+        let checked = block.style["listKind"] == "task" && block.checked;
+        serde_json::to_writer(
+            &mut hash,
+            &(&block.kind, &block.text, &block.style, checked, spans, ink),
+        )
+        .map_err(|_| Error::Invalid("chapter content"))?;
+    }
+    Ok(crate::AssetHash::from_bytes(hash.finalize().into()))
 }
 impl NoteReplica {
     /// Ordered chapters for export and readers. Skip `deleted` entries for publication.
@@ -696,17 +712,44 @@ fn write(
     }
     for (i, part) in parts.iter().enumerate().rev() {
         if !part.is_empty() {
-            insert_text(flow, at + i, part, i > 0)?;
+            source::parse(part).insert(flow, at + i, i > 0)?;
         }
     }
     Ok(())
 }
+/// Applying the splice to the host's existing projection avoids sending unrelated
+/// chapters, PDF pages or their ink through the language bridge on every edit.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Patch {
+    pub id: Uuid,
+    pub start: usize,
+    pub delete_count: usize,
+    pub blocks: Vec<Block>,
+    pub removed: Vec<Removed>,
+    pub source_hash: crate::AssetHash,
+}
+
 impl NoteDoc {
-    /// Reject stale offsets before touching the live replica. Hosts keep the user's draft on error.
-    pub fn edit_markdown(&mut self, version: &WireVersion, edit: Edit) -> Result<()> {
+    pub fn edit_markdown_with_patch(
+        &mut self,
+        version: &WireVersion,
+        edit: Edit,
+    ) -> Result<Option<Patch>> {
         if !crate::version_eq(&self.version(), &version.to_vv()) {
             return Err(Error::VersionChanged);
         }
+        if let Edit::Replace { id, from, to, text } = edit {
+            return self.replace_source(id, from, to, &text).map(Some);
+        }
+        self.apply_markdown(edit)?;
+        Ok(None)
+    }
+    /// Reject stale offsets before touching the live replica. Hosts keep the user's draft on error.
+    pub fn edit_markdown(&mut self, version: &WireVersion, edit: Edit) -> Result<()> {
+        self.edit_markdown_with_patch(version, edit).map(|_| ())
+    }
+    fn apply_markdown(&mut self, edit: Edit) -> Result<()> {
         use Edit::*;
         let (id, index) = match &edit {
             Publish {
@@ -744,12 +787,9 @@ impl NoteDoc {
                     let flow = m.insert_container("flow", LoroText::new())?;
                     let blocks = m.insert_container("blocks", LoroMap::new())?;
                     // Insert from the right so trailing styles never expand into the next paragraph.
-                    for line in text.replace("\r\n", "\n").replace('\r', "\n").rsplit('\n') {
-                        let (kind, plain, checked) = prefix(line);
-                        marker(&flow, &blocks, 0, kind, checked)?.delete("init")?;
-                        if !plain.is_empty() {
-                            insert_text(&flow, 1, plain, false)?;
-                        }
+                    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                    for line in source::lines(&normalized).into_iter().rev() {
+                        line.insert(&flow, &blocks, 0)?.delete("init")?;
                     }
                     schema::reveal(doc, mask)
                 });
@@ -803,7 +843,9 @@ impl NoteDoc {
                     Ok(())
                 });
             }
+            Replace { .. } => unreachable!(),
             Draw { id, block, .. }
+            | MoveBlock { id, block, .. }
             | RemoveBlock { id, block }
             | Resize { id, block, .. }
             | Embed { id, block, .. }
@@ -823,6 +865,30 @@ impl NoteDoc {
         let p = projected
             .get(index)
             .ok_or(Error::Invalid("section block"))?;
+        if let MoveBlock { before, .. } = edit {
+            if !matches!(p.block.kind.as_str(), "imageBlock" | "inkBlock")
+                || before > projected.len()
+            {
+                return Err(Error::Invalid("move embed"));
+            }
+            if before == index || before == index + 1 {
+                return Ok(());
+            }
+            let pos = projected
+                .get(before)
+                .map_or_else(|| flow.len_unicode(), |p| p.marker);
+            let m = record(&blocks, p.block.id.ok_or(Error::Invalid("embed"))?)?;
+            return self.edit(false, |doc| {
+                let key = Uuid::now_v7().to_string();
+                flow.insert(pos, "\u{fffc}")?;
+                flow.mark(pos..pos + 1, "moveId", key.clone())?;
+                // Keep the anchor addressable even if a peer references it after local undo.
+                doc.set_next_commit_origin("init");
+                doc.commit();
+                m.insert("position", key)?;
+                Ok(())
+            });
+        }
         if p.block.kind != "textBlock" {
             let m = record(&blocks, p.block.id.ok_or(Error::Invalid("embed"))?)?;
             return self.edit(matches!(edit, RemoveBlock { .. }), |doc| {

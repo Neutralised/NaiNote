@@ -30,20 +30,9 @@ import app.nainote.feature.ink.enterPage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import kotlin.math.ceil
 import kotlin.math.roundToInt
-
-/** Bounded 24-entry LRU cache for low-res PDF thumbnails, matching Web/Desktop. */
-internal class ThumbCache {
-    private val cache = LruCache<String, Bitmap>(24)
-    fun get(key: String): Bitmap? = cache.get(key)
-    fun put(key: String, bitmap: Bitmap) {
-        cache.put(key, bitmap)
-    }
-    fun clear() {
-        cache.evictAll()
-    }
-}
 
 private val CardShape = RoundedCornerShape(10.dp)
 private val ThumbShape = RoundedCornerShape(4.dp)
@@ -57,7 +46,7 @@ internal fun PageManagerPanel(
     note: NoteView,
     pdf: OpenPdf?,
     ink: InkSession,
-    cache: ThumbCache,
+    cache: LruCache<String, Bitmap>,
     busy: Boolean,
     onJump: (Int) -> Unit,
     onAddBlank: () -> Unit,
@@ -228,20 +217,16 @@ private fun PageThumb(
     page: WritingPage,
     strokes: List<Stroke>,
     revision: Int,
-    cache: ThumbCache,
+    cache: LruCache<String, Bitmap>,
 ) {
     val ratio = page.space.displayWidth / page.space.displayHeight
-    val maxW = 54f
-    val maxH = 72f
-    val wDp = if (ratio >= maxW / maxH) maxW else (maxH * ratio).coerceAtLeast(28f)
-    val hDp = (wDp / ratio).coerceAtLeast(28f)
-
+    val wDp = minOf(54f, 72f * ratio)
+    val width = (160f * minOf(1f, ratio)).roundToInt().coerceAtLeast(1)
+    var failed by remember(pdf, page) { mutableStateOf(false) }
     val bitmap by produceState<Bitmap?>(null, pdf, page) {
-        if (pdf == null || page !is Page) {
-            value = null
-            return@produceState
-        }
-        val key = "${page.source.pageIndex}:${page.extraRotation}:160"
+        value = null
+        if (pdf == null || page !is Page) return@produceState
+        val key = "${page.source.pageIndex}:${page.extraRotation}:$width"
         val cached = cache.get(key)
         if (cached != null) {
             value = cached
@@ -250,11 +235,13 @@ private fun PageThumb(
         // Brief debounce so fast LazyColumn flings cancel before calling PDFium.
         delay(60)
         try {
-            val rendered = pdf.renderPage(page, 160)
+            val rendered = pdf.renderPage(page, width)
             cache.put(key, rendered.bitmap)
             value = rendered.bitmap
-        } catch (_: Exception) {
-            value = null
+        } catch (_: IOException) {
+            failed = true
+        } catch (_: SecurityException) {
+            failed = true
         }
     }
 
@@ -265,21 +252,23 @@ private fun PageThumb(
             return@produceState
         }
         value = withContext(Dispatchers.Default) {
-            val aspect = page.space.displayHeight / page.space.displayWidth
-            val w = (160f / maxOf(1f, aspect)).roundToInt().coerceIn(1, 160)
-            val h = ceil(w * aspect).toInt().coerceAtLeast(1)
-            val bmp = createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val height = ceil(width / ratio).toInt().coerceAtLeast(1)
+            val bmp = createBitmap(width, height, Bitmap.Config.ARGB_8888)
             val canvas = AndroidCanvas(bmp)
-            canvas.enterPage(page.space, w)
+            canvas.enterPage(page.space, width)
             val pen = InkPen()
             for (s in snapshot) pen.draw(canvas, s)
             bmp
         }
     }
 
+    if (failed) {
+        Text("预览失败", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+        return
+    }
     Box(
         Modifier
-            .size(wDp.dp, hDp.dp)
+            .size(wDp.dp, (wDp / ratio).dp)
             .clip(ThumbShape)
             .background(Color.White)
             .border(1.dp, ThumbBorderColor, ThumbShape),

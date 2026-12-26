@@ -73,7 +73,7 @@ fun LibraryScreen(model: LibraryModel, router: PenRouter, samples: (() -> Unit)?
                         Text(note.entry.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.titleMedium)
                     }
-                    NoteEditor(router, note.reader, note.file, note.document, model.tools,
+                    NoteEditor(router, note.reader, note.file, model.tools,
                         { model.tools = it }, note.status) { note.status = it }
                 }
             }

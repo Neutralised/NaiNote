@@ -1,5 +1,7 @@
 package app.nainote
 
+import android.graphics.Bitmap
+import android.util.LruCache
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -22,26 +24,21 @@ import app.nainote.feature.reader.NoteView
 import app.nainote.data.pdf.OpenPdf
 import app.nainote.feature.reader.PageManagerPanel
 import app.nainote.feature.reader.Reader
-import app.nainote.feature.reader.ThumbCache
 import app.nainote.feature.reader.WritingPage
 import kotlinx.coroutines.launch
 import java.io.File
 
 @Composable
-internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?, document: NoteView?,
+internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
                         tools: InkTools, select: (InkTools) -> Unit, status: String, report: (String) -> Unit) {
     val session = reader.ink
     val palette = rememberInkPalette()
-    val currentDoc = reader.document ?: document
+    val currentDoc = reader.document
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    val thumbCache = remember(reader) { ThumbCache() }
+    val thumbCache = remember(reader) { LruCache<String, Bitmap>(24) }
     var openPdf by remember(reader) { mutableStateOf<OpenPdf?>(null) }
     var showPages by rememberSaveable { mutableStateOf(false) }
-
-    DisposableEffect(thumbCache) {
-        onDispose { thumbCache.clear() }
-    }
 
     val busy = reader.pageBusy || session.busy || session.editing || reader.saveError != null
     val scrollToSheet: (NoteView, Int) -> Unit = { doc, sheetIndex ->

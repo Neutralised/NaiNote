@@ -79,13 +79,13 @@ class InkSession internal constructor(private val submit: (InkChange, (InkDelta)
         }
     }
 
-    fun undo(onPage: (String) -> Unit = {}) = move(false, onPage)
-    fun redo(onPage: (String) -> Unit = {}) = move(true, onPage)
+    fun undo(onPage: (String?) -> Unit = {}) = move(false, onPage)
+    fun redo(onPage: (String?) -> Unit = {}) = move(true, onPage)
 
-    private fun move(redo: Boolean, onPage: (String) -> Unit): Boolean {
+    private fun move(redo: Boolean, onPage: (String?) -> Unit): Boolean {
         val available = if (redo) canRedo else canUndo
         if (!available) return false
-        send(InkChange.History(redo)) { it.updates.firstOrNull()?.let { change -> onPage(change.unitId) } }
+        send(InkChange.History(redo)) { onPage(it.updates.firstOrNull()?.unitId) }
         return true
     }
 }

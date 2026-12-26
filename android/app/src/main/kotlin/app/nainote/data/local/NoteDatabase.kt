@@ -65,7 +65,6 @@ internal interface Journal {
     @Query("SELECT * FROM note_stats WHERE docId = :id") fun stat(id: String): NoteStats?
     @Query("UPDATE note_stats SET modified = :time WHERE docId = :id") fun touch(id: String, time: Long): Int
     @Query("UPDATE note_stats SET modified = :time, pages = :pages WHERE docId = :id") fun updateStats(id: String, time: Long, pages: Int): Int
-    @Query("UPDATE note_stats SET pages = :pages WHERE docId = :id") fun syncPages(id: String, pages: Int): Int
     @Insert fun insert(stats: NoteStats)
     @Upsert fun saveDirectory(checkpoint: Checkpoint, head: Head)
     @Insert fun create(checkpoint: Checkpoint, head: Head)
@@ -179,10 +178,6 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
     }
 
     private fun Writer.head(at: Long) = Head(id, at, docId, peerId.toLong(), nextCounter, true)
-
-    fun syncPages(pages: Int) {
-        journal.syncPages(id, pages)
-    }
 
     /** Freeze one edit before attempting I/O. Retrying never runs the core command twice. */
     fun prepare(core: NoteSession, visiblePages: Int? = null): (() -> Unit)? {

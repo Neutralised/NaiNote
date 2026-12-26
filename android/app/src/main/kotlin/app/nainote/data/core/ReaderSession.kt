@@ -107,7 +107,6 @@ internal class ReaderSession {
         try {
             local.open { importPages(checkNotNull(template) { "本地快照缺失" }) }.use { core ->
                 val projection = core.project(template, loadInk = true)
-                local.syncPages(projection.sheets.size)
                 val initialUndo = core.canUndo()
                 val initialRedo = core.canRedo()
                 withContext(Dispatchers.Main) {
@@ -120,7 +119,9 @@ internal class ReaderSession {
                     is Command.Edit -> {
                         val change = command.change
                         val delta = core.execute(change)
-                        val nextView = if (change is InkChange.History) core.project(template, loadInk = false) else null
+                        val nextView = if (change is InkChange.History && delta.updates.isEmpty()) {
+                            core.project(template, loadInk = false)
+                        } else null
                         if (change != InkChange.Cancel && (change !is InkChange.Erase || change.finish)) {
                             val commit = local.prepare(core, nextView?.sheets?.size)
                             if (commit != null && !save(commit)) return@withContext
@@ -210,23 +211,23 @@ internal class ReaderSession {
             }
         }
         if (template == null) return NoteView(sheets)
-        // Debug fixtures interleave read-only Markdown sections with their PDF pages.
-        // Keep fixture annotations with their source page across moves and soft deletion.
-        val sections = mutableMapOf<PdfSource?, MutableList<MarkdownSection>>()
-        var anchor: PdfSource? = null
+        // Fixture PDFs are imported in one batch. The core's monotonic UUIDv7s preserve
+        // that import order even after a move, including copies of the same PDF page.
+        val imported = sheets.filterIsInstance<Page>().sortedBy { it.unitId }
+        check(imported.map { it.source } == template.pages.map { it.source }) { "本地页面与样本不符" }
+        val pages = imported.iterator()
+        val sections = mutableMapOf<String?, MutableList<MarkdownSection>>()
+        var anchor: String? = null
         for (unit in template.visible) when (unit) {
-            is Page -> anchor = unit.source
+            is Page -> anchor = pages.next().unitId
             is MarkdownSection -> sections.getOrPut(anchor) { mutableListOf() }.add(unit)
             is BlankPage -> Unit
-        }
-        check(sheets.filterIsInstance<Page>().map { it.source }.toSet() == template.pages.map { it.source }.toSet()) {
-            "本地页面与样本不符"
         }
         return NoteView(buildList {
             addAll(sections[null].orEmpty())
             for (sheet in sheets) {
                 add(sheet)
-                if (sheet is Page && sheet.hiddenBy.isEmpty()) addAll(sections[sheet.source].orEmpty())
+                if (sheet.hiddenBy.isEmpty()) addAll(sections[sheet.unitId].orEmpty())
             }
         })
     }

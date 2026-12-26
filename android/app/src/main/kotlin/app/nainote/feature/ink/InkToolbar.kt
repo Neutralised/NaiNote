@@ -25,7 +25,7 @@ internal fun InkToolbar(
     tools: InkTools,
     palette: InkPalette,
     session: InkSession,
-    onHistory: (String, String) -> Unit,
+    onHistory: (String?, String) -> Unit,
     select: (InkTools) -> Unit,
     pageBusy: Boolean = false,
     pagesOpen: Boolean = false,

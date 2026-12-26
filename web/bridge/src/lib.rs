@@ -4,7 +4,7 @@ pub use directory::{change_directory, directory};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use shared_core::{
-    Canvas, Eraser, InkPoint, InkUpdate, NoteDoc, PageKind, PdfSource, Pen, Points, Rotation,
+    Canvas, Eraser, InkPoint, InkUpdate, NoteDoc, Page, PageKind, PdfSource, Pen, Points, Rotation,
     Stroke, Uuid, WriterState, parse_id,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -129,7 +129,33 @@ struct Sheet {
     height: f64,
     pdf: Option<u32>,
     rotation: u16,
-    ink: Vec<Ink>,
+    // Absent on a layout edit when the client already has this page's ink.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ink: Option<Vec<Ink>>,
+}
+fn pdf_index(page: &Page) -> Option<u32> {
+    match &page.kind {
+        PageKind::Pdf(src) => Some(src.page_index),
+        _ => None,
+    }
+}
+fn ink(page: &Page, history: bool) -> Vec<Ink> {
+    page.strokes
+        .iter()
+        .filter(|s| history || s.is_visible())
+        .map(Ink::from)
+        .collect()
+}
+impl Sheet {
+    fn new(page: &Page, ink: Option<Vec<Ink>>) -> Self {
+        Self {
+            id: page.unit_id.to_string(),
+            height: page.kind.height(),
+            rotation: page.extra_rotation as u16,
+            pdf: pdf_index(page),
+            ink,
+        }
+    }
 }
 #[derive(Serialize)]
 struct DeletedSheet {
@@ -152,7 +178,7 @@ enum Change {
     Add {
         added: Sheet,
     },
-    Full {
+    Pages {
         pages: Vec<Sheet>,
         deleted: Vec<DeletedSheet>,
     },
@@ -172,6 +198,8 @@ pub struct Session {
     entry: Entry,
     pending: Vec<u8>,
     pub(crate) title: String,
+    // A hidden page cannot be edited. Keep its count until it becomes visible again.
+    hidden: HashMap<Uuid, usize>,
     change: Option<Change>,
     preview: Option<ErasePreview>,
 }
@@ -216,7 +244,7 @@ impl Session {
             asset,
             position: 0,
             modified: now,
-            pages: doc.view()?.visible_pages().count(),
+            pages: doc.page_layout()?.visible_pages().count(),
             peer: writer.peer_id().to_string(),
             next: writer.next_counter(),
             version: doc.version().encode(),
@@ -226,6 +254,7 @@ impl Session {
             entry,
             pending,
             title,
+            hidden: HashMap::new(),
             change: None,
             preview: None,
         })
@@ -243,7 +272,11 @@ impl Session {
         if doc.version() != shared_core::VersionVector::decode(&entry.version)? {
             return Err("version mismatch".into());
         }
+        let mut hidden = HashMap::new();
         for page in doc.view()?.pages {
+            if !page.hidden_by.is_empty() && !page.creation_undone {
+                hidden.insert(page.unit_id, page.visible_strokes().count());
+            }
             if let PageKind::Pdf(src) = page.kind
                 && entry.asset.as_deref() != Some(src.hash())
             {
@@ -255,6 +288,7 @@ impl Session {
             entry,
             pending: vec![],
             title: String::new(),
+            hidden,
             change: None,
             preview: None,
         })
@@ -330,7 +364,7 @@ impl Session {
                         height,
                         pdf: None,
                         rotation: 0,
-                        ink: vec![],
+                        ink: Some(vec![]),
                     },
                 }
             }
@@ -438,54 +472,56 @@ impl Session {
         )?)
     }
     pub fn view(&self) -> Result<String> {
-        self.serialize(self.full_view()?)
-    }
-    fn page_change(&mut self) -> Result<Change> {
-        let change = self.full_view()?;
-        if let Change::Full { pages, .. } = &change {
-            self.entry.pages = pages.len();
-        }
-        Ok(change)
-    }
-    fn full_view(&self) -> Result<Change> {
         let note = self.doc.view()?;
-        // A retry or page history step can rebuild the view mid-session. Keep the
-        // original drawing order for strokes that undo/redo can still reveal.
         let history = self.doc.can_undo() || self.doc.can_redo();
         let pages = note
             .visible_pages()
-            .map(|p| Sheet {
-                id: p.unit_id.to_string(),
-                height: p.kind.height(),
-                rotation: p.extra_rotation as u16,
-                pdf: match &p.kind {
-                    PageKind::Pdf(src) => Some(src.page_index),
-                    _ => None,
-                },
-                ink: p
-                    .strokes
-                    .iter()
-                    .filter(|s| history || s.is_visible())
-                    .map(Ink::from)
-                    .collect(),
-            })
+            .map(|p| Sheet::new(p, Some(ink(p, history))))
             .collect();
-        let deleted = note
-            .pages
+        self.serialize(Change::Pages {
+            pages,
+            deleted: self.deleted(&note.pages),
+        })
+    }
+    fn page_change(&mut self) -> Result<Change> {
+        let note = self.doc.page_layout()?;
+        let mut pages = Vec::new();
+        for p in &note.pages {
+            let id = p.unit_id;
+            if p.creation_undone {
+                // Redoing creation must also restore the slots of any undone strokes.
+                self.hidden.insert(id, 0);
+            } else if !p.hidden_by.is_empty() {
+                if let std::collections::hash_map::Entry::Vacant(entry) = self.hidden.entry(id) {
+                    entry.insert(self.doc.page_view(id)?.visible_strokes().count());
+                }
+            } else {
+                let restored = if self.hidden.remove(&id).is_some() {
+                    Some(ink(&self.doc.page_view(id)?, true))
+                } else {
+                    None
+                };
+                pages.push(Sheet::new(p, restored));
+            }
+        }
+        self.entry.pages = pages.len();
+        Ok(Change::Pages {
+            pages,
+            deleted: self.deleted(&note.pages),
+        })
+    }
+    fn deleted(&self, pages: &[Page]) -> Vec<DeletedSheet> {
+        pages
             .iter()
             .filter(|p| !p.creation_undone && !p.hidden_by.is_empty())
             .map(|p| DeletedSheet {
                 id: p.unit_id.to_string(),
                 height: p.kind.height(),
                 rotation: p.extra_rotation as u16,
-                pdf: match &p.kind {
-                    PageKind::Pdf(src) => Some(src.page_index),
-                    _ => None,
-                },
-                strokes: p.visible_strokes().count(),
+                pdf: pdf_index(p),
+                strokes: self.hidden[&p.unit_id],
             })
-            .collect();
-        Ok(Change::Full { pages, deleted })
+            .collect()
     }
     fn serialize(&self, change: Change) -> Result<String> {
         Ok(serde_json::to_string(&View {
@@ -666,7 +702,8 @@ mod tests {
         let back = edit(json!({"type":"undo"}));
         assert_eq!(back["entry"]["pages"], 1);
         let ink = &pen["appended"];
-        assert_eq!(back["pages"][0]["ink"][0]["id"], ink["id"]);
+        assert_eq!(back["pages"][0]["id"], *page);
+        assert!(back["pages"][0].get("ink").is_none());
         let restored = edit(json!({"type":"undo"}));
         assert_eq!(
             restored["changed"],
@@ -722,10 +759,22 @@ mod tests {
                 )
                 .unwrap()
         );
+        let rotated: Value = serde_json::from_str(&session.edit_view().unwrap()).unwrap();
+        assert_eq!(rotated["pages"][0]["rotation"], 90);
+        assert!(rotated["pages"][0].get("ink").is_none());
         assert!(
             session
                 .edit(&json!({"type":"move","page":p0,"to":1}).to_string(), 4.)
                 .unwrap()
+        );
+        let moved: Value = serde_json::from_str(&session.edit_view().unwrap()).unwrap();
+        assert_eq!(moved["pages"][1]["id"], p0);
+        assert!(
+            moved["pages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p.get("ink").is_none())
         );
         let v1: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
         assert_eq!(v1["pages"][0]["id"], p1);
@@ -757,7 +806,9 @@ mod tests {
                 .edit(&json!({"type":"restorePage","page":p0}).to_string(), 6.)
                 .unwrap()
         );
-        let v3: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
+        let v3: Value = serde_json::from_str(&session.edit_view().unwrap()).unwrap();
+        assert!(v3["pages"][0].get("ink").is_none());
+        assert_eq!(v3["pages"][1]["ink"], preview);
         assert_eq!(v3["pages"].as_array().unwrap().len(), 2);
         assert_eq!(v3["deleted"].as_array().unwrap().len(), 0);
         assert_eq!(v3["pages"][1]["id"], p0);

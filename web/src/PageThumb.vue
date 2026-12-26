@@ -22,31 +22,16 @@ const backCanvas = ref<HTMLCanvasElement>()
 const inkCanvas = ref<HTMLCanvasElement>()
 const near = ref(false)
 const inkFailed = ref(false)
+const pdfFailed = ref(false)
 const space = computed(() => pageSpace(props.height, props.rotation))
-const aspect = computed(() => space.value.displayWidth / space.value.displayHeight)
 const thumbStyle = computed(() => {
-  const r = aspect.value
-  // Fit neatly inside a 64x84 thumbnail slot while preserving exact rotated aspect ratio.
-  const maxW = 64,
-    maxH = 84
-  const w = r >= maxW / maxH ? maxW : Math.max(28, Math.round(maxH * r))
-  const h = Math.max(28, Math.round(w / r))
-  return { width: `${w}px`, height: `${h}px` }
+  const { displayWidth, displayHeight } = space.value
+  const scale = Math.min(64 / displayWidth, 84 / displayHeight)
+  return { width: displayWidth * scale + 'px', height: displayHeight * scale + 'px' }
 })
 
 let observer: IntersectionObserver | undefined
-let timer: number | undefined
-let abort: AbortController | undefined
 let strokeCache = new Map<string, CachedStroke>()
-
-function cancelPdf() {
-  if (timer !== undefined) {
-    clearTimeout(timer)
-    timer = undefined
-  }
-  abort?.abort()
-  abort = undefined
-}
 
 onMounted(() => {
   if (!box.value) return
@@ -63,7 +48,6 @@ onMounted(() => {
 
 onUnmounted(() => {
   observer?.disconnect()
-  cancelPdf()
   strokeCache.clear()
 })
 
@@ -119,32 +103,30 @@ watch(
 // Debounced, serialized, abortable PDF thumbnail rendering with LRU cache.
 watch(
   [near, () => props.docId, () => props.pdfIndex, () => props.rotation, () => props.pdf],
-  ([isNear]) => {
-    cancelPdf()
-    if (!isNear || props.pdfIndex === null || !props.pdf) return
-    const pdf = props.pdf
-    const pageIndex = props.pdfIndex
-    const docId = props.docId
-    const rotation = props.rotation
-    const [cw] = thumbPixels()
-    timer = window.setTimeout(() => {
-      timer = undefined
-      const ctrl = new AbortController()
-      abort = ctrl
-      void requestPdfThumb(docId, pdf, pageIndex, cw, rotation, ctrl.signal)
-        .then((src) => {
-          if (ctrl.signal.aborted || !backCanvas.value || !src.width || !src.height) return
-          backCanvas.value.width = src.width
-          backCanvas.value.height = src.height
-          const ctx = backCanvas.value.getContext('2d', { willReadFrequently: true })!
-          ctx.setTransform(1, 0, 0, 1, 0, 0)
-          ctx.clearRect(0, 0, src.width, src.height)
-          ctx.drawImage(src, 0, 0)
-        })
-        .catch(() => {
-          // Ignore aborted thumbnail renders during fast scrolling.
-        })
+  ([isNear, docId, pageIndex, rotation, pdf], _, onCleanup) => {
+    const canvas = backCanvas.value
+    pdfFailed.value = false
+    if (!isNear || pageIndex === null || !canvas) return
+    canvas.width = 0
+    if (!pdf) return
+    const [width] = thumbPixels()
+    const ctrl = new AbortController()
+    const timer = window.setTimeout(async () => {
+      try {
+        const src = await requestPdfThumb(docId, pdf, pageIndex, width, rotation, ctrl.signal)
+        if (ctrl.signal.aborted) return
+        canvas.width = src.width
+        canvas.height = src.height
+        canvas.getContext('2d')!.drawImage(src, 0, 0)
+      } catch (error) {
+        if (ctrl.signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) return
+        pdfFailed.value = true
+      }
     }, 60)
+    onCleanup(() => {
+      clearTimeout(timer)
+      ctrl.abort()
+    })
   },
   { flush: 'post' },
 )
@@ -158,7 +140,7 @@ watch(
         ref="inkCanvas"
         class="thumb-ink"
       />
-      <span v-if="inkFailed" style="position: relative; background: white">笔迹预览失败</span>
     </template>
   </div>
+  <small v-if="pdfFailed || inkFailed" role="status">{{ pdfFailed ? 'PDF' : '笔迹' }}预览失败</small>
 </template>

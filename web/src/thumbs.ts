@@ -1,4 +1,4 @@
-import { renderThumb, type Pdf } from './pdf'
+import { renderPage, type Pdf } from './pdf'
 
 const MAX_CACHE = 24
 const cache = new Map<string, HTMLCanvasElement>()
@@ -66,7 +66,7 @@ async function pump() {
       }
       const offscreen = document.createElement('canvas')
       try {
-        await renderThumb(job.pdf, job.pageIndex, job.width, offscreen, job.signal, job.rotation)
+        await renderPage(job.pdf, job.pageIndex, job.width, offscreen, job.signal, job.rotation)
         if (job.signal.aborted || job.gen !== generation) {
           offscreen.width = 0
           offscreen.height = 0

@@ -395,9 +395,18 @@ h3 {
   clip-path: polygon(0 0, 100% 0, 50% 100%);
 }
 .bar {
+  display: flex;
+  align-items: center;
   overflow: auto;
   border-bottom: 1px solid var(--line);
   background: white;
+}
+.bar fieldset {
+  margin-right: 0;
+}
+.bar > button {
+  flex: none;
+  margin-right: auto;
 }
 fieldset {
   border: 0;
@@ -622,6 +631,7 @@ input[type='range'] {
   position: relative;
 }
 .reader {
+  overflow-anchor: none;
   background: #e6ecea;
   overflow: auto;
   flex: 1;
@@ -683,6 +693,7 @@ input[type='range'] {
   border-style: dashed;
 }
 .panel-jump {
+  min-height: 44px;
   flex: 1;
   min-width: 0;
   display: flex;
@@ -706,7 +717,7 @@ input[type='range'] {
   position: relative;
   flex: none;
   background: #fff;
-  border: 1px solid #d5dfdc;
+  outline: 1px solid #d5dfdc;
   border-radius: 4px;
   box-shadow: 0 1px 4px #182b2814;
   overflow: hidden;

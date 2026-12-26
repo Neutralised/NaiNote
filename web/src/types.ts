@@ -15,20 +15,14 @@ export type EraseBatch = {
   partial: boolean
   window?: [number, number, number, number]
 }
-export type Sheet = {
+type Paper = {
   id: string
   rotation: number
   pdf: number | null
   height: number
-  ink: Ink[]
 }
-export type DeletedSheet = {
-  id: string
-  rotation: number
-  pdf: number | null
-  height: number
-  strokes: number
-}
+export type Sheet = Paper & { ink: Ink[] }
+export type DeletedSheet = Paper & { strokes: number }
 export type View = {
   entry: Header
   pages: Sheet[]
@@ -36,11 +30,12 @@ export type View = {
   undo: boolean
   redo: boolean
 }
-export type EditResult = View | (Pick<View, 'entry' | 'undo' | 'redo'> & (
+export type EditResult = Pick<View, 'entry' | 'undo' | 'redo'> & (
+  | { pages: (Paper & { ink?: Ink[] })[]; deleted: DeletedSheet[] }
   | { page: string; appended: Ink }
   | { changed: InkDelta[] }
   | { added: Sheet }
-))
+)
 export type Source = { bounds: number[]; unit: number; rotation: number }
 export type Seed = { title: string; pages: Source[]; blankPages?: number }
 export type Edit =

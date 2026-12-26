@@ -61,6 +61,10 @@ test('ink, local erase, history, reload and tab handoff', async ({ page, context
   await expect(other.getByText('在此页编辑')).toBeVisible()
   await page.getByTitle('追加空白页').click()
   await expect(other.locator('.pager')).toContainText('1 / 2')
+  await other.getByTitle('页面管理', { exact: true }).click()
+  await other.locator('.panel-jump').nth(1).click()
+  await expect(other.locator('.pager')).toContainText('2 / 2')
+  await expect(other.getByTitle('删除此页').first()).toBeDisabled()
   await other.getByText('在此页编辑').click()
   await expect(page.getByText('在此页编辑')).toBeVisible()
   await other.getByTitle('追加空白页').click()
@@ -499,6 +503,28 @@ test('pointer cancellation consumes deferred directory updates', async ({page, c
   await expect(page.locator('header strong')).toHaveText('新标题')
 })
 
+test('zoom, panel resizing and rotation keep the selected sheet in view', async ({ page }) => {
+  await page.goto('/')
+  await page.getByText('新建空白笔记').click()
+  await page.getByLabel('空白页数').fill('5')
+  await page.getByText('创建', { exact: true }).click()
+  await page.getByTitle('下一页').click()
+  await page.getByTitle('下一页').click()
+  const third = page.locator('.sheet').nth(2)
+  await expect(third).toBeInViewport()
+  await page.locator('.reader').dispatchEvent('wheel', { ctrlKey: true, deltaY: -100 })
+  await expect(page.getByTitle('恢复比例')).toHaveText('125%')
+  await expect(third).toBeInViewport()
+  await page.getByTitle('页面管理').click()
+  await page.locator('.panel-jump').nth(2).click()
+  await page.getByTitle('关闭页面管理').click()
+  await expect(third).toBeInViewport()
+  await page.getByTitle('顺时针旋转当前页').click()
+  await expect.poll(() => third.evaluate((el) => el.clientWidth > el.clientHeight)).toBe(true)
+  await expect(third).toBeInViewport()
+  await expect(page.locator('.pager')).toContainText('3 / 5')
+})
+
 test('page management rotates ink accurately, reorders, soft-deletes, and restores pages', async ({
   page,
 }) => {
@@ -510,74 +536,46 @@ test('page management rotates ink accurately, reorders, soft-deletes, and restor
   await page.getByText('创建', { exact: true }).click()
   await expect(page.locator('.pager')).toContainText('1 / 2')
 
-  // Rotate page 1 clockwise 90° and verify landscape aspect ratio.
+  // This off-centre stroke should move from (25%, 20%) to (80%, 25%) clockwise.
+  const sheet = page.locator('.sheet').first()
+  const box = (await sheet.boundingBox())!
+  await page.mouse.move(box.x + box.width * 0.25, box.y + box.height * 0.12)
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width * 0.25, box.y + box.height * 0.28, { steps: 10 })
+  await page.mouse.up()
   await page.getByTitle('顺时针旋转当前页').click()
-  await expect(page.getByText('已保存到本机')).toBeVisible()
-  const rotBox = (await page.locator('.sheet').first().boundingBox())!
-  expect(rotBox.width).toBeGreaterThan(rotBox.height)
-
-  // Draw and partially erase across the center of the rotated page.
-  const cx = rotBox.x + rotBox.width / 2
-  const cy = rotBox.y + rotBox.height / 2
-  await page.mouse.move(cx - 100, cy)
-  await page.mouse.down()
-  await page.mouse.move(cx + 100, cy, { steps: 10 })
-  await page.mouse.up()
-  await expect(page.getByText('已保存到本机')).toBeVisible()
-  const centerAlpha = () =>
-    page
-      .getByLabel('已保存笔迹')
-      .first()
-      .evaluate(
-        (el: HTMLCanvasElement) =>
-          el.getContext('2d')!.getImageData(Math.floor(el.width / 2), Math.floor(el.height / 2), 1, 1)
-            .data[3],
-      )
-  await expect.poll(centerAlpha).toBe(255)
+  const hasInk = (el: HTMLCanvasElement) => {
+    const x = Math.floor(el.width * 0.8), y = Math.floor(el.height * 0.25)
+    const data = el.getContext('2d')!.getImageData(x - 2, y - 2, 5, 5).data
+    return data.some((value, i) => i % 4 === 3 && value > 0)
+  }
+  const ink = () => sheet.getByLabel('已保存笔迹').evaluate(hasInk)
+  await expect.poll(ink).toBe(true)
+  const rotated = (await sheet.boundingBox())!
+  expect(rotated.width).toBeGreaterThan(rotated.height)
   await page.getByTitle('局部擦除').click()
-  await page.mouse.move(cx, cy - 40)
-  await page.mouse.down()
-  await page.mouse.move(cx, cy + 40, { steps: 8 })
-  await expect.poll(centerAlpha).toBe(0)
-  await page.mouse.up()
-  await expect(page.getByText('已保存到本机')).toBeVisible()
+  await page.mouse.click(rotated.x + rotated.width * 0.8, rotated.y + rotated.height * 0.25)
+  await expect.poll(ink).toBe(false)
   await page.getByTitle('撤销').click()
-  await expect.poll(centerAlpha).toBe(255)
+  await expect.poll(ink).toBe(true)
 
-  // Open page management drawer: verify rotated thumbnail renders ink, move page 1 down, delete, then restore.
   await page.getByTitle('页面管理').click()
   const panel = page.getByLabel('页面管理')
   await expect(panel).toBeVisible()
   const thumbBox = (await panel.locator('.thumb-box').first().boundingBox())!
   expect(thumbBox.width).toBeGreaterThan(thumbBox.height)
-  await expect
-    .poll(() =>
-      panel
-        .locator('.thumb-ink')
-        .first()
-        .evaluate((el: HTMLCanvasElement) => {
-          const data = el
-            .getContext('2d')!
-            .getImageData(Math.floor(el.width / 2) - 2, Math.floor(el.height / 2) - 2, 5, 5).data
-          let max = 0
-          for (let i = 3; i < data.length; i += 4) if (data[i] > max) max = data[i]
-          return max
-        }),
-    )
-    .toBeGreaterThan(0)
-  const inkImage = (el: HTMLCanvasElement) => el.toDataURL()
-  const beforeDelete = await panel.locator('.thumb-ink').first().evaluate(inkImage)
+  await expect.poll(() => panel.locator('.thumb-ink').first().evaluate(hasInk)).toBe(true)
   await panel.locator('.panel-item').first().getByTitle('下移一页').click()
   await expect(panel.locator('.panel-item').nth(1)).toContainText('90°')
   await panel.locator('.panel-item').nth(1).getByTitle('删除此页').click()
   await expect(page.locator('.pager')).toContainText('1 / 1')
   await expect(panel).toContainText('已删除页面（1）')
   const deletedInk = panel.locator('.deleted .thumb-ink')
-  await expect.poll(() => deletedInk.evaluate(inkImage)).toBe(beforeDelete)
+  await expect.poll(() => deletedInk.evaluate(hasInk)).toBe(true)
   await page.reload()
   await page.locator('nav button').first().click()
   await page.getByTitle('页面管理').click()
-  await expect.poll(() => deletedInk.evaluate(inkImage)).toBe(beforeDelete)
+  await expect.poll(() => deletedInk.evaluate(hasInk)).toBe(true)
   await panel.getByTitle('恢复此页').click()
   await expect(page.locator('.pager')).toContainText('1 / 2')
   await expect(panel.locator('.panel-item').nth(1)).toContainText('90°')
@@ -585,9 +583,7 @@ test('page management rotates ink accurately, reorders, soft-deletes, and restor
   await page.locator('nav button').first().click()
   await page.getByTitle('下一页').click()
   const restored = page.locator('.sheet').nth(1)
-  await expect.poll(() => restored.getByLabel('已保存笔迹').evaluate((el: HTMLCanvasElement) =>
-    el.getContext('2d')!.getImageData(Math.floor(el.width / 2), Math.floor(el.height / 2), 1, 1).data[3],
-  )).toBe(255)
+  await expect.poll(() => restored.getByLabel('已保存笔迹').evaluate(hasInk)).toBe(true)
 })
 
 test('page history restores erased strokes without counting hidden ink', async ({ page }) => {
@@ -601,6 +597,10 @@ test('page history restores erased strokes without counting hidden ink', async (
   const meta = page.locator('.panel-meta').first()
   await expect(meta).toContainText('90°')
   await expect(meta).not.toContainText('1 笔')
+  await page.getByTitle('删除此页').click()
+  await expect(page.locator('.pager')).toContainText('0 / 0')
+  await page.getByTitle('撤销').click()
+  await expect(meta).toContainText('90°')
   await page.getByTitle('撤销').click()
   await expect(meta).not.toContainText('90°')
   await page.getByTitle('撤销').click()

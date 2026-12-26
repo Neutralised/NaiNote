@@ -73,41 +73,41 @@ const dialog = ref<HTMLDialogElement>(),
   title = ref(''),
   blankPages = ref(1),
   reader = ref<HTMLElement>(),
+  pageWrap = ref<HTMLElement>(),
   panelList = ref<HTMLElement>()
 const validBlankPages = computed(
   () => Number.isInteger(blankPages.value) && blankPages.value >= 1 && blankPages.value <= 100,
 )
-const pageEls: (HTMLElement | null)[] = []
 let scrollRaf = 0
 let navigationTop: number | undefined
-function setPageEl(index: number, el: HTMLElement | null) {
-  pageEls[index] = el
-}
+// Explicit jumps align the top. After a scroll, keep the reading point within the sheet.
+let focusFraction: number | undefined
+const focusLine = 0.35
 function onReaderScroll() {
   if (scrollRaf) return
   scrollRaf = requestAnimationFrame(() => {
     scrollRaf = 0
-    if (!reader.value || !current.value) return
     const container = reader.value
+    const slots = pageWrap.value?.children
+    if (!container || !slots?.length) return
     // Keep the requested page on short sheets, unless the user has scrolled further.
     if (container.scrollTop === navigationTop) return
     navigationTop = undefined
     const rect = container.getBoundingClientRect()
-    const focusY = rect.top + rect.height * 0.35
+    const focusY = rect.top + rect.height * focusLine
     // Slots are ordered vertically. Compare adjacent edges in the gap between pages.
-    let lo = 0, hi = current.value.pages.length - 1
-    if (hi < 0) return
+    let lo = 0, hi = slots.length - 1
     while (lo < hi) {
       const mid = (lo + hi) >>> 1
-      const el = pageEls[mid]
-      if (!el) return
-      if (el.getBoundingClientRect().bottom < focusY) lo = mid + 1
+      if (slots[mid].getBoundingClientRect().bottom < focusY) lo = mid + 1
       else hi = mid
     }
-    const top = pageEls[lo]?.getBoundingClientRect().top
-    const bottom = pageEls[lo - 1]?.getBoundingClientRect().bottom
-    const best = top !== undefined && bottom !== undefined && focusY < (bottom + top) / 2 ? lo - 1 : lo
-    if (best !== page.value) page.value = best
+    const sheet = slots[lo].getBoundingClientRect()
+    const prev = slots[lo - 1]?.getBoundingClientRect()
+    const usePrev = prev && focusY < (prev.bottom + sheet.top) / 2
+    const active = usePrev ? prev : sheet
+    focusFraction = Math.max(0, Math.min(1, (focusY - active.top) / active.height))
+    page.value = usePrev ? lo - 1 : lo
   })
 }
 function onReaderWheel(e: WheelEvent) {
@@ -171,7 +171,6 @@ async function verifyPdf(manual = false) {
 async function show(view: View) {
   const selectedId = current.value?.pages[page.value]?.id
   const changed = current.value?.entry.id !== view.entry.id
-  pageEls.length = view.pages.length
   current.value = view
   writable.value = client.writable
   if (changed) {
@@ -195,16 +194,14 @@ async function show(view: View) {
       }
     }
     if (innerWidth <= 850) sidebar.value = false
+    focusFraction = undefined
     navigationTop = undefined
     reader.value?.scrollTo(0, 0)
   } else {
-    // A delete can clamp scrollTop before the next scroll event. Keep the selected
-    // sheet by identity, or navigate to its neighbour when that sheet disappeared.
-    if (!view.pages.length) page.value = 0
-    else if (view.pages[page.value]?.id !== selectedId) {
-      const index = view.pages.findIndex((p) => p.id === selectedId)
-      go(index >= 0 ? index : Math.min(page.value, view.pages.length - 1))
-    }
+    const index = view.pages.findIndex((p) => p.id === selectedId)
+    if (index >= 0) go(index, focusFraction)
+    else if (view.pages.length) go(Math.min(page.value, view.pages.length - 1))
+    else page.value = 0
   }
   status.value = writable.value ? '已保存到本机' : '只读 · 其他标签页正在编辑'
 }
@@ -352,24 +349,35 @@ function toggleTrash(n: Entry) {
     status.value = '已保存到本机'
   })
 }
-function go(n: number) {
+function alignPage() {
+  const pane = reader.value
+  const sheet = pageWrap.value?.children[page.value]?.getBoundingClientRect()
+  if (!pane || !sheet) return
+  const rect = pane.getBoundingClientRect()
+  const offset = focusFraction === undefined
+    ? -pane.clientTop - parseFloat(getComputedStyle(pane).paddingTop)
+    : sheet.height * focusFraction - rect.height * focusLine
+  pane.scrollTop += sheet.top - rect.top + offset
+  navigationTop = pane.scrollTop
+}
+// Resizing changes every sheet's height even if scrollTop stays the same.
+watch([zoom, sidebar, pagePanel], alignPage, { flush: 'post' })
+function go(n: number, fraction?: number) {
   if (writing.value || !current.value || n < 0 || n >= current.value.pages.length) return
   page.value = n
-  void nextTick(() => {
-    if (page.value !== n) return
-    const el = pageEls[n]
-    if (el && reader.value) {
-      const pane = reader.value
-      const offset = el.getBoundingClientRect().top - pane.getBoundingClientRect().top
-      const padding = parseFloat(getComputedStyle(pane).paddingTop)
-      pane.scrollTo({ top: pane.scrollTop + offset - pane.clientTop - padding, behavior: 'instant' })
-      navigationTop = pane.scrollTop
-    }
-  })
+  focusFraction = fraction
+  void nextTick(alignPage)
 }
 async function applyEdit(result: EditResult) {
-  if ('pages' in result) await show(result)
-  else {
+  if ('pages' in result) {
+    const previous = new Map(current.value!.pages.map((p) => [p.id, p]))
+    const pages = result.pages.map((p) => {
+      if (p.ink) return { ...p, ink: p.ink }
+      const old = previous.get(p.id)!
+      return old.rotation === p.rotation ? old : { ...old, rotation: p.rotation }
+    })
+    await show({ ...result, pages })
+  } else {
     const { entry, undo, redo } = result
     const pages = current.value!.pages.slice()
     if ('added' in result) pages.push(result.added)
@@ -431,6 +439,7 @@ function leave(e: BeforeUnloadEvent) {
   if (frozen.value) e.preventDefault()
 }
 onMounted(async () => {
+  window.addEventListener('resize', alignPage)
   window.addEventListener('keydown', key)
   window.addEventListener('beforeunload', leave)
   try {
@@ -454,6 +463,7 @@ onMounted(async () => {
 })
 onUnmounted(() => {
   if (scrollRaf) cancelAnimationFrame(scrollRaf)
+  window.removeEventListener('resize', alignPage)
   window.removeEventListener('keydown', key)
   window.removeEventListener('beforeunload', leave)
 })
@@ -692,15 +702,16 @@ onUnmounted(() => {
             >
               <RotateCw />
             </button>
-            <button
-              title="页面管理"
-              :class="{ on: pagePanel }"
-              @click="pagePanel = !pagePanel"
-            >
-              <Layers />
-              <span>页面</span>
-            </button>
           </fieldset>
+          <button
+            title="页面管理"
+            :disabled="frozen"
+            :class="{ on: pagePanel }"
+            @click="pagePanel = !pagePanel"
+          >
+            <Layers />
+            <span>页面</span>
+          </button>
         </div>
         <div
           v-if="editingSlot !== null"
@@ -733,13 +744,8 @@ onUnmounted(() => {
                 </button>
               </div>
             </div>
-            <div v-else :style="{ width: zoom + '%' }" class="page-wrap">
-              <div
-                v-for="(p, i) in current.pages"
-                :key="p.id"
-                :ref="(el) => setPageEl(i, el as HTMLElement | null)"
-                class="page-slot"
-              >
+            <div v-else ref="pageWrap" :style="{ width: zoom + '%' }" class="page-wrap">
+              <div v-for="p in current.pages" :key="p.id" class="page-slot">
                 <Paper
                   :page="p"
                   :pdf="pdf"

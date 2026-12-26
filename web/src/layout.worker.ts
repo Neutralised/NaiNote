@@ -44,6 +44,8 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer) {
   doc.font(new Uint8Array(font))
   const chunks: Uint8Array<ArrayBuffer>[] = []
   doc.on('data', (chunk) => chunks.push(chunk))
+  let count = 1
+  doc.on('pageAdded', () => count++)
   let y = margin,
     indent = 0,
     size = 12,
@@ -237,7 +239,7 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer) {
   })
   doc.end()
   await end
-  return { pdf: await new Blob(chunks).arrayBuffer(), warnings }
+  return { pdf: await new Blob(chunks).arrayBuffer(), warnings, count }
 }
 
 async function picture(b: Paragraph) {

@@ -16,22 +16,24 @@ export async function layoutChapter(
   })
   let cancel: () => void
   try {
-    return await new Promise<{ pdf: ArrayBuffer; warnings: number }>((resolve, reject) => {
-      cancel = () => reject(signal.reason)
-      signal.addEventListener('abort', cancel)
-      worker.onerror = (e) => reject(Error(e.message || '请更新浏览器或系统 WebView 后重试'))
-      worker.onmessage = async ({ data }) => {
-        if (data.error) return reject(Error(data.error))
-        if (!data.image) return resolve(data)
-        try {
-          const bytes = await image(data.image)
-          if (!signal.aborted) worker.postMessage(bytes, [bytes])
-        } catch {
-          reject(Error('图片原件不可用，请恢复后再试'))
+    return await new Promise<{ pdf: ArrayBuffer; warnings: number; count: number }>(
+      (resolve, reject) => {
+        cancel = () => reject(signal.reason)
+        signal.addEventListener('abort', cancel)
+        worker.onerror = (e) => reject(Error(e.message || '请更新浏览器或系统 WebView 后重试'))
+        worker.onmessage = async ({ data }) => {
+          if (data.error) return reject(Error(data.error))
+          if (!data.image) return resolve(data)
+          try {
+            const bytes = await image(data.image)
+            if (!signal.aborted) worker.postMessage(bytes, [bytes])
+          } catch {
+            reject(Error('图片原件不可用，请恢复后再试'))
+          }
         }
-      }
-      worker.postMessage({ blocks: toRaw(blocks), font }, [font])
-    })
+        worker.postMessage({ blocks: toRaw(blocks), font }, [font])
+      },
+    )
   } finally {
     signal.removeEventListener('abort', cancel!)
     worker.terminate()

@@ -36,19 +36,6 @@ export default defineConfig(({ mode }) => ({
         find: '@host',
         replacement: resolve('src', mode === 'desktop' ? 'desktop.ts' : 'browser.ts'),
       },
-      // WebView 133 lacks Uint8Array.toHex used by the default PDF.js worker.
-      ...(mode === 'android'
-        ? [
-            {
-              find: /^pdfjs-dist$/,
-              replacement: 'pdfjs-dist/legacy/build/pdf.mjs',
-            },
-            {
-              find: 'pdfjs-dist/build',
-              replacement: 'pdfjs-dist/legacy/build',
-            },
-          ]
-        : []),
     ],
   },
   server: { port: 5173, strictPort: true },

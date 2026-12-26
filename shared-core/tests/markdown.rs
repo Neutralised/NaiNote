@@ -386,3 +386,124 @@ $$a*b*c$$
     assert_eq!(blocks[4].text, r"\(a*b*c\)");
     Ok(())
 }
+
+#[test]
+fn offline_chapter_layers_converge_and_survive_reflow() -> Result<()> {
+    use shared_core::{AssetHash, InkPoint, Pen, Points};
+    let mut a = NoteDoc::new()?;
+    let original = a.add_page(PageKind::default())?;
+    for title in ["first", "second"] {
+        apply(
+            &mut a,
+            Insert {
+                after: Some(original),
+                text: title.into(),
+            },
+        )?;
+    }
+    let section = a.replica().markdown()?.remove(0);
+    assert_eq!(section.blocks[0].text, "first");
+    let id = section.id;
+    let base = a.version();
+    let mut b = NoteDoc::from_snapshot(&a.snapshot()?)?;
+    let points = Points::new(&[InkPoint {
+        u: 0.2,
+        v: 0.3,
+        pressure: 0.5,
+    }])?;
+    for (n, tag) in [(&mut a, "A"), (&mut b, "B")] {
+        apply(
+            n,
+            Publish {
+                id,
+                source_hash: section.source_hash,
+                hash: AssetHash::digest(tag.as_bytes()),
+                count: 2,
+            },
+        )?;
+        let sheets = n.chapter_pages(id, false)?;
+        for sheet in sheets {
+            n.add_stroke(sheet.unit_id, points.clone(), Pen::default())?;
+        }
+    }
+    let update = a.updates_since(&base)?;
+    a.merge(&b.updates_since(&base)?)?;
+    b.merge(&update)?;
+    let pages = a.chapter_pages(id, true)?;
+    assert_eq!(pages, b.chapter_pages(id, true)?);
+    assert_eq!(pages[0].visible_strokes().count(), 2);
+    let ids: Vec<_> = pages[0].strokes.iter().map(|s| s.object_id).collect();
+    a.erase_strokes(pages[0].unit_id, &ids)?;
+    assert_eq!(a.page_view(pages[0].unit_id)?.visible_strokes().count(), 0);
+    let undo = a.stroke_history(false)?;
+    assert_eq!(undo.len(), 2);
+    assert!(undo.iter().all(|u| u.0 == pages[0].unit_id));
+    apply(
+        &mut a,
+        Write {
+            id,
+            block: 0,
+            text: "short".into(),
+        },
+    )?;
+    let hash = AssetHash::digest(b"short");
+    assert!(matches!(
+        apply(
+            &mut a,
+            Publish {
+                id,
+                source_hash: section.source_hash,
+                hash,
+                count: 1
+            }
+        ),
+        Err(Error::VersionChanged)
+    ));
+    let source_hash = a.replica().markdown()?[0].source_hash;
+    apply(
+        &mut a,
+        Publish {
+            id,
+            source_hash,
+            hash,
+            count: 1,
+        },
+    )?;
+    let reopened = NoteDoc::from_snapshot(&a.snapshot()?)?;
+    assert_eq!(reopened.view()?.visible_pages().count(), 1);
+    let sheets = reopened.chapter_pages(id, true)?;
+    assert_eq!(sheets[0].unit_id, pages[0].unit_id);
+    assert_eq!(sheets[0].visible_strokes().count(), 2);
+    assert!(matches!(sheets[1].kind, PageKind::Canvas(_)));
+    assert_eq!(sheets[1].visible_strokes().count(), 2);
+    assert_eq!(reopened.replica().assets().len(), 1);
+    assert!(reopened.replica().assets()[&hash].required);
+    assert!(a.undo()?);
+    assert!(!a.replica().assets().contains_key(&hash));
+    assert!(a.redo()?);
+    assert!(a.clear_overflow(original).is_err());
+    assert!(a.clear_overflow(sheets[0].unit_id).is_err());
+    let overflow = sheets[1].unit_id;
+    assert_eq!(a.clear_overflow(overflow)?.len(), 2);
+    assert_eq!(a.page_view(overflow)?.visible_strokes().count(), 0);
+    assert_eq!(a.ink_history(false)?.len(), 2);
+    assert_eq!(a.page_view(overflow)?.visible_strokes().count(), 2);
+    assert_eq!(a.ink_history(true)?.len(), 2);
+    apply(
+        &mut a,
+        Publish {
+            id,
+            source_hash,
+            hash,
+            count: 2,
+        },
+    )?;
+    assert_eq!(a.page_view(overflow)?.visible_strokes().count(), 0);
+    apply(&mut a, Delete { id })?;
+    assert!(!a.replica().assets()[&hash].required);
+    assert!(
+        a.add_stroke(sheets[0].unit_id, points, Pen::default())
+            .is_err()
+    );
+    Ok(())
+}

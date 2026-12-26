@@ -69,9 +69,13 @@ outline: Tree
 | --- | --- | --- |
 | `pdfPage` | `source = {hash, pageIndex, viewBox, userUnit, rotation}` | `extraRotation`、`ink` |
 | `canvasPage` | `height`，以页宽为单位的页高 | `template`、`extraRotation`、`ink` |
-| `markdownSection` | 章节身份 | `flow: Text`、`blocks: Map` |
+| `markdownSection` | 章节身份 | `flow: Text`、`blocks: Map`、`layers: MovableList`、可选 `layout` |
 
-`schemaVersion = 1` 的单元只包含三个公共字段和表中对应类型的字段，所有字段均必填。PDF 页的尺寸由 `source` 推导，画布页单独保存 `height` 和 `template`。创建后，固定字段只能保留初始值，各子容器也保留创建时的身份。编辑手写层时向原有的 `ink` 列表写入操作。字段的可编辑性取决于容器，例如画布页的 `height` 固定，章节内 `inkBlock` 的 `height` 可调。
+`schemaVersion = 1` 的单元只包含三个公共字段和表中对应类型的字段，除 `layout` 外所有字段均必填。PDF 页的尺寸由 `source` 推导，画布页单独保存 `height` 和 `template`。创建后，固定字段只能保留初始值，各子容器也保留创建时的身份。编辑手写层时向原有的 `ink` 列表写入操作。字段的可编辑性取决于容器，例如画布页的 `height` 固定，章节内 `inkBlock` 的 `height` 可调。
+
+章节在原位置切换 Markdown 与手写，显示模式仅在本机生效。首次切换时将整章排成一份 595 × 842 pt 的 PDF，原子写入 `layout = {hash, sourceHash, count}`。`hash` 引用 PDF 原件，沿用可见引用和隐藏引用规则。`sourceHash` 是 shared-core 对当前可见 `Section.blocks` 的 JSON 字节计算的 SHA-256，客户端直接使用核心返回值。`count` 为 1 至 10000 的整数。未改稿复用原件，改稿后须提示重排可能使文字和笔迹错位。生成失败或版本已变时不替换原件。
+
+`layers` 在创建章节时初始化。每项为 `{unitId, index, ink}`，UUIDv7、从零开始的页序和手写容器身份固定。页序连续，至少覆盖当前 PDF。多个副本并发创建同页时按列表顺序汇集全部笔迹，以首项 ID 寻址。重排保留页序和坐标，超出新页数且仍有可见笔迹的层显示为空白手写页。删除余页会一次擦除该页当前可见笔迹，支持撤销。再次扩页时继续使用该页序的手写层，已擦除的笔迹保持隐藏。章节手写页不参与课件页计数和排序。
 
 `pageIndex` 从 0 开始。导入时从原件解析每页可视框、单位和固有旋转，生成独立页面。`extraRotation` 表示用户设置的显示方向，取顺时针 0、90、180、270 度。两个设备同时旋转同一页按最终方向裁决。页面内的点始终保存在固有方向。
 

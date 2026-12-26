@@ -46,9 +46,10 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
     var showPages by rememberSaveable { mutableStateOf(false) }
 
     val busy = reader.pageBusy || session.busy || session.editing || reader.saveError != null
+    val chapters = remember(reader) { Chapters(reader, report) }
     val scrollToSheet: (NoteView, Int) -> Unit = { doc, sheetIndex ->
         val sheet = doc.sheets.getOrNull(sheetIndex)
-        val itemIndex = if (sheet != null) doc.visible.indexOfFirst { it.unitId == sheet.unitId } else -1
+        val itemIndex = if (sheet != null) chapters.display(doc).indexOfFirst { it.unitId == sheet.unitId } else -1
         if (itemIndex >= 0) scope.launch { listState.scrollToItem(itemIndex) }
     }
     val pageError: (String) -> Unit = { report("页面操作失败 · $it") }
@@ -65,7 +66,6 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
         }
     }
 
-    val chapters = remember(reader) { Chapters(reader, report) }
     InkToolbar(
         tools = tools,
         palette = palette,

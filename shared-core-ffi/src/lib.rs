@@ -309,6 +309,15 @@ impl NoteSession {
         Ok(self.doc()?.snapshot()?)
     }
 
+    pub fn referenced_assets(&self) -> Result<Vec<String>> {
+        Ok(self
+            .doc()?
+            .replica()
+            .assets()
+            .keys()
+            .map(|key| key.to_hex())
+            .collect())
+    }
     pub fn markdown(&self) -> Result<String> {
         serde_json::to_string(&self.doc()?.replica().markdown()?)
             .map_err(|_| Error::Invalid("section projection").into())
@@ -359,6 +368,14 @@ impl NoteSession {
             .collect())
     }
 
+    pub fn chapter_pages(&self, section: String, with_ink: bool) -> Result<Vec<Sheet>> {
+        Ok(self
+            .doc()?
+            .chapter_pages(id(&section)?, with_ink)?
+            .into_iter()
+            .map(Sheet::from)
+            .collect())
+    }
     pub fn add_blank_page(&self) -> Result<String> {
         Ok(self
             .doc()?
@@ -438,6 +455,13 @@ impl NoteSession {
         let mut doc = self.doc()?;
         let changes = doc.cancel_erase();
         Ok(InkDelta::new(&doc, changes, 0))
+    }
+
+    pub fn clear_overflow(&self, page: String) -> Result<InkDelta> {
+        let mut doc = self.doc()?;
+        let changes = doc.clear_overflow(id(&page)?)?;
+        let count = changes.len();
+        Ok(InkDelta::new(&doc, changes, count))
     }
 
     pub fn ink_history(&self, redo: bool) -> Result<InkDelta> {

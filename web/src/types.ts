@@ -1,5 +1,8 @@
 export type ImageSource = { hash: string; width: number; height: number }
 export type Chapter = {
+  layout: { hash: string; sourceHash: string; count: number } | null
+  sourceHash: string
+  sheets: Sheet[]
   removed: { id: string; kind: string }[]
   id: string
   after: string | null
@@ -86,7 +89,7 @@ export type Edit =
   | { type: 'add' | 'undo' | 'redo' }
   | { type: 'rotate'; page: string; rotation: number }
   | { type: 'move'; page: string; to: number }
-  | { type: 'deletePage'; page: string }
+  | { type: 'deletePage' | 'clearOverflow'; page: string }
   | { type: 'restorePage'; page: string }
   | {
       type: 'pen'
@@ -111,6 +114,8 @@ export function catalog(headers: Header[], items: DirectoryItem[]): Entry[] {
   })
 }
 export interface Client {
+  storeLayout(pdf: ArrayBuffer): Promise<string>
+  layoutAsset(key: string): Promise<ArrayBuffer>
   importImage(file: File): Promise<ImageSource>
   image(key: string): Promise<ArrayBuffer>
   change(action: Change): Promise<void>

@@ -2,7 +2,7 @@
 
 用 Android Studio 打开 `android/`，选择 `app` 的 debug 变体。使用 JDK 21、Android SDK Platform 37.2、Build Tools 37.0.0，目标 API 37，最低 API 26。工程固定 NDK 30.0.16248370，用于编译 PDFium 的 JNI 桥和链接 Rust 核心。安装 Rust stable（含宿主链接器），确保 Android Studio 能从 PATH 调用 `cargo`。使用自定义 Rust 目录时，请先设置 `RUSTUP_HOME` 和 `CARGO_HOME` 并重启 IDE。配置 `JAVA_HOME` 和 `ANDROID_HOME` 后在本目录执行以下命令。
 
-整章排版预览使用与 Web 共用的本地资源。构建前请安装 Node.js 22.12+ 和 pnpm 10，确保 Android Studio 能从 PATH 调用 `pnpm`。首次构建或锁文件变化后先安装依赖。
+整章手写排版使用与 Web 共用的本地资源。构建前请安装 Node.js 22.12+ 和 pnpm 10，确保 Android Studio 能从 PATH 调用 `pnpm`。首次构建或锁文件变化后先安装依赖。
 
 ```powershell
 pnpm --dir ../web install --frozen-lockfile

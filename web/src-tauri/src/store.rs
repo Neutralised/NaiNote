@@ -56,6 +56,29 @@ impl Store {
         self.pending = true;
         self.finish(false)
     }
+    fn layout_dir(&self) -> Result<PathBuf> {
+        let id = &self.session.as_ref().ok_or("no note")?.entry().id;
+        Ok(self.root.join("layouts").join(id))
+    }
+    pub fn store_layout(&self, data: &[u8]) -> Result<String> {
+        let key = Self::pdf_hash(data)?;
+        let dir = self.layout_dir()?;
+        fs::create_dir_all(&dir)?;
+        self.publish_to(dir.join(&key), &key, data, false)?;
+        Ok(key)
+    }
+    pub fn layout_asset(&self, key: &str) -> Result<Vec<u8>> {
+        note_client::AssetHash::parse(key)?;
+        let path = self.layout_dir()?.join(key);
+        if path.metadata()?.len() > MAX_PDF_BYTES as u64 {
+            return Err("PDF too large".into());
+        }
+        let data = fs::read(path)?;
+        if Self::pdf_hash(&data)? != key {
+            return Err("PDF digest mismatch".into());
+        }
+        Ok(data)
+    }
     pub fn import_image(&self, data: &[u8]) -> Result<String> {
         let source = note_client::ImageSource::inspect(data)?;
         self.publish(&source.hash, data, true)?;
@@ -97,7 +120,9 @@ impl Store {
         Ok(hash(data))
     }
     fn publish(&self, key: &str, data: &[u8], repair: bool) -> Result<()> {
-        let target = self.root.join(key);
+        self.publish_to(self.root.join(key), key, data, repair)
+    }
+    fn publish_to(&self, target: PathBuf, key: &str, data: &[u8], repair: bool) -> Result<()> {
         // Repair must work even when the old file cannot be read.
         if repair
             || !target.exists()
@@ -221,6 +246,24 @@ impl Store {
             "open" => {
                 let (session, total) = self.load(arg)?;
                 self.session = Some(session);
+                if let Ok(files) = fs::read_dir(self.layout_dir()?) {
+                    let keep: std::collections::HashSet<_> = self
+                        .session
+                        .as_ref()
+                        .unwrap()
+                        .asset_keys()
+                        .into_iter()
+                        .collect();
+                    for file in files.flatten() {
+                        let name = file.file_name();
+                        let key = name.to_string_lossy();
+                        if note_client::AssetHash::parse(&key).is_ok()
+                            && !keep.contains(key.as_ref())
+                        {
+                            let _ = fs::remove_file(file.path());
+                        }
+                    }
+                }
                 self.log_bytes = total;
             }
             "deleted_ink" => {
@@ -336,6 +379,32 @@ mod tests {
         assert_eq!(host.image(key).unwrap(), bytes);
         std::fs::write(folder.path().join(key), b"broken").unwrap();
         assert!(host.image(key).is_err());
+    }
+
+    #[test]
+    fn reopen_discards_only_unreferenced_chapter_backgrounds() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let first: Value = serde_json::from_str(
+            &host
+                .execute("create", r#"{"title":"A","pages":[]}"#, 1.)
+                .unwrap(),
+        )
+        .unwrap();
+        let id = first["entry"]["id"].as_str().unwrap();
+        let insert = json!({"type":"markdown", "version":first["entry"]["version"],"edit":{"op":"insert","after":null,"text":"Math"}});
+        let view: Value =
+            serde_json::from_str(&host.execute("edit", &insert.to_string(), 2.).unwrap()).unwrap();
+        let section = &view["sections"][0];
+        let unused = host.store_layout(b"obsolete").unwrap();
+        host.publish(&unused, b"obsolete", false).unwrap();
+        let hash = host.store_layout(b"current").unwrap();
+        let publish = json!({"type":"markdown", "version":view["entry"]["version"],"edit":{"op":"publish","id":section["id"],"sourceHash":section["sourceHash"],"hash":hash,"count":1}});
+        host.execute("edit", &publish.to_string(), 3.).unwrap();
+        host.execute("open", id, 4.).unwrap();
+        assert_eq!(host.layout_asset(&hash).unwrap(), b"current");
+        assert!(host.layout_asset(&unused).is_err());
+        assert!(folder.path().join(unused).is_file());
     }
 
     #[test]

@@ -33,6 +33,8 @@ export async function connect(_events: Events): Promise<Client> {
     retry: () => call('retry'),
     asset: (_, mode = 'open') =>
       invoke<ArrayBuffer>('asset', { verify: mode !== 'open', checkOnly: mode === 'check' }),
+    storeLayout: (pdf) => invoke<string>('store_layout', pdf),
+    layoutAsset: (key) => invoke<ArrayBuffer>('layout_asset', { key }),
     async importImage(file){
       if(!file.size||file.size>20*1024*1024)throw Error('图片大小应在 20 MiB 以内')
       return JSON.parse(await invoke<string>('import_image',await file.arrayBuffer()))

@@ -162,10 +162,28 @@ private fun Pages(
         }
         return
     }
-    val ordinals = remember(note.visible) {
+    val chapters = LocalChapters.current
+    val visible = chapters?.display(note) ?: note.visible
+    val owners = remember(note) {
+        buildMap { for (section in note.visible.filterIsInstance<MarkdownSection>()) {
+            for (sheet in section.sheets) put(sheet.unitId, section)
+        } }
+    }
+    val ordinals = remember(visible) {
         var count = 0
-        IntArray(note.visible.size) { i ->
-            if (note.visible[i] is WritingPage) ++count else count
+        IntArray(visible.size) { i ->
+            if (visible[i] is WritingPage && visible[i].unitId !in owners) ++count else count
+        }
+    }
+    // Adjacent visible pages share one PDFium handle and one digest check.
+    val visibleSections by remember(state, owners) {
+        derivedStateOf { state.layoutInfo.visibleItemsInfo.mapNotNull { owners[it.key as? String] }.distinct() }
+    }
+    val backgrounds = visibleSections.associate { section ->
+        val hash = (section.sheets.first() as Page).source.hash
+        section.unitId to key(section.unitId, hash) {
+            chapterBackground(File(requireNotNull(chapters).directory, "$hash.pdf"), hash,
+                section.sheets.count { it is Page })
         }
     }
     LazyColumn(
@@ -174,7 +192,7 @@ private fun Pages(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         itemsIndexed(
-            note.visible,
+            visible,
             key = { _, unit -> unit.unitId },
             contentType = { _, unit ->
                 when (unit) {
@@ -190,6 +208,11 @@ private fun Pages(
                 return@itemsIndexed
             }
             val page = unit as WritingPage
+            val owner = owners[page.unitId]
+            if (owner != null) {
+                ChapterPaper(page, owner, backgrounds[owner.unitId], busy, overlay)
+                return@itemsIndexed
+            }
             val ordinal = ordinals[idx]
             Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
                 val zoom = rememberSaveable(page.unitId, saver = PageZoom.Saver) { PageZoom() }
@@ -216,12 +239,77 @@ private fun Pages(
                 if (page is BlankPage || pdf == null) {
                     PaperSurface(page, zoom, ordinal, overlay)
                 } else if (page is Page) PageImage(pdf, requireNotNull(reads), page, zoom, ordinal, overlay) { target ->
-                    val index = note.visible.indexOfFirst {
+                    val index = visible.indexOfFirst {
                         it is Page && it.source.hash == page.source.hash && it.source.pageIndex == target
                     }
                     if (index >= 0) state.requestScrollToItem(index)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun chapterBackground(file: File, hash: String, count: Int): ChapterBackground {
+    val scope = rememberCoroutineScope()
+    val reads = remember { PdfReads(scope, file, hash) }
+    var pdf by remember { mutableStateOf<OpenPdf?>(null) }
+    var missing by remember { mutableStateOf(false) }
+    LaunchedEffect(file) {
+        reads.run({ missing = true }) {
+            if (!withContext(Dispatchers.IO) { file.matchesPdfHash(hash) }) throw IOException(PDF_CHANGED)
+            file.withPdf { opened ->
+                if (opened.count != count) throw IOException("页数不符")
+                withContext(Dispatchers.Main) { pdf = opened }
+                awaitCancellation()
+            }
+        }
+    }
+    return ChapterBackground(reads, pdf, missing)
+}
+
+private class ChapterBackground(val reads: PdfReads, val pdf: OpenPdf?, val missing: Boolean)
+
+@Composable
+private fun ChapterPaper(page: WritingPage, section: MarkdownSection, background: ChapterBackground?, busy: Boolean,
+                         overlay: @Composable (WritingPage, Int, PageZoom) -> Unit) {
+    val ordinal = section.sheets.indexOfFirst { it.unitId == page.unitId } + 1
+    val zoom = rememberSaveable(page.unitId, saver = PageZoom.Saver) { PageZoom() }
+    Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(if (page is BlankPage) "重排后保留的笔迹 · $ordinal" else "手写页 · $ordinal",
+                style = MaterialTheme.typography.labelMedium)
+            if (page is BlankPage) {
+                val actions = requireNotNull(LocalChapters.current)
+                var confirm by remember { mutableStateOf(false) }
+                TextButton(enabled = !busy, onClick = { confirm = true }) { Text("删除余页") }
+                if (confirm) AlertDialog(onDismissRequest = { confirm = false },
+                    title = { Text("删除这张余页及其笔迹？") }, text = { Text("可以撤销。") },
+                    confirmButton = { TextButton(enabled = !busy, onClick = {
+                        confirm = false
+                        actions.clearOverflow(page)
+                    }) { Text("删除") } },
+                    dismissButton = { TextButton(onClick = { confirm = false }) { Text("取消") } })
+            }
+            ZoomReset(zoom)
+        }
+        if (page is BlankPage) {
+            PaperSurface(page, zoom, ordinal, overlay)
+            return@Column
+        }
+        page as Page
+        val actions = requireNotNull(LocalChapters.current)
+        when {
+            background?.missing == true -> {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("底图暂缺，仍可手写")
+                    TextButton(enabled = !busy && !section.stale, onClick = { actions.start(section) }) { Text("重新排版") }
+                }
+                PaperSurface(page, zoom, ordinal, overlay)
+            }
+            background?.pdf == null -> Box(Modifier.fillMaxWidth().aspectRatio(1f / page.space.height),
+                contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+            else -> PageImage(background.pdf, background.reads, page, zoom, ordinal, overlay) {}
         }
     }
 }

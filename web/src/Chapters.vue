@@ -1,10 +1,15 @@
 <script setup lang="ts">
 import { nextTick, ref, shallowRef } from 'vue'
 import { argbToCss } from './ink'
-import LayoutPreview from './LayoutPreview.vue'
+import ChapterMode from './ChapterMode.vue'
+import Paper from './Paper.vue'
+import type { PenEdit } from './types'
 import Embedded from './Embedded.vue'
 import type { Client, Chapter, View, Paragraph, Edit, Intent } from './types'
 const props = defineProps<{
+  paperProps: Omit<InstanceType<typeof Paper>['$props'], 'page' | 'pdf'>
+  pens: Map<string, PenEdit[]>
+  onHandwrite: () => void
   client: Client
   pen: boolean
   width: number
@@ -12,13 +17,13 @@ const props = defineProps<{
   items: Chapter[]
   view: View
   index: number
+  frozen: boolean
   busy: boolean
   error: string
   retry?: () => Promise<boolean>
   save: (e: Edit) => Promise<boolean>
 }>()
 const emit = defineEmits<{ drawing: [boolean] }>()
-const preview = shallowRef<Chapter>()
 const kind = ref(''),
   content = ref(''),
   lang = ref(''),
@@ -135,12 +140,6 @@ function runs(b: Paragraph) {
 </script>
 <template>
   <div class="chapters">
-    <LayoutPreview
-      v-if="preview"
-      :blocks="preview.blocks"
-      :image="(key) => client.image(key)"
-      @close="preview = undefined"
-    />
     <template v-for="s in items" :key="s.id">
       <button v-if="s.deleted" :disabled="busy" @click="send({ op: 'restore', id: s.id })">
         恢复批注 · {{ s.blocks[0]?.text.slice(0, 18) }}
@@ -149,93 +148,107 @@ function runs(b: Paragraph) {
         <summary>
           {{ index < 0 ? '篇首批注' : `第 ${index + 1} 页批注` }}
         </summary>
-        <div class="actions">
-          <button class="preview" :disabled="busy" @click="preview = s">预览整章排版</button>
-          <select
-            aria-label="移动批注"
-            :value="s.after ?? ''"
-            :disabled="busy"
-            @change="
-              send({
-                op: 'move',
-                id: s.id,
-                after: ($event.target as HTMLSelectElement).value || null,
-              })
-            "
-          >
-            <option value="">篇首</option>
-            <option v-for="(p, i) in view.pages" :key="p.id" :value="p.id">
-              第 {{ i + 1 }} 页后
-            </option>
-          </select>
-          <button :disabled="busy" @click="send({ op: 'delete', id: s.id })">删除批注</button>
-        </div>
-        <button
-          v-for="r in s.removed"
-          :key="r.id"
-          :disabled="busy"
-          @click="send({ op: 'restoreBlock', id: s.id, target: r.id })"
+        <ChapterMode
+          :chapter="s"
+          :client="client"
+          :version="view.entry.version"
+          :frozen="frozen"
+          :save="save"
+          :busy="busy"
+          @handwrite="onHandwrite"
         >
-          恢复{{ kinds[r.kind] }}
-        </button>
-        <template v-for="(b, i) in s.blocks" :key="b.id ?? i">
-          <Embedded
-            v-if="b.kind !== 'textBlock'"
-            :block="b"
-            :client="client"
-            :busy="busy"
-            :pen="pen"
-            :width="width"
-            :color="color"
-            @drawing="emit('drawing', $event)"
-            @edit="open(s, i)"
-            :save="(edit) => send({ id: s.id, block: i, ...edit })"
-          />
-          <div v-else class="line" :style="{ paddingLeft: (b.style.depth ?? 0) * 16 + 'px' }">
-            <input
-              v-if="b.style.listKind === 'task'"
-              aria-label="完成任务"
-              type="checkbox"
+          <template #paper="{ sheet, pdf }"
+            ><Paper v-bind="paperProps" :page="sheet" :pdf="pdf" :pens="pens.get(sheet.id)"
+          /></template>
+          <template #actions>
+            <select
+              aria-label="移动批注"
+              :value="s.after ?? ''"
               :disabled="busy"
-              :checked="b.checked"
-              @click.prevent="send({ op: 'check', id: s.id, block: i, checked: !b.checked })"
-            />
-            <span v-if="b.style.listKind === 'bullet'">•</span
-            ><span v-if="b.style.listKind === 'ordered'">{{ b.style.start }}.</span>
-            <div
-              class="body"
-              :class="{ quote: b.style.quoteDepth }"
-              :style="
-                b.style.level ? { fontSize: 30 - 2 * b.style.level + 'px', fontWeight: 600 } : {}
+              @change="
+                send({
+                  op: 'move',
+                  id: s.id,
+                  after: ($event.target as HTMLSelectElement).value || null,
+                })
               "
             >
-              <span
-                v-for="({ text, attrs: a }, j) in runs(b)"
-                :key="j"
-                :title="String(a.link ?? '')"
-                :style="{
-                  fontWeight: a.bold ? 'bold' : undefined,
-                  fontStyle: a.italic ? 'italic' : undefined,
-                  textDecoration: a.strikethrough
-                    ? 'line-through'
-                    : a.link
-                      ? 'underline'
-                      : undefined,
-                  background:
-                    typeof a.highlight === 'number'
-                      ? argbToCss(a.highlight)
-                      : a.code
-                        ? '#e9efef'
-                        : undefined,
-                  fontFamily: a.code || a.math ? 'monospace' : undefined,
-                  color: a.link ? 'var(--green)' : undefined,
-                }"
-                >{{ text }}</span
+              <option value="">篇首</option>
+              <option v-for="(p, i) in view.pages" :key="p.id" :value="p.id">
+                第 {{ i + 1 }} 页后
+              </option>
+            </select>
+            <button :disabled="busy" @click="send({ op: 'delete', id: s.id })">删除批注</button>
+          </template>
+          <button
+            v-for="r in s.removed"
+            :key="r.id"
+            :disabled="busy"
+            @click="send({ op: 'restoreBlock', id: s.id, target: r.id })"
+          >
+            恢复{{ kinds[r.kind] }}
+          </button>
+          <template v-for="(b, i) in s.blocks" :key="b.id ?? i">
+            <Embedded
+              v-if="b.kind !== 'textBlock'"
+              :block="b"
+              :client="client"
+              :busy="busy"
+              :pen="pen"
+              :width="width"
+              :color="color"
+              @drawing="emit('drawing', $event)"
+              @edit="open(s, i)"
+              :save="(edit) => send({ id: s.id, block: i, ...edit })"
+            />
+            <div v-else class="line" :style="{ paddingLeft: (b.style.depth ?? 0) * 16 + 'px' }">
+              <input
+                v-if="b.style.listKind === 'task'"
+                aria-label="完成任务"
+                type="checkbox"
+                :disabled="busy"
+                :checked="b.checked"
+                @click.prevent="send({ op: 'check', id: s.id, block: i, checked: !b.checked })"
+              />
+              <span v-if="b.style.listKind === 'bullet'">•</span
+              ><span v-if="b.style.listKind === 'ordered'">{{ b.style.start }}.</span>
+              <div
+                class="body"
+                :class="{ quote: b.style.quoteDepth }"
+                :style="
+                  b.style.level ? { fontSize: 30 - 2 * b.style.level + 'px', fontWeight: 600 } : {}
+                "
               >
-            </div>
-            <button v-if="b.kind === 'textBlock'" :disabled="busy" @click="open(s, i)">编辑</button>
-          </div></template
-        >
+                <span
+                  v-for="({ text, attrs: a }, j) in runs(b)"
+                  :key="j"
+                  :title="String(a.link ?? '')"
+                  :style="{
+                    fontWeight: a.bold ? 'bold' : undefined,
+                    fontStyle: a.italic ? 'italic' : undefined,
+                    textDecoration: a.strikethrough
+                      ? 'line-through'
+                      : a.link
+                        ? 'underline'
+                        : undefined,
+                    background:
+                      typeof a.highlight === 'number'
+                        ? argbToCss(a.highlight)
+                        : a.code
+                          ? '#e9efef'
+                          : undefined,
+                    fontFamily: a.code || a.math ? 'monospace' : undefined,
+                    color: a.link ? 'var(--green)' : undefined,
+                  }"
+                  >{{ text }}</span
+                >
+              </div>
+              <button v-if="b.kind === 'textBlock'" :disabled="busy" @click="open(s, i)">
+                编辑
+              </button>
+            </div></template
+          >
+        </ChapterMode>
       </details></template
     >
     <button class="insert" :disabled="busy" @click="open()">
@@ -384,11 +397,6 @@ summary {
 .quote {
   padding-left: 14px;
   border-left: 3px solid #72ad9e;
-}
-.preview {
-  margin-right: auto;
-  color: var(--green);
-  background: #e6f4ef;
 }
 .actions {
   justify-content: flex-end;

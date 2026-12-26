@@ -407,7 +407,16 @@ async function applyEdit(result: EditResult) {
     await show({ ...result, pages })
   } else {
     const { entry, undo, redo } = result
-    const pages = 'sections' in result ? current.value!.pages : current.value!.pages.slice()
+    const id =
+      'appended' in result ? result.page : 'changed' in result ? result.changed[0]?.page : undefined
+    const parent = id
+      ? current.value!.sections.find((s) => s.sheets.some((p) => p.id === id))
+      : undefined
+    const pages = parent
+      ? parent.sheets.slice()
+      : 'sections' in result
+        ? current.value!.pages
+        : current.value!.pages.slice()
     const sections = 'sections' in result ? result.sections : current.value!.sections
     if ('added' in result) pages.push(result.added)
     else if ('appended' in result) {
@@ -423,7 +432,16 @@ async function applyEdit(result: EditResult) {
       })
       pages[i] = { ...pages[i], ink }
     }
-    current.value = { ...current.value!, pages, sections, entry, undo, redo }
+    current.value = {
+      ...current.value!,
+      pages: parent ? current.value!.pages : pages,
+      sections: parent
+        ? sections.map((s) => (s === parent ? { ...s, sheets: pages } : s))
+        : sections,
+      entry,
+      undo,
+      redo,
+    }
   }
   entries.value = [
     { ...selected.value!, ...result.entry },
@@ -443,7 +461,26 @@ async function saveChapter(action: Edit) {
   })
   return ok
 }
+const paperProps = computed(() => ({
+  color: activeColor.value,
+  width: width.value,
+  eraserDiameter: eraserDiameter.value,
+  zoom: zoom.value,
+  readerEl: reader.value,
+  disabled: disabled.value,
+  canStart,
+  tool: tool.value,
+  beginErase,
+  onDrawing: (value: boolean) => (writing.value = value),
+  onPen: pen,
+}))
 const chapterProps = computed(() => ({
+  paperProps: paperProps.value,
+  frozen: frozen.value,
+  pens: pensByPage.value,
+  onHandwrite: () => {
+    if (tool.value === 'read') tool.value = 'pen'
+  },
   client,
   pen: tool.value === 'pen',
   width: width.value * 0.0045,
@@ -823,19 +860,9 @@ onUnmounted(() => {
                   <Paper
                     :page="p"
                     :pdf="pdf"
-                    :color="activeColor"
-                    :width="width"
-                    :eraser-diameter="eraserDiameter"
-                    :zoom="zoom"
-                    :reader-el="reader"
-                    :disabled="disabled"
-                    :can-start="canStart"
+                    v-bind="paperProps"
                     :pens="pensByPage.get(p.id)"
                     @pdf-error="diagnosePdf()"
-                    :tool="tool"
-                    :begin-erase="beginErase"
-                    @drawing="writing = $event"
-                    @pen="pen"
                     @jump="(idx) => go(current!.pages.findIndex((s) => s.pdf === idx))"
                   />
                 </div>

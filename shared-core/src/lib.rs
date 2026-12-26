@@ -20,6 +20,7 @@
 mod document;
 mod history;
 mod ink;
+pub mod layout;
 pub mod markdown;
 mod math_preview;
 pub mod media;

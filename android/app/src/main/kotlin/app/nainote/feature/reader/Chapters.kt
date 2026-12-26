@@ -6,7 +6,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -28,6 +27,32 @@ private val marks = mapOf("bold" to "粗体", "italic" to "斜体", "strikethrou
 private data class Draft(val after: String?, val section: MarkdownSection?, val index: Int, val version: ByteArray)
 
 internal class Chapters(private val reader: ReaderSession, private val report: (String) -> Unit) {
+    val directory get() = reader.layoutDirectory
+    private val writing = mutableStateMapOf<String, Boolean>()
+    private val collapsed = mutableStateMapOf<String, Boolean>()
+    private var job by mutableStateOf<Pair<MarkdownSection, ByteArray>?>(null)
+    fun clearOverflow(page: BlankPage) {
+        reader.editPage(PageOp.ClearOverflow(page.unitId), onError = report) { report("已删除余页，可撤销") }
+    }
+    fun start(section: MarkdownSection) { job = section to reader.version }
+    fun expanded(section: MarkdownSection) = collapsed[section.unitId] != true
+    fun toggle(section: MarkdownSection) { collapsed[section.unitId] = expanded(section) }
+    fun fixed(section: MarkdownSection) = writing[section.unitId] == true && section.sheets.isNotEmpty()
+    fun switch(section: MarkdownSection) { writing[section.unitId] = !fixed(section) }
+    fun display(note: NoteView) = buildList {
+        for (unit in note.visible) {
+            add(unit)
+            if (unit is MarkdownSection && expanded(unit) && fixed(unit)) {
+                for (page in unit.sheets) {
+                    if (page is BlankPage) {
+                        val ink = reader.ink.page(page.unitId)
+                        if (ink.revision == 0 || ink.objects.none { it.visible.isNotEmpty() }) continue
+                    }
+                    add(page)
+                }
+            }
+        }
+    }
     private var draft by mutableStateOf<Draft?>(null)
     private var message by mutableStateOf("")
     fun open(after: String?, section: MarkdownSection? = null, index: Int = 0) {
@@ -61,6 +86,18 @@ internal class Chapters(private val reader: ReaderSession, private val report: (
                     }) }
                 }
             }
+        }
+        job?.let { (section, version) ->
+            ChapterLayout(directory, requireNotNull(section.content), done = { hash, count, warnings ->
+                job = null
+                val action = JSONObject().put("op", "publish").put("id", section.unitId)
+                    .put("hash", hash).put("sourceHash", section.sourceHash).put("count", count)
+                reader.editPage(PageOp.Markdown(version) { action.toString() }, onError = report) {
+                    writing[section.unitId] = true
+                    collapsed.remove(section.unitId)
+                    report(if (warnings == 0) "已切换到手写" else "$warnings 处公式无法排版，已显示源码")
+                }
+            }, error = { job = null; report(it) }, cancel = { job = null })
         }
         val d = draft ?: return
         val block = d.section?.content?.getJSONObject(d.index)
@@ -106,15 +143,27 @@ internal class Chapters(private val reader: ReaderSession, private val report: (
 internal fun ChapterCard(number: Int, section: MarkdownSection, note: NoteView, busy: Boolean) {
     val actions = LocalChapters.current ?: return
     val blocks = section.content ?: return
-    var preview by remember(section.unitId) { mutableStateOf(false) }
-    if (preview) LayoutPreview(blocks) { preview = false }
-    var expanded by rememberSaveable(section.unitId) { mutableStateOf(true) }
+    val expanded = actions.expanded(section)
+    val fixed = actions.fixed(section)
+    var confirm by remember(section) { mutableStateOf(false) }
+    if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("重新排版？") },
+        text = { Text("将保留原页码和坐标的笔迹，文字位置可能变化。") },
+        confirmButton = { TextButton(onClick = { confirm = false; actions.start(section) }) { Text("重新排版") } },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("取消") } })
     fun edit(op: String) = JSONObject().put("op", op).put("id", section.unitId)
     Surface(Modifier.widthIn(max = 760.dp).fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
         Column(Modifier.padding(12.dp)) {
             Row(Modifier.horizontalScroll(rememberScrollState())) {
-                TextButton(onClick = { expanded = !expanded }) { Text((if (number == 0) "篇首批注" else "第 $number 页批注") + if (expanded) " · 收起" else " · 展开") }
-                FilledTonalButton(onClick = { preview = true }, enabled = !busy) { Text("预览整章排版") }
+                TextButton(onClick = { actions.toggle(section) }) { Text((if (number == 0) "篇首批注" else "第 $number 页批注") + if (expanded) " · 收起" else " · 展开") }
+                FilledTonalButton(onClick = {
+                    if (!expanded) actions.toggle(section)
+                    when {
+                        fixed -> actions.switch(section)
+                        section.stale -> confirm = true
+                        section.sheets.isNotEmpty() -> actions.switch(section)
+                        else -> actions.start(section)
+                    }
+                }, enabled = !busy) { Text(if (fixed) "编辑 Markdown" else if (section.stale) "重新排版并手写" else "切换到手写") }
                 var moving by remember { mutableStateOf(false) }
                 Box {
                     TextButton(enabled = !busy, onClick = { moving = true }) { Text("移动") }
@@ -127,6 +176,7 @@ internal fun ChapterCard(number: Int, section: MarkdownSection, note: NoteView, 
                 }
                 TextButton(enabled = !busy, onClick = { actions.send(edit("delete")) }) { Text("删除批注") }
             }
+            if (fixed) return@Column
             if (expanded) section.removed?.let { removed ->
                 repeat(removed.length()) { i ->
                     val item = removed.getJSONObject(i)

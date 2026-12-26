@@ -388,6 +388,7 @@ fn sections_require_valid_markers_common_fields_and_unique_ids() -> Result<()> {
         .get_movable_list("units")
         .insert_container(0, LoroMap::new())?;
     section.insert("kind", "markdownSection")?;
+    section.insert_container("layers", loro::LoroMovableList::new())?;
     section.insert_container("flow", LoroText::new())?;
     section.insert_container("blocks", LoroMap::new())?;
     section.insert_container("hiddenBy", LoroMap::new())?;
@@ -400,6 +401,7 @@ fn sections_require_valid_markers_common_fields_and_unique_ids() -> Result<()> {
         .get_movable_list("units")
         .push_container(LoroMap::new())?;
     section.insert("kind", "markdownSection")?;
+    section.insert_container("layers", loro::LoroMovableList::new())?;
     section.insert("unitId", Uuid::now_v7().to_string())?;
     section.insert_container("flow", LoroText::new())?;
     let blocks = section.insert_container("blocks", LoroMap::new())?;

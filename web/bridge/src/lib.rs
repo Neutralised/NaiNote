@@ -45,6 +45,9 @@ struct Seed {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum Action {
+    ClearOverflow {
+        page: String,
+    },
     Markdown {
         version: Vec<u8>,
         edit: shared_core::markdown::Edit,
@@ -163,6 +166,12 @@ impl Sheet {
     }
 }
 #[derive(Serialize)]
+struct Chapter {
+    #[serde(flatten)]
+    section: shared_core::markdown::Section,
+    sheets: Vec<Sheet>,
+}
+#[derive(Serialize)]
 struct DeletedSheet {
     #[serde(flatten)]
     sheet: Sheet,
@@ -180,7 +189,7 @@ impl DeletedSheet {
 #[serde(untagged)]
 enum Change {
     Markdown {
-        sections: Vec<shared_core::markdown::Section>,
+        sections: Vec<Chapter>,
     },
     Append {
         page: String,
@@ -193,7 +202,7 @@ enum Change {
         added: Sheet,
     },
     Full {
-        sections: Vec<shared_core::markdown::Section>,
+        sections: Vec<Chapter>,
         pages: Vec<Sheet>,
         deleted: Vec<DeletedSheet>,
     },
@@ -370,12 +379,24 @@ impl Session {
     pub fn edit(&mut self, action: &str, now: f64) -> Result<bool> {
         let before = self.doc.version();
         self.change = Some(match serde_json::from_str(action)? {
+            Action::ClearOverflow { page } => Change::Ink {
+                changed: self
+                    .doc
+                    .clear_overflow(parse_id(&page)?)?
+                    .into_iter()
+                    .map(|hit| InkDelta {
+                        page: page.clone(),
+                        id: hit.object_id.to_string(),
+                        paths: vec![],
+                    })
+                    .collect(),
+            },
             Action::Markdown { version, edit } => {
                 let vv = shared_core::VersionVector::decode(&version)?;
                 self.doc
                     .edit_markdown(&shared_core::WireVersion::from_vv(&vv)?, edit)?;
                 Change::Markdown {
-                    sections: self.doc.replica().markdown()?,
+                    sections: self.chapters()?,
                 }
             }
             Action::Add => {
@@ -468,6 +489,14 @@ impl Session {
         let add = serde_json::json!({"type":"add","id":self.entry.id,"title":self.title});
         Ok(change_directory(data, &add.to_string())?)
     }
+    pub fn asset_keys(&self) -> Vec<String> {
+        self.doc
+            .replica()
+            .assets()
+            .keys()
+            .map(|key| key.to_hex())
+            .collect()
+    }
     pub fn entry(&self) -> &Entry {
         &self.entry
     }
@@ -496,6 +525,25 @@ impl Session {
             &page.visible_strokes().map(Ink::from).collect::<Vec<_>>(),
         )?)
     }
+    fn chapters(&self) -> Result<Vec<Chapter>> {
+        self.doc
+            .replica()
+            .markdown()?
+            .into_iter()
+            .map(|section| {
+                let sheets = if section.layout.is_some() && !section.deleted {
+                    self.doc
+                        .chapter_pages(section.id, true)?
+                        .iter()
+                        .map(|p| Sheet::new(p, Some(ink(p, true))))
+                        .collect()
+                } else {
+                    vec![]
+                };
+                Ok(Chapter { section, sheets })
+            })
+            .collect()
+    }
     pub fn view(&self) -> Result<String> {
         let note = self.doc.view()?;
         let history = self.doc.can_undo() || self.doc.can_redo();
@@ -510,7 +558,7 @@ impl Session {
             .map(|p| DeletedSheet::new(p, p.visible_strokes().count()))
             .collect();
         self.serialize(Change::Full {
-            sections: self.doc.replica().markdown()?,
+            sections: self.chapters()?,
             pages,
             deleted,
         })
@@ -542,7 +590,7 @@ impl Session {
         }
         self.entry.pages = pages.len();
         Ok(Change::Full {
-            sections: self.doc.replica().markdown()?,
+            sections: self.chapters()?,
             pages,
             deleted,
         })
@@ -597,6 +645,9 @@ mod browser {
         }
         pub fn read_deleted_ink(&self, id: &str) -> std::result::Result<String, String> {
             self.deleted_ink(id).map_err(|e| e.to_string())
+        }
+        pub fn referenced_assets(&self) -> Vec<String> {
+            self.asset_keys()
         }
         pub fn read(&self) -> std::result::Result<String, String> {
             self.view().map_err(|e| e.to_string())

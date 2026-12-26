@@ -11,6 +11,7 @@ import androidx.compose.runtime.setValue
 import app.nainote.data.local.LocalNote
 import app.nainote.feature.ink.InkChange
 import app.nainote.feature.ink.InkSession
+import app.nainote.feature.reader.WritingPage
 import app.nainote.feature.reader.BlankPage
 import app.nainote.feature.reader.PageSpace
 import app.nainote.data.pdf.PdfSource
@@ -27,6 +28,7 @@ import kotlinx.coroutines.withContext
 
 internal sealed interface PageOp {
     class Markdown(val version: ByteArray, val encode: () -> String) : PageOp
+    class ClearOverflow(val unitId: String) : PageOp
     data object AddBlank : PageOp
     class Rotate(val unitId: String, val degrees: Int) : PageOp
     class Move(val unitId: String, val to: Int) : PageOp
@@ -51,6 +53,8 @@ internal class ReaderSession {
     })
     private val retry = Channel<Unit>(Channel.CONFLATED)
     var version = byteArrayOf()
+        private set
+    lateinit var layoutDirectory: java.io.File
         private set
     private var opened = false
     val closing get() = ink.closed
@@ -109,6 +113,7 @@ internal class ReaderSession {
     suspend fun run(local: LocalNote, template: NoteView? = null, ready: (NoteView) -> Unit) = withContext(Dispatchers.IO) {
         try {
             local.open { importPages(checkNotNull(template) { "本地快照缺失" }) }.use { core ->
+                layoutDirectory = local.layoutDirectory(core)
                 val projection = core.project(template, loadInk = true)
                 val initialVersion = local.version
                 val initialUndo = core.canUndo()
@@ -141,8 +146,10 @@ internal class ReaderSession {
                     }
                     is Command.PageAction -> {
                         try {
+                            var cleared: InkDelta? = null
                             when (val op = command.op) {
                                 is PageOp.Markdown -> core.editMarkdown(op.version, op.encode())
+                                is PageOp.ClearOverflow -> cleared = core.clearOverflow(op.unitId)
                                 PageOp.AddBlank -> core.addBlankPage()
                                 is PageOp.Rotate -> core.setRotation(op.unitId, op.degrees)
                                 is PageOp.Move -> core.movePage(op.unitId, op.to.toUInt())
@@ -157,6 +164,9 @@ internal class ReaderSession {
                             val canRedo = core.canRedo()
                             withContext(Dispatchers.Main) {
                                 version = nextVersion
+                                cleared?.updates?.groupBy { it.unitId }?.forEach { (id, updates) ->
+                                    ink.page(id).applyUpdates(updates)
+                                }
                                 document = nextView
                                 ink.syncHistory(canUndo, canRedo)
                                 pageBusy = false
@@ -204,13 +214,13 @@ internal class ReaderSession {
     // Build the cache off-thread, before the UI can access any of its pages.
     private fun NoteSession.project(template: NoteView?, loadInk: Boolean): NoteView {
         val source = if (loadInk) view().pages else pageLayout()
-        val sheets = source.filter { !it.creationUndone }.map { sheet ->
+        fun projectSheet(sheet: app.nainote.core.Sheet): WritingPage {
             if (loadInk) {
                 val page = ink.page(sheet.unitId)
                 for (stroke in sheet.strokes) page.add(stroke.toStroke())
             }
             val hidden = sheet.hiddenBy.toSet()
-            when (val paper = sheet.paper) {
+            return when (val paper = sheet.paper) {
                 is Paper.Blank -> BlankPage(sheet.unitId, PageSpace(paper.height.toFloat(), sheet.extraRotation), hidden)
                 is Paper.Pdf -> {
                     val box = paper.viewBox.map { it.toFloat() }
@@ -220,11 +230,18 @@ internal class ReaderSession {
                 }
             }
         }
+        val sheets = source.filter { !it.creationUndone }.map(::projectSheet)
         val chapters = org.json.JSONArray(markdown()).let { data ->
             List(data.length()) { data.getJSONObject(it) }.groupBy { if (it.isNull("after")) null else it.getString("after") }
         }
         fun List<org.json.JSONObject>?.sections() = orEmpty().map { s ->
-            MarkdownSection(s.getString("id"), emptyList(), if (s.getBoolean("deleted")) setOf("deleted") else emptySet(), s.getJSONArray("blocks"), s.getJSONArray("removed"))
+            val id = s.getString("id")
+            val layout = s.optJSONObject("layout")
+            val hash = s.getString("sourceHash")
+            MarkdownSection(id, emptyList(), if (s.getBoolean("deleted")) setOf("deleted") else emptySet(),
+                s.getJSONArray("blocks"), s.getJSONArray("removed"), hash,
+                layout != null && hash != layout.getString("sourceHash"),
+                if (layout == null) emptyList() else chapterPages(id, loadInk).map(::projectSheet))
         }
         if (template == null) return NoteView(buildList {
             addAll(chapters[null].sections())

@@ -13,6 +13,9 @@ pub struct Section {
     pub deleted: bool,
     pub blocks: Vec<Block>,
     pub removed: Vec<Removed>,
+    #[serde(rename = "sourceHash")]
+    pub source_hash: crate::AssetHash,
+    pub layout: Option<crate::layout::Layout>,
 }
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Removed {
@@ -51,6 +54,13 @@ pub struct Span {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum Edit {
+    Publish {
+        id: Uuid,
+        hash: crate::AssetHash,
+        #[serde(rename = "sourceHash")]
+        source_hash: crate::AssetHash,
+        count: u32,
+    },
     Embed {
         id: Uuid,
         block: usize,
@@ -511,6 +521,10 @@ fn project(unit: &LoroMap, mut removed: Option<&mut Vec<Removed>>) -> Result<Vec
     }
     Ok(output)
 }
+fn fingerprint(blocks: &[Block]) -> Result<crate::AssetHash> {
+    let bytes = serde_json::to_vec(blocks).map_err(|_| Error::Invalid("chapter content"))?;
+    Ok(crate::AssetHash::digest(&bytes))
+}
 impl NoteReplica {
     /// Ordered chapters for export and readers. Skip `deleted` entries for publication.
     pub fn markdown(&self) -> Result<Vec<Section>> {
@@ -526,14 +540,17 @@ impl NoteReplica {
             let id = schema::id(&unit, "unitId")?;
             if schema::string(&unit.get_value()["kind"])? == "markdownSection" {
                 let mut removed = vec![];
+                let blocks: Vec<_> = project(&unit, Some(&mut removed))?
+                    .into_iter()
+                    .map(|p| p.block)
+                    .collect();
                 sections.push(Section {
+                    source_hash: fingerprint(&blocks)?,
+                    layout: crate::layout::publication(&unit)?,
                     id,
                     after,
                     deleted,
-                    blocks: project(&unit, Some(&mut removed))?
-                        .into_iter()
-                        .map(|p| p.block)
-                        .collect(),
+                    blocks,
                     removed,
                 });
             } else if !deleted {
@@ -594,6 +611,19 @@ fn anchor(doc: &loro::LoroDoc, after: Option<Uuid>) -> Result<usize> {
         }
     }
     Err(Error::Invalid("section anchor"))
+}
+fn insertion(doc: &loro::LoroDoc, after: Option<Uuid>) -> Result<usize> {
+    let start = anchor(doc, after)?;
+    let units = doc.get_movable_list("units");
+    for (i, unit) in schema::maps(&units).enumerate().skip(start) {
+        let unit = unit?;
+        if schema::string(&unit.get_value()["kind"])? != "markdownSection"
+            && schema::child_map(&unit, "hiddenBy")?.is_empty()
+        {
+            return Ok(i);
+        }
+    }
+    Ok(units.len())
 }
 fn attribute(mark: &str, value: Option<String>) -> Result<Option<LoroValue>> {
     Ok(match mark {
@@ -679,13 +709,35 @@ impl NoteDoc {
         }
         use Edit::*;
         let (id, index) = match &edit {
+            Publish {
+                id,
+                hash,
+                source_hash,
+                count,
+            } => {
+                let unit = self.unit(*id)?;
+                if !section(&unit)?.is_empty() {
+                    return Err(Error::HiddenPage(*id));
+                }
+                let blocks: Vec<_> = project(&unit, Some(&mut vec![]))?
+                    .into_iter()
+                    .map(|p| p.block)
+                    .collect();
+                if fingerprint(&blocks)? != *source_hash {
+                    return Err(Error::VersionChanged);
+                }
+                return self.edit(true, |doc| {
+                    crate::layout::publish(&unit, doc, *hash, *source_hash, *count)
+                });
+            }
             Insert { after, text } => {
                 return self.edit(false, |doc| {
-                    let pos = anchor(doc, *after)?;
+                    let pos = insertion(doc, *after)?;
                     let m = doc
                         .get_movable_list("units")
                         .insert_container(pos, LoroMap::new())?;
                     m.insert("kind", "markdownSection")?;
+                    m.insert_container("layers", loro::LoroMovableList::new())?;
                     m.insert("unitId", Uuid::now_v7().to_string())?;
                     let mask = m.insert_container("hiddenBy", LoroMap::new())?;
                     mask.insert("init", true)?;
@@ -724,7 +776,7 @@ impl NoteDoc {
                 }
                 return self.edit(false, |doc| {
                     let from = anchor(doc, Some(*id))? - 1;
-                    let to = anchor(doc, *after)?;
+                    let to = insertion(doc, *after)?;
                     let target = to - usize::from(to > from);
                     if from != target {
                         doc.get_movable_list("units").mov(from, target)?;

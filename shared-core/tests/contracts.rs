@@ -382,7 +382,7 @@ fn replacement_requires_a_valid_id_and_a_full_domain_mask() -> Result<()> {
 }
 
 #[test]
-fn unsupported_sections_still_require_valid_common_fields_and_unique_ids() -> Result<()> {
+fn sections_require_valid_markers_common_fields_and_unique_ids() -> Result<()> {
     let (mut note, remote, page, _) = ink_fixture()?;
     let section = remote
         .get_movable_list("units")
@@ -409,10 +409,7 @@ fn unsupported_sections_still_require_valid_common_fields_and_unique_ids() -> Re
     block.insert("height", 1.0)?;
     assert_invalid(&mut note, &remote)?;
     let hidden = section.insert_container("hiddenBy", LoroMap::new())?;
-    assert!(matches!(
-        note.merge(&remote.export(ExportMode::Snapshot)?),
-        Err(Error::UnsupportedFeature(_))
-    ));
+    assert_invalid(&mut note, &remote)?;
     hidden.insert("bad-id", true)?;
     assert_invalid(&mut note, &remote)
 }

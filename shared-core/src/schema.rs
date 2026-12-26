@@ -226,7 +226,7 @@ fn read_ranges(value: &LoroValue, end: Option<f64>) -> Result<Vec<InkRange>> {
 
 // The init commit is excluded from local undo. Its removal and the
 // initialization are always exported together by the public editing session.
-fn reveal(doc: &LoroDoc, masks: LoroMap) -> Result<()> {
+pub(crate) fn reveal(doc: &LoroDoc, masks: LoroMap) -> Result<()> {
     doc.set_next_commit_origin("init");
     doc.commit();
     masks.delete("init")?;
@@ -506,7 +506,7 @@ impl Reader {
                     &blocks,
                     &block_ids,
                 );
-                self.record_unprojected_check("Markdown section", inner);
+                inner?;
                 return Ok(None);
             }
             _ => return Err(Error::Invalid("page kind")),
@@ -822,7 +822,7 @@ impl Reader {
     }
 }
 
-fn is_valid_link_target(target: &str) -> bool {
+pub(crate) fn is_valid_link_target(target: &str) -> bool {
     if let Some(id_str) = target.strip_prefix("#unit:") {
         parse_id(id_str).is_ok()
     } else if let Some(id_str) = target.strip_prefix("#block:") {

@@ -20,6 +20,7 @@
 mod document;
 mod history;
 mod ink;
+pub mod markdown;
 pub mod media;
 mod model;
 pub mod protocol;

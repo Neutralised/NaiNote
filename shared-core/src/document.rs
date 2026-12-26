@@ -177,6 +177,9 @@ impl NoteDoc {
         let mut from = None;
         for (index, page) in schema::maps(&units).enumerate() {
             let page = page?;
+            if schema::string(&page.get_value()["kind"])? == "markdownSection" {
+                continue;
+            }
             let hidden = !schema::child_map(&page, "hiddenBy")?.is_empty();
             if schema::id(&page, "unitId")? == unit_id {
                 if hidden {
@@ -480,7 +483,7 @@ impl NoteDoc {
         self.history.clear();
     }
 
-    fn page(&self, unit_id: Uuid) -> Result<LoroMap> {
+    pub(crate) fn unit(&self, unit_id: Uuid) -> Result<LoroMap> {
         for page in schema::maps(&self.replica.raw_doc().get_movable_list("units")) {
             let page = page?;
             if schema::id(&page, "unitId")? == unit_id {
@@ -488,6 +491,14 @@ impl NoteDoc {
             }
         }
         Err(Error::PageNotFound(unit_id))
+    }
+
+    fn page(&self, unit_id: Uuid) -> Result<LoroMap> {
+        let page = self.unit(unit_id)?;
+        if schema::string(&page.get_value()["kind"])? == "markdownSection" {
+            return Err(Error::Invalid("expected a page"));
+        }
+        Ok(page)
     }
 
     fn visible_page(&self, unit_id: Uuid) -> Result<LoroMap> {
@@ -498,7 +509,7 @@ impl NoteDoc {
         Ok(page)
     }
 
-    fn edit<T>(
+    pub(crate) fn edit<T>(
         &mut self,
         refresh_unit_assets: bool,
         action: impl FnOnce(&LoroDoc) -> Result<T>,

@@ -532,6 +532,7 @@ impl NoteDoc {
 fn local_history(doc: &LoroDoc) -> UndoManager {
     let mut history = UndoManager::new(doc);
     history.add_exclude_origin_prefix("init");
+    history.add_exclude_origin_prefix("layout");
     history.set_merge_interval(0);
     history
 }

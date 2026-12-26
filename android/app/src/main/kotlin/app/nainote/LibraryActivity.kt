@@ -1,5 +1,6 @@
 package app.nainote
 
+import app.nainote.feature.reader.Chapters
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.os.Bundle
@@ -59,7 +60,8 @@ fun LibraryScreen(model: LibraryModel, router: PenRouter, samples: (() -> Unit)?
                 else key(note.entry.docId) {
                     val failed = note.reader.saveError != null
                     var confirm by rememberSaveable { mutableStateOf(false) }
-                    val leave = { if (failed) confirm = true else model.close() }
+                    val chapters = remember(note.reader) { Chapters(note.reader) { note.status = it } }
+                    val leave = { if (failed) confirm = true else chapters.finish { model.close() } }
                     BackHandler(onBack = leave)
                     if (confirm && failed) AlertDialog(
                         onDismissRequest = { confirm = false },
@@ -71,7 +73,7 @@ fun LibraryScreen(model: LibraryModel, router: PenRouter, samples: (() -> Unit)?
                         dismissButton = { TextButton({ confirm = false }) { Text("继续编辑") } }
                     )
                     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = leave, enabled = failed || (!note.reader.ink.busy && !note.reader.ink.editing && note.reader.pendingChapters.isEmpty() && !note.reader.pageBusy)) {
+                        TextButton(onClick = leave, enabled = failed || (!note.reader.ink.busy && !note.reader.ink.editing && !chapters.switching && !note.reader.pageBusy)) {
                             Text("返回笔记库")
                         }
                         Text(note.entry.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -79,7 +81,7 @@ fun LibraryScreen(model: LibraryModel, router: PenRouter, samples: (() -> Unit)?
                         if (note.pdfHash != null) PdfOriginal(note, model)
                     }
                     NoteEditor(router, note.reader, note.file, model.tools,
-                        { model.tools = it }, note.status, note.pdfRevision, onPdfFailure = {
+                        { model.tools = it }, note.status, note.pdfRevision, owner = chapters, onPdfFailure = {
                             note.file = null
                             note.pdfIssue = it
                             note.status = it

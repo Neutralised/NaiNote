@@ -2,6 +2,7 @@ package app.nainote.feature.reader
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.widget.FrameLayout
 import android.os.Handler
 import android.os.Looper
 import android.webkit.JavascriptInterface
@@ -21,17 +22,18 @@ import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
 
-// The reader retains a detached WebView only until the last in-flight input is saved.
+// The note owns the WebView. Lazy list rows own only its temporary container.
 @SuppressLint("SetJavaScriptEnabled")
 internal class ChapterEditor(context: Context, private val actions: Chapters, initial: MarkdownSection) {
-    private val id = initial.unitId
+    var id = initial.unitId
+        private set
     private val reader = actions.reader
     private val client = LayoutClient(context.applicationContext, requireNotNull(initial.content))
     private val main = Handler(Looper.getMainLooper())
     private var ready by mutableStateOf(false)
     private var closed = false
-    private var attached = true
-    private var detachTicket = 0
+    private var focusWhenReady = true
+    private var onFlush: ((Boolean) -> Unit)? = null
     private var history: Pair<Boolean, Boolean>? = null
     private var brush: BlockBrush? = null
     private var authorizedImage: JSONObject? = null
@@ -55,18 +57,22 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
         view.removeJavascriptInterface("NativeEditor")
         if (view.isAttachedToWindow) view.doOnDetach { view.destroy() } else view.destroy()
     }
-    fun attach(): WebView {
-        attached = true
-        return view
-    }
-    fun detach() {
-        if (closed || !attached) return
-        attached = false
+    fun bind(section: MarkdownSection) {
+        if (section.unitId == id) return
         choose = null
-        if (!ready) return actions.release(id)
-        actions.pending[id] = true
-        js("flush(${++detachTicket})")
+        authorizedImage = null
+        id = section.unitId
+        focusWhenReady = true
+        sentVersion = null
+        if (ready) publish(section, false)
     }
+    fun flush(done: (Boolean) -> Unit) {
+        view.clearFocus()
+        if (!ready) return done(true)
+        onFlush = done
+        js("flush()")
+    }
+    fun resume() { js("document.body.inert = false") }
     fun update(tools: BlockBrush, pick: () -> Unit) {
         choose = pick
         if (!ready) return
@@ -90,10 +96,15 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
         val reload = client.blocks !== section.content || sentVersion == null
         client.blocks = requireNotNull(section.content)
         sentVersion = reader.version
-        val focus = actions.focus == id
-        if (focus) { view.requestFocus(); actions.focus = null }
+        val focus = focusWhenReady
+        focusWhenReady = false
+        if (focus) view.post {
+            if (!closed && section.unitId == id && view.isAttachedToWindow) {
+                view.requestFocus()
+            }
+        }
         val delta = patch?.let { "JSON.parse(${JSONObject.quote(it)})" } ?: "null"
-        js("chapter(${reader.version.contentToString()},$reload,$ack,$focus,$delta)")
+        js("chapter(${JSONObject.quote(id)},${reader.version.contentToString()},$reload,$ack,$focus,$delta)")
     }
     fun picked(source: JSONObject?) {
         authorizedImage = source
@@ -106,24 +117,22 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
             val section = reader.document?.units?.find { it.unitId == id } as? MarkdownSection ?: return@ui
             publish(section, false)
         }
-        @JavascriptInterface fun dirty(value: Boolean) = ui {
-            if (value) actions.pending[id] = true else {
-                actions.pending.remove(id)
-                if (!attached) actions.release(id)
-            }
+        @JavascriptInterface fun dirty(owner: String, value: Boolean) = ui {
+            if (owner != id) return@ui
+            if (value) actions.pending[id] = true else actions.pending.remove(id)
         }
-        @JavascriptInterface fun flushed(ticket: Int) = ui {
-            if (ticket == detachTicket) {
-                actions.pending.remove(id)
-                if (!attached) actions.release(id)
-            }
+        @JavascriptInterface fun flushed(saved: Boolean) = ui {
+            val done = onFlush
+            onFlush = null
+            done?.invoke(saved)
         }
-        @JavascriptInterface fun pick() = ui { choose?.invoke() ?: picked(null) }
-        @JavascriptInterface fun send(version: String, json: String) {
-            val action = JSONObject(json).put("id", id)
+        @JavascriptInterface fun pick(owner: String) = ui { if (owner == id) choose?.invoke() ?: picked(null) }
+        @JavascriptInterface fun send(owner: String, version: String, json: String) {
+            val action = JSONObject(json).put("id", owner)
             val op = action.getString("op")
             val bytes = JSONArray(version).let { a -> ByteArray(a.length()) { a.getInt(it).toByte() } }
             ui {
+                if (owner != id) return@ui
                 if (!reader.version.contentEquals(bytes)) return@ui fail("笔记已变化，请重新定位选区")
                 if (op == "undo" || op == "redo") {
                     val redo = op == "redo"
@@ -156,24 +165,29 @@ internal fun EditorSurface(actions: Chapters, section: MarkdownSection) {
     val id = section.unitId
     val scope = rememberCoroutineScope()
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val editor = actions.editors[id] ?: return@rememberLauncherForActivityResult
+        val editor = actions.editor?.takeIf { it.id == id } ?: return@rememberLauncherForActivityResult
         if (uri == null) editor.picked(null) else scope.launch {
             try {
-                editor.picked(withContext(Dispatchers.IO) { importImage(context.applicationContext, uri) })
+                val image = withContext(Dispatchers.IO) { importImage(context.applicationContext, uri) }
+                if (editor.id == id) editor.picked(image)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { editor.picked(null); actions.report(e.message ?: "图片无法导入") }
         }
     }
     val brush = LocalBlockBrush.current
-    // LazyColumn may retain a composition after releasing its AndroidView. Acquire
-    // the editor in factory, never remember a WebView past its owner's lifetime.
     AndroidView(
-        factory = { actions.editors.getOrPut(id) { ChapterEditor(it, actions, section) }.attach() },
+        factory = { FrameLayout(it) },
         modifier = Modifier.fillMaxWidth().imePadding().height(420.dp),
-        onRelease = { view -> actions.editors[id]?.takeIf { it.view === view }?.detach() },
-        update = { view ->
-            actions.editors[id]?.takeIf { it.view === view }?.update(brush) {
-                picker.launch(arrayOf("image/png", "image/jpeg", "image/webp"))
+        onRelease = { it.removeAllViews() },
+        update = { host ->
+            if (!actions.fixed(section)) {
+                val editor = actions.editor ?: ChapterEditor(host.context, actions, section).also { actions.editor = it }
+                if (editor.view.parent !== host) {
+                    (editor.view.parent as? FrameLayout)?.removeView(editor.view)
+                    host.addView(editor.view)
+                }
+                editor.bind(section)
+                editor.update(brush) { picker.launch(arrayOf("image/png", "image/jpeg", "image/webp")) }
             }
         },
     )

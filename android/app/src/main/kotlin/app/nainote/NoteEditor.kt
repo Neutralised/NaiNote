@@ -35,7 +35,8 @@ import java.io.File
 @Composable
 internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
                         tools: InkTools, select: (InkTools) -> Unit, status: String,
-                        pdfRevision: Int = 0, onPdfFailure: ((String) -> Unit)? = null, report: (String) -> Unit) {
+                        pdfRevision: Int = 0, onPdfFailure: ((String) -> Unit)? = null,
+                        owner: Chapters? = null, report: (String) -> Unit) {
     val session = reader.ink
     val palette = rememberInkPalette()
     val currentDoc = reader.document
@@ -46,12 +47,13 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
     var showPages by rememberSaveable { mutableStateOf(false) }
 
     val busy = reader.pageBusy || session.busy || session.editing || reader.saveError != null
-    val chapters = remember(reader) { Chapters(reader, report) }
+    val chapters = owner ?: remember(reader) { Chapters(reader, report) }
     DisposableEffect(chapters) { onDispose { chapters.close() } }
     LaunchedEffect(chapters.focus) {
         val id = chapters.focus ?: return@LaunchedEffect
         val index = reader.document?.let { chapters.display(it).indexOfFirst { item -> item.unitId == id } } ?: -1
         if (index >= 0) listState.scrollToItem(index)
+        if (chapters.focus == id) chapters.focus = null
     }
     val scrollToSheet: (NoteView, Int) -> Unit = { doc, sheetIndex ->
         val sheet = doc.sheets.getOrNull(sheetIndex)
@@ -81,7 +83,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
             report(if (index >= 0) "第 ${index + 1} 页 · $action" else action)
         },
         select = select,
-        pageBusy = reader.pageBusy || chapters.pending.isNotEmpty(),
+        pageBusy = reader.pageBusy || chapters.pending.isNotEmpty() || chapters.switching,
         pagesOpen = showPages,
         onAddBlank = if (currentDoc != null) addBlank else null,
         onManagePages = if (currentDoc != null) { { showPages = !showPages } } else null,
@@ -91,7 +93,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
         Text(status, Modifier.weight(1f).padding(end = 8.dp)
             .horizontalScroll(rememberScrollState()), maxLines = 1,
             style = MaterialTheme.typography.labelMedium)
-        if (currentDoc != null) chapters.Controls(currentDoc, busy || chapters.pending.isNotEmpty())
+        if (currentDoc != null) chapters.Controls(currentDoc, busy || chapters.switching, listState)
         when {
             reader.saveError != null -> TextButton(onClick = reader::retrySave) {
                 Text("保存失败，点击重试", color = MaterialTheme.colorScheme.error)

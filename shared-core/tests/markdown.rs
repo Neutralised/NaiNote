@@ -492,7 +492,18 @@ fn offline_chapter_layers_converge_and_survive_reflow() -> Result<()> {
     assert_eq!(reopened.replica().assets().len(), 1);
     assert!(reopened.replica().assets()[&hash].required);
     assert!(a.undo()?);
-    assert!(!a.replica().assets().contains_key(&hash));
+    assert!(a.replica().assets().contains_key(&hash));
+    assert_eq!(a.replica().markdown()?[0].source_hash, section.source_hash);
+    apply(
+        &mut a,
+        Publish {
+            id,
+            source_hash: section.source_hash,
+            hash: AssetHash::digest(b"regenerated"),
+            count: 1,
+        },
+    )?;
+    assert!(a.can_redo());
     assert!(a.redo()?);
     assert!(a.clear_overflow(original).is_err());
     assert!(a.clear_overflow(sheets[0].unit_id).is_err());

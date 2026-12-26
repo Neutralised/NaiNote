@@ -3,11 +3,11 @@ import Editor from './markdown/Editor.vue'
 import type { Paragraph, Intent, ImageSource } from './types'
 
 declare const NativeEditor: {
-  send(version: string, action: string): void
-  pick(): void
-  dirty(value: boolean): void
+  send(owner: string, version: string, action: string): void
+  pick(owner: string): void
+  dirty(owner: string, value: boolean): void
   ready(): void
-  flushed(ticket: number): void
+  flushed(saved: boolean): void
 }
 const blocks = shallowRef<Paragraph[]>([]),
   version = shallowRef<number[]>([]),
@@ -25,26 +25,28 @@ const client = {
     return response.arrayBuffer()
   },
 }
-function send(action: Intent, v: number[]) {
-  if (finish) return Promise.resolve(false)
+function send(owner: string, action: Intent, v: number[]) {
+  if (owner !== chapterId.value || finish) return Promise.resolve(false)
   busy.value = true
   error.value = ''
   return new Promise<boolean>((resolve) => {
     finish = resolve
-    NativeEditor.send(JSON.stringify(v), JSON.stringify(action))
+    NativeEditor.send(owner, JSON.stringify(v), JSON.stringify(action))
   })
 }
-function pickImage() {
+function pickImage(owner: string) {
   if (picked) return Promise.resolve(undefined)
   return new Promise<ImageSource | undefined>((resolve) => {
     picked = resolve
-    NativeEditor.pick()
+    NativeEditor.pick(owner)
   })
 }
+const chapterId = ref('')
 let mounted = false
 let updates = Promise.resolve()
 Object.assign(window, {
   chapter(
+    id: string,
     v: number[],
     reload: boolean,
     ack: boolean,
@@ -64,25 +66,36 @@ Object.assign(window, {
           if (!response.ok) throw Error('章节不可用')
           blocks.value = await response.json()
         }
+        if (id !== chapterId.value) {
+          picked?.()
+          picked = undefined
+          error.value = ''
+          chapterId.value = id
+          document.body.inert = false
+          window.scrollTo(0, 0)
+        }
         version.value = v
         if (!mounted) {
           mounted = true
           createApp({
-            render: () =>
-              h(Editor, {
+            render: () => {
+              const owner = chapterId.value
+              return h(Editor, {
+                key: owner,
                 ref: editor,
                 blocks: blocks.value,
                 version: version.value,
                 client,
                 writable: true,
-                send,
-                pickImage,
+                send: (action: Intent, version: number[]) => send(owner, action, version),
+                pickImage: () => pickImage(owner),
                 busy: busy.value,
                 error: error.value,
                 ...brush.value,
                 ...historyState.value,
-                onDirty: (v: boolean) => NativeEditor.dirty(v),
-              }),
+                onDirty: (v: boolean) => NativeEditor.dirty(owner, v),
+              })
+            },
           }).mount('#app')
         }
         await nextTick()
@@ -119,8 +132,15 @@ Object.assign(window, {
   brush(pen: boolean, color: number, width: number) {
     brush.value = { pen, color, width }
   },
-  async flush(ticket: number) {
-    if (!editor.value || (await editor.value.flush())) NativeEditor.flushed(ticket)
+  async flush() {
+    document.body.inert = true
+    let saved = false
+    try {
+      await updates
+      saved = !editor.value || (await editor.value.flush())
+    } finally {
+      NativeEditor.flushed(saved)
+    }
   },
 })
 NativeEditor.ready()

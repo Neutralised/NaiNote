@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, nextTick, onBeforeUnmount } from 'vue'
+import { computed, ref, nextTick } from 'vue'
 import Menu from './markdown/Menu.vue'
 import { Ellipsis, Trash2, X, RotateCcw } from 'lucide-vue-next'
 import Editor from './markdown/Editor.vue'
@@ -8,18 +8,17 @@ import Paper from './Paper.vue'
 import type { PenEdit } from './types'
 
 import type { Client, Chapter, View, Edit, Intent } from './types'
+import type { ChaptersSession } from './useChapters'
 const props = defineProps<{
+  session: ChaptersSession
   paperProps: Omit<InstanceType<typeof Paper>['$props'], 'page' | 'pdf'>
   pens: Map<string, PenEdit[]>
   onHandwrite: () => void
   writable: boolean
-  flushAll: () => Promise<boolean>
   client: Client
   pen: boolean
   width: number
   color: number
-  dirtyChapters: Set<string>
-  register: (flush: () => Promise<boolean>) => () => void
   items: Chapter[]
   view: View
   index: number
@@ -40,59 +39,40 @@ function browse() {
 async function restore(id: string) {
   if (await send({ op: 'restore', id })) trash.value?.close()
 }
-const editors = new Map<string, InstanceType<typeof Editor>>()
 async function send(edit: Intent, version?: number[]) {
-  if (!version && !(await props.flushAll())) return false
+  if (!version && !(await props.session.flush())) return false
   version ??= props.view.entry.version
   if (edit.op === 'undo' || edit.op === 'redo') return props.save({ type: edit.op })
   return props.save({ type: 'markdown', edit, version })
 }
 async function create() {
-  if (
-    await send({
-      op: 'insert',
-      text: '',
-      after: props.view.pages[props.index]?.id ?? null,
-    })
-  ) {
+  const known = new Set(props.view.sections.map((s) => s.id))
+  await props.session.change(async () => {
+    if (!(await send({ op: 'insert', text: '', after: props.view.pages[props.index]?.id ?? null })))
+      return
     await nextTick()
-    const id = props.items.at(-1)?.id
-    if (id) editors.get(id)?.focus()
-  }
+    return props.view.sections.find((s) => !known.has(s.id))?.id
+  })
 }
-const dirty = new Set<string>()
-function mark(id: string, value: boolean) {
-  if (value) {
-    dirty.add(id)
-    props.dirtyChapters.add(id)
-  } else {
-    dirty.delete(id)
-    props.dirtyChapters.delete(id)
-  }
+async function fold(event: MouseEvent, id: string) {
+  const details = (event.currentTarget as HTMLElement).closest('details')!
+  if (details.open && props.session.state.active === id && !(await props.session.change())) return
+  details.open = !details.open
 }
-async function flush() {
-  for (const id of dirty) if (!(await editors.get(id)?.flush())) return false
-  return true
-}
-const off = props.register(flush)
-onBeforeUnmount(() => {
-  off()
-  for (const id of dirty) props.dirtyChapters.delete(id)
-})
 </script>
 <template>
   <div class="chapters">
     <template v-for="s in items" :key="s.id">
-      <details v-if="!s.deleted" open @toggle="flush">
-        <summary>
+      <details v-if="!s.deleted" open>
+        <summary @click.prevent="fold($event, s.id)">
           {{ index < 0 ? '篇首批注' : `第 ${index + 1} 页批注` }}
           <span class="fold"></span>
         </summary>
         <ChapterMode
-          :flush="flushAll"
+          :session="session"
+          :writable="writable"
           :chapter="s"
           :client="client"
-          :version="view.entry.version"
           :frozen="frozen"
           :save="save"
           :busy="busy"
@@ -108,7 +88,7 @@ onBeforeUnmount(() => {
                 >移至<select
                   aria-label="移动批注"
                   :value="s.after ?? ''"
-                  :disabled="busy"
+                  :disabled="busy || session.locked"
                   @change="
                     send({
                       op: 'move',
@@ -123,18 +103,18 @@ onBeforeUnmount(() => {
                   </option>
                 </select></label
               >
-              <button class="danger" :disabled="busy" @click="send({ op: 'delete', id: s.id })">
+              <button
+                class="danger"
+                :disabled="busy || session.locked"
+                @click="send({ op: 'delete', id: s.id })"
+              >
                 <Trash2 />删除批注
               </button>
             </Menu>
           </template>
           <Editor
-            :ref="
-              (el) => {
-                if (el) editors.set(s.id, el as InstanceType<typeof Editor>)
-                else editors.delete(s.id)
-              }
-            "
+            :key="s.id"
+            :ref="(el) => session.attach(s.id, el as InstanceType<typeof Editor> | null)"
             :client="client"
             :writable="writable"
             :undo="view.undo"
@@ -148,13 +128,13 @@ onBeforeUnmount(() => {
             :width="width"
             :color="color"
             :send="(action, version) => send({ ...action, id: s.id }, version)"
-            @dirty="mark(s.id, $event)"
+            @dirty="session.state.dirty = $event"
             @drawing="emit('drawing', $event)"
           />
         </ChapterMode></details
     ></template>
     <div class="chapter-actions">
-      <button class="insert" :disabled="busy" @click="create">
+      <button class="insert" :disabled="busy || session.locked" @click="create">
         ＋ {{ index < 0 ? '篇首批注' : '页后批注' }}
       </button>
       <button v-if="deleted.length" class="insert" @click="browse">
@@ -178,7 +158,9 @@ onBeforeUnmount(() => {
               · {{ r.blocks.length }} 个段落</small
             >
           </div>
-          <button :disabled="busy" @click="restore(r.id)"><RotateCcw />恢复</button>
+          <button :disabled="busy || session.locked" @click="restore(r.id)">
+            <RotateCcw />恢复
+          </button>
         </div>
       </div>
       <p v-if="error" role="alert">{{ error }}</p>

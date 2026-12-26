@@ -39,6 +39,7 @@ import { argbToHex8, COLOR_SLOTS, loadPalette, savePalette } from './palette'
 import { clearThumbCache } from './thumbs'
 import ColorPicker from './ColorPicker.vue'
 import PageThumb from './PageThumb.vue'
+import { useChapters } from './useChapters'
 import Chapters from './Chapters.vue'
 import Paper from './Paper.vue'
 import PdfOriginal from './PdfOriginal.vue'
@@ -261,7 +262,7 @@ async function refresh() {
   }
 }
 async function open(id: string) {
-  if (id === current.value?.entry.id || !(await flushChapters())) return
+  if (id === current.value?.entry.id || !(await chapters.change())) return
   void run(async () => {
     try {
       await show(await client.open(id))
@@ -307,7 +308,7 @@ function slotTitle(index: number): string {
   return tool.value === 'pen' && slot.value === index ? `${name}（再次点击调色）` : name
 }
 async function create(file?: File) {
-  if (!(await flushChapters())) return
+  if (!(await chapters.change())) return
   void run(async () => {
     const name = (file ? file.name.replace(/\.pdf$/i, '') : title.value).trim() || '未命名笔记'
     const pages = file ? await inspect(file) : []
@@ -360,14 +361,15 @@ function switchList() {
   trash.value = !trash.value
   query.value = ''
 }
-function takeover() {
+async function takeover() {
+  if (!(await chapters.change())) return
   void run(async () => {
     await client.takeover()
     await show(await client.open(current.value!.entry.id))
   })
 }
 async function toggleTrash(n: Entry) {
-  if (!(await flushChapters())) return
+  if (!(await chapters.change())) return
   void run(async () => {
     await client.change({ type: 'trash', id: n.id, trashed: !n.trashed })
     entries.value = await readEntries()
@@ -461,7 +463,7 @@ async function applyEdit(result: EditResult) {
   status.value = '已保存到本机'
 }
 async function retryAll() {
-  if (await retryChapter()) await flushChapters()
+  if (await retryChapter()) await chapters.flush()
 }
 async function retryChapter() {
   await saveAgain()
@@ -488,15 +490,15 @@ const paperProps = computed(() => ({
   onDrawing: (value: boolean) => (writing.value = value),
   onPen: pen,
 }))
-const dirtyChapters=new Set<string>()
-const flushers=new Set<()=>Promise<boolean>>()
-function register(flush:()=>Promise<boolean>){flushers.add(flush);return ()=>{flushers.delete(flush)}}
-async function flushChapters(){for(const flush of flushers)if(!await flush())return false;return true}
-async function leaveNote(){if(await flushChapters())await run(home)}
+const chapters = useChapters(current, () => client, frozen, retry, writable, saveChapter)
+const navigationLocked = computed(() => chapters.state.switching || (frozen.value && !autosaving.value))
+async function leaveNote() {
+  if (await chapters.change()) await run(home)
+}
 const chapterProps = computed(() => ({
-  register, dirtyChapters, writable:writable.value, flushAll:flushChapters,
+  session: chapters, writable: writable.value,
   paperProps: paperProps.value,
-  frozen: frozen.value,
+  frozen: navigationLocked.value,
   pens: pensByPage.value,
   onHandwrite: () => {
     if (tool.value === 'read') tool.value = 'pen'
@@ -508,7 +510,7 @@ const chapterProps = computed(() => ({
   view: current.value!,
   save: saveChapter,
   retry: retry.value ? retryChapter : undefined,
-  busy: frozen.value || !writable.value,
+  busy: navigationLocked.value || !writable.value,
   error: error.value,
 }))
 const byPage = computed(() => {
@@ -521,7 +523,7 @@ const byPage = computed(() => {
   return map
 })
 async function edit(action: Edit) {
-  if (!await flushChapters())return
+  if (chapters.state.switching || !(await chapters.flush())) return
   if (!writable.value) return
   void run(async () => {
     await applyEdit(await client.edit(action))
@@ -561,7 +563,10 @@ function key(e: KeyboardEvent) {
   }
 }
 function leave(e: BeforeUnloadEvent) {
-  if (frozen.value||dirtyChapters.size) {void flushChapters();e.preventDefault()}
+  if (chapters.locked || frozen.value || chapters.state.dirty) {
+    void chapters.flush()
+    e.preventDefault()
+  }
 }
 onMounted(async () => {
   window.addEventListener('resize', alignPage)
@@ -570,7 +575,7 @@ onMounted(async () => {
   try {
     client = await connect({
       refresh,
-      canYield: () => !dirtyChapters.size && !frozen.value && !document.querySelector('dialog[open]'),
+      canYield: () => !chapters.state.dirty && !chapters.locked && !frozen.value && !document.querySelector('dialog[open]'),
       readOnly: () => {
         writable.value = false
         status.value = '当前标签页只读'
@@ -595,16 +600,16 @@ onUnmounted(() => {
 <template>
   <div class="app" :class="{ collapsed: !sidebar, autosaving }">
     <aside v-if="sidebar">
-      <button class="brand" @click="leaveNote" :disabled="frozen || !ready">
+      <button class="brand" @click="leaveNote" :disabled="navigationLocked || !ready">
         <img src="../src-tauri/icons/icon.png" alt="" />
         NaiNote
       </button>
       <div class="actions">
-        <button class="primary" @click="newNote" :disabled="frozen || !ready">
+        <button class="primary" @click="newNote" :disabled="navigationLocked || !ready">
           <Plus />
           新建笔记
         </button>
-        <button class="square" @click="file?.click()" :disabled="frozen || !ready" title="导入 PDF">
+        <button class="square" @click="file?.click()" :disabled="navigationLocked || !ready" title="导入 PDF">
           <FileUp />
         </button>
       </div>
@@ -620,7 +625,7 @@ onUnmounted(() => {
         <button
           v-for="n in filtered"
           :key="n.id"
-          :disabled="frozen"
+          :disabled="navigationLocked"
           @click="trash ? toggleTrash(n) : open(n.id)"
           :class="{ selected: n.id === current?.entry.id }"
         >
@@ -716,7 +721,7 @@ onUnmounted(() => {
             </div>
           </div>
           <div class="choices">
-            <button :disabled="frozen || !ready" @click="newNote">
+            <button :disabled="navigationLocked || !ready" @click="newNote">
               <span><FilePlus2 /></span>
               <div>
                 新建空白笔记
@@ -724,7 +729,7 @@ onUnmounted(() => {
               </div>
               <ArrowUpRight />
             </button>
-            <button :disabled="frozen || !ready" @click="file?.click()">
+            <button :disabled="navigationLocked || !ready" @click="file?.click()">
               <span><Files /></span>
               <div>
                 导入 PDF
@@ -876,9 +881,7 @@ onUnmounted(() => {
             <div ref="pageWrap" :style="{ width: zoom + '%' }" class="page-wrap">
               <Chapters v-bind="chapterProps" @drawing="writing = $event" :items="byPage.get(null) ?? []" :index="-1" />
               <template v-for="(p,i) in current.pages" :key="p.id">
-                <div
-                    class="page-slot"
-                >
+                <div class="page-slot">
                   <Paper
                     :page="p"
                     :pdf="pdf"

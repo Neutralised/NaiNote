@@ -116,7 +116,7 @@ private class PdfSink(private val root: File, private val done: (String, Int, In
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 internal fun ChapterLayout(root: File, blocks: JSONArray, done: (String, Int, Int) -> Unit, error: (String) -> Unit,
-                           cancel: () -> Unit) {
+                           cancel: (() -> Unit)?) {
     val onDone by rememberUpdatedState(done)
     val onError by rememberUpdatedState(error)
     val context = LocalContext.current
@@ -138,10 +138,10 @@ internal fun ChapterLayout(root: File, blocks: JSONArray, done: (String, Int, In
             layout.destroy()
         }
     }
-    Dialog(onDismissRequest = cancel) {
+    if (cancel != null) Dialog(onDismissRequest = cancel) {
         Surface {
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, modifier = Modifier.padding(16.dp)) {
-                Text("正在本机排版…", Modifier.weight(1f))
+                Text("正在保存批注修改…", Modifier.weight(1f))
                 TextButton(onClick = cancel) { Text("取消") }
             }
         }

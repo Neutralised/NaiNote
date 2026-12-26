@@ -76,9 +76,8 @@ pub(crate) fn publish(
         layer.insert("index", index)?;
         layer.insert_container("ink", LoroMovableList::new())?;
     }
-    // Undo changes the publication atomically; physical layers remain addressable.
-    doc.set_next_commit_origin("init");
-    doc.commit();
+    // Derived layout and its physical layers must not consume an undo step.
+    doc.set_next_commit_origin("layout");
     unit.insert(
         "layout",
         loro_value!({"hash":hash.to_hex(),"sourceHash":source.to_hex(),"count":count}),

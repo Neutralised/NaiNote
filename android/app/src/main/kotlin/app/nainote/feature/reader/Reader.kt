@@ -181,7 +181,7 @@ private fun Pages(
     }
     val backgrounds = visibleSections.associate { section ->
         val hash = (section.sheets.first() as Page).source.hash
-        section.unitId to key(section.unitId, hash) {
+        section.unitId to key(section.unitId, hash, chapters?.refreshed?.get(section.unitId)) {
             chapterBackground(File(requireNotNull(chapters).directory, "$hash.pdf"), hash,
                 section.sheets.count { it is Page })
         }
@@ -303,11 +303,7 @@ private fun ChapterPaper(page: WritingPage, section: MarkdownSection, background
             background?.missing == true -> {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("底图暂缺，仍可手写")
-                    var confirm by remember(section) { mutableStateOf(false) }
-                    TextButton(enabled = !busy, onClick = {
-                        if (section.stale) confirm = true else actions.start(section)
-                    }) { Text("重新排版") }
-                    if (confirm) ReflowConfirmation(actions, section) { confirm = false }
+                    TextButton(enabled = !busy && !actions.locked, onClick = { actions.start(section) }) { Text("重新排版") }
                 }
                 PaperSurface(page, zoom, ordinal, overlay)
             }

@@ -1,10 +1,10 @@
 import { test, expect, type Page } from '@playwright/test'
 import { resolve } from 'node:path'
-async function blank(page: Page) {
+async function blank(page: Page, title = '线性代数') {
   page.on('pageerror', (e) => console.error(e))
   await page.goto('/')
   await page.getByText('新建空白笔记').click()
-  await page.getByPlaceholder('未命名笔记').fill('线性代数')
+  await page.getByPlaceholder('未命名笔记').fill(title)
   await page.getByText('创建', { exact: true }).click()
   await expect(page.getByText('已保存到本机')).toBeVisible()
 }
@@ -232,7 +232,7 @@ test('continuous scroll shows multiple pages and zoom renders high-res detail la
       (x + dx - r.left) * c.width / r.width, (y - r.top) * c.height / r.height, 1, 1).data[3]
     return [sample(0), sample(50)]
   }, {x,y})
-  await expect.poll(detail).toEqual([255, 255])
+  // Start erasing immediately after scrolling. The new crop must catch up during the gesture.
   await page.getByTitle('局部擦除').click()
   await page.mouse.move(x, y - 40)
   await page.mouse.down()
@@ -334,18 +334,37 @@ test('scrolling away during pen capture releases the editor and allows writing o
   await expect(page.getByTitle('撤销')).toBeEnabled()
 })
 
+async function pauseSave(page: Page, fail: boolean) {
+  await page.evaluate((fail) => {
+    const digest = crypto.subtle.digest.bind(crypto.subtle)
+    crypto.subtle.digest = async (...args) => {
+      crypto.subtle.digest = digest
+      await new Promise<void>((resolve) => window.addEventListener('resume-save', () => resolve(), { once: true }))
+      if (fail) throw Error('save interrupted')
+      return digest(...args)
+    }
+  }, fail)
+  return async () => {
+    await page.evaluate(() => window.dispatchEvent(new Event('resume-save')))
+    if (fail) {
+      await expect(page.getByText('重试保存')).toBeVisible()
+      await expect(page.getByTitle('追加空白页')).toBeDisabled()
+      await page.getByText('重试保存').click()
+    }
+    await expect(page.getByText('已保存到本机')).toBeVisible()
+  }
+}
+
+function twoPixels(page: Page, label = '已保存笔迹') {
+  return page.getByLabel(label).evaluate((c: HTMLCanvasElement) =>
+    [0, 50].map((dy) => c.getContext('2d')!.getImageData(c.width / 2,
+      c.width / 4 + dy * c.width / c.getBoundingClientRect().width, 1, 1).data[3] > 0))
+}
+
 for (const fail of [false, true]) {
   test(`consecutive strokes survive ${fail ? 'a failed save and retry' : 'a slow save'}`, async ({page}) => {
     await blank(page)
-    await page.evaluate((fail) => {
-      const digest = crypto.subtle.digest.bind(crypto.subtle)
-      crypto.subtle.digest = async (...args) => {
-        crypto.subtle.digest = digest
-        await new Promise<void>((resolve) => window.addEventListener('resume-save', () => resolve(), { once: true }))
-        if (fail) throw Error('save interrupted')
-        return digest(...args)
-      }
-    }, fail)
+    const resume = await pauseSave(page, fail)
     const box = (await page.getByLabel('手写画布').boundingBox())!
     const x = box.x + box.width / 2, y = box.y + box.width / 4
     for (const dy of [0, 50]) {
@@ -354,27 +373,71 @@ for (const fail of [false, true]) {
       await page.mouse.move(x + 40, y + dy)
       await page.mouse.up()
     }
-    const pixels = (label: string) => page.getByLabel(label).evaluate((c: HTMLCanvasElement) =>
-      [0, 50].map((dy) => c.getContext('2d')!.getImageData(c.width / 2,
-        c.width / 4 + dy * c.width / c.getBoundingClientRect().width, 1, 1).data[3] > 0))
-    await expect.poll(() => pixels('待保存笔迹')).toEqual([true, true])
-    await page.evaluate(() => window.dispatchEvent(new Event('resume-save')))
-    if (fail) {
-      await expect(page.getByText('重试保存')).toBeVisible()
-      await expect(page.getByTitle('追加空白页')).toBeDisabled()
-      await page.getByText('重试保存').click()
-    }
-    await expect(page.getByText('已保存到本机')).toBeVisible()
-    await expect.poll(() => pixels('已保存笔迹')).toEqual([true, true])
+    await expect.poll(() => twoPixels(page, '待保存笔迹')).toEqual([true, true])
+    await resume()
+    await expect.poll(() => twoPixels(page)).toEqual([true, true])
     await page.reload()
     await page.locator('nav button').click()
-    await expect.poll(() => pixels('已保存笔迹')).toEqual([true, true])
+    await expect.poll(() => twoPixels(page)).toEqual([true, true])
   })
 }
+
+for (const [mode, fail] of [['局部擦除', false], ['整笔擦除', true]] as const) {
+  test(`${mode} preserves gesture order through ${fail ? 'save retry' : 'slow saving'}`, async ({ page }) => {
+    await blank(page)
+    const box = (await page.getByLabel('手写画布').boundingBox())!
+    const x = box.x + box.width / 2, y = box.y + box.width / 4
+    await page.mouse.click(x, y)
+    await page.mouse.click(x, y + 50)
+    await expect.poll(() => twoPixels(page)).toEqual([true, true])
+    await page.getByTitle(mode).click()
+    const resume = await pauseSave(page, fail)
+    await page.mouse.click(x, y)
+    await page.mouse.move(x, y + 30)
+    await page.mouse.down()
+    await page.mouse.move(x, y + 70, { steps: 5 })
+    await page.mouse.up()
+    await resume()
+    await expect.poll(() => twoPixels(page)).toEqual([false, false])
+    await page.getByTitle('撤销').click()
+    await expect.poll(() => twoPixels(page)).toEqual([false, true])
+    await page.getByTitle('重做').click()
+    await expect(page.getByText('已保存到本机')).toBeVisible()
+    await page.reload()
+    await page.locator('nav button').click()
+    await expect.poll(() => twoPixels(page)).toEqual([false, false])
+  })
+}
+
+test('concurrent writing in different tabs preserves every dot after reload', async ({ page, context }) => {
+  const other = await context.newPage()
+  await blank(page, '甲')
+  await blank(other, '乙')
+  const offsets = Array.from({ length: 40 }, (_, i) => (i - 20) * 10)
+  async function write(tab: Page) {
+    const box = (await tab.getByLabel('手写画布').boundingBox())!
+    for (const dx of offsets) await tab.mouse.click(box.x + box.width / 2 + dx, box.y + box.width / 4)
+    await expect(tab.getByText('已保存到本机')).toBeVisible()
+  }
+  await Promise.all([write(page), write(other)])
+  for (const [tab, name] of [[page, '甲'], [other, '乙']] as const) {
+    await tab.reload()
+    await tab.locator('nav button').filter({ hasText: name }).click()
+    const missing = () => tab.getByLabel('已保存笔迹').evaluate((c: HTMLCanvasElement, offsets) => {
+      const scale = c.width / c.getBoundingClientRect().width
+      const ctx = c.getContext('2d')!
+      return offsets.filter((dx) => !ctx.getImageData(c.width / 2 + dx * scale, c.width / 4, 1, 1).data[3])
+    }, offsets)
+    await expect.poll(missing).toEqual([])
+  }
+})
 
 test('page navigation aligns with the reader padding at both widths', async ({page}) => {
   await blank(page)
   for (let i = 0; i < 2; i++) await page.getByTitle('追加空白页').click()
+  await page.getByTitle('上一页').click()
+  await page.locator('.reader').evaluate((pane) => pane.scrollTo(0, pane.scrollHeight))
+  await expect(page.locator('.pager')).toContainText('3 / 3')
   for (const width of [1280, 720]) {
     await page.setViewportSize({width, height: 820})
     await page.getByTitle('上一页').click()

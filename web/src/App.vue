@@ -27,7 +27,8 @@ import {
   Pencil,
 } from 'lucide-vue-next'
 import { connect } from '@host'
-import type { Client, PenEdit, EditResult, Entry, EraseBatch, InkDelta, View, Edit } from './types'
+import type { Client, EditResult, Entry, View } from './types'
+import { useEditor } from './useEditor'
 import { loadPdf, inspect, type Pdf } from './pdf'
 import { argbToCss } from './ink'
 import { argbToHex8, COLOR_SLOTS, loadPalette, savePalette } from './palette'
@@ -36,14 +37,18 @@ import Paper from './Paper.vue'
 const desktop = import.meta.env.MODE === 'desktop'
 const entries = ref<Entry[]>([]),
   current = shallowRef<View>(),
-  pdf = shallowRef<Pdf>(),
-  status = ref('准备本地存储…'),
-  error = ref('')
-const busy = ref(true),
-  retry = ref(false),
-  writing = ref(false),
-  writable = ref(false),
-  sidebar = ref(innerWidth > 850),
+  pdf = shallowRef<Pdf>()
+let client: Client
+const {
+  busy, retry, writing, writable, status, error, disabled, canStart, frozen, pensByPage,
+  run, waitForWork, saveAgain, pen, beginErase,
+} = useEditor(() => client, applyEdit, async () => {
+  await show(await client.retry())
+  entries.value = await readEntries()
+})
+// Showing or clearing an inline error moves the paper and cancels pointer capture.
+const alertMessage = computed<string>((shown) => writing.value ? shown ?? '' : error.value)
+const sidebar = ref(innerWidth > 850),
   query = ref(''),
   ready = ref(false)
 const page = ref(0),
@@ -66,7 +71,7 @@ const validBlankPages = computed(
 )
 const pageEls: (HTMLElement | null)[] = []
 let scrollRaf = 0
-let manualNavUntil = 0
+let navigationTop: number | undefined
 function setPageEl(index: number, el: HTMLElement | null) {
   pageEls[index] = el
 }
@@ -74,8 +79,11 @@ function onReaderScroll() {
   if (scrollRaf) return
   scrollRaf = requestAnimationFrame(() => {
     scrollRaf = 0
-    if (!reader.value || !current.value || performance.now() < manualNavUntil) return
+    if (!reader.value || !current.value) return
     const container = reader.value
+    // Keep the requested page on short sheets, unless the user has scrolled further.
+    if (container.scrollTop === navigationTop) return
+    navigationTop = undefined
     const rect = container.getBoundingClientRect()
     const focusY = rect.top + rect.height * 0.35
     // Slots are ordered vertically. Compare adjacent edges in the gap between pages.
@@ -94,18 +102,6 @@ function onReaderScroll() {
     if (best !== page.value) page.value = best
   })
 }
-const pens = shallowRef<PenEdit[]>([])
-const pensByPage = computed(() => {
-  const groups = new Map<string, PenEdit[]>()
-  for (const pen of pens.value) {
-    const group = groups.get(pen.page)
-    if (group) group.push(pen)
-    else groups.set(pen.page, [pen])
-  }
-  return groups
-})
-const canStart = () => !writing.value && !busy.value && !retry.value && writable.value
-const frozen = computed(() => busy.value || retry.value || writing.value || pens.value.length > 0)
 const trash = ref(false),
   renaming = ref('')
 const selected = computed(() => entries.value.find((n) => n.id === current.value?.entry.id))
@@ -127,11 +123,8 @@ const date = new Intl.DateTimeFormat('zh-CN', {
   hour: '2-digit',
   minute: '2-digit',
 })
-let client: Client,
-  refreshPending = false,
-  activeWork: Promise<void> = Promise.resolve()
-async function list() {
-  entries.value = (await client.list()).sort((a, b) => b.modified - a.modified)
+async function readEntries() {
+  return (await client.list()).sort((a, b) => b.modified - a.modified)
 }
 let checkedPdf = false
 async function verifyPdf(manual = false) {
@@ -172,42 +165,41 @@ async function show(view: View) {
       }
     }
     if (innerWidth <= 850) sidebar.value = false
+    navigationTop = undefined
     reader.value?.scrollTo(0, 0)
   } else page.value = Math.min(page.value, view.pages.length - 1)
   status.value = writable.value ? '已保存到本机' : '只读 · 其他标签页正在编辑'
 }
-async function run(work: () => Promise<void>) {
-  if (frozen.value) return
-  busy.value = true
-  error.value = ''
-  status.value = '正在处理…'
-  const done = Promise.withResolvers<void>()
-  activeWork = done.promise
-  try {
-    await work()
-  } catch (e) {
-    error.value = String(e)
-    retry.value = error.value.includes('SAVE:')
-    status.value = retry.value ? '尚未保存' : '操作失败'
-  } finally {
-    busy.value = false
-    done.resolve()
-  }
-}
+let refreshPending = false
+let refreshing = false
 watch(frozen, (locked) => {
-  if (!locked && refreshPending) refresh()
+  if (!locked && refreshPending) void refresh()
 })
-function refresh() {
-  if (frozen.value) {
-    refreshPending = true
+async function refresh() {
+  refreshPending = true
+  if (frozen.value || refreshing) return
+  refreshPending = false
+  const id = current.value?.entry.id
+  if (id && !client.writable) {
+    await run(async () => {
+      entries.value = await readEntries()
+      await show(await client.open(id))
+    })
     return
   }
-  refreshPending = false
-  void run(async () => {
-    await list()
-    if (current.value && !client.writable) await show(await client.open(current.value.entry.id))
-    else status.value = current.value ? '已保存到本机' : '仅本机'
-  })
+  // Reading the catalog must not block pointer input or overwrite a newer local edit.
+  refreshing = true
+  const before = entries.value
+  try {
+    const next = await readEntries()
+    if (frozen.value || entries.value !== before) refreshPending = true
+    else entries.value = next
+  } catch (e) {
+    if (!retry.value) error.value = String(e)
+  } finally {
+    refreshing = false
+    if (refreshPending) void refresh()
+  }
 }
 function open(id: string) {
   if (id === current.value?.entry.id) return
@@ -278,7 +270,7 @@ async function pick() {
   const selected = file.value?.files?.[0]
   file.value!.value = ''
   if (!selected) return
-  while (busy.value) await activeWork
+  await waitForWork()
   create(selected)
 }
 function newNote() {
@@ -300,7 +292,7 @@ function submit() {
   if (!renaming.value) return create()
   void run(async () => {
     await client.change({ type: 'rename', id: renaming.value, title: title.value })
-    await list()
+    entries.value = await readEntries()
     status.value = '已保存到本机'
   })
 }
@@ -317,24 +309,14 @@ function takeover() {
 function toggleTrash(n: Entry) {
   void run(async () => {
     await client.change({ type: 'trash', id: n.id, trashed: !n.trashed })
-    await list()
+    entries.value = await readEntries()
     if (n.id === current.value?.entry.id) await home()
     status.value = '已保存到本机'
-  })
-}
-async function saveAgain() {
-  if (writing.value || !retry.value) return
-  if (pens.value.length) return drainPens()
-  retry.value = false
-  await run(async () => {
-    await show(await client.retry())
-    await list()
   })
 }
 function go(n: number) {
   if (writing.value || !current.value || n < 0 || n >= current.value.pages.length) return
   page.value = n
-  manualNavUntil = performance.now() + 200
   void nextTick(() => {
     const el = pageEls[n]
     if (el && reader.value) {
@@ -342,6 +324,7 @@ function go(n: number) {
       const offset = el.getBoundingClientRect().top - pane.getBoundingClientRect().top
       const padding = parseFloat(getComputedStyle(pane).paddingTop)
       pane.scrollTo({ top: pane.scrollTop + offset - pane.clientTop - padding, behavior: 'instant' })
+      navigationTop = pane.scrollTop
     }
   })
 }
@@ -372,60 +355,12 @@ async function applyEdit(result: EditResult) {
   ]
   status.value = '已保存到本机'
 }
-// Only the head may have been applied to the replica. Retry its persistence, never its edit.
-async function drainPens() {
-  let persistOnly = retry.value
-  retry.value = false
-  error.value = ''
-  while (pens.value.length) {
-    status.value = '保存中…'
-    let result: EditResult
-    try {
-      result = persistOnly ? await client.retry() : await client.edit(pens.value[0])
-    } catch (e) {
-      error.value = String(e)
-      if (error.value.includes('SAVE:')) {
-        retry.value = true
-        status.value = '尚未保存'
-        return
-      }
-      pens.value = pens.value.slice(1)
-      status.value = '操作失败'
-      continue
-    }
-    persistOnly = false
-    pens.value = pens.value.slice(1)
-    await applyEdit(result)
-  }
-}
-function edit(action: Edit) {
+function edit(type: 'undo' | 'redo' | 'add') {
   if (!writable.value) return
-  if (action.type === 'pen') {
-    pens.value = [...pens.value, action]
-    if (pens.value.length === 1 && !retry.value) void drainPens()
-    return
-  }
   void run(async () => {
-    await applyEdit(await client.edit(action))
-    if (action.type === 'add') go(current.value!.pages.length - 1)
+    await applyEdit(await client.edit({ type }))
+    if (type === 'add') go(current.value!.pages.length - 1)
   })
-}
-async function erasePreview(batch: EraseBatch): Promise<InkDelta[]> {
-  if (!writable.value || busy.value || retry.value) return []
-  try {
-    return await client.erasePreview(batch)
-  } catch (e) {
-    error.value = String(e)
-    return []
-  }
-}
-async function cancelErase(): Promise<InkDelta[]> {
-  try {
-    return await client.cancelErase()
-  } catch (e) {
-    error.value = String(e)
-    return []
-  }
 }
 async function home() {
   await client.close()
@@ -445,7 +380,7 @@ function key(e: KeyboardEvent) {
     return
   if ((e.ctrlKey || e.metaKey) && ['z', 'y'].includes(e.key.toLowerCase())) {
     e.preventDefault()
-    edit({ type: e.shiftKey || e.key === 'y' ? 'redo' : 'undo' })
+    edit(e.shiftKey || e.key === 'y' ? 'redo' : 'undo')
   } else if (e.key === 'PageDown' || e.key === 'PageUp') {
     e.preventDefault()
     go(page.value + (e.key === 'PageDown' ? 1 : -1))
@@ -466,7 +401,7 @@ onMounted(async () => {
         status.value = '当前标签页只读'
       },
     })
-    await list()
+    entries.value = await readEntries()
     ready.value = true
     status.value = '仅本机'
   } catch (e) {
@@ -555,15 +490,15 @@ onUnmounted(() => {
           </button>
         </template>
         <div class="status">
-          <Check v-if="current && writable && !busy && !retry && !pens.length && !error" />
+          <Check v-if="current && writable && !frozen && !error" />
           {{ status }}
         </div>
         <button v-if="current && !writable" class="primary" :disabled="frozen" @click="takeover">
           在此页编辑
         </button>
       </header>
-      <div role="alert" v-if="error">
-        {{ error }}
+      <div role="alert" v-if="alertMessage">
+        {{ alertMessage }}
         <button v-if="retry" :disabled="writing" @click="saveAgain">重试保存</button>
         <button v-else @click="error = ''"><X /></button>
       </div>
@@ -643,10 +578,10 @@ onUnmounted(() => {
       <template v-else>
         <div class="bar">
           <fieldset :disabled="frozen || !writable">
-            <button title="撤销" :disabled="!current.undo" @click="edit({ type: 'undo' })">
+            <button title="撤销" :disabled="!current.undo" @click="edit('undo')">
               <Undo2 />
             </button>
-            <button title="重做" :disabled="!current.redo" @click="edit({ type: 'redo' })">
+            <button title="重做" :disabled="!current.redo" @click="edit('redo')">
               <Redo2 />
             </button>
             <i />
@@ -708,7 +643,7 @@ onUnmounted(() => {
               </label>
             </template>
             <i />
-            <button title="追加空白页" @click="edit({ type: 'add' })"><FilePlus2 /></button>
+            <button title="追加空白页" @click="edit('add')"><FilePlus2 /></button>
           </fieldset>
         </div>
         <div
@@ -740,15 +675,14 @@ onUnmounted(() => {
                 :eraser-diameter="eraserDiameter"
                 :zoom="zoom"
                 :reader-el="reader"
-                :disabled="busy || retry || !writable"
+                :disabled="disabled"
                 :can-start="canStart"
                 :pens="pensByPage.get(p.id)"
                 @pdf-error="verifyPdf()"
                 :tool="tool"
-                :erase-preview="erasePreview"
-                :cancel-erase="cancelErase"
+                :begin-erase="beginErase"
                 @drawing="writing = $event"
-                @edit="edit"
+                @pen="pen"
                 @jump="(idx) => go(current!.pages.findIndex((s) => s.pdf === idx))"
               />
             </div>

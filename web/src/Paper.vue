@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { nextTick, ref, watch, onMounted, onUnmounted } from 'vue'
-import type { Edit, PenEdit, EraseBatch, InkDelta, Point, Sheet } from './types'
+import type { PenEdit, EraseBatch, InkDelta, Point, Sheet } from './types'
+import type { useEditor } from './useEditor'
 import {
   buildStroke,
   clearCanvas,
@@ -29,10 +30,9 @@ const props = defineProps<{
   disabled: boolean
   canStart: () => boolean
   pens?: PenEdit[]
-  erasePreview: (batch: EraseBatch) => Promise<InkDelta[]>
-  cancelErase: () => Promise<InkDelta[]>
+  beginErase: ReturnType<typeof useEditor>['beginErase']
 }>()
-const emit = defineEmits<{ edit: [Edit]; drawing: [boolean]; jump: [number]; pdfError: [] }>()
+const emit = defineEmits<{ pen: [PenEdit]; drawing: [boolean]; jump: [number]; pdfError: [] }>()
 
 const surface = ref<HTMLDivElement>(),
   back = ref<HTMLCanvasElement>(),
@@ -66,7 +66,6 @@ type CropMetrics = {
 
 let renderedStrokes: CachedStroke[] = []
 let strokeIndex = new Map<string, number>()
-let committing = false
 let previewDirty = false
 let detailTimer: number | undefined
 let detailAbort: AbortController | undefined
@@ -74,7 +73,7 @@ let lastDetailCrop: CropMetrics | null = null
 
 const resize = new ResizeObserver(([box]) => {
   cancelIfMoved()
-  if (!gesture && !committing) width.value = box.contentRect.width
+  if (!gesture) width.value = box.contentRect.width
 })
 let visibilityObserver: IntersectionObserver | undefined
 
@@ -307,10 +306,7 @@ function hideDetail() {
 
 function scheduleDetail(delay = 120) {
   cancelDetail()
-  if (!needsHighResDetail(width.value) || !surface.value || gesture) {
-    if (!needsHighResDetail(width.value)) hideDetail()
-    return
-  }
+  if (!needsHighResDetail(width.value)) return hideDetail()
   if (delay <= 0) {
     void renderDetail()
     return
@@ -322,7 +318,7 @@ function scheduleDetail(delay = 120) {
 }
 
 async function renderDetail() {
-  if (!needsHighResDetail(width.value) || !surface.value || gesture) return
+  if (!needsHighResDetail(width.value) || !surface.value) return
   const crop = computeViewportCrop(surface.value.getBoundingClientRect(), 32, 4096)
   if (!crop) {
     hideDetail()
@@ -352,8 +348,11 @@ async function renderDetail() {
         detailPdf.value,
         abort.signal,
       )
-    } catch {
-      // Ignore cancelled crop renders; base PDF remains visible underneath.
+    } catch (e) {
+      if (abort.signal.aborted) return
+      hideDetail()
+      warning.value = '高清底图渲染失败 · ' + e
+      emit('pdfError')
     }
   }
 }
@@ -407,16 +406,11 @@ type EraseGesture = {
   pointer: number
   rect: DOMRect
   vp: PreviewViewport
-  page: string
-  partial: boolean
-  radius: number
-  window: [number, number, number, number] | undefined
-  pending: Point[]
-  last: Point | undefined
-  prevFlushed: Point | undefined
+  batch: EraseBatch
+  eraser: ReturnType<typeof props.beginErase>
+  prevFlushed?: Point
   raf: number
-  inflight: Promise<void> | undefined
-  started: boolean
+  inflight: boolean
 }
 type Gesture = PenGesture | EraseGesture
 
@@ -454,35 +448,25 @@ function scheduleEraseFlush(g: EraseGesture) {
   if (g.raf || g.inflight) return
   g.raf = requestAnimationFrame(() => {
     g.raf = 0
-    void flushErase(g)
+    const samples = g.batch.samples
+    g.batch.samples = []
+    const hintSamples = g.prevFlushed ? [g.prevFlushed, ...samples] : samples
+    g.prevFlushed = samples[samples.length - 1]
+    g.inflight = true
+    g.eraser.preview({ ...g.batch, samples }, (deltas) => {
+      applyDeltas(deltas, g.batch.partial ? { samples: hintSamples, radius: g.batch.radius } : undefined)
+      g.inflight = false
+      if (gesture === g && g.batch.samples.length) scheduleEraseFlush(g)
+    })
   })
 }
 
-async function flushErase(g: EraseGesture) {
-  if (gesture !== g || !g.pending.length) return
-  const samples = g.pending.splice(0, g.pending.length)
-  const hintSamples = g.prevFlushed ? [g.prevFlushed, ...samples] : samples
-  g.prevFlushed = samples[samples.length - 1]
-  g.started = true
-  const run = (async () => {
-    const deltas = await props.erasePreview({
-      page: g.page,
-      samples,
-      partial: g.partial,
-      radius: g.radius,
-      window: g.window,
-    })
-    applyDeltas(deltas, g.partial ? { samples: hintSamples, radius: g.radius } : undefined)
-  })()
-  g.inflight = run
-  try {
-    await run
-  } finally {
-    if (g.inflight === run) g.inflight = undefined
-  }
-  if (gesture === g && g.pending.length) {
-    scheduleEraseFlush(g)
-  }
+function restoreInk(g: EraseGesture) {
+  if (gesture === g) endGesture(g)
+  if (!near.value) return
+  syncStrokes(props.page.ink, [])
+  redrawInk()
+  if (lastDetailCrop) paintDetailInk(lastDetailCrop)
 }
 
 function preparePreviewViewport(rect: DOMRect): PreviewViewport {
@@ -517,7 +501,6 @@ function penHover(e: PointerEvent, inside: boolean) {
 function start(e: PointerEvent) {
   if (
     gesture ||
-    committing ||
     !props.canStart() ||
     e.button !== 0 ||
     e.pointerType === 'touch' ||
@@ -548,22 +531,23 @@ function start(e: PointerEvent) {
     }
   } else {
     // Keep detail-layer active at 1:1 native DPR during erasing; applyDeltas repairs detailInk directly.
-    gesture = {
+    const g: EraseGesture = {
       type: 'erase',
       pointer: e.pointerId,
       rect,
       vp,
-      page,
-      partial: props.tool === 'partial',
-      radius: props.eraserDiameter / 2 / rect.width,
-      window: eraseWindow(rect),
-      pending: [],
-      last: undefined,
-      prevFlushed: undefined,
+      batch: {
+        page,
+        partial: props.tool === 'partial',
+        radius: props.eraserDiameter / 2 / rect.width,
+        window: eraseWindow(rect),
+        samples: [],
+      },
+      eraser: props.beginErase(() => restoreInk(g)),
       raf: 0,
-      inflight: undefined,
-      started: false,
+      inflight: false,
     }
+    gesture = g
   }
   emit('drawing', true)
   sample(e)
@@ -611,45 +595,29 @@ function sample(e: PointerEvent) {
     for (const p of list) {
       const x = (p.clientX - rect.left) / rect.width
       const y = (p.clientY - rect.top) / rect.width
-      const pt: Point = [x, y, pressureOf(p)]
-      gesture.pending.push(pt)
-      gesture.last = pt
+      gesture.batch.samples.push([x, y, pressureOf(p)])
       lastX = x
       lastY = y
     }
     previewDirty = true
-    drawEraserCursor(c, lastX, lastY, gesture.radius, rect.width, vp.fullW, vp.cropX, vp.cropY)
+    drawEraserCursor(c, lastX, lastY, gesture.batch.radius, rect.width, vp.fullW, vp.cropX, vp.cropY)
     scheduleEraseFlush(gesture)
   }
+}
+
+function endGesture(g: Gesture) {
+  gesture = undefined
+  if (g.type === 'erase' && g.raf) cancelAnimationFrame(g.raf)
+  clearPreview()
+  emit('drawing', false)
 }
 
 function cancel(e?: PointerEvent) {
   if (!gesture || (e && gesture.pointer !== e.pointerId)) return
   const g = gesture
-  gesture = undefined
-  if (g.type === 'erase' && g.raf) {
-    cancelAnimationFrame(g.raf)
-    g.raf = 0
-  }
-  clearPreview()
+  endGesture(g)
   if (surface.value) width.value = surface.value.getBoundingClientRect().width
-  if (g.type === 'erase' && (g.started || g.inflight)) {
-    committing = true
-    void (async () => {
-      try {
-        await g.inflight
-        const deltas = await props.cancelErase()
-        applyDeltas(deltas)
-      } finally {
-        committing = false
-        emit('drawing', false)
-        scheduleDetail()
-      }
-    })()
-  } else {
-    emit('drawing', false)
-    scheduleDetail()
-  }
+  if (g.type === 'erase' && g.prevFlushed) g.eraser.cancel(applyDeltas)
 }
 
 function finish(e: PointerEvent) {
@@ -657,12 +625,12 @@ function finish(e: PointerEvent) {
   sample(e)
   if (!gesture) return
   const g = gesture
-  gesture = undefined
   if (g.type === 'pen') {
+    gesture = undefined
     if (props.pens?.length) clearPreview()
     else held.value = true
     emit('drawing', false)
-    emit('edit', {
+    emit('pen', {
       type: 'pen',
       page: g.page,
       samples: g.samples,
@@ -670,36 +638,8 @@ function finish(e: PointerEvent) {
       width: g.width,
     })
   } else {
-    if (g.raf) {
-      cancelAnimationFrame(g.raf)
-      g.raf = 0
-    }
-    clearPreview()
-    committing = true
-    void (async () => {
-      try {
-        await g.inflight
-        const samples = g.pending.length ? g.pending : g.last ? [g.last] : []
-        committing = false
-        emit('drawing', false)
-        if (samples.length) {
-          emit('edit', {
-            type: 'erase',
-            page: g.page,
-            samples,
-            partial: g.partial,
-            radius: g.radius,
-            window: g.window,
-          })
-        } else {
-          scheduleDetail()
-        }
-      } catch {
-        committing = false
-        emit('drawing', false)
-        scheduleDetail()
-      }
-    })()
+    endGesture(g)
+    g.eraser.finish(g.batch)
   }
 }
 </script>

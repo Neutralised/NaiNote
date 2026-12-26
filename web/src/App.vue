@@ -31,7 +31,7 @@ import {
   ArrowDown,
 } from 'lucide-vue-next'
 import { connect } from '@host'
-import type { Client, Edit, EditResult, Entry, View } from './types'
+import type { Client, Edit, EditResult, Entry, Ink, View } from './types'
 import { useEditor } from './useEditor'
 import { loadPdf, inspect, type Pdf } from './pdf'
 import { argbToCss } from './ink'
@@ -117,6 +117,10 @@ function onReaderWheel(e: WheelEvent) {
   const step = e.deltaY < 0 ? 25 : -25
   zoom.value = Math.min(400, Math.max(50, zoom.value + step))
 }
+function inkLabel(ink: Ink[]) {
+  const visible = ink.reduce((count, stroke) => count + Number(stroke.paths.length > 0), 0)
+  return visible ? `· ${visible} 笔` : ''
+}
 function rotateCurrent() {
   const p = current.value?.pages[page.value]
   if (!p) return
@@ -165,13 +169,13 @@ async function verifyPdf(manual = false) {
   }
 }
 async function show(view: View) {
+  const selectedId = current.value?.pages[page.value]?.id
   const changed = current.value?.entry.id !== view.entry.id
   pageEls.length = view.pages.length
   current.value = view
   writable.value = client.writable
   if (changed) {
     clearThumbCache()
-    navigationTop = undefined
     page.value = 0
     zoom.value = 100
     pagePanel.value = false
@@ -196,7 +200,6 @@ async function show(view: View) {
   } else {
     // A delete can clamp scrollTop before the next scroll event. Keep the selected
     // sheet by identity, or navigate to its neighbour when that sheet disappeared.
-    const selectedId = prevView?.pages[page.value]?.id
     if (!view.pages.length) page.value = 0
     else if (view.pages[page.value]?.id !== selectedId) {
       const index = view.pages.findIndex((p) => p.id === selectedId)
@@ -785,7 +788,7 @@ onUnmounted(() => {
                     <small>
                       {{ p.pdf !== null ? `PDF P.${p.pdf + 1}` : '空白页' }}
                       {{ p.rotation ? `· ${p.rotation}°` : '' }}
-                      {{ p.ink.length ? `· ${p.ink.length} 笔` : '' }}
+                      {{ inkLabel(p.ink) }}
                     </small>
                   </div>
                 </button>

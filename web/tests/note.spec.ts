@@ -1139,3 +1139,39 @@ test('empty C++ fence remains editable after folding and reopening', async ({pag
   await expect(code).toHaveAttribute('data-language', 'c++')
   await expect(code).toHaveText(value)
 })
+
+test('handwriting retains the editor code background and keyword colors across pages', async ({page}) => {
+  await blank(page)
+  await page.getByText('＋ 篇首批注').click()
+  const area = page.getByLabel('即时编辑正文')
+  await area.focus()
+  const lines = 'using namespace std;\n\treturn 0; // 中文注释\n'.repeat(23)
+  await page.keyboard.insertText('```cpp\n' + lines + 'return 1;\n```')
+  const style = await area.locator('.fenced').evaluate(el => {
+    const css = getComputedStyle(el)
+    return [css.backgroundColor, css.getPropertyValue('--code-keyword')].map(color => {
+      const ctx = document.createElement('canvas').getContext('2d')!
+      ctx.fillStyle = color
+      ctx.fillRect(0,0,1,1)
+      return [...ctx.getImageData(0,0,1,1).data].slice(0,3)
+    })
+  })
+  await page.getByText('切换到手写').click()
+  const sheets = page.locator('.fixed-page')
+  await expect(sheets).toHaveCount(2,{timeout:15000})
+  for (const sheet of await sheets.all()) {
+    await sheet.scrollIntoViewIfNeeded()
+    await expect.poll(() => sheet.locator('canvas').first().evaluate((c: HTMLCanvasElement, colors) => {
+      if (!c.width || !c.height) return false
+      const pixels = c.getContext('2d')!.getImageData(0,0,c.width,c.height).data
+      return colors.every(rgb => {
+        let count = 0
+        for (let i = 0; i < pixels.length; i += 4) {
+          if (Math.abs(pixels[i] - rgb[0]) < 5 && Math.abs(pixels[i+1] - rgb[1]) < 5 &&
+            Math.abs(pixels[i+2] - rgb[2]) < 5 && ++count > 10) return true
+        }
+        return false
+      })
+    }, style)).toBe(true)
+  }
+})

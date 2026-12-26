@@ -10,6 +10,11 @@ export default defineConfig(({ mode }) => ({
     {
       name: 'pdf-resources',
       buildStart() {
+        this.emitFile({
+          type: 'asset',
+          fileName: 'RobotoMono-OFL.txt',
+          source: readFileSync('node_modules/@expo-google-fonts/roboto-mono/LICENSE_FONT'),
+        })
         if (mode === 'android') {
           this.emitFile({
             type: 'asset',

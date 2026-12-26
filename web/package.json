@@ -25,6 +25,7 @@
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.44.5",
     "@expo-google-fonts/noto-sans-sc": "0.4.4",
+    "@expo-google-fonts/roboto-mono": "^0.4.2",
     "@lezer/cpp": "^1.1.6",
     "@lezer/highlight": "^1.2.5",
     "@lezer/javascript": "^1.5.8",

@@ -1,5 +1,6 @@
 import PDFDocument from 'pdfkit'
 import svgToPdf from '@pdfmake/svg-to-pdfkit'
+import { codeStyle as code, highlightCode } from './markdown/code'
 import { typeset } from './math'
 import { buildStroke, draw, pageSpace } from './ink'
 import type { Paragraph } from './types'
@@ -16,10 +17,11 @@ type Box = {
   paint: (x: number, baseline: number) => void
 }
 
-// All dimensions are PDF points. Keep only the pending line, never a page bitmap.
-async function layout(blocks: Paragraph[], font: ArrayBuffer) {
+// All dimensions are PDF points. Buffer at most one page of code or a single line of prose.
+async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer) {
   const doc = new PDFDocument({ size: [595, 842], margin: 0, font: '' })
-  doc.font(new Uint8Array(font))
+  doc.registerFont('body', new Uint8Array(font)).font('body')
+  if (mono) doc.registerFont('mono', new Uint8Array(mono))
   const chunks: Uint8Array<ArrayBuffer>[] = []
   doc.on('data', (chunk) => chunks.push(chunk))
   let count = 1
@@ -73,15 +75,19 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer) {
             doc
               .rect(x, baseline - size, advance, size * 1.3)
               .fill(attrs.code ? '#eef3f3' : '#fff0ab')
-          doc.fillColor(color).strokeColor(color).lineWidth(0.36).text(token, x, baseline, {
-            lineBreak: false,
-            baseline: 'alphabetic',
-            oblique: !!attrs.italic,
-            fill: true,
-            stroke: !!attrs.bold || heading,
-            underline: !!attrs.link,
-            strike: !!attrs.strikethrough,
-          })
+          doc
+            .fillColor(color)
+            .strokeColor(color)
+            .lineWidth(0.36)
+            .text(token, x, baseline, {
+              lineBreak: false,
+              baseline: 'alphabetic',
+              oblique: !!attrs.italic,
+              fill: true,
+              stroke: !!attrs.bold || heading,
+              underline: !!attrs.link,
+              strike: !!attrs.strikethrough,
+            })
         },
       })
       run = ''
@@ -108,6 +114,109 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer) {
       } else append(token)
     }
     commit()
+  }
+  function codeBlock(value: string, language: string) {
+    const pt = 0.75,
+      inset = (code.insetX + 1) * pt,
+      pad = (code.insetY + 1) * pt
+    const step = code.leading * pt,
+      label = (code.gap + code.labelHeight) * pt
+    const left = margin + indent,
+      w = width - indent,
+      limit = w - inset * 2
+    const cell = doc
+      .font('mono')
+      .fontSize(code.size * pt)
+      .widthOfString(' ')
+    type Run = { x: number; text: string; font: string; color: string }
+    let rows: Run[][] = [[]],
+      x = 0
+    y += 3
+    // Keep the language tag with the last row. Page breaks never bisect text.
+    reserve(2 * pad + step + label)
+    function paint(last: boolean) {
+      const height = 2 * pad + rows.length * step
+      doc
+        .lineWidth(pt)
+        .roundedRect(left, y, w, height, code.radius * pt)
+        .fillAndStroke(code.background, code.border)
+      doc.fontSize(code.size * pt)
+      for (const [i, row] of rows.entries()) {
+        for (const run of row) {
+          doc
+            .font(run.font)
+            .fillColor(run.color)
+            .text(run.text, left + inset + run.x, y + pad + (i + 0.73) * step, {
+              lineBreak: false,
+              baseline: 'alphabetic',
+            })
+        }
+      }
+      y += height
+      if (last) {
+        const tag = language || '纯文本',
+          tw = code.labelWidth * pt,
+          th = code.labelHeight * pt
+        const tx = left + w - tw
+        y += code.gap * pt
+        doc.roundedRect(tx, y + pt, tw, th, 3).fill('#ced4d5')
+        doc.roundedRect(tx, y, tw, th, 3).fillAndStroke(code.background, code.labelBorder)
+        doc
+          .font(/[^ -~]/.test(tag) ? 'body' : 'mono')
+          .fontSize(code.labelSize * pt)
+          .fillColor(code.label)
+        doc.text(tag, tx + 6, y + th * 0.67, {
+          baseline: 'alphabetic',
+          width: tw - 12,
+          height: th,
+          align: 'center',
+          ellipsis: true,
+        })
+        y += th
+      }
+    }
+    function newline() {
+      if (y + pad * 2 + (rows.length + 1) * step + label > bottom) {
+        paint(false)
+        doc.addPage()
+        y = margin
+        rows = []
+      }
+      rows.push([])
+      x = 0
+    }
+    function append(part: string, color: string) {
+      for (const char of part) {
+        if (char === '\n') {
+          newline()
+          continue
+        }
+        if (char === '\t') {
+          gap = true
+          x = (Math.floor(x / (code.tabs * cell) + 1e-6) + 1) * code.tabs * cell
+          continue
+        }
+        const font = char.charCodeAt(0) < 128 ? 'mono' : 'body'
+        const advance = font === 'mono' ? cell : doc.font('body').widthOfString(char)
+        if (x + advance > limit) newline()
+        const row = rows[rows.length - 1]
+        const prev = row.at(-1)
+        if (prev && prev.font === font && prev.color === color && !gap) prev.text += char
+        else row.push({ x, text: char, font, color })
+        gap = false
+        x += advance
+      }
+    }
+    let cursor = 0,
+      gap = false
+    highlightCode(value, language, (from, to, cls) => {
+      append(value.slice(cursor, from), code.foreground)
+      append(value.slice(from, to), code[cls])
+      cursor = to
+    })
+    append(value.slice(cursor), code.foreground)
+    paint(true)
+    doc.font('body')
   }
   function equation(tex: string, display: boolean) {
     if (display) flush()
@@ -153,10 +262,10 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer) {
   for (const block of blocks) {
     const { style, kind } = block
     heading = !!style.level
-    size = style.level ? (30 - 2 * style.level) * 0.75 : kind === 'codeBlock' ? 10 : 12
+    size = style.level ? (30 - 2 * style.level) * 0.75 : 12
     indent = Math.min(150, (style.depth ?? 0) * 16 + (style.quoteDepth ? 16 : 0))
     if (kind === 'mathBlock') equation(block.text, true)
-    else if (kind === 'codeBlock') text(block.text.replaceAll('\t', '    '), { code: true })
+    else if (kind === 'codeBlock') codeBlock(block.text, style.language ?? '')
     else if (kind === 'textBlock') {
       if (style.listKind)
         text(
@@ -240,7 +349,7 @@ async function picture(b: Paragraph) {
 }
 self.onmessage = async ({ data }) => {
   try {
-    const result = await layout(data.blocks, data.font)
+    const result = await layout(data.blocks, data.font, data.mono)
     self.postMessage(result, { transfer: [result.pdf] })
   } catch (error) {
     self.postMessage({ error: String(error) })

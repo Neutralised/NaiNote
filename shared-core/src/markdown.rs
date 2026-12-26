@@ -520,6 +520,10 @@ fn project(unit: &LoroMap, mut removed: Option<&mut Vec<Removed>>) -> Result<Vec
 fn fingerprint(blocks: &[Block]) -> Result<crate::AssetHash> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
+    // Existing ink stays on the published PDF until the user confirms a reflow.
+    if blocks.iter().any(|block| block.kind == "codeBlock") {
+        hash.update(b"code-layout:1\n");
+    }
     for block in blocks {
         let spans = block
             .spans

@@ -22,6 +22,46 @@ const languages = new Map([
   ['python', python],
 ])
 
+// CSS pixels. The fixed-page renderer converts these to PDF points.
+export const codeStyle = {
+  background: '#f8f8f9',
+  border: '#e3e8ed',
+  foreground: '#1c222a',
+  keyword: '#9907ac',
+  string: '#166749',
+  value: '#2043bc',
+  comment: '#626e80',
+  label: '#384646',
+  labelBorder: '#edf0f2',
+  size: 16,
+  leading: 25.6,
+  insetX: 14,
+  insetY: 10,
+  radius: 5,
+  labelSize: 14,
+  labelWidth: 140,
+  labelHeight: 29,
+  gap: 6,
+  tabs: 4,
+}
+export const codeVariables = Object.fromEntries(
+  Object.entries(codeStyle).map(([key, value]) => [
+    '--code-' + key,
+    typeof value === 'number' && key !== 'tabs' ? value + 'px' : value,
+  ]),
+)
+
+type Token = 'keyword' | 'string' | 'value' | 'comment'
+export function highlightCode(
+  value: string,
+  language: string,
+  emit: (from: number, to: number, cls: Token) => void,
+) {
+  const parser = languages.get(language.trim().toLowerCase())
+  if (parser)
+    highlightTree(parser.parse(value), tokens, (from, to, cls) => emit(from, to, cls as Token))
+}
+
 // Paint ranges without splitting the editable text into spans at every token.
 export function codeColors() {
   const painted = new Map<Text, { language: string; value: string; ranges: [Highlight, Range][] }>()
@@ -42,12 +82,11 @@ export function codeColors() {
     }
     for (const block of root.querySelectorAll<HTMLElement>('.fenced')) {
       const language = block.dataset.language ?? ''
-      const parser = languages.get(language.trim().toLowerCase())
       const text = block.firstChild
-      if (!parser || !(text instanceof Text) || painted.has(text)) continue
+      if (!(text instanceof Text) || painted.has(text)) continue
       const ranges: [Highlight, Range][] = []
       painted.set(text, { language, value: text.data, ranges })
-      highlightTree(parser.parse(text.data), tokens, (from, to, cls) => {
+      highlightCode(text.data, language, (from, to, cls) => {
         const key = 'nn-' + cls
         let layer = CSS.highlights.get(key)
         if (!layer) CSS.highlights.set(key, (layer = new Highlight()))

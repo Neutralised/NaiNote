@@ -23,6 +23,9 @@ importers:
       '@expo-google-fonts/noto-sans-sc':
         specifier: 0.4.4
         version: 0.4.4
+      '@expo-google-fonts/roboto-mono':
+        specifier: ^0.4.2
+        version: 0.4.2
       '@lezer/cpp':
         specifier: ^1.1.6
         version: 1.1.6
@@ -301,6 +304,9 @@ packages:
 
   '@expo-google-fonts/noto-sans-sc@0.4.4':
     resolution: {integrity: sha512-LF4+p6xdtgUArufW0K+l9/FeDiXrW8FcEkEbOPIUC5ZnPupeFVA6yY9qCZ0sBrdAeLdlusDhv0R7q2x3onXo3w==}
+
+  '@expo-google-fonts/roboto-mono@0.4.2':
+    resolution: {integrity: sha512-TkWqMKicHKbWclt3dZuzHgBXE4OZgenz+Bp8XT26/wKcWvUXnzGvS7C140QYCsq+CKZsa+0JTZppq2Wfyx0SCQ==}
 
   '@jridgewell/sourcemap-codec@1.6.0':
     resolution: {integrity: sha512-T7jf+5zgsZHwNJ4lvQ7/aezbyk0nNX+zJVWpmHA7VYsEx7a7qr5Rg5IbtJFqkgze5Y2sruq1RUY8Q837Od7iFw==}
@@ -1197,6 +1203,8 @@ snapshots:
     optional: true
 
   '@expo-google-fonts/noto-sans-sc@0.4.4': {}
+
+  '@expo-google-fonts/roboto-mono@0.4.2': {}
 
   '@jridgewell/sourcemap-codec@1.6.0': {}
 

@@ -61,7 +61,7 @@ async function switchMode(rebuild = false) {
   if (
     props.client.writable &&
     stale.value &&
-    !confirm('原稿已修改。重新排版会保留原页码和坐标的笔迹，文字位置可能变化。继续排版？')
+    !confirm('原稿或排版规则已更新。重新排版会保留原页码和坐标的笔迹，文字位置可能变化。继续排版？')
   )
     return
   issue.value = ''
@@ -130,7 +130,7 @@ async function switchMode(rebuild = false) {
   </div>
   <p v-if="issue" role="status">{{ issue }}</p>
   <template v-if="active">
-    <p v-if="stale" role="status">当前手写页沿用上次排版，原稿已有修改。</p>
+    <p v-if="stale" role="status">当前手写页沿用上次排版，原稿或排版规则已更新。</p>
     <p v-if="missing" role="alert">
       {{ client.writable ? '底图暂缺，仍可手写。' : '底图暂缺，仅显示笔迹。'
       }}<button v-if="client.writable" :disabled="busy || pending" @click="switchMode(true)">

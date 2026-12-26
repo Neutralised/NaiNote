@@ -1,3 +1,4 @@
+import monoUrl from '@expo-google-fonts/roboto-mono/400Regular/RobotoMono_400Regular.ttf?url'
 import fontUrl from '@expo-google-fonts/noto-sans-sc/400Regular/NotoSansSC_400Regular.ttf?url'
 import type { Paragraph, Client } from './types'
 import { toRaw } from 'vue'
@@ -7,9 +8,15 @@ export async function layoutChapter(
   image: Client['image'],
   signal: AbortSignal,
 ) {
-  const response = await fetch(fontUrl, { signal })
-  if (!response.ok) throw Error('离线字体不可用')
-  const font = await response.arrayBuffer()
+  async function loadFont(url: string) {
+    const response = await fetch(url, { signal })
+    if (!response.ok) throw Error('离线字体不可用')
+    return response.arrayBuffer()
+  }
+  const [font, mono] = await Promise.all([
+    loadFont(fontUrl),
+    blocks.some((b) => b.kind === 'codeBlock') ? loadFont(monoUrl) : undefined,
+  ])
   if (signal.aborted) throw signal.reason
   const worker = new Worker(new URL('./layout.worker.ts', import.meta.url), {
     type: 'module',
@@ -31,7 +38,7 @@ export async function layoutChapter(
             reject(Error('图片原件不可用，请恢复后再试'))
           }
         }
-        worker.postMessage({ blocks: toRaw(blocks), font }, [font])
+        worker.postMessage({ blocks: toRaw(blocks), font, mono }, mono ? [font, mono] : [font])
       },
     )
   } finally {

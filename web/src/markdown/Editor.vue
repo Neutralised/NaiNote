@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import type { Client, Intent, Paragraph } from '../types'
+import { codeVariables } from './code'
 import Menu from './Menu.vue'
 import {
   Undo2,
@@ -317,7 +318,7 @@ onBeforeUnmount(() => {
 defineExpose({ flush, focus: () => editor?.focus() })
 </script>
 <template>
-  <section class="md" @keydown.capture="key">
+  <section class="md" :style="codeVariables" @keydown.capture="key">
     <div class="md-bar" @mousedown.prevent>
       <template v-if="writable">
         <button
@@ -500,6 +501,10 @@ defineExpose({ flush, focus: () => editor?.focus() })
   .md-switch svg {
     display: none;
   }
+}
+@font-face {
+  font-family: NaiNoteMono;
+  src: url('@expo-google-fonts/roboto-mono/400Regular/RobotoMono_400Regular.ttf') format('truetype');
 }
 @font-face {
   font-family: NaiNoteBody;
@@ -738,46 +743,51 @@ defineExpose({ flush, focus: () => editor?.focus() })
 }
 .md .fenced {
   display: block;
-  margin: 12px 0 6px;
-  padding: 10px 14px;
-  min-height: 48px;
-  border: 1px solid #e3e8ed;
-  border-radius: 5px;
-  background: #f8f8f9;
-  color: #1c222a;
+  margin: 12px 0 var(--code-gap);
+  padding: var(--code-insetY) var(--code-insetX);
+  border: 1px solid var(--code-border);
+  border-radius: var(--code-radius);
+  background: var(--code-background);
+  color: var(--code-foreground);
   font:
-    16px/1.6 Consolas,
-    'Liberation Mono',
+    var(--code-size)/var(--code-leading) NaiNoteMono,
+    NaiNoteBody,
     monospace;
-  tab-size: 4;
+  tab-size: var(--code-tabs);
   white-space: pre-wrap;
+  word-break: break-all;
 }
 .md .code-language {
   display: inline-block;
-  width: min(10em, 50%);
-  margin-left: max(50%, 100% - 10em);
+  width: min(var(--code-labelWidth), 50%);
+  height: var(--code-labelHeight);
+  margin-left: max(50%, 100% - var(--code-labelWidth));
   padding: 3px 8px;
   font:
-    14px/1.5 Consolas,
+    var(--code-labelSize)/1.5 NaiNoteMono,
+    NaiNoteBody,
     monospace;
   text-align: center;
-  color: #384646;
-  background: #f8f8f9;
-  border: 1px solid #edf0f2;
+  color: var(--code-label);
+  background: var(--code-background);
+  border: 1px solid var(--code-labelBorder);
   border-radius: 4px;
   box-shadow: 0 1px 1px #20394642;
 }
+.md .code-language::placeholder {
+  color: var(--code-label);
+}
 .md ::highlight(nn-keyword) {
-  color: #9907ac;
+  color: var(--code-keyword);
 }
 .md ::highlight(nn-string) {
-  color: #166749;
+  color: var(--code-string);
 }
 .md ::highlight(nn-value) {
-  color: #2043bc;
+  color: var(--code-value);
 }
 .md ::highlight(nn-comment) {
-  color: #626e80;
+  color: var(--code-comment);
 }
 .md .equation {
   max-width: 100%;

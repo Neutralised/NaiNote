@@ -26,6 +26,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
 
 internal sealed interface PageOp {
+    class Markdown(val version: ByteArray, val edit: String) : PageOp
     data object AddBlank : PageOp
     class Rotate(val unitId: String, val degrees: Int) : PageOp
     class Move(val unitId: String, val to: Int) : PageOp
@@ -49,6 +50,8 @@ internal class ReaderSession {
         if (it is Command.Snapshot) it.result.cancel()
     })
     private val retry = Channel<Unit>(Channel.CONFLATED)
+    var version = byteArrayOf()
+        private set
     private var opened = false
     val closing get() = ink.closed
     var document by mutableStateOf<NoteView?>(null)
@@ -94,7 +97,7 @@ internal class ReaderSession {
         }
     }
 
-    /** Main-thread barrier for PDF and ink only. Markdown is a separate fixture overlay. */
+    /** Snapshot barrier for all committed edits. */
     fun pdfSnapshot(): Deferred<ByteArray> {
         check(opened && saveError == null) { "PDF session is not ready" }
         check(!ink.editing && !pageBusy) { "Unfinished edit" }
@@ -107,9 +110,11 @@ internal class ReaderSession {
         try {
             local.open { importPages(checkNotNull(template) { "本地快照缺失" }) }.use { core ->
                 val projection = core.project(template, loadInk = true)
+                val initialVersion = local.version
                 val initialUndo = core.canUndo()
                 val initialRedo = core.canRedo()
                 withContext(Dispatchers.Main) {
+                    version = initialVersion
                     opened = true
                     document = projection
                     ink.syncHistory(initialUndo, initialRedo)
@@ -126,7 +131,9 @@ internal class ReaderSession {
                             val commit = local.prepare(core, nextView?.sheets?.size)
                             if (commit != null && !save(commit)) return@withContext
                         }
+                        val changedVersion = local.version
                         withContext(Dispatchers.Main) {
+                            version = changedVersion
                             if (nextView != null) document = nextView
                             if (!closing && !pageBusy) ink.paused = false
                             command.accept(delta)
@@ -135,6 +142,7 @@ internal class ReaderSession {
                     is Command.PageAction -> {
                         try {
                             when (val op = command.op) {
+                                is PageOp.Markdown -> core.editMarkdown(op.version, op.edit)
                                 PageOp.AddBlank -> core.addBlankPage()
                                 is PageOp.Rotate -> core.setRotation(op.unitId, op.degrees)
                                 is PageOp.Move -> core.movePage(op.unitId, op.to.toUInt())
@@ -144,9 +152,11 @@ internal class ReaderSession {
                             val nextView = core.project(template, loadInk = false)
                             val commit = local.prepare(core, nextView.sheets.size)
                             if (commit != null && !save(commit)) return@withContext
+                            val nextVersion = local.version
                             val canUndo = core.canUndo()
                             val canRedo = core.canRedo()
                             withContext(Dispatchers.Main) {
+                                version = nextVersion
                                 document = nextView
                                 ink.syncHistory(canUndo, canRedo)
                                 pageBusy = false
@@ -210,7 +220,19 @@ internal class ReaderSession {
                 }
             }
         }
-        if (template == null) return NoteView(sheets)
+        val chapters = org.json.JSONArray(markdown()).let { data ->
+            List(data.length()) { data.getJSONObject(it) }.groupBy { if (it.isNull("after")) null else it.getString("after") }
+        }
+        fun List<org.json.JSONObject>?.sections() = orEmpty().map { s ->
+            MarkdownSection(s.getString("id"), emptyList(), if (s.getBoolean("deleted")) setOf("deleted") else emptySet(), s.getJSONArray("blocks"))
+        }
+        if (template == null) return NoteView(buildList {
+            addAll(chapters[null].sections())
+            for (sheet in sheets) {
+                add(sheet)
+                addAll(chapters[sheet.unitId].sections())
+            }
+        })
         // Fixture PDFs are imported in one batch. The core's monotonic UUIDv7s preserve
         // that import order even after a move, including copies of the same PDF page.
         val imported = sheets.filterIsInstance<Page>().sortedBy { it.unitId }
@@ -224,9 +246,11 @@ internal class ReaderSession {
             is BlankPage -> Unit
         }
         return NoteView(buildList {
+            addAll(chapters[null].sections())
             addAll(sections[null].orEmpty())
             for (sheet in sheets) {
                 add(sheet)
+                addAll(chapters[sheet.unitId].sections())
                 if (sheet.hiddenBy.isEmpty()) addAll(sections[sheet.unitId].orEmpty())
             }
         })

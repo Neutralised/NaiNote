@@ -39,6 +39,7 @@ import { argbToHex8, COLOR_SLOTS, loadPalette, savePalette } from './palette'
 import { clearThumbCache } from './thumbs'
 import ColorPicker from './ColorPicker.vue'
 import PageThumb from './PageThumb.vue'
+import Chapters from './Chapters.vue'
 import Paper from './Paper.vue'
 import PdfOriginal from './PdfOriginal.vue'
 const desktop = import.meta.env.MODE === 'desktop'
@@ -86,7 +87,7 @@ let focusFraction: number | undefined
 const focusLine = 0.35
 function syncPage() {
   const container = reader.value
-  const slots = pageWrap.value?.children
+  const slots = pageWrap.value?.getElementsByClassName('page-slot')
   if (!container || !slots?.length) return
   // Keep the requested page on short sheets, unless the user has scrolled further.
   if (container.scrollTop === anchorTop) return
@@ -374,7 +375,7 @@ function toggleTrash(n: Entry) {
 }
 function alignPage() {
   const pane = reader.value
-  const sheet = pageWrap.value?.children[page.value]?.getBoundingClientRect()
+  const sheet = pageWrap.value?.getElementsByClassName('page-slot')[page.value]?.getBoundingClientRect()
   if (!pane || !sheet) return
   const rect = pane.getBoundingClientRect()
   const offset = focusFraction === undefined
@@ -407,7 +408,8 @@ async function applyEdit(result: EditResult) {
   } else {
     const { entry, undo, redo } = result
     const pages = current.value!.pages.slice()
-    if ('added' in result) pages.push(result.added)
+    if ('sections' in result) current.value = { ...current.value!, sections:result.sections }
+    else if ('added' in result) pages.push(result.added)
     else if ('appended' in result) {
       const i = pages.findIndex((p) => p.id === result.page)
       pages[i] = { ...pages[i], ink: [...pages[i].ink, result.appended] }
@@ -429,6 +431,27 @@ async function applyEdit(result: EditResult) {
   ]
   status.value = '已保存到本机'
 }
+async function retryChapter() {
+  await saveAgain()
+  return !retry.value && !error.value
+}
+async function saveChapter(action: Edit) {
+  let ok = false
+  if (writable.value) await run(async () => {
+    await applyEdit(await client.edit(action))
+    ok = true
+  })
+  return ok
+}
+const byPage = computed(() => {
+  const map = new Map<string|null, View['sections']>()
+  for (const s of current.value?.sections ?? []) {
+    const key=s.deleted ? null : s.after
+    if (!map.has(key)) map.set(key,[])
+    map.get(key)!.push(s)
+  }
+  return map
+})
 function edit(action: Edit) {
   if (!writable.value) return
   void run(async () => {
@@ -454,7 +477,7 @@ function key(e: KeyboardEvent) {
     return
   }
   if (
-    e.target instanceof HTMLInputElement ||
+    e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement ||
     document.querySelector('dialog[open]') ||
     frozen.value ||
     !current.value
@@ -477,7 +500,7 @@ onMounted(async () => {
   try {
     client = await connect({
       refresh,
-      canYield: () => !frozen.value,
+      canYield: () => !frozen.value && !document.querySelector('dialog[open]'),
       readOnly: () => {
         writable.value = false
         status.value = '当前标签页只读'
@@ -780,8 +803,12 @@ onUnmounted(() => {
                 </button>
               </div>
             </div>
-            <div v-else ref="pageWrap" :style="{ width: zoom + '%' }" class="page-wrap">
-              <div v-for="p in current.pages" :key="p.id" class="page-slot">
+            <div ref="pageWrap" :style="{ width: zoom + '%' }" class="page-wrap">
+              <Chapters :items="byPage.get(null) ?? []" :view="current" :index="-1" :save="saveChapter" :retry="retry ? retryChapter : undefined" :busy="frozen || !writable" :error="error" />
+              <template v-for="(p,i) in current.pages" :key="p.id">
+              <div
+                class="page-slot"
+              >
                 <Paper
                   :page="p"
                   :pdf="pdf"
@@ -801,6 +828,8 @@ onUnmounted(() => {
                   @jump="(idx) => go(current!.pages.findIndex((s) => s.pdf === idx))"
                 />
               </div>
+              <Chapters :items="byPage.get(p.id) ?? []" :view="current" :index="i" :save="saveChapter" :retry="retry ? retryChapter : undefined" :busy="frozen || !writable" :error="error" />
+              </template>
             </div>
           </div>
           <section v-if="pagePanel" class="page-panel" aria-label="页面管理">

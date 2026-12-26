@@ -23,6 +23,8 @@ import app.nainote.feature.ink.rememberInkPalette
 import app.nainote.feature.reader.NoteView
 import app.nainote.data.pdf.OpenPdf
 import app.nainote.feature.reader.PageManagerPanel
+import app.nainote.feature.reader.Chapters
+import app.nainote.feature.reader.LocalChapters
 import app.nainote.feature.reader.Reader
 import app.nainote.feature.reader.WritingPage
 import kotlinx.coroutines.launch
@@ -61,6 +63,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
         }
     }
 
+    val chapters = remember(reader) { Chapters(reader, report) }
     InkToolbar(
         tools = tools,
         palette = palette,
@@ -80,6 +83,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
         Text(status, Modifier.weight(1f).padding(end = 8.dp)
             .horizontalScroll(rememberScrollState()), maxLines = 1,
             style = MaterialTheme.typography.labelMedium)
+        if (currentDoc != null) chapters.Controls(currentDoc, busy)
         when {
             reader.saveError != null -> TextButton(onClick = reader::retrySave) {
                 Text("保存失败，点击重试", color = MaterialTheme.colorScheme.error)
@@ -97,6 +101,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
     else BoxWithConstraints(Modifier.fillMaxSize()) {
         val panelWidth = if (maxWidth < 600.dp) maxWidth * 0.72f else 300.dp
         Row(Modifier.fillMaxSize()) {
+            CompositionLocalProvider(LocalChapters provides chapters) {
             Reader(
                 file = file,
                 note = currentDoc,
@@ -113,6 +118,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
                 InkOverlay(router, page.space, zoom, session.page(page.unitId), tools, palette[tools.brush.slot]) {
                     report("第 ${ordinal} 页 · $it")
                 }
+            }
             }
             if (showPages) {
                 VerticalDivider()

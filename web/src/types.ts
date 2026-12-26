@@ -1,4 +1,36 @@
+export type Chapter = {
+  id: string
+  after: string | null
+  deleted: boolean
+  blocks: Paragraph[]
+}
+export type Paragraph = {
+  id: string | null
+  text: string
+  kind: string
+  checked: boolean
+  style: {
+    type?: string
+    level?: number
+    quoteDepth?: number
+    listKind?: string
+    start?: number
+    depth?: number
+  }
+  spans: {
+    start: number
+    end: number
+    attrs: Record<string, string | number | boolean>
+  }[]
+}
+export type Intent = {
+  op: string
+  id?: string
+  block?: number
+  [key: string]: unknown
+}
 export type Header = {
+  version: number[]
   id: string
   position: number
   modified: number
@@ -24,6 +56,7 @@ type Paper = {
 export type Sheet = Paper & { ink: Ink[] }
 export type DeletedSheet = Paper & { strokes: number }
 export type View = {
+  sections: Chapter[]
   entry: Header
   pages: Sheet[]
   deleted: DeletedSheet[]
@@ -31,20 +64,28 @@ export type View = {
   redo: boolean
 }
 export type EditResult = Pick<View, 'entry' | 'undo' | 'redo'> & (
-  | { pages: (Paper & { ink?: Ink[] })[]; deleted: DeletedSheet[] }
+  | { pages: (Paper & { ink?: Ink[] })[]; deleted: DeletedSheet[]; sections: Chapter[] }
   | { page: string; appended: Ink }
   | { changed: InkDelta[] }
   | { added: Sheet }
+  | { sections: Chapter[] }
 )
 export type Source = { bounds: number[]; unit: number; rotation: number }
 export type Seed = { title: string; pages: Source[]; blankPages?: number }
 export type Edit =
+  | { type: 'markdown'; version: number[]; edit: Intent }
   | { type: 'add' | 'undo' | 'redo' }
   | { type: 'rotate'; page: string; rotation: number }
   | { type: 'move'; page: string; to: number }
   | { type: 'deletePage'; page: string }
   | { type: 'restorePage'; page: string }
-  | { type: 'pen'; page: string; samples: Point[]; color: number; width: number }
+  | {
+      type: 'pen'
+      page: string
+      samples: Point[]
+      color: number
+      width: number
+    }
   | ({ type: 'erase' } & EraseBatch)
 export type PenEdit = Extract<Edit, { type: 'pen' }>
 export type DirectoryItem = { id: string; title: string; trashed: boolean }
@@ -76,4 +117,8 @@ export interface Client {
   takeover(): Promise<void>
   readonly writable: boolean
 }
-export type Events = { refresh: () => void; canYield: () => boolean; readOnly: () => void }
+export type Events = {
+  refresh: () => void
+  canYield: () => boolean
+  readOnly: () => void
+}

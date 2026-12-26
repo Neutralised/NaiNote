@@ -309,6 +309,17 @@ impl NoteSession {
         Ok(self.doc()?.snapshot()?)
     }
 
+    pub fn markdown(&self) -> Result<String> {
+        serde_json::to_string(&self.doc()?.replica().markdown()?)
+            .map_err(|_| Error::Invalid("section projection").into())
+    }
+    pub fn edit_markdown(&self, version: Vec<u8>, edit: String) -> Result<()> {
+        let vv = VersionVector::decode(&version).map_err(|_| Error::Invalid("version vector"))?;
+        let action = serde_json::from_str(&edit).map_err(|_| Error::Invalid("section edit"))?;
+        Ok(self
+            .doc()?
+            .edit_markdown(&WireVersion::from_vv(&vv)?, action)?)
+    }
     pub fn version(&self) -> Result<Vec<u8>> {
         Ok(self.doc()?.version().encode())
     }

@@ -132,17 +132,7 @@ test('workspace rename, trash and restore survive reload', async ({ page }) => {
 })
 test('an aborted transaction blocks more edits until the original update is saved', async ({ page }) => {
   await blank(page)
-  await page.evaluate(() => {
-    const add = IDBObjectStore.prototype.add
-    IDBObjectStore.prototype.add = function (...args) {
-      const request = add.apply(this, args)
-      if (this.name === 'records') {
-        IDBObjectStore.prototype.add = add
-        request.onsuccess = () => this.transaction.abort()
-      }
-      return request
-    }
-  })
+  await abortNextWrite(page)
   await page.getByTitle('追加空白页').click()
   await expect(page.getByText('重试保存')).toBeVisible()
   await expect(page.getByTitle('追加空白页')).toBeDisabled()
@@ -626,4 +616,48 @@ test('page history restores erased strokes without counting hidden ink', async (
   await page.getByTitle('重做').click()
   await expect(meta).not.toContainText('1 笔')
   await expect.poll(() => alpha(page)).toBe(0)
+})
+
+test('structured chapter survives task, undo, deletion and reopen', async ({ page }) => {
+  await blank(page)
+  await page.getByText('＋ 页后批注').click()
+  await page.getByLabel('批注正文').filter({ visible: true }).fill('## **复习**\n- [ ] 题目')
+  await page.getByText('保存批注', { exact: true }).filter({ visible: true }).click()
+  await expect(page.getByText('复习', { exact: true })).toBeVisible()
+  await page.getByLabel('完成任务').click()
+  await expect(page.getByLabel('完成任务')).toBeChecked()
+  await page.getByTitle('撤销', { exact: true }).click()
+  await expect(page.getByLabel('完成任务')).not.toBeChecked()
+  await page.getByText('删除批注').click()
+  await page.getByText(/恢复批注 ·/).click()
+  await expect(page.getByText('题目', { exact: true })).toBeVisible()
+  await page.reload()
+  await page.locator('button.recent').first().click()
+  await expect(page.getByText('复习', { exact: true })).toBeVisible()
+})
+
+async function abortNextWrite(page: Page) {
+  await page.evaluate(() => {
+    const add = IDBObjectStore.prototype.add
+    IDBObjectStore.prototype.add = function (...args) {
+      const request = add.apply(this, args)
+      if (this.name === 'records') {
+        IDBObjectStore.prototype.add = add
+        request.onsuccess = () => this.transaction.abort()
+      }
+      return request
+    }
+  })
+}
+test('retry from the Markdown dialog persists the same edit once', async ({ page }) => {
+  await blank(page)
+  await page.getByText('＋ 篇首批注').click()
+  await page.getByLabel('批注正文').fill('只提交一次')
+  await abortNextWrite(page)
+  await page.getByText('保存批注', { exact: true }).click()
+  await page.getByText('重试保存批注').click()
+  await expect(page.getByText('只提交一次', { exact: true })).toBeVisible()
+  await page.reload()
+  await page.locator('button.recent').first().click()
+  await expect(page.getByText('只提交一次', { exact: true })).toHaveCount(1)
 })

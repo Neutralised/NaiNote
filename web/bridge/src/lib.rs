@@ -44,6 +44,10 @@ struct Seed {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum Action {
+    Markdown {
+        version: Vec<u8>,
+        edit: shared_core::markdown::Edit,
+    },
     Add,
     Undo,
     Redo,
@@ -174,6 +178,9 @@ impl DeletedSheet {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Change {
+    Markdown {
+        sections: Vec<shared_core::markdown::Section>,
+    },
     Append {
         page: String,
         appended: Ink,
@@ -184,7 +191,8 @@ enum Change {
     Add {
         added: Sheet,
     },
-    Pages {
+    Full {
+        sections: Vec<shared_core::markdown::Section>,
         pages: Vec<Sheet>,
         deleted: Vec<DeletedSheet>,
     },
@@ -361,6 +369,14 @@ impl Session {
     pub fn edit(&mut self, action: &str, now: f64) -> Result<bool> {
         let before = self.doc.version();
         self.change = Some(match serde_json::from_str(action)? {
+            Action::Markdown { version, edit } => {
+                let vv = shared_core::VersionVector::decode(&version)?;
+                self.doc
+                    .edit_markdown(&shared_core::WireVersion::from_vv(&vv)?, edit)?;
+                Change::Markdown {
+                    sections: self.doc.replica().markdown()?,
+                }
+            }
             Action::Add => {
                 let kind = PageKind::default();
                 let height = kind.height();
@@ -492,7 +508,11 @@ impl Session {
             .filter(|p| !p.creation_undone && !p.hidden_by.is_empty())
             .map(|p| DeletedSheet::new(p, p.visible_strokes().count()))
             .collect();
-        self.serialize(Change::Pages { pages, deleted })
+        self.serialize(Change::Full {
+            sections: self.doc.replica().markdown()?,
+            pages,
+            deleted,
+        })
     }
     fn page_change(&mut self) -> Result<Change> {
         let note = self.doc.page_layout()?;
@@ -520,7 +540,11 @@ impl Session {
             }
         }
         self.entry.pages = pages.len();
-        Ok(Change::Pages { pages, deleted })
+        Ok(Change::Full {
+            sections: self.doc.replica().markdown()?,
+            pages,
+            deleted,
+        })
     }
     fn serialize(&self, change: Change) -> Result<String> {
         Ok(serde_json::to_string(&View {

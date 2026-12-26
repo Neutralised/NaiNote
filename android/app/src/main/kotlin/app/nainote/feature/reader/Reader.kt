@@ -185,7 +185,8 @@ private fun Pages(
             },
         ) { idx, unit ->
             if (unit is MarkdownSection) {
-                NoteCard(ordinals[idx], unit)
+                if (unit.content == null) NoteCard(ordinals[idx], unit)
+                else ChapterCard(ordinals[idx], unit, note, busy)
                 return@itemsIndexed
             }
             val page = unit as WritingPage
@@ -197,6 +198,9 @@ private fun Pages(
                     Text("第 ${ordinal} 页   /   ${note.sheets.size}$rotLabel", Modifier.padding(vertical = 6.dp),
                         style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.weight(1f))
+                    LocalChapters.current?.let { controller ->
+                        TextButton(enabled = !busy, onClick = { controller.open(page.unitId) }) { Text("页后批注") }
+                    }
                     ZoomReset(zoom)
                     if (onRotate != null) {
                         Text(

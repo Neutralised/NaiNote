@@ -120,7 +120,8 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
     private var position = 0L
     private var checkpointPosition = 0L
     private var logBytes = 0L
-    private lateinit var version: ByteArray
+    lateinit var version: ByteArray
+        private set
 
     fun create(core: NoteSession, stats: NoteStats? = null) {
         version = core.version()

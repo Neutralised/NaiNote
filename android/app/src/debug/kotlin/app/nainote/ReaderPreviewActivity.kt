@@ -1,5 +1,6 @@
 package app.nainote
 
+import java.io.File
 import android.os.Build
 import android.os.Bundle
 import android.view.MotionEvent
@@ -54,7 +55,7 @@ class PreviewInk : ViewModel() {
                     withContext(Dispatchers.IO) {
                         val asset = PdfAsset(hash, fixture.file.length(), fixture.note.pages.size)
                         val local = LocalNote(NoteDatabase.shared(app, name), "$key-$hash", asset)
-                        note.reader.run(local, fixture.note) { note.fixture = fixture.copy(note = it) }
+                        note.reader.run(local, fixture.note) { note.file = fixture.file }
                     }
                 }
             } catch (error: Exception) {
@@ -80,7 +81,7 @@ class PreviewNote {
     var failure by mutableStateOf<Exception?>(null)
     val session get() = reader.ink
     fun pdfSnapshot() = reader.pdfSnapshot()
-    var fixture by mutableStateOf<Fixture?>(null)
+    var file by mutableStateOf<File?>(null)
     var status by mutableStateOf("手写笔书写 · 手指滚动")
 }
 
@@ -98,7 +99,6 @@ class ReaderPreviewActivity : ComponentActivity() {
             MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFF00685C), surface = Color.White)) {
                 var reference by rememberSaveable { mutableStateOf(false) }
                 val note = remember(reference) { ink.open(this@ReaderPreviewActivity, reference) }
-                val fixture = note.fixture
                 Surface(color = Color(0xFFF0F4F3)) {
                     Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                         Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
@@ -117,7 +117,7 @@ class ReaderPreviewActivity : ComponentActivity() {
                             Text("文档会话已停止，请保留本地数据。${failure.message}")
                             return@Column
                         }
-                        NoteEditor(router, note.reader, fixture?.file, fixture?.note, ink.tools,
+                        NoteEditor(router, note.reader, note.file, ink.tools,
                             { ink.tools = it }, note.status) { note.status = it }
                     }
                 }

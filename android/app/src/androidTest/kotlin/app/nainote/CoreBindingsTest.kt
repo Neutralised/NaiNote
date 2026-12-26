@@ -47,6 +47,25 @@ class CoreBindingsTest {
         }
     }
 
+    @Test fun pageLayoutTracksHistoryWithoutTransferringInk() {
+        NoteSession().use { note ->
+            val a = note.addPage(paper)
+            val b = note.addBlankPage()
+            note.appendStroke(a, line)
+            note.movePage(b, 0u)
+            note.setRotation(a, 90)
+            val mask = note.deletePage(a)
+            val layout = note.pageLayout()
+            assertEquals(listOf(b, a), layout.map { it.unitId })
+            assertEquals(90, layout.last().extraRotation)
+            assertEquals(listOf(mask), layout.last().hiddenBy)
+            assertTrue(layout.last().strokes.isEmpty())
+            assertTrue(note.undo())
+            assertTrue(note.pageLayout().last().hiddenBy.isEmpty())
+            assertArrayEquals(line.pointsBin, note.view().pages.last().strokes.single().pointsBin)
+        }
+    }
+
     @Test fun independentReplicasExchangeDeltasAndUndoWholeErase() {
         NoteSession().use { a ->
             val page = a.addPage(paper)

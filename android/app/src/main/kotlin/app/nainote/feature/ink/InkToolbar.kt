@@ -21,19 +21,29 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun InkToolbar(tools: InkTools, palette: InkPalette, session: InkSession,
-                        onHistory: (String, String) -> Unit, select: (InkTools) -> Unit) {
+internal fun InkToolbar(
+    tools: InkTools,
+    palette: InkPalette,
+    session: InkSession,
+    onHistory: (String?, String) -> Unit,
+    select: (InkTools) -> Unit,
+    pageBusy: Boolean = false,
+    pagesOpen: Boolean = false,
+    onAddBlank: (() -> Unit)? = null,
+    onManagePages: (() -> Unit)? = null,
+) {
     val brush = tools.brush
     val color = Color(palette[brush.slot])
+    val locked = pageBusy || session.editing || session.busy || session.paused
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         // Match the unzoomed reader column, including its horizontal page margins.
         val pageWidth = (maxWidth - 32.dp).coerceIn(1.dp, 760.dp)
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            TextButton(enabled = session.canUndo, onClick = {
+            TextButton(enabled = !pageBusy && session.canUndo, onClick = {
                 session.undo { onHistory(it, "已撤销") }
             }) { Text("撤销") }
-            TextButton(enabled = session.canRedo, onClick = {
+            TextButton(enabled = !pageBusy && session.canRedo, onClick = {
                 session.redo { onHistory(it, "已重做") }
             }) { Text("重做") }
             DividerMark()
@@ -69,6 +79,20 @@ internal fun InkToolbar(tools: InkTools, palette: InkPalette, session: InkSessio
             DividerMark()
             ColorSlots(palette, if (tools.erasing) null else brush.slot) { slot ->
                 select(tools.copy(brush = brush.copy(slot = slot), eraser = null))
+            }
+            if (onAddBlank != null || onManagePages != null) {
+                DividerMark()
+                if (onAddBlank != null) {
+                    TextButton(enabled = !locked, onClick = onAddBlank) { Text("加页") }
+                }
+                if (onManagePages != null) {
+                    FilterChip(
+                        selected = pagesOpen,
+                        enabled = !session.editing,
+                        onClick = onManagePages,
+                        label = { Text("页面") },
+                    )
+                }
             }
         }
     }

@@ -12,7 +12,6 @@ import app.nainote.data.local.LibraryEntry
 import app.nainote.data.local.NoteLibrary
 import app.nainote.data.local.OpenedNote
 import app.nainote.feature.ink.InkTools
-import app.nainote.feature.reader.NoteView
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
@@ -22,7 +21,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.isActive
 
-internal class OpenNote(val entry: LibraryEntry, val file: File?, val document: NoteView, val reader: ReaderSession) {
+internal class OpenNote(val entry: LibraryEntry, val file: File?, val reader: ReaderSession) {
     var status by mutableStateOf("手写笔书写 · 手指滚动")
 }
 
@@ -116,10 +115,14 @@ class LibraryModel @JvmOverloads constructor(
                 opened = handle
                 if (reader.closing) return@launch
                 reader.run(handle.local) { note ->
-                    check(note.sheets.size == handle.entry.pages && if (handle.pdfHash == null) note.pages.isEmpty() else
-                        note.pages.size == handle.entry.pages && note.pages.all { it.source.hash == handle.pdfHash }) { "笔记页面与目录不符" }
+                    // A PDF note may also contain appended blank pages or soft-deleted pages;
+                    // verify every PDF page belongs to the note's recorded asset hash.
+                    check(
+                        if (handle.pdfHash == null) note.allPages.isEmpty()
+                        else note.allPages.all { it.source.hash == handle.pdfHash }
+                    ) { "笔记页面与目录不符" }
                     if (!viewModelScope.isActive) return@run
-                    editor = OpenNote(handle.entry, handle.file, note, reader)
+                    editor = OpenNote(handle.entry.copy(pages = note.sheets.size), handle.file, reader)
                     busy = false
                 }
             } catch (e: Exception) {
@@ -138,7 +141,7 @@ class LibraryModel @JvmOverloads constructor(
         val note = editor ?: return
         if (note.reader.saveError != null) {
             if (!discardUnsaved) return
-        } else if (note.reader.ink.busy || note.reader.ink.editing) return
+        } else if (note.reader.ink.busy || note.reader.ink.editing || note.reader.pageBusy) return
         busy = true
         editor = null
         note.reader.close()

@@ -28,6 +28,18 @@ class ReaderTest {
         ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(text))
     }
 
+    @Test fun addingAndUndoingAPageKeepsFixtureAnnotations() {
+        scrollTo("第 1 页批注")
+        ui.onNodeWithText("加页").performScrollTo().performClick()
+        ui.waitUntil(10_000) { ui.onAllNodesWithText("第 5 页   /   5").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithText("撤销").performScrollTo().performClick()
+        ui.waitUntil(10_000) { ui.onAllNodes(hasText("重做") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithText("已撤销").assertExists()
+        scrollTo("第 4 页批注")
+        ui.onNodeWithText("第 4 页批注").performClick()
+        ui.onNodeWithText("末页批注").performScrollTo().assertIsDisplayed()
+    }
+
     @Test fun opensAndClosesLongNote() {
         scrollTo("第 1 页批注")
         ui.onNodeWithText("第 1 页批注").performClick()

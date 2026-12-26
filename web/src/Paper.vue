@@ -1,20 +1,24 @@
 <script setup lang="ts">
-import { nextTick, ref, watch, onMounted, onUnmounted } from 'vue'
+import { computed, nextTick, ref, watch, onMounted, onUnmounted } from 'vue'
 import type { PenEdit, EraseBatch, InkDelta, Point, Sheet } from './types'
 import type { useEditor } from './useEditor'
 import {
   buildStroke,
   clearCanvas,
+  displayRectToIntrinsic,
   draw,
   drawDetail,
   drawEraserCursor,
   drawPreviewSegment,
+  pageSpace,
   repair,
   repairDetail,
   strokeDamage,
+  toIntrinsic,
   unionBounds,
   type Bounds,
   type CachedStroke,
+  type PageSpace,
 } from './ink'
 import { render, renderCrop, type Link, type Pdf } from './pdf'
 
@@ -50,8 +54,10 @@ const detailStyle = ref<Record<string, string> | null>(null)
 const detailActive = ref(false)
 const previewStyle = ref<Record<string, string> | null>(null)
 const hasInk = ref(false)
+const space = computed(() => pageSpace(props.page.height, props.page.rotation))
 
 type CropMetrics = {
+  rotation: number
   leftF: number
   topF: number
   rightF: number
@@ -128,11 +134,9 @@ function ensureSize(canvas: HTMLCanvasElement, w: number, h: number): boolean {
 }
 
 function pageSize(w: number): [number, number] {
-  const size = Math.max(
-    1,
-    Math.floor(Math.min(w * devicePixelRatio, 2048, 2048 / props.page.height)),
-  )
-  return [size, Math.max(1, Math.ceil(size * props.page.height))]
+  const ratio = space.value.displayHeight / space.value.displayWidth
+  const size = Math.max(1, Math.floor(Math.min(w * devicePixelRatio, 2048, 2048 / ratio)))
+  return [size, Math.max(1, Math.ceil(size * ratio))]
 }
 
 function computeViewportCrop(rect: DOMRect, pad = 32, maxDim = 4096): CropMetrics | null {
@@ -166,6 +170,7 @@ function computeViewportCrop(rect: DOMRect, pad = 32, maxDim = 4096): CropMetric
   const cropH = Math.max(1, Math.ceil(rawCropH * cap))
 
   return {
+    rotation: space.value.rotation,
     leftF,
     topF,
     rightF,
@@ -194,17 +199,19 @@ function needsHighResDetail(w: number): boolean {
 function paintDetailInk(crop: CropMetrics) {
   if (!detailInk.value) return
   ensureSize(detailInk.value, crop.cropW, crop.cropH)
-  const viewBounds: Bounds = [
-    crop.leftF,
-    crop.topF * props.page.height,
-    crop.rightF,
-    crop.bottomF * props.page.height,
-  ]
-  drawDetail(detailInk.value, renderedStrokes, crop.fullW, crop.cropX, crop.cropY, viewBounds)
+  const sp = space.value
+  const viewBounds = displayRectToIntrinsic(
+    sp,
+    crop.leftF * sp.displayWidth,
+    crop.topF * sp.displayHeight,
+    crop.rightF * sp.displayWidth,
+    crop.bottomF * sp.displayHeight,
+  )
+  drawDetail(detailInk.value, renderedStrokes, sp, crop.fullW, crop.cropX, crop.cropY, viewBounds)
 }
 
 function redrawInk() {
-  if (ink.value && near.value) draw(ink.value, renderedStrokes)
+  if (ink.value && near.value) draw(ink.value, renderedStrokes, space.value)
 }
 
 // Single watcher for ink canvas sizing + rendering (no double-draw).
@@ -231,10 +238,14 @@ watch(
       hasInk.value ||= stroke.parts.length > 0
     } else syncStrokes(page.ink, prev.ink)
 
-    draw(ink.value, append ? renderedStrokes.slice(-1) : renderedStrokes, append)
+    draw(ink.value, append ? renderedStrokes.slice(-1) : renderedStrokes, space.value, append)
     // Immediately keep detailInk in sync on stroke commit / undo / redo without waiting 120ms.
     if (detailActive.value && lastDetailCrop && needsHighResDetail(w)) {
-      paintDetailInk(lastDetailCrop)
+      if (lastDetailCrop.rotation === space.value.rotation) {
+        paintDetailInk(lastDetailCrop)
+      } else {
+        hideDetail()
+      }
     }
   },
   { flush: 'post' },
@@ -253,12 +264,12 @@ watch([() => props.pens, width, queued], ([list, w, canvas]) => {
   if (!canvas || !w) return
   const [cw, ch] = pageSize(w)
   if (!ensureSize(canvas, cw, ch)) clearCanvas(canvas)
-  for (const p of list) drawPreviewSegment(canvas, p.samples, p.width, p.color)
+  for (const p of list) drawPreviewSegment(canvas, p.samples, p.width, p.color, space.value)
 }, { flush: 'post' })
 
 // Dedicated watcher for base PDF background rendering only.
 watch(
-  [width, near, () => props.page.id, () => props.page.pdf, () => props.pdf],
+  [width, near, () => props.page.id, () => props.page.pdf, () => props.page.rotation, () => props.pdf],
   async ([w, isNear], _, onCleanup) => {
     links.value = []
     warning.value = ''
@@ -272,7 +283,14 @@ watch(
     const abort = new AbortController()
     onCleanup(() => abort.abort())
     try {
-      const result = await render(props.pdf, props.page.pdf, size, back.value, abort.signal)
+      const result = await render(
+        props.pdf,
+        props.page.pdf,
+        size,
+        back.value,
+        abort.signal,
+        props.page.rotation,
+      )
       if (!abort.signal.aborted) {
         links.value = result.links
         if (result.warning) warning.value = '部分批注缺少外观，请查看原件'
@@ -347,6 +365,7 @@ async function renderDetail() {
         crop.cropH,
         detailPdf.value,
         abort.signal,
+        props.page.rotation,
       )
     } catch (e) {
       if (abort.signal.aborted) return
@@ -369,11 +388,19 @@ watch([near, () => props.readerEl], ([isNear, reader], _, onCleanup) => {
 })
 
 watch(
-  [width, near, hasInk, () => props.zoom, () => props.page.id, () => props.pdf],
-  ([w, isNear, inkNow], [, , prevInk, , prevId]) => {
+  [
+    width,
+    near,
+    hasInk,
+    () => props.zoom,
+    () => props.page.id,
+    () => props.page.rotation,
+    () => props.pdf,
+  ],
+  ([w, isNear, inkNow], [, , prevInk, , prevId, prevRot]) => {
     if (!isNear || !needsHighResDetail(w)) {
       hideDetail()
-    } else if (props.page.id !== prevId) {
+    } else if (props.page.id !== prevId || props.page.rotation !== prevRot) {
       hideDetail()
       scheduleDetail(120)
     } else if (inkNow && !prevInk && props.page.pdf === null) {
@@ -396,6 +423,7 @@ type PenGesture = {
   pointer: number
   rect: DOMRect
   vp: PreviewViewport
+  space: PageSpace
   page: string
   color: number
   width: number
@@ -406,6 +434,7 @@ type EraseGesture = {
   pointer: number
   rect: DOMRect
   vp: PreviewViewport
+  space: PageSpace
   batch: EraseBatch
   eraser: ReturnType<typeof props.beginErase>
   prevFlushed?: Point
@@ -430,11 +459,13 @@ function applyDeltas(deltas: InkDelta[], eraseHint?: { samples: Point[]; radius:
   }
   if (dirty) {
     updateHasInk()
-    repair(ink.value, renderedStrokes, dirty)
+    const sp = space.value
+    repair(ink.value, renderedStrokes, sp, dirty)
     if (detailActive.value && lastDetailCrop && detailInk.value) {
       repairDetail(
         detailInk.value,
         renderedStrokes,
+        sp,
         lastDetailCrop.fullW,
         lastDetailCrop.cropX,
         lastDetailCrop.cropY,
@@ -483,13 +514,20 @@ function preparePreviewViewport(rect: DOMRect): PreviewViewport {
   return { fullW: cw, cropX: 0, cropY: 0 }
 }
 
-function eraseWindow(rect: DOMRect): [number, number, number, number] | undefined {
+function eraseWindow(rect: DOMRect, sp: PageSpace): [number, number, number, number] | undefined {
   const crop = computeViewportCrop(rect, 0, 4096)
   if (!crop) return undefined
-  const l = Math.max(0, crop.leftF)
-  const t = Math.max(0, crop.topF * props.page.height)
-  const r = Math.min(1, crop.rightF)
-  const b = Math.min(props.page.height, crop.bottomF * props.page.height)
+  const [il, it, ir, ib] = displayRectToIntrinsic(
+    sp,
+    crop.leftF * sp.displayWidth,
+    crop.topF * sp.displayHeight,
+    crop.rightF * sp.displayWidth,
+    crop.bottomF * sp.displayHeight,
+  )
+  const l = Math.max(0, il)
+  const t = Math.max(0, it)
+  const r = Math.min(1, ir)
+  const b = Math.min(props.page.height, ib)
   return l < r && t < b ? [l, t, r, b] : undefined
 }
 
@@ -516,6 +554,7 @@ function start(e: PointerEvent) {
   e.preventDefault()
   releaseHeld()
   const vp = preparePreviewViewport(rect)
+  const sp = space.value
   if (props.tool === 'pen') {
     // Composite the whole stroke once so self-overlaps retain the selected opacity.
     previewStyle.value = { ...previewStyle.value, opacity: String((props.color >>> 24) / 255) }
@@ -524,6 +563,7 @@ function start(e: PointerEvent) {
       pointer: e.pointerId,
       rect,
       vp,
+      space: sp,
       page,
       color: props.color >>> 0,
       width: props.width * 0.0045,
@@ -536,11 +576,12 @@ function start(e: PointerEvent) {
       pointer: e.pointerId,
       rect,
       vp,
+      space: sp,
       batch: {
         page,
         partial: props.tool === 'partial',
-        radius: props.eraserDiameter / 2 / rect.width,
-        window: eraseWindow(rect),
+        radius: props.eraserDiameter / 2 / rect.width * sp.displayWidth,
+        window: eraseWindow(rect, sp),
         samples: [],
       },
       eraser: props.beginErase(() => restoreInk(g)),
@@ -569,14 +610,15 @@ function sample(e: PointerEvent) {
   cancelIfMoved()
   if (!gesture || gesture.pointer !== e.pointerId) return
   const c = preview.value!
-  const { rect, vp } = gesture
+  const { rect, vp, space: sp } = gesture
   const events = e.getCoalescedEvents?.()
   const list = events?.length ? events : [e]
   if (gesture.type === 'pen') {
     const startIdx = gesture.samples.length
     for (const p of list) {
-      const x = (p.clientX - rect.left) / rect.width
-      const y = (p.clientY - rect.top) / rect.width
+      const i = ((p.clientX - rect.left) / rect.width) * sp.displayWidth
+      const j = ((p.clientY - rect.top) / rect.width) * sp.displayWidth
+      const [x, y] = toIntrinsic(sp, i, j)
       gesture.samples.push([x, y, pressureOf(p)])
     }
     previewDirty = true
@@ -585,6 +627,7 @@ function sample(e: PointerEvent) {
       gesture.samples.slice(Math.max(0, startIdx - 1)),
       gesture.width,
       gesture.color | 0xff000000,
+      sp,
       vp.fullW,
       vp.cropX,
       vp.cropY,
@@ -593,14 +636,25 @@ function sample(e: PointerEvent) {
     let lastX = 0,
       lastY = 0
     for (const p of list) {
-      const x = (p.clientX - rect.left) / rect.width
-      const y = (p.clientY - rect.top) / rect.width
+      const i = ((p.clientX - rect.left) / rect.width) * sp.displayWidth
+      const j = ((p.clientY - rect.top) / rect.width) * sp.displayWidth
+      const [x, y] = toIntrinsic(sp, i, j)
       gesture.batch.samples.push([x, y, pressureOf(p)])
       lastX = x
       lastY = y
     }
     previewDirty = true
-    drawEraserCursor(c, lastX, lastY, gesture.batch.radius, rect.width, vp.fullW, vp.cropX, vp.cropY)
+    drawEraserCursor(
+      c,
+      lastX,
+      lastY,
+      gesture.batch.radius,
+      rect.width,
+      sp,
+      vp.fullW,
+      vp.cropX,
+      vp.cropY,
+    )
     scheduleEraseFlush(gesture)
   }
 }
@@ -644,7 +698,11 @@ function finish(e: PointerEvent) {
 }
 </script>
 <template>
-  <div class="sheet" ref="surface" :style="{ aspectRatio: String(1 / page.height) }">
+  <div
+    class="sheet"
+    ref="surface"
+    :style="{ aspectRatio: String(space.displayWidth / space.displayHeight) }"
+  >
     <template v-if="near">
       <canvas v-if="page.pdf !== null" ref="back" />
       <canvas

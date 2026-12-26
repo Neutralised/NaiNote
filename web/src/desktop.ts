@@ -4,6 +4,7 @@ import {
   type Client,
   type Header,
   type DirectoryItem,
+  type Ink,
   type InkDelta,
   type View,
   type EditResult,
@@ -25,6 +26,7 @@ export async function connect(_events: Events): Promise<Client> {
       return JSON.parse(await invoke<string>('import_pdf', await body.arrayBuffer()))
     },
     edit: (action) => call<EditResult>('edit', JSON.stringify(action)),
+    deletedInk: (page) => call<Ink[]>('deleted_ink', page),
     erasePreview: (batch) => call<InkDelta[]>('erase_preview', JSON.stringify(batch)),
     cancelErase: () => call<InkDelta[]>('cancel_erase'),
     retry: () => call('retry'),

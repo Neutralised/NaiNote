@@ -87,6 +87,16 @@ impl NoteDoc {
         }
     }
 
+    /// Current order, visibility and paper metadata only. Stroke lists are intentionally empty.
+    pub fn page_layout(&self) -> Result<NoteView> {
+        schema::page_layout(self.replica.raw_doc())
+    }
+
+    /// Project one page, including soft-deleted pages, without decoding other pages' ink.
+    pub fn page_view(&self, unit_id: Uuid) -> Result<crate::Page> {
+        schema::page_for_ink(&self.page(unit_id)?)
+    }
+
     pub fn version(&self) -> VersionVector {
         self.replica.version()
     }

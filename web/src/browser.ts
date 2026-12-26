@@ -194,8 +194,8 @@ export async function connect(events: Events): Promise<Client> {
       channel.postMessage({ type: 'changed', id: 'workspace' })
     },
     async create(seed, file) {
-      if (file) seed.asset = await hash(await file.arrayBuffer())
-      const next = Session.new_note(JSON.stringify(seed), Date.now())
+      const asset = file && (await hash(await file.arrayBuffer()))
+      const next = Session.new_note(JSON.stringify(seed), Date.now(), asset)
       close()
       active = next
       id = JSON.parse(next.read()).entry.id

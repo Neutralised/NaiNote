@@ -19,8 +19,10 @@ export async function connect(_events: Events): Promise<Client> {
     change: (action) => call<void>('directory', JSON.stringify(action)),
     open: (id) => call('open', id),
     async create(seed, file) {
-      if (file) seed.asset = await invoke<string>('import_asset', await file.arrayBuffer())
-      return call('create', JSON.stringify(seed))
+      if (!file) return call('create', JSON.stringify(seed))
+      // Keep the original binary. JSON.stringify escapes newlines inside the seed.
+      const body = new Blob([JSON.stringify(seed), '\n', file])
+      return JSON.parse(await invoke<string>('import_pdf', await body.arrayBuffer()))
     },
     edit: (action) => call<EditResult>('edit', JSON.stringify(action)),
     erasePreview: (batch) => call<InkDelta[]>('erase_preview', JSON.stringify(batch)),

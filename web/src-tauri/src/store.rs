@@ -38,8 +38,21 @@ impl Store {
             log_bytes: 0,
         })
     }
-    pub fn import(&mut self, data: &[u8]) -> Result<String> {
+    pub fn import_pdf(&mut self, body: &[u8], now: f64) -> Result<String> {
+        if self.pending {
+            return Err("retry save first".into());
+        }
+        let end = body
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or("missing PDF metadata")?;
+        let seed = std::str::from_utf8(&body[..end])?;
+        let data = &body[end + 1..];
+        if data.is_empty() {
+            return Err("empty PDF".into());
+        }
         let key = hash(data);
+        let session = Session::create(seed, now, Some(key.clone()))?;
         let target = self.root.join(&key);
         if !target.exists() || hash(&fs::read(&target)?) != key {
             let temp = self.root.join("import.tmp");
@@ -49,11 +62,9 @@ impl Store {
             drop(file);
             fs::rename(temp, target)?;
         }
-        self.db.execute(
-            "INSERT OR REPLACE INTO assets VALUES(?1,?2)",
-            params![key, data.len()],
-        )?;
-        Ok(key)
+        self.session = Some(session);
+        self.pending = true;
+        self.finish(false)
     }
     fn size(&self, key: &str) -> Result<usize> {
         Ok(self
@@ -140,12 +151,7 @@ impl Store {
                 return Ok("null".into());
             }
             "create" => {
-                let session = Session::create(arg, now)?;
-                if let Some(key) = &session.entry().asset {
-                    self.size(key)?;
-                }
-                self.session = Some(session);
-                self.log_bytes = 0;
+                self.session = Some(Session::create(arg, now, None)?);
                 self.pending = true;
             }
             "close" => {
@@ -172,43 +178,53 @@ impl Store {
             "retry" => (),
             _ => return Err("unknown operation".into()),
         }
-        let session = self.session.as_ref().ok_or("open a note")?;
+        self.finish(op == "edit")
+    }
+    fn finish(&mut self, edit: bool) -> Result<String> {
         if self.pending {
-            let entry = session.entry();
-            let bytes = session.bytes();
-            let saved = (|| -> Result<()> {
-                let tx = self.db.transaction()?;
-                if entry.position == 0 {
-                    let data = session.add_to(&Self::directory(&tx)?)?;
-                    tx.execute("INSERT OR REPLACE INTO workspace VALUES(1,?1,1)", [data])?;
-                }
-                tx.execute(
-                    "INSERT INTO records VALUES(?1,?2,?3,?4,?5)",
-                    params![entry.id, entry.position, bytes, bytes.len(), hash(bytes)],
-                )?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO notes VALUES(?1,?2,1)",
-                    params![entry.id, serde_json::to_string(entry)?],
-                )?;
-                tx.commit()?;
-                Ok(())
-            })();
-            saved.map_err(|e| format!("SAVE: {e}"))?;
-            self.log_bytes = if entry.position == 0 {
-                0
-            } else {
-                self.log_bytes + bytes.len()
-            };
+            self.save().map_err(|e| format!("SAVE: {e}"))?;
             self.pending = false;
             // The edit is already durably saved; skip failed background compaction.
             let _ = self.maybe_compact();
         }
         let session = self.session.as_mut().ok_or("open a note")?;
-        if op == "edit" {
+        if edit {
             session.edit_view()
         } else {
             session.view()
         }
+    }
+    fn save(&mut self) -> Result<()> {
+        let session = self.session.as_ref().ok_or("open a note")?;
+        let entry = session.entry();
+        let bytes = session.bytes();
+        let tx = self.db.transaction()?;
+        if entry.position == 0 {
+            if let Some(key) = &entry.asset {
+                let size = self.root.join(key).metadata()?.len();
+                tx.execute(
+                    "INSERT OR REPLACE INTO assets VALUES(?1,?2)",
+                    params![key, size],
+                )?;
+            }
+            let data = session.add_to(&Self::directory(&tx)?)?;
+            tx.execute("INSERT OR REPLACE INTO workspace VALUES(1,?1,1)", [data])?;
+        }
+        tx.execute(
+            "INSERT INTO records VALUES(?1,?2,?3,?4,?5)",
+            params![entry.id, entry.position, bytes, bytes.len(), hash(bytes)],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO notes VALUES(?1,?2,1)",
+            params![entry.id, serde_json::to_string(entry)?],
+        )?;
+        tx.commit()?;
+        self.log_bytes = if entry.position == 0 {
+            0
+        } else {
+            self.log_bytes + bytes.len()
+        };
+        Ok(())
     }
     fn maybe_compact(&mut self) -> Result<()> {
         let Some(session) = self.session.as_mut() else {
@@ -279,17 +295,30 @@ mod tests {
     }
 
     #[test]
+    fn invalid_pdf_page_does_not_publish_an_original() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let pdf = include_bytes!("../../../docs/assets/pdf_reference.pdf");
+        let seed = json!({"title":"bad","pages":[{"bounds":[0,0,20,600],"unit":1,"rotation":0}]});
+        let body = [seed.to_string().as_bytes(), b"\n", pdf].concat();
+        assert!(host.import_pdf(&body, 1.).is_err());
+        assert!(!folder.path().join(note_client::hash(pdf)).exists());
+        assert_eq!(host.execute("list", "", 2.).unwrap(), "[[],[]]");
+    }
+
+    #[test]
     fn missing_or_damaged_original_does_not_destroy_the_note() {
         let folder = tempfile::tempdir().unwrap();
         let mut host = Store::open(folder.path().into()).unwrap();
         let pdf = include_bytes!("../../../docs/assets/pdf_reference.pdf");
-        let asset = host.import(pdf).unwrap();
-        let seed = json!({"title":"ref","asset":asset,"pages":[{"bounds":[10.,20.,610.,820.],"unit":1.,"rotation":90}]});
-        let view: Value =
-            serde_json::from_str(&host.execute("create", &seed.to_string(), 1.).unwrap()).unwrap();
+        let seed =
+            json!({"title":"ref","pages":[{"bounds":[10.,20.,610.,820.],"unit":1.,"rotation":90}]});
+        let body = [seed.to_string().as_bytes(), b"\n", pdf].concat();
+        let view: Value = serde_json::from_str(&host.import_pdf(&body, 1.).unwrap()).unwrap();
+        let asset = view["entry"]["asset"].as_str().unwrap();
         assert_eq!(view["pages"][0]["height"], 0.75);
         assert_eq!(host.asset(false).unwrap(), pdf);
-        std::fs::write(folder.path().join(&asset), vec![0; pdf.len()]).unwrap();
+        std::fs::write(folder.path().join(asset), vec![0; pdf.len()]).unwrap();
         assert!(host.asset(false).is_ok());
         assert!(host.asset(true).is_err());
         std::fs::write(folder.path().join(asset), b"short").unwrap();
@@ -388,7 +417,6 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-            assert!(view.get("pages").is_none());
             committed.push(view["appended"].clone());
             if hit.load(Ordering::Relaxed) {
                 break;

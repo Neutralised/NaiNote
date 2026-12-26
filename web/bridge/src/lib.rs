@@ -37,7 +37,6 @@ struct Source {
 #[derive(Deserialize)]
 struct Seed {
     title: String,
-    asset: Option<String>,
     pages: Vec<Source>,
     #[serde(rename = "blankPages", default)]
     blank_pages: Option<usize>,
@@ -138,10 +137,9 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn create(seed: &str, now: f64) -> Result<Self> {
+    pub fn create(seed: &str, now: f64, asset: Option<String>) -> Result<Self> {
         let Seed {
             title,
-            asset,
             pages,
             blank_pages,
         } = serde_json::from_str(seed)?;
@@ -419,8 +417,12 @@ mod browser {
     use wasm_bindgen::prelude::*;
     #[wasm_bindgen]
     impl Session {
-        pub fn new_note(seed: &str, now: f64) -> std::result::Result<Self, String> {
-            Self::create(seed, now).map_err(|e| e.to_string())
+        pub fn new_note(
+            seed: &str,
+            now: f64,
+            asset: Option<String>,
+        ) -> std::result::Result<Self, String> {
+            Self::create(seed, now, asset).map_err(|e| e.to_string())
         }
         pub fn open(
             entry: &str,
@@ -464,7 +466,7 @@ mod tests {
 
     #[test]
     fn erase_preview_updates_and_cancel_restores_without_saving() {
-        let mut session = Session::create(r#"{"title":"Ink","pages":[]}"#, 1.).unwrap();
+        let mut session = Session::create(r#"{"title":"Ink","pages":[]}"#, 1., None).unwrap();
         let initial: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
         let page = initial["pages"][0]["id"].as_str().unwrap().to_owned();
         let pen = json!({
@@ -532,7 +534,7 @@ mod tests {
     #[test]
     fn erase_commit_covers_preview_and_final_hits_and_skips_empty_edits() {
         let mut session =
-            Session::create(r#"{"title":"Ink","pages":[],"blankPages":5}"#, 1.).unwrap();
+            Session::create(r#"{"title":"Ink","pages":[],"blankPages":5}"#, 1., None).unwrap();
         let view: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
         let page = &view["pages"][0]["id"];
         for y in [0.2, 0.8] {
@@ -559,11 +561,20 @@ mod tests {
     #[test]
     fn blank_note_respects_page_count_and_rejects_out_of_range() {
         let session =
-            Session::create(r#"{"title":"Multi","pages":[],"blankPages":5}"#, 1.).unwrap();
+            Session::create(r#"{"title":"Multi","pages":[],"blankPages":5}"#, 1., None).unwrap();
         let view: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
         assert_eq!(view["pages"].as_array().unwrap().len(), 5);
         assert_eq!(view["entry"]["pages"], 5);
-        assert!(Session::create(r#"{"title":"Zero","pages":[],"blankPages":0}"#, 1.).is_err());
-        assert!(Session::create(r#"{"title":"TooMany","pages":[],"blankPages":101}"#, 1.).is_err());
+        assert!(
+            Session::create(r#"{"title":"Zero","pages":[],"blankPages":0}"#, 1., None).is_err()
+        );
+        assert!(
+            Session::create(
+                r#"{"title":"TooMany","pages":[],"blankPages":101}"#,
+                1.,
+                None
+            )
+            .is_err()
+        );
     }
 }

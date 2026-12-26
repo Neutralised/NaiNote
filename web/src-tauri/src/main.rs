@@ -16,11 +16,15 @@ fn notes(host: Host<'_>, op: String, arg: String, now: f64) -> Result<String, St
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
-fn import_asset(host: Host<'_>, request: Request<'_>) -> Result<String, String> {
+fn import_pdf(host: Host<'_>, request: Request<'_>) -> Result<String, String> {
     let InvokeBody::Raw(data) = request.body() else {
         return Err("expected PDF bytes".into());
     };
-    host.lock().unwrap().import(data).map_err(|e| e.to_string())
+    let now = std::time::UNIX_EPOCH.elapsed().map_err(|e| e.to_string())?;
+    host.lock()
+        .unwrap()
+        .import_pdf(data, now.as_secs_f64() * 1000.)
+        .map_err(|e| e.to_string())
 }
 #[tauri::command]
 fn asset(host: Host<'_>, verify: bool) -> Result<Response, String> {
@@ -38,7 +42,7 @@ fn main() {
             )?));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![notes, import_asset, asset])
+        .invoke_handler(tauri::generate_handler![notes, import_pdf, asset])
         .run(tauri::generate_context!())
         .expect("NaiNote desktop failed");
 }

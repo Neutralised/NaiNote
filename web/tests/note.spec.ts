@@ -1,5 +1,4 @@
 import { test, expect, type Page } from '@playwright/test'
-import { statSync } from 'node:fs'
 import { resolve } from 'node:path'
 async function blank(page: Page) {
   page.on('pageerror', (e) => console.error(e))
@@ -78,21 +77,34 @@ test('PDF reference renders annotations and follows internal link', async ({ pag
   await expect(page.locator('.pdf-warning')).toContainText('缺少外观')
   await page.getByLabel('跳转到原件页').click()
   await expect(page.locator('.pager')).toContainText('1 / 2')
-  await page.reload()
-  await page.evaluate((size) => {
-    const digest = crypto.subtle.digest.bind(crypto.subtle)
-    crypto.subtle.digest = (algorithm, data) => {
-      if (data.byteLength === size) document.body.dataset.hashed = 'yes'
-      return digest(algorithm, data)
+  await page.getByTitle('校验 PDF 原件').click()
+  await expect(page.getByText('PDF 原件校验通过')).toBeVisible()
+  // Change just the final newline. The PDF is still renderable and the same size.
+  await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open('nainote:local')
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = () => reject(req.error)
+    })
+    const tx = db.transaction('assets', 'readwrite')
+    const cursor = tx.objectStore('assets').openCursor()
+    cursor.onsuccess = () => {
+      const pdf: File = cursor.result!.value
+      cursor.result!.update(new File([pdf.slice(0, -1), ' '], pdf.name, { type: pdf.type }))
     }
-  }, statSync('../docs/assets/pdf_reference.pdf').size)
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve()
+      tx.onabort = () => reject(tx.error)
+    })
+    db.close()
+  })
+  await page.reload()
   await page.locator('nav button').first().click()
   await page.getByTitle('下一页').click()
   await expect(page.getByLabel('跳转到原件页')).toBeVisible()
-  expect(await page.locator('body').getAttribute('data-hashed')).toBeNull()
+  await expect(page.getByRole('alert')).toHaveCount(0)
   await page.getByTitle('校验 PDF 原件').click()
-  await expect(page.getByText('PDF 原件校验通过')).toBeVisible()
-  await expect(page.locator('body')).toHaveAttribute('data-hashed', 'yes')
+  await expect(page.getByRole('alert')).toContainText('PDF 原件校验失败')
 })
 
 test('workspace rename, trash and restore survive reload', async ({ page }) => {

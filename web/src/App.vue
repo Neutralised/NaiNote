@@ -293,7 +293,6 @@ function create(file?: File) {
       {
         title: name,
         pages,
-        asset: null,
         blankPages: file ? undefined : blankPages.value,
       },
       file,

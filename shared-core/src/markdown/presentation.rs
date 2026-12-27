@@ -201,14 +201,17 @@ fn extensions(b: &mut Block, refs: &std::collections::HashMap<String, String>) {
                 if !in_link && masked[a..z].contains("://") {
                     let mut cursor = a;
                     for part in masked[a..z].split_inclusive(|c: char| {
-                        c.is_whitespace() || "<>，。；！？（）".contains(c)
+                        c.is_whitespace() || "|<>，。；！？（）".contains(c)
                     }) {
                         let at = cursor;
                         cursor += part.len();
                         let url = part.trim_end_matches(|c: char| {
-                            c.is_whitespace() || "<>，。；！？（）.,;!?".contains(c)
+                            c.is_whitespace() || "|<>，。；！？（）.,;!?".contains(c)
                         });
-                        if (url.starts_with("http://") || url.starts_with("https://"))
+                        if super::schema::is_valid_link_target(url)
+                            && url
+                                .split_once("://")
+                                .is_some_and(|(_, host)| !host.is_empty() && !host.starts_with('/'))
                             && b.text[at..cursor] == *part
                         {
                             add(at, at + url.len(), "link", url.to_owned().into());
@@ -292,6 +295,11 @@ fn extensions(b: &mut Block, refs: &std::collections::HashMap<String, String>) {
                 if start >= end || masked[end..z] != b.text[end..z] {
                     continue;
                 }
+                let dest_url = if link_type == LinkType::Email {
+                    format!("mailto:{dest_url}")
+                } else {
+                    dest_url.into_string()
+                };
                 let key = if super::schema::is_valid_link_target(&dest_url) {
                     "link"
                 } else if !dest_url.contains([':', '\\'])
@@ -303,7 +311,7 @@ fn extensions(b: &mut Block, refs: &std::collections::HashMap<String, String>) {
                     continue;
                 };
                 add(a, start, "hidden", true.into());
-                add(start, end, key, dest_url.to_string().into());
+                add(start, end, key, dest_url.into());
                 add(end, z, "hidden", true.into());
             }
             _ => {}

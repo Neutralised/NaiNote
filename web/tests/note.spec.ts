@@ -1535,3 +1535,16 @@ test('Markdown table wraps a long cell across fixed sheets',async ({page})=>{
   await page.getByText('完成编辑').click()
   await expect(page.locator('.fixed-page')).toHaveCount(2)
 })
+
+test('nested table markup hides adjacent delimiters and keeps email and compact URLs actionable', async ({page})=>{
+  await page.goto('/')
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+  const source='格式|地址\n---|---\n|<u>~a~</u>|<user@example.org>|\n|<u>[文档](./a.md)</u>|https://example.org|'
+  await page.locator('input[type=file]').setInputFiles({name:'嵌套.md',mimeType:'text/markdown',buffer:Buffer.from(source)})
+  const rows=page.locator('.table-row')
+  await expect(rows).toHaveCount(3)
+  expect(await rows.nth(1).locator(':scope>span').allTextContents()).toEqual(['a','user@example.org'])
+  expect(await rows.nth(2).locator(':scope>span').allTextContents()).toEqual(['文档','https://example.org'])
+  await expect(rows.nth(1).locator('.link')).toHaveAttribute('title','mailto:user@example.org')
+  await expect(rows.nth(2).locator('.link')).toHaveAttribute('title','https://example.org')
+})

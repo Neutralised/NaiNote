@@ -810,6 +810,7 @@ export function instant(o: Options): Surface {
         widget(start, el, `list:${b.id}:${b.checked}:${i}:${b.style.listKind}`)
       }
       for (const span of runs(b)) {
+        if (!Object.keys(span.attrs).length) continue
         const a = sourceOffset(p, span.start, true),
           z = sourceOffset(p, span.end, false)
         if (span.attrs.lineBreak) {

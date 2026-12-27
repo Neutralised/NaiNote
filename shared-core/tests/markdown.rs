@@ -1289,3 +1289,17 @@ fn tilde_fences_do_not_close_on_backticks_or_parse_tables() -> Result<()> {
     assert_eq!(b[1].style["marks"][0][3], "https://example.org");
     Ok(())
 }
+
+#[test]
+fn email_and_compact_table_auto_links_are_distinct_from_relative_files() -> Result<()> {
+    let n = NoteDoc::from_markdown(
+        "a|b\n---|---\n|<user@example.org>|https://example.org|\n|https://|`https://example.org`|"
+            .into(),
+    )?;
+    let sections = n.replica().markdown()?;
+    let b = &sections[0].blocks;
+    assert_eq!(b[2].style["marks"][1][3], "mailto:user@example.org");
+    assert_eq!(b[2].style["marks"][3][3], "https://example.org");
+    assert!(b[3].style["marks"].is_null());
+    Ok(())
+}

@@ -794,7 +794,7 @@ defineExpose({ flush, focus: () => editor?.focus() })
   padding: 6px 10px;
   background: #f2f7f6;
   box-shadow: inset 3px 0 #61a698;
-  font: 14px/1.65 NaiNoteMono, NaiNoteBody, monospace;
+  font: 14px/1.65 NaiNoteMono, NaiNoteBody, NaiNoteEmoji, monospace;
 }
 .md .relative { color: #31685f; text-decoration: underline dotted; }
 .md .underline { text-decoration: underline; }

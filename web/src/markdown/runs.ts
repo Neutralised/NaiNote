@@ -13,7 +13,9 @@ export function runs(block: Paragraph): Span[] {
   }
   for (const s of block.spans) edges.add(s.start).add(s.end)
   for (const [a, z] of cells ?? []) edges.add(a).add(z)
-  events.sort((a, b) => a[0] - b[0])
+  // Outer markup may be recognized after its children. At a shared boundary
+  // close the previous range before opening the next range of the same kind.
+  events.sort((a, b) => a[0] - b[0] || Number(b[2] === undefined) - Number(a[2] === undefined))
   const active: Span['attrs'] = {},
     result: Span[] = []
   let start = 0,

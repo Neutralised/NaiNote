@@ -50,7 +50,7 @@ internal fun externalUri(value: String): Uri? {
     }
 }
 
-internal suspend fun OpenPdf.renderPage(page: Page, widthPx: Int): RenderedPage = read(page.source.pageIndex) { handle, g ->
+internal suspend fun OpenPdf.renderPage(page: Page, widthPx: Int, retain: Boolean = true): RenderedPage = read(page.source.pageIndex, retain) { handle, g ->
     val ratio = if (page.extraRotation % 180 == 0) g[0] / g[1] else g[1] / g[0]
     if (ratio !in 0.1f..10f) throw IOException("Unsupported PDF dimensions")
     val box = page.source.viewBox
@@ -62,7 +62,7 @@ internal suspend fun OpenPdf.renderPage(page: Page, widthPx: Int): RenderedPage 
         aligned, g[7] != 0f)
 }
 
-internal suspend fun OpenPdf.renderWindow(page: Page, width: Int, height: Int, window: PdfWindow): Bitmap = read(page.source.pageIndex) { handle, _ ->
+internal suspend fun OpenPdf.renderWindow(page: Page, width: Int, height: Int, window: PdfWindow): Bitmap = read(page.source.pageIndex, retain = true) { handle, _ ->
     require(width > 0 && height > 0)
     val factor = minOf(1.0, sqrt(4194304.0 / width / height), 4096.0 / maxOf(width, height))
     renderBitmap(handle, (width * factor).toInt().coerceAtLeast(1), (height * factor).toInt().coerceAtLeast(1), page.extraRotation, window)

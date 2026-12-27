@@ -329,7 +329,7 @@ private fun PageThumb(
         // Brief debounce so fast LazyColumn flings cancel before calling PDFium.
         delay(60)
         try {
-            val rendered = pdf.renderPage(page, width)
+            val rendered = pdf.renderPage(page, width, retain = false)
             cache.put(key, rendered.bitmap)
             value = rendered.bitmap
             notifyCached(key)

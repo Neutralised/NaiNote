@@ -30,8 +30,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.unit.IntSize
-import kotlinx.coroutines.FlowPreview
-import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -357,7 +356,6 @@ internal fun openExternal(context: android.content.Context, uri: android.net.Uri
     }
 }
 
-@OptIn(FlowPreview::class)
 @Composable
 private fun PageImage(pdf: OpenPdf, reads: PdfReads, page: Page, zoom: PageZoom, ordinal: Int,
                       overlay: @Composable (WritingPage, Int, PageZoom) -> Unit,
@@ -367,8 +365,14 @@ private fun PageImage(pdf: OpenPdf, reads: PdfReads, page: Page, zoom: PageZoom,
     val onNavigate by rememberUpdatedState(navigate)
     var size by remember { mutableStateOf(IntSize.Zero) }
     var error by remember { mutableStateOf<String?>(null) }
-    val image by produceState<RenderedPage?>(null, size.width) {
-        if (size.width > 0) reads.run({ error = it }) { value = pdf.renderPage(page, size.width) }
+    val image by produceState<RenderedPage?>(null, pdf, page) {
+        try {
+            snapshotFlow { size.width }.collectLatest { width ->
+                if (width > 0) reads.run({ error = it }) { value = pdf.renderPage(page, width) }
+            }
+        } finally {
+            pdf.releasePage(page.source.pageIndex)
+        }
     }
     val base = image
     if (error != null) {
@@ -394,9 +398,11 @@ private fun PageImage(pdf: OpenPdf, reads: PdfReads, page: Page, zoom: PageZoom,
                 val bitmap = remember(base) { base.bitmap.asImageBitmap() }
                 val detail by produceState<Detail?>(null, size, zoom) {
                     if (size.width <= 0 || size.height <= 0) return@produceState
-                    snapshotFlow { zoom.window() }.debounce { if (it.scale > 1f) 120L else 0L }.collectLatest { window ->
+                    snapshotFlow { zoom.window() }.collectLatest { window ->
                         if (window.scale <= 1f) value = null
                         else reads.run({ Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }) {
+                            // Cancel queued work on the next gesture update, before waiting for idle.
+                            delay(48)
                             val crop = pdf.renderWindow(page, size.width, size.height, window)
                             if (window == zoom.window()) value = Detail(window, crop.asImageBitmap())
                         }

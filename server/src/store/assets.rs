@@ -29,30 +29,7 @@ impl PgStore {
         user_id: Uuid,
         hashes: &[AssetHash],
     ) -> ApiResult<Vec<AssetHash>> {
-        if hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let raw_hashes: Vec<Vec<u8>> = hashes.iter().map(|h| h.as_bytes().to_vec()).collect();
-        let present_rows: Vec<(Vec<u8>,)> =
-            sqlx::query_as("SELECT hash FROM assets WHERE user_id = $1 AND hash = ANY($2)")
-                .bind(user_id)
-                .bind(&raw_hashes)
-                .fetch_all(&self.pool)
-                .await?;
-
-        let mut present = std::collections::HashSet::with_capacity(present_rows.len());
-        for (bytes,) in present_rows {
-            present.insert(parse_hash_bytes(&bytes)?);
-        }
-
-        let mut missing = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for &h in hashes {
-            if seen.insert(h) && !present.contains(&h) {
-                missing.push(h);
-            }
-        }
-        Ok(missing)
+        missing_assets(&self.pool, user_id, hashes).await
     }
 
     pub async fn get_asset(
@@ -397,10 +374,13 @@ impl PgStore {
             tx.commit().await?;
         }
 
-        // 3. Auto-GC assets past `protected_until` that have ZERO references (not even hidden_refs!).
+        // 3. Release pins from timed-out exports before selecting GC candidates.
+        self.expire_exports(recheck_window_secs).await?;
+
+        // 4. Auto-GC assets past `protected_until` that have ZERO references (not even hidden_refs!).
         let gc_users: Vec<(Uuid,)> = sqlx::query_as(
             "SELECT DISTINCT a.user_id \
-             FROM assets a \
+             FROM unpinned_assets a \
              WHERE a.protected_until <= $1 \
                AND NOT EXISTS ( \
                    SELECT 1 FROM asset_refs r \
@@ -418,7 +398,7 @@ impl PgStore {
 
             let victims: Vec<(Vec<u8>, String, i64)> = sqlx::query_as(
                 "SELECT a.hash, a.object_key, a.size_bytes \
-                 FROM assets a \
+                 FROM unpinned_assets a \
                  WHERE a.user_id = $1 \
                    AND a.protected_until <= $2 \
                    AND NOT EXISTS ( \
@@ -489,10 +469,11 @@ impl PgStore {
     }
 
     /// Safety guard checked right before executing an outbox `DeleteObject`: returns `true`
-    /// if `object_key` is currently a published `assets` row or owned by an active upload.
+    /// if `object_key` belongs to a registered asset, an export, or an active upload.
     pub async fn is_protected_object_key(&self, object_key: &str) -> ApiResult<bool> {
         let (exists,): (bool,) = sqlx::query_as(
             "SELECT EXISTS(SELECT 1 FROM assets WHERE object_key = $1) \
+                 OR EXISTS(SELECT 1 FROM exports WHERE object_key = $1) \
                  OR EXISTS( \
                      SELECT 1 FROM uploads \
                      WHERE staging_object_key = $1 \
@@ -514,9 +495,35 @@ impl PgStore {
     }
 }
 
+pub(super) fn hash_slices(hashes: &[AssetHash]) -> Vec<&[u8]> {
+    hashes.iter().map(|h| h.as_bytes().as_slice()).collect()
+}
+
+/// Report each missing hash once in first-seen order. Export creation runs
+/// this query on its locked connection so the result remains valid until commit.
+pub(super) async fn missing_assets<'a>(
+    db: impl sqlx::Executor<'a, Database = Postgres>,
+    user_id: Uuid,
+    hashes: &[AssetHash],
+) -> ApiResult<Vec<AssetHash>> {
+    if hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let missing: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT r.hash FROM unnest($2::bytea[]) WITH ORDINALITY AS r(hash, pos)
+         WHERE NOT EXISTS (SELECT 1 FROM assets a WHERE a.user_id = $1 AND a.hash = r.hash)
+         GROUP BY r.hash ORDER BY min(r.pos)",
+    )
+    .bind(user_id)
+    .bind(hash_slices(hashes))
+    .fetch_all(db)
+    .await?;
+    missing.iter().map(|h| parse_hash_bytes(h)).collect()
+}
+
 /// Compute `C = A \ (P ∪ ⋃ N(D))` (`docs/server_storage_format.md` §清理附件):
 /// returns `BTreeMap<AssetHash, (size_bytes, object_key, sorted_hidden_refs)>` for all
-/// registered assets past `protected_until` that have no `required = TRUE` reference.
+/// unpinned assets past `protected_until` that have no `required = TRUE` reference.
 async fn compute_releasable_assets_tx(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
@@ -524,7 +531,7 @@ async fn compute_releasable_assets_tx(
 ) -> ApiResult<BTreeMap<AssetHash, (u64, String, Vec<DocHiddenRef>)>> {
     let asset_rows: Vec<(Vec<u8>, i64, String)> = sqlx::query_as(
         "SELECT a.hash, a.size_bytes, a.object_key \
-         FROM assets a \
+         FROM unpinned_assets a \
          WHERE a.user_id = $1 \
            AND a.protected_until <= $2 \
            AND NOT EXISTS ( \

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -23,6 +24,7 @@ use crate::auth::{
 };
 use crate::error::{ApiError, ApiResult};
 use crate::service::AppState;
+use crate::service::exports::{CreateExportRequest, create_export};
 use crate::service::purge::{PurgeWorkspaceRequest, purge_workspace};
 use crate::service::replicas::{
     PullRequest, get_note_version, get_workspace_version, pull_replica, push_replica,
@@ -57,6 +59,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/docs/{doc_id}/pull", post(note_pull_handler))
         .route("/docs/{doc_id}/snapshot", get(note_snapshot_handler))
         .route("/docs/{doc_id}/push", post(note_push_handler))
+        // Cloud exports
+        .route("/docs/{doc_id}/exports", post(create_export_handler))
+        .route("/exports/{job_id}", get(export_status_handler))
         // Assets & Uploads
         .route("/assets/missing", post(missing_assets_handler))
         .route("/assets/unused", get(unused_assets_handler))
@@ -619,4 +624,35 @@ async fn workspace_purge_handler(
     let (code, body) = purge_workspace(&state, auth.user_id, req).await?;
     let status = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
     Ok((status, Json(body)).into_response())
+}
+
+// ---------------- Cloud Exports ----------------
+
+async fn create_export_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(doc_id): Path<String>,
+    request: Result<Json<CreateExportRequest>, JsonRejection>,
+) -> ApiResult<Response> {
+    let auth = require_auth(&state, &headers).await?;
+    let doc_id = parse_uuid_v7_param(&doc_id)?;
+    let req = match request {
+        Ok(Json(req)) => req,
+        Err(JsonRejection::JsonSyntaxError(_) | JsonRejection::JsonDataError(_)) => {
+            return Err(ApiError::InvalidData("export request".into()));
+        }
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
+    let body = create_export(&state, auth.user_id, doc_id, req).await?;
+    Ok((StatusCode::ACCEPTED, Json(body)).into_response())
+}
+
+async fn export_status_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let auth = require_auth(&state, &headers).await?;
+    let job_id = parse_uuid_v7_param(&job_id)?;
+    Ok(Json(state.store.get_export(auth.user_id, job_id).await?))
 }

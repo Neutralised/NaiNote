@@ -262,7 +262,7 @@ impl PgStore {
                  (id, user_id, kind, doc_id, initialized, paused, head_position, version, created_at) \
                  SELECT t.id, $1, 'note', t.doc_id, FALSE, FALSE, 0, '{}'::jsonb, $4 \
                  FROM UNNEST($2::uuid[], $3::uuid[]) AS t(id, doc_id) \
-                 ON CONFLICT (user_id, doc_id) WHERE kind = 'note' DO NOTHING",
+                 ON CONFLICT (user_id, doc_id) DO NOTHING",
             )
             .bind(params.user_id)
             .bind(&row_ids)
@@ -513,6 +513,18 @@ impl PgStore {
         // Seal purged note replicas, collect their former asset references, and drop payloads.
         let mut former_hashes: Vec<Vec<u8>> = Vec::new();
         if !target_note_replica_ids.is_empty() {
+            super::exports::cancel_purged_exports_tx(
+                &mut tx,
+                params.user_id,
+                &params
+                    .expected_note_versions
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                params.recheck_window_secs,
+            )
+            .await?;
+
             let ref_rows: Vec<(Vec<u8>,)> =
                 sqlx::query_as("SELECT DISTINCT hash FROM asset_refs WHERE replica_id = ANY($1)")
                     .bind(&target_note_replica_ids)

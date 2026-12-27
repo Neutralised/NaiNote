@@ -234,9 +234,13 @@ Axum 先检查片号，再在内存中收齐本片并核对长度和 `Content-Di
 | `GET /assets/unused` | 列出可清理原件的 `hash, size, hiddenRefs`。每个隐藏引用含 `docId, unitId`，图片另含 `blockId` |
 | `POST /assets/release` | 传入选中的摘要和确认过的 `hiddenRefs`。事务内复核整批文件仍可释放、受影响的引用一致。若有变化，返回 `409 VERSION_CHANGED` 并刷新清单 |
 | `POST /workspace/purge` | 传入回收站目标、确认的成员及父子关系、`workspaceVersion` 和各笔记版本。复核后给清单内条目写入永久删除标记，封存笔记最终版本 |
-| `POST /docs/{docId}/exports` | 传入 `version, format`，格式为 `pdf` 或 `markdown_zip`。核对输出所需原件并冻结匹配版本，返回 `202` 和 `jobId` |
-| `GET /exports/{jobId}` | 返回排队、运行中、完成、失败或取消状态。完成时附 `size, hash, mediaType, expiresAt`，这里的 `expiresAt` 是成品保留截止时间 |
-| `GET /exports/{jobId}/file` | 为本人已完成且仍可用的成品签发短期地址，返回 `url, expiresAt, size, mediaType, hash`。地址到期时间最迟为成品保留截止时间 |
+| `POST /docs/{docId}/exports` | 传入 `requestId, version, format`，格式为 `pdf` 或 `markdown_zip`。核对输出所需原件并冻结匹配版本，返回 `202` 和 `jobId` |
+| `GET /exports/{jobId}` | 返回 `jobId, format, status`。失败时附 `errorCode`，完成时附 `size, hash, mediaType, expiresAt`，这里的 `expiresAt` 是成品保留截止时间。任务不存在或属于其他账号时返回 `404` |
+| `GET /exports/{jobId}/file`（待实现） | 为本人已完成且仍可用的成品签发短期地址，返回 `url, expiresAt, size, mediaType, hash`。地址到期时间最迟为成品保留截止时间 |
+
+例如，提交 `{"requestId":"export-1","version":{"21":"10"},"format":"pdf"}` 后，客户端用响应中的 `jobId` 查询状态。缺件时服务端返回 `409 MISSING_ASSETS`，`missing` 数组按摘要列出待补传的原件。同一份 PDF 在正文中出现多次也只列一次。仅被已删除内容引用的文件不影响导出。
+
+目前新任务进入 `queued` 后会等待后台处理。彻底删除笔记会将排队中的任务改为 `cancelled`，超过[任务时限](./server_storage_format.md#导出期间怎样保留原件)后由定期清理任务改为 `failed`，错误码为 `EXPORT_TIMEOUT`。后台导出器接入后才会产生 `running` 和 `completed` 状态。
 
 `/file` 在任务尚未完成或失败时返回 `409 EXPORT_NOT_READY`，已取消、成品已过期或笔记已彻底删除时返回 `410 EXPORT_UNAVAILABLE`，无权访问或任务不存在时返回 `404`。停止签发后，旧地址可能在到期或 S3 对象实际删除前继续可用。已经开始的下载也可能继续传输。[直连下载](#直连下载)
 

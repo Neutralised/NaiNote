@@ -237,12 +237,14 @@ async fn multipart_resume_6600_page_pdf_real_webp_large_icc_jpeg_and_range_downl
             );
 
             let unknown_hash = AssetHash::digest(b"not-uploaded");
+            let another_missing = AssetHash::digest(b"also-missing");
             let missing_resp: JsonValue = app
                 .client
                 .post(format!("{}/assets/missing", app.base_url))
                 .bearer_auth(&token)
                 .json(&json!({
-                    "hashes": [pdf_hash, webp_hash, jpg_hash, mp_hash, png_hash, unknown_hash]
+                    "hashes": [pdf_hash, webp_hash, unknown_hash, jpg_hash, mp_hash,
+                               another_missing, png_hash, unknown_hash]
                 }))
                 .send()
                 .await
@@ -250,7 +252,10 @@ async fn multipart_resume_6600_page_pdf_real_webp_large_icc_jpeg_and_range_downl
                 .json()
                 .await
                 .unwrap();
-            assert_eq!(missing_resp["missing"], json!([unknown_hash]));
+            assert_eq!(
+                missing_resp["missing"],
+                json!([unknown_hash, another_missing])
+            );
         },
     )
     .await;

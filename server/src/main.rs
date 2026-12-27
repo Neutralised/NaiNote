@@ -92,6 +92,15 @@ enum Command {
         )]
         max_replica_push_bytes: usize,
 
+        /// Maximum time a cloud export may spend queued or running.
+        #[arg(
+            long,
+            env = "EXPORT_TTL_SECS",
+            value_parser = clap::value_parser!(u32).range(1..),
+            default_value_t = ServerConfig::default().export_ttl_secs
+        )]
+        export_ttl_secs: u32,
+
         #[command(flatten)]
         s3: S3Args,
     },
@@ -147,6 +156,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             web_origin,
             cookie_secure,
             max_replica_push_bytes,
+            export_ttl_secs,
             s3: s3_args,
         } => {
             let cluster_id = pg_store.cluster_id();
@@ -154,6 +164,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 web_origin,
                 cookie_secure,
                 max_replica_push_bytes,
+                export_ttl_secs,
                 ..ServerConfig::for_s3_timeout(s3_args.s3_timeout_secs)
             };
             let s3 = S3ObjectStore::new(s3_args.into_config());

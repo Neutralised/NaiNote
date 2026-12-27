@@ -64,8 +64,20 @@ export function highlightCode(
   emit: (from: number, to: number, cls: Token) => void,
 ) {
   const parser = languages.get(language.trim().toLowerCase())
-  if (parser)
-    highlightTree(parser.parse(value), tokens, (from, to, cls) => emit(from, to, cls as Token))
+  if (!parser) return
+  // Lexers may color just the digit in a keycap. Keep the whole grapheme in one run.
+  const clusters = value.includes('\u20e3')
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(value)
+    : undefined
+  function boundary(offset: number) {
+    if (!clusters || !/[\ufe0f\u20e3]/.test(value[offset])) return offset
+    const item = clusters.containing(offset)
+    return item ? item.index + item.segment.length : offset
+  }
+  highlightTree(parser.parse(value), tokens, (from, to, cls) => {
+    const start = boundary(from), end = boundary(to)
+    if (end > start) emit(start, end, cls as Token)
+  })
 }
 
 // Paint ranges without splitting the editable text into spans at every token.

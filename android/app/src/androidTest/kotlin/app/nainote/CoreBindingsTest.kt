@@ -20,6 +20,19 @@ class CoreBindingsTest {
     private val line = Stroke(listOf(InkPoint(.25f, .75f, .5f), InkPoint(.7f, 1.2f, .9f)),
         width = .008f, color = 0xffce3843.toInt())
 
+    @Test fun mixedInsertionPreservesMarkdownIdentityAndOrder() {
+        NoteSession.fromMarkdown("🇨🇳").use { note ->
+            val chapter = org.json.JSONArray(note.markdown()).getJSONObject(0)
+            assertTrue(chapter.getBoolean("standalone"))
+            assertTrue(chapter.getJSONArray("blocks").getJSONObject(0).getBoolean("emoji"))
+            val first = chapter.getString("id")
+            val last = org.json.JSONObject(note.insertMarkdownPage(first)).getString("id")
+            val middle = note.insertBlankPage(first)
+            val order = org.json.JSONArray(note.readingOrder())
+            assertEquals(listOf(first, middle, last), List(order.length()) { order.getJSONObject(it).getString("id") })
+        }
+    }
+
     @Test fun snapshotRestoresPagesAndOriginalInkAfterClose() {
         val pdf = PdfSource("ab".repeat(32), 3, ViewBox(10f, 20f, 610f, 820f), 90, 2f).toPaper()
         val (snapshot, objectId) = NoteSession().use { note ->

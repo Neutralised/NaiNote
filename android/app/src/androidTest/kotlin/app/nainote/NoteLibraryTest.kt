@@ -44,6 +44,7 @@ class NoteLibraryTest {
                 reader.run(handle.local) { note ->
                     reader.close()
                     val section = note.visible.single() as app.nainote.feature.reader.MarkdownSection
+                    assertTrue(section.standalone)
                     assertEquals("数学", section.content!!.getJSONObject(0).getString("text"))
                 }
             } finally { handle.release() }

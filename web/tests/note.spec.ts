@@ -1471,7 +1471,7 @@ test('offline fixed Markdown embeds emoji glyphs in prose and code', async ({pag
   await page.evaluate(() => navigator.serviceWorker.ready.then(() => true))
   await context.setOffline(true)
   const sample='✅ ❌ ⚠️ ① → ★ 👍🏽 🧑🏽‍🔧 🇨🇳 1️⃣'
-  await page.locator('input[type=file]').setInputFiles({name:'符号.md',mimeType:'text/markdown',buffer:Buffer.from(`- 中文 ${sample}\n\n`+'`✅`\n```kotlin\n// '+sample+'\n```')})
+  await page.locator('input[type=file]').setInputFiles({name:'符号.md',mimeType:'text/markdown',buffer:Buffer.from(`- 中文 ${sample}\n\n`+'`✅`\n```kotlin\nval key = 1️⃣\n// '+sample+'\n```')})
   await page.getByText('完成编辑').click()
   await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
   const embedded = await page.evaluate(async () => {

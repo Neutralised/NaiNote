@@ -1168,3 +1168,13 @@ fn indented_code_and_rules_survive_import_source_edits_and_reopen() -> Result<()
     assert_eq!(patch.blocks[0].style["type"], "paragraph");
     Ok(())
 }
+
+#[test]
+fn flag_only_and_keycap_blocks_request_the_emoji_font() -> Result<()> {
+    let doc = NoteDoc::from_markdown("🇨🇳\n1️⃣\n123 # * ① → ★".into())?;
+    let sections = doc.replica().markdown()?;
+    let blocks = &sections[0].blocks;
+    assert!(blocks[0].emoji && blocks[1].emoji);
+    assert!(!blocks[2].emoji);
+    Ok(())
+}

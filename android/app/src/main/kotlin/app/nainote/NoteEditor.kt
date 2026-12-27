@@ -78,7 +78,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
                                 first == last -> "第 $first 页"
                                 else -> "第 $first–$last 页"
                             }
-                            "$range · " + (if (unit.standalone) "Markdown 页面" else "批注") + " ${unit.title("").take(16)} · 整章之后"
+                            "$range · " + (if (unit.standalone) "Markdown 页面" else "批注") + " ${unit.title().take(16)} · 整章之后"
                         } else "第 ${numbers[unit.unitId]} 页之后"
                         TextButton(onClick = { after = unit.unitId }) { Text((if (after == unit.unitId) "✓ " else "") + label) }
                     }

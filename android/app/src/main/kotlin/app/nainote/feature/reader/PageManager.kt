@@ -70,17 +70,25 @@ internal fun PageManagerPanel(
     } }
     val children = remember(rows) { rows.filterIsInstance<Page>().associateBy { it.unitId } }
     val list = rememberLazyListState()
-    val visibleSections by remember(list, owners, children, cache) {
-        derivedStateOf { list.layoutInfo.visibleItemsInfo.mapNotNull {
-            val id = it.key as? String
-            val page = children[id] ?: return@mapNotNull null
-            owners[id]?.takeIf { cache.get(page.thumbKey()) == null }
-        }.distinct() }
+    val covers = remember(removed) {
+        removed.filterIsInstance<MarkdownSection>().associateBy { "del:${it.unitId}" }
     }
+    // A LazyColumn may compose items ahead of the viewport. Open PDFs only for
+    // visible rows and release each handle once its last thumbnail is cached.
+    val visibleKeys by remember(list) { derivedStateOf { list.layoutInfo.visibleItemsInfo.map { it.key } } }
+    val rendered = remember(visibleKeys, owners, covers, cache) { mutableStateMapOf<String, Boolean>() }
+    val visibleSections = visibleKeys.mapNotNull { id ->
+        if (id !is String) return@mapNotNull null
+        val section = owners[id] ?: covers[id] ?: return@mapNotNull null
+        val page = (if (id in covers) section.sheets.firstOrNull() as? Page else children[id])
+            ?: return@mapNotNull null
+        val key = page.thumbKey()
+        section.takeIf { rendered[key] != true && cache.get(key) == null }
+    }.distinctBy { it.unitId }
     val backgrounds = visibleSections.associate { s ->
         val hash = (s.sheets.first() as Page).source.hash
         s.unitId to key(s.unitId, hash, chapters.refreshed[s.unitId]) {
-            chapterBackground(File(chapters.directory, "$hash.pdf"), hash, s.sheets.count { it is Page }).pdf
+            chapterBackground(File(chapters.directory, "$hash.pdf"), hash, s.sheets.count { it is Page })
         }
     }
     val primary = MaterialTheme.colorScheme.primary
@@ -150,7 +158,9 @@ internal fun PageManagerPanel(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        PageThumb(if (owner == null) pdf else backgrounds[owner.unitId], page, strokes, rev, cache)
+                        val background = owner?.let { backgrounds[it.unitId] }
+                        PageThumb(if (owner == null) pdf else background?.pdf, page, strokes, rev, cache,
+                            missing = background?.missing == true) { if (owner != null) rendered[it] = true }
                         Column(Modifier.weight(1f)) {
                             Text(
                                 "第 ${numbers[page.unitId]} 页",
@@ -184,35 +194,6 @@ internal fun PageManagerPanel(
                         style = MaterialTheme.typography.labelMedium, color = muted)
                 }
                 itemsIndexed(removed, key = { _, item -> "del:${item.unitId}" }) { _, unit ->
-                    if (unit is MarkdownSection) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            val cover = unit.sheets.firstOrNull() as? Page
-                            if (cover != null) {
-                                val layer = ink.page(cover.unitId)
-                                val background = if (cache.get(cover.thumbKey()) == null)
-                                    chapterBackground(File(chapters.directory, "${cover.source.hash}.pdf"),
-                                        cover.source.hash, unit.sheets.count { it is Page }).pdf else null
-                                PageThumb(background, cover, layer.objects, layer.revision, cache)
-                            }
-                            Column(Modifier.weight(1f)) {
-                                Text(unit.title(), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                Text((if (unit.standalone) "Markdown 页面" else "批注") + if (unit.stale) " · 上次排版" else "",
-                                    style = MaterialTheme.typography.bodySmall, color = muted)
-                            }
-                            PanelAction("恢复", primary, !busy) { chapters.action(unit, "restore") }
-                        }
-                        return@itemsIndexed
-                    }
-                    val page = unit as WritingPage
-                    val inkPage = ink.page(page.unitId)
-                    val rev = inkPage.revision
-                    val strokes = inkPage.objects
-                    val visibleStrokes = remember(rev) { strokes.count { it.visible.isNotEmpty() } }
-                    val title = when (page) {
-                        is Page -> "PDF 原件第 ${page.source.pageIndex + 1} 页"
-                        is BlankPage -> "空白页"
-                    }
-                    val rot = if (page.space.degrees != 0) "${page.space.degrees}° · " else ""
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -223,6 +204,32 @@ internal fun PageManagerPanel(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
+                        if (unit is MarkdownSection) {
+                            val cover = unit.sheets.firstOrNull() as? Page
+                            if (cover != null) {
+                                val layer = ink.page(cover.unitId)
+                                val background = backgrounds[unit.unitId]
+                                PageThumb(background?.pdf, cover, layer.objects, layer.revision, cache,
+                                    missing = background?.missing == true) { rendered[it] = true }
+                            }
+                            Column(Modifier.weight(1f)) {
+                                Text(unit.title(), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text((if (unit.standalone) "Markdown 页面" else "批注") + if (unit.stale) " · 上次排版" else "",
+                                    style = MaterialTheme.typography.bodySmall, color = muted)
+                            }
+                            PanelAction("恢复", primary, !busy) { chapters.action(unit, "restore") }
+                            return@Row
+                        }
+                        val page = unit as WritingPage
+                        val inkPage = ink.page(page.unitId)
+                        val rev = inkPage.revision
+                        val strokes = inkPage.objects
+                        val visibleStrokes = remember(rev) { strokes.count { it.visible.isNotEmpty() } }
+                        val title = when (page) {
+                            is Page -> "PDF 原件第 ${page.source.pageIndex + 1} 页"
+                            is BlankPage -> "空白页"
+                        }
+                        val rot = if (page.space.degrees != 0) "${page.space.degrees}° · " else ""
                         PageThumb(pdf, page, strokes, rev, cache)
                         Column(Modifier.weight(1f)) {
                             Text(
@@ -301,11 +308,14 @@ private fun PageThumb(
     strokes: List<Stroke>,
     revision: Int,
     cache: LruCache<String, Bitmap>,
+    missing: Boolean = false,
+    onCached: (String) -> Unit = {},
 ) {
     val ratio = page.space.displayWidth / page.space.displayHeight
     val wDp = minOf(54f, 72f * ratio)
     val width = page.thumbWidth()
     var failed by remember(pdf, page) { mutableStateOf(false) }
+    val notifyCached by rememberUpdatedState(onCached)
     val bitmap by produceState<Bitmap?>(null, pdf, page) {
         value = null
         if (page !is Page) return@produceState
@@ -322,6 +332,7 @@ private fun PageThumb(
             val rendered = pdf.renderPage(page, width)
             cache.put(key, rendered.bitmap)
             value = rendered.bitmap
+            notifyCached(key)
         } catch (_: IOException) {
             failed = true
         } catch (_: SecurityException) {
@@ -373,8 +384,9 @@ private fun PageThumb(
                 )
             }
         }
-        if (failed) {
-            Text("底图失败", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+        if (failed || missing) {
+            Text(if (missing) "底图暂缺" else "底图失败", style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.error)
         }
     }
 }

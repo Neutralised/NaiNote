@@ -203,7 +203,9 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
                 confirmButton = { TextButton(onClick = { confirm = null; action() }) { Text("继续") } },
                 dismissButton = { TextButton(onClick = { confirm = null }) { Text("取消") } })
         }
-        TextButton(enabled = !locked, onClick = { open(null) }) { Text("篇首批注") }
+        if (note.visible.isNotEmpty()) {
+            TextButton(enabled = !locked, onClick = { open(null) }) { Text("篇首批注") }
+        }
         job?.let { task ->
             val section = task.section
             val output = result

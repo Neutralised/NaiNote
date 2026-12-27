@@ -10,6 +10,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.nainote.data.core.PageOp
 import app.nainote.data.core.ReaderSession
@@ -220,7 +221,7 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
 }
 
 @Composable
-internal fun ChapterCard(number: Int, section: MarkdownSection, busy: Boolean) {
+internal fun ChapterCard(number: Int, section: MarkdownSection, busy: Boolean, editorHeight: Dp) {
     val actions = LocalChapters.current ?: return
     val locked = busy || actions.locked
     val focus = LocalFocusManager.current
@@ -235,7 +236,8 @@ internal fun ChapterCard(number: Int, section: MarkdownSection, busy: Boolean) {
     val fixed = actions.fixed(section)
     fun edit(op: String) = JSONObject().put("op", op).put("id", section.unitId)
     Surface(Modifier.widthIn(max = 760.dp).fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
-        Column(Modifier.padding(12.dp)) {
+        val bounds = if (fixed) Modifier else Modifier.heightIn(max = editorHeight)
+        Column(bounds.padding(12.dp)) {
             Row(Modifier.horizontalScroll(rememberScrollState())) {
                 TextButton(enabled = !locked, onClick = { leaveEditor(); actions.toggle(section) }) { Text((if (expanded) "▾ " else "▸ ") + (if (section.standalone) "Markdown 页面" else if (number < 0) "页间批注" else if (number == 0) "篇首批注" else "第 $number 页批注") + if (expanded) " · 收起" else " · 展开") }
                 FilledTonalButton(onClick = {

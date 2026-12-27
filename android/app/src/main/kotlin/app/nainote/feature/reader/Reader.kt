@@ -193,63 +193,67 @@ private fun Pages(
                 section.sheets.count { it is Page })
         }
     }
-    LazyColumn(
-        modifier, state = state, horizontalAlignment = Alignment.CenterHorizontally,
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        itemsIndexed(
-            visible,
-            key = { _, unit -> unit.unitId },
-            contentType = { _, unit ->
-                when (unit) {
-                    is MarkdownSection -> "markdown"
-                    is BlankPage -> "blank"
-                    is Page -> "pdf"
+    BoxWithConstraints(modifier.imePadding()) {
+        // A lazy item is otherwise measured with unlimited height, even above the IME.
+        val editorHeight = (maxHeight - 24.dp).coerceAtLeast(150.dp)
+        LazyColumn(
+            Modifier.fillMaxSize(), state = state, horizontalAlignment = Alignment.CenterHorizontally,
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            itemsIndexed(
+                visible,
+                key = { _, unit -> unit.unitId },
+                contentType = { _, unit ->
+                    when (unit) {
+                        is MarkdownSection -> "markdown"
+                        is BlankPage -> "blank"
+                        is Page -> "pdf"
+                    }
+                },
+            ) { idx, unit ->
+                if (unit is MarkdownSection) {
+                    if (unit.content == null) NoteCard(ordinals[idx], unit)
+                    else ChapterCard(ordinals[idx], unit, busy, editorHeight)
+                    return@itemsIndexed
                 }
-            },
-        ) { idx, unit ->
-            if (unit is MarkdownSection) {
-                if (unit.content == null) NoteCard(ordinals[idx], unit)
-                else ChapterCard(ordinals[idx], unit, busy)
-                return@itemsIndexed
-            }
-            val page = unit as WritingPage
-            val owner = owners[page.unitId]
-            if (owner != null) {
-                ChapterPaper(page, owner, ordinals[idx], backgrounds[owner.unitId], busy, overlay)
-                return@itemsIndexed
-            }
-            val ordinal = ordinals[idx]
-            Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
-                val zoom = rememberSaveable(page.unitId, saver = PageZoom.Saver) { PageZoom() }
-                Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
-                    val rotLabel = if (page.space.degrees != 0) " · ${page.space.degrees}°" else ""
-                    Text("第 ${ordinal} 页   /   ${numbers.size}$rotLabel", Modifier.padding(vertical = 6.dp),
-                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.weight(1f))
-                    LocalChapters.current?.let { controller ->
-                        TextButton(enabled = !busy, onClick = { controller.open(page.unitId) }) { Text("页后批注") }
-                    }
-                    ZoomReset(zoom)
-                    if (onRotate != null) {
-                        Text(
-                            "旋转",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (!busy) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primary.copy(alpha = 0.38f),
-                            modifier = Modifier
-                                .clickable(enabled = !busy) { onRotate(page) }
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                        )
-                    }
+                val page = unit as WritingPage
+                val owner = owners[page.unitId]
+                if (owner != null) {
+                    ChapterPaper(page, owner, ordinals[idx], backgrounds[owner.unitId], busy, overlay)
+                    return@itemsIndexed
                 }
-                if (page is BlankPage || pdf == null) {
-                    PaperSurface(page, zoom, ordinal, overlay)
-                } else if (page is Page) PageImage(pdf, requireNotNull(reads), page, zoom, ordinal, overlay) { target ->
-                    val index = visible.indexOfFirst {
-                        it is Page && it.source.hash == page.source.hash && it.source.pageIndex == target
+                val ordinal = ordinals[idx]
+                Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
+                    val zoom = rememberSaveable(page.unitId, saver = PageZoom.Saver) { PageZoom() }
+                    Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
+                        val rotLabel = if (page.space.degrees != 0) " · ${page.space.degrees}°" else ""
+                        Text("第 ${ordinal} 页   /   ${numbers.size}$rotLabel", Modifier.padding(vertical = 6.dp),
+                            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.weight(1f))
+                        LocalChapters.current?.let { controller ->
+                            TextButton(enabled = !busy, onClick = { controller.open(page.unitId) }) { Text("页后批注") }
+                        }
+                        ZoomReset(zoom)
+                        if (onRotate != null) {
+                            Text(
+                                "旋转",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (!busy) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primary.copy(alpha = 0.38f),
+                                modifier = Modifier
+                                    .clickable(enabled = !busy) { onRotate(page) }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                            )
+                        }
                     }
-                    if (index >= 0) state.requestScrollToItem(index)
+                    if (page is BlankPage || pdf == null) {
+                        PaperSurface(page, zoom, ordinal, overlay)
+                    } else if (page is Page) PageImage(pdf, requireNotNull(reads), page, zoom, ordinal, overlay) { target ->
+                        val index = visible.indexOfFirst {
+                            it is Page && it.source.hash == page.source.hash && it.source.pageIndex == target
+                        }
+                        if (index >= 0) state.requestScrollToItem(index)
+                    }
                 }
             }
         }

@@ -190,7 +190,7 @@ internal fun EditorSurface(actions: Chapters, section: MarkdownSection) {
     val brush = LocalBlockBrush.current
     AndroidView(
         factory = { FrameLayout(it) },
-        modifier = Modifier.fillMaxWidth().imePadding().height(420.dp),
+        modifier = Modifier.fillMaxWidth().height(420.dp),
         onRelease = { it.removeAllViews() },
         update = { host ->
             if (!actions.fixed(section)) {

@@ -69,9 +69,16 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
                 Text("插入位置")
                 LazyColumn(Modifier.heightIn(max = 240.dp)) {
                     item { TextButton(onClick = { after = null }) { Text(if (after == null) "✓ 文末" else "文末") } }
-                    itemsIndexed(units, key = { _, unit -> unit.unitId }) { i, unit ->
+                    itemsIndexed(units, key = { _, unit -> unit.unitId }) { _, unit ->
                         val label = if (unit is MarkdownSection) {
-                            "${i+1}. " + (if (unit.standalone) "Markdown 页面" else "批注") + " ${unit.title("").take(16)} · 整章之后"
+                            val first = unit.sheets.firstNotNullOfOrNull { numbers[it.unitId] }
+                            val last = unit.sheets.asReversed().firstNotNullOfOrNull { numbers[it.unitId] }
+                            val range = when {
+                                first == null -> "尚未排版"
+                                first == last -> "第 $first 页"
+                                else -> "第 $first–$last 页"
+                            }
+                            "$range · " + (if (unit.standalone) "Markdown 页面" else "批注") + " ${unit.title("").take(16)} · 整章之后"
                         } else "第 ${numbers[unit.unitId]} 页之后"
                         TextButton(onClick = { after = unit.unitId }) { Text((if (after == unit.unitId) "✓ " else "") + label) }
                     }

@@ -126,6 +126,21 @@ export function useChapters(
     task = publish(s, automatic)
     return task
   }
+  // Deleting the active chapter needs a durable draft, but no new PDF. Keep
+  // the editor mounted until the committed view confirms it is gone.
+  async function remove(id: string) {
+    if (!writable.value || locked.value) return
+    state.switching = true
+    try {
+      if (state.active === id) {
+        if (!(await flush()) || !(await idle())) return
+      } else if (!(await finish())) return
+      if (!find(id)) return
+      await save({ type: 'markdown', version: view.value!.entry.version, edit: { op: 'delete', id } })
+    } finally {
+      state.switching = false
+    }
+  }
   async function finish() {
     if (task) await task
     if (!(await flush()) || (frozen.value && !(await idle()))) return false
@@ -164,6 +179,6 @@ export function useChapters(
       if (target && state.active) editor?.focus()
     }
   }
-  return reactive({ state, locked, change, generate, attach, flush })
+  return reactive({ state, locked, change, generate, attach, flush, remove })
 }
 export type ChaptersSession = ReturnType<typeof useChapters>

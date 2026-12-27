@@ -45,9 +45,10 @@ async function fold(event: MouseEvent, id: string) {
 </script>
 <template>
   <div class="chapters">
-    <details v-if="chapter" open :data-chapter="chapter.id">
-      <summary @click.prevent="fold($event, chapter.id)">
-        {{ chapter.standalone ? 'Markdown 页面' : anchor === undefined ? '页间批注' : !anchor ? '篇首批注' : `第 ${numbers.get(anchor)} 页批注` }}
+    <component v-if="chapter" :is="chapter.standalone ? 'section' : 'details'"
+      :open="chapter.standalone ? undefined : true" :data-chapter="chapter.id">
+      <summary v-if="!chapter.standalone" @click.prevent="fold($event, chapter.id)">
+        {{ anchor === undefined ? '页间批注' : !anchor ? '篇首批注' : `第 ${numbers.get(anchor)} 页批注` }}
         <span class="fold"></span>
       </summary>
       <ChapterMode
@@ -70,7 +71,7 @@ async function fold(event: MouseEvent, id: string) {
             <button
               class="danger"
               :disabled="busy || session.locked"
-              @click="send({ op: 'delete', id: chapter.id })"
+              @click="session.remove(chapter.id)"
             >
               <Trash2 />{{ chapter.standalone ? '删除 Markdown 页面' : '删除批注' }}
             </button>
@@ -96,7 +97,7 @@ async function fold(event: MouseEvent, id: string) {
           @drawing="emit('drawing', $event)"
         />
       </ChapterMode>
-    </details>
+    </component>
     <div v-if="insert" class="chapter-actions">
       <button class="insert" :disabled="busy || session.locked" @click="create(anchor ?? null)">
         ＋ {{ !anchor ? '篇首批注' : '页后批注' }}
@@ -119,7 +120,7 @@ async function fold(event: MouseEvent, id: string) {
   color: var(--green);
   font-size: 13px;
 }
-details {
+[data-chapter] {
   background: white;
   border-radius: 14px;
   padding: 10px clamp(10px, 2vw, 26px) 16px;

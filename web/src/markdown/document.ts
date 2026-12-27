@@ -1,5 +1,11 @@
 import type { Paragraph } from '../types'
 
+// Only for a prefix typed since the last projection and the paragraph menu.
+// Saved paragraphs carry their canonical delimiters and next marker from Rust.
+export function pendingPrefix(line: string) {
+  if (/^(?:-(?:[ \t]*-){2,}|\*(?:[ \t]*\*){2,})[ \t]*$/.test(line)) return ''
+  return line.match(/^(?:#{1,6} |> |(?:  |\t){0,64}(?:\* |\d+\. |- (?:\[[x ]\] )?))/)?.[0] ?? ''
+}
 export type Selection = { anchor: number; head: number }
 export type Segment = {
   block: Paragraph

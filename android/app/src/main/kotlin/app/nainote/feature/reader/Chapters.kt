@@ -50,8 +50,9 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
     fun start(section: MarkdownSection) = checked(section) {
         finish { find(section.unitId)?.let { job = Layout(it) {} } }
     }
-    fun expanded(section: MarkdownSection) = collapsed[section.unitId] != true
+    fun expanded(section: MarkdownSection) = section.standalone || collapsed[section.unitId] != true
     fun toggle(section: MarkdownSection) {
+        if (section.standalone) return
         if (fixed(section)) collapsed[section.unitId] = expanded(section)
         else finish { collapsed[section.unitId] = true }
     }
@@ -70,7 +71,23 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
         focus = null
         close()
     }
-    fun finish(reuse: Boolean = false, next: () -> Unit) {
+    fun remove(section: MarkdownSection) {
+        if (locked) return
+        val id = section.unitId
+        val action = JSONObject().put("op", "delete").put("id", id)
+        if (active != id) return finish { send(action) }
+        finish(deleting = true) {
+            reader.editPage(PageOp.Markdown(reader.version) { action.toString() }, onError = {
+                switching = false
+                editor?.resume()
+                report(it)
+            }) {
+                reset()
+                switching = false
+            }
+        }
+    }
+    fun finish(reuse: Boolean = false, deleting: Boolean = false, next: () -> Unit) {
         if (switching || leaveAfterFailure != null) return
         // An automatic layout has no unsaved input. Leaving can cancel it.
         if (job != null) {
@@ -89,6 +106,7 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
             val current = find(id)
             when {
                 !saved || pending[id] == true -> { switching = false; editor?.resume(); report("原稿尚未保存，请重试") }
+                deleting -> next() // Keep the session until the deletion is durable.
                 current != null && needsLayout(current) -> job = Layout(current, complete)
                 else -> complete()
             }
@@ -234,17 +252,16 @@ internal fun ChapterCard(number: Int, section: MarkdownSection, busy: Boolean, e
     }
     val expanded = actions.expanded(section)
     val fixed = actions.fixed(section)
-    fun edit(op: String) = JSONObject().put("op", op).put("id", section.unitId)
     Surface(Modifier.widthIn(max = 760.dp).fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
         val bounds = if (fixed) Modifier else Modifier.heightIn(max = editorHeight)
         Column(bounds.padding(12.dp)) {
             Row(Modifier.horizontalScroll(rememberScrollState())) {
-                TextButton(enabled = !locked, onClick = { leaveEditor(); actions.toggle(section) }) { Text((if (expanded) "▾ " else "▸ ") + (if (section.standalone) "Markdown 页面" else if (number < 0) "页间批注" else if (number == 0) "篇首批注" else "第 $number 页批注") + if (expanded) " · 收起" else " · 展开") }
+                if (!section.standalone) TextButton(enabled = !locked, onClick = { leaveEditor(); actions.toggle(section) }) { Text((if (expanded) "▾ " else "▸ ") + (if (number < 0) "页间批注" else if (number == 0) "篇首批注" else "第 $number 页批注") + if (expanded) " · 收起" else " · 展开") }
                 FilledTonalButton(onClick = {
                     leaveEditor()
                     if (fixed) actions.edit(section) else actions.finish {}
                 }, enabled = !locked) { Text(if (fixed) "编辑 Markdown" else "完成编辑") }
-                TextButton(enabled = !locked, onClick = { leaveEditor(); actions.finish { actions.send(edit("delete")) } }) { Text(if (section.standalone) "删除 Markdown 页面" else "删除批注") }
+                TextButton(enabled = !locked, onClick = { leaveEditor(); actions.remove(section) }) { Text(if (section.standalone) "删除 Markdown 页面" else "删除批注") }
             }
             if (fixed && expanded && actions.needsLayout(section)) {
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {

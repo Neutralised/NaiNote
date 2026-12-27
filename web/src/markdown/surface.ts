@@ -14,7 +14,14 @@ import { defaultKeymap } from '@codemirror/commands'
 import { markdown } from '@codemirror/lang-markdown'
 import { codeColors } from './code'
 import { typeset } from '../math'
-import { atomic, sourceOffset, type Document, type Selection, type Segment } from './document'
+import {
+  atomic,
+  pendingPrefix,
+  sourceOffset,
+  type Document,
+  type Selection,
+  type Segment,
+} from './document'
 
 export type Surface = {
   caretTop: () => number | undefined
@@ -118,6 +125,10 @@ export function instant(o: Options): Surface {
       : undefined
   }
   let visible = decorations
+  function withSelection({ doc, selection: { from, to } }: EditorState) {
+    if (to !== from + 1 || !objects.positions().includes(from - 1)) return visible
+    return visible.add(doc, [Decoration.inline(from, to, { class: 'selected-object' })])
+  }
   const formulas = new Map<string, ReturnType<typeof typeset>>()
   let frame = 0
   function image(tex: string, display: boolean, img = document.createElement('img')) {
@@ -295,7 +306,7 @@ export function instant(o: Options): Surface {
         visible = decorations.remove(inside).add(view.state.doc, active)
       }
     }
-    view.setProps({ decorations: () => visible })
+    view.setProps({ decorations: withSelection })
     positionBubble()
   }
   function redraw() {
@@ -315,6 +326,61 @@ export function instant(o: Options): Surface {
     previewSource = undefined
     redraw()
   }
+  // An unfinished fence has no decoration yet. Respect longer and mixed fences.
+  function inFence(text: string, at: number) {
+    let fence = ''
+    for (const [, ticks, info] of text.slice(0, at).matchAll(/^[ \t]*(`{3,}|~{3,})([^`\n]*)$/gm)) {
+      if (!fence) fence = ticks
+      else if (ticks.startsWith(fence) && !info.trim()) fence = ''
+    }
+    return !!fence
+  }
+  function paragraphKey(v: EditorView, from: number, to: number, back: boolean) {
+    if (from !== to || editing?.display) return false
+    const text = v.state.doc.textContent,
+      at = from - 1
+    const start = at ? text.lastIndexOf('\n', at - 1) + 1 : 0
+    const end = text.indexOf('\n', at)
+    const line = text.slice(start, end < 0 ? undefined : end)
+    if (
+      decorations
+        .find(from, from, (s) => s.code || s.table || s.display)
+        .some((d) => d.from <= from && from < d.to)
+    )
+      return false
+    const marker = decorations
+      .find(start + 1, start + 1, (s) => s.prefix)
+      .find((d) => d.from === start + 1 && line.startsWith(d.spec.prefix))
+    const prefix: string = marker?.spec.prefix ?? pendingPrefix(line)
+    const body = start + prefix.length
+    if (back && at === start && start >= 2 && objects.positions().includes(start - 2)) {
+      // The object is a protected one-character source range. Select it before
+      // any attempt to join across it, without ever deleting its identity.
+      v.dispatch(v.state.tr.setSelection(TextSelection.create(v.state.doc, from - 2, from - 1)))
+      return true
+    }
+    if (!prefix || (back && at > body) || (!marker && inFence(text, start))) return false
+    function replace(a: number, z: number, value: string, caret = a + value.length) {
+      const tr = v.state.tr.insertText(value, a + 1, z + 1)
+      v.dispatch(tr.setSelection(TextSelection.create(tr.doc, caret + 1)).scrollIntoView())
+      return true
+    }
+    if (back) {
+      const step = prefix.startsWith('  ') ? 2 : prefix.startsWith('\t') ? 1 : prefix.length
+      return replace(start, start + step, '', body - step)
+    }
+    if (at < body || prefix.startsWith('#') || prefix.startsWith('>')) return false
+    if (!line.slice(prefix.length).trim()) return replace(start, start + line.length, '')
+    let next = marker?.spec.continuation
+    if (!marker) {
+      // Rapid input may span several new lines before an autosave. Keep the
+      // pending textual marker local until the core projects that paragraph.
+      const order = prefix.match(/^(\s*)(\d+)\. $/)
+      if (order && (order[2].length > 19 || BigInt(order[2]) >= 9223372036854775807n)) return false
+      next = order ? `${order[1]}${BigInt(order[2]) + 1n}. ` : prefix.replace('[x]', '[ ]')
+    }
+    return next ? replace(at, at, '\n' + next) : false
+  }
   function openDisplay(v: EditorView, from: number, to: number) {
     if (editing || from !== to) return false
     const text = v.state.doc.textContent
@@ -327,13 +393,7 @@ export function instant(o: Options): Surface {
     )
       return false
     if (decorations.find(from - 2, from, (s) => s.code || s.display).length) return false
-    // An unfinished fence has no decoration yet. Shorter runs inside it are literal code.
-    let fence = ''
-    for (const [, ticks, info] of text.slice(0, at).matchAll(/^[ \t]*(`{3,}|~{3,})([^`\n]*)$/gm)) {
-      if (!fence) fence = ticks
-      else if (ticks.startsWith(fence) && !info.trim()) fence = ''
-    }
-    if (fence) return false
+    if (inFence(text, at)) return false
     const tr = v.state.tr.insertText('\n\n' + (open === '$$' ? '$$' : '\\]'), from, to)
     tr.setSelection(TextSelection.create(tr.doc, from + 1))
     v.dispatch(tr.scrollIntoView())
@@ -350,7 +410,7 @@ export function instant(o: Options): Surface {
       role: 'textbox',
       'aria-multiline': 'true',
     }),
-    decorations: () => visible,
+    decorations: withSelection,
     handleDOMEvents: {
       pointerdown(v, event) {
         arrow = false
@@ -402,8 +462,9 @@ export function instant(o: Options): Surface {
         return false
       },
       beforeinput(v, e) {
-        if (!o.writable || e.isComposing || !e.cancelable) return false
+        if (!o.writable || e.isComposing || v.composing || !e.cancelable) return false
         if (
+          e.inputType === 'deleteContentBackward' ||
           e.inputType === 'insertParagraph' ||
           e.inputType === 'insertLineBreak' ||
           (e.inputType === 'insertText' && e.data)
@@ -418,9 +479,21 @@ export function instant(o: Options): Surface {
           const to = target
             ? clamp(v.posAtDOM(target.endContainer, target.endOffset))
             : v.state.selection.to
+          if (e.inputType === 'deleteContentBackward') {
+            // Native deletion ranges include the preceding grapheme. A real
+            // user selection must still follow the normal selection path.
+            if (!v.state.selection.empty || !paragraphKey(v, to, to, true)) return false
+            e.preventDefault()
+            return true
+          }
           const text = e.data?.replace(/\r\n?/g, '\n') || '\n'
           e.preventDefault()
           if (e.inputType === 'insertParagraph' && finishLastLine(v, from, to)) return true
+          if (
+            (e.inputType === 'insertParagraph' || e.inputType === 'insertLineBreak') &&
+            paragraphKey(v, from, to, false)
+          )
+            return true
           if (text === '\n' && openDisplay(v, from, to)) return true
           const tr = v.state.tr.insertText(text, from, to)
           v.dispatch(
@@ -432,7 +505,7 @@ export function instant(o: Options): Surface {
       },
     },
     handleKeyDown(v, e) {
-      if (e.isComposing || v.composing || !o.writable) return false
+      if (e.isComposing || v.composing || e.keyCode === 229 || !o.writable) return false
       arrow = e.key.startsWith('Arrow') && !e.shiftKey
       if (
         arrow &&
@@ -468,6 +541,8 @@ export function instant(o: Options): Surface {
         v.focus()
         return true
       }
+      if (e.key === 'Backspace' && !e.ctrlKey && !e.metaKey && !e.altKey)
+        return paragraphKey(v, v.state.selection.from, v.state.selection.to, true)
       if (e.key !== 'Enter') return false
       const code = visible.find(v.state.selection.from, v.state.selection.to, (s) => s.code)[0]
       if (code && (e.ctrlKey || e.metaKey)) {
@@ -482,6 +557,8 @@ export function instant(o: Options): Surface {
         return true
       }
       if (!e.shiftKey && finishLastLine(v, v.state.selection.from, v.state.selection.to))
+        return true
+      if (!e.shiftKey && paragraphKey(v, v.state.selection.from, v.state.selection.to, false))
         return true
       if (openDisplay(v, v.state.selection.from, v.state.selection.to)) return true
       v.dispatch(v.state.tr.insertText('\n').scrollIntoView())
@@ -786,7 +863,25 @@ export function instant(o: Options): Surface {
         widget(end, label, `language:${b.id}:${language}:${end - to}`)
         return
       }
-      for (const [a, z] of p.syntax) inline(a, z, 'syntax')
+      for (const [a, z] of p.syntax) {
+        if (
+          a === start &&
+          (b.style.level || b.style.listKind || b.style.quoteDepth) &&
+          b.kind === 'textBlock'
+        ) {
+          items.push(
+            Decoration.inline(
+              a + 1,
+              z + 1,
+              { class: 'syntax' },
+              {
+                prefix: projection.text.slice(a, z),
+                continuation: b.continuation,
+              },
+            ),
+          )
+        } else inline(a, z, 'syntax')
+      }
       if (b.kind === 'mathBlock') {
         equation(start + 2, end - 2, b.text, true)
         return
@@ -807,7 +902,12 @@ export function instant(o: Options): Surface {
           el.checked = b.checked
           el.onchange = () => o.check(i)
         } else el.textContent = b.style.listKind === 'ordered' ? `${b.style.start}. ` : '• '
-        widget(start, el, `list:${b.id}:${b.checked}:${i}:${b.style.listKind}`)
+        el.style.marginInlineStart = `${Math.min(150, (b.style.depth ?? 0) * 16) / 12}em`
+        widget(
+          start,
+          el,
+          `list:${b.id}:${b.checked}:${i}:${b.style.listKind}:${b.style.start}:${b.style.depth}`,
+        )
       }
       for (const span of runs(b)) {
         if (!Object.keys(span.attrs).length) continue

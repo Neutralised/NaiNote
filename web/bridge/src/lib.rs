@@ -551,10 +551,7 @@ impl Session {
         }
     }
     pub fn deleted_ink(&self, id: &str) -> Result<String> {
-        let page = self.doc.page_view(parse_id(id)?)?;
-        if page.creation_undone || page.hidden_by.is_empty() {
-            return Err("page is not deleted".into());
-        }
+        let page = self.doc.deleted_cover(parse_id(id)?)?;
         Ok(serde_json::to_string(
             &page.visible_strokes().map(Ink::from).collect::<Vec<_>>(),
         )?)

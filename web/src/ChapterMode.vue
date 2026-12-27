@@ -27,10 +27,10 @@ const stale = computed(() => needsLayout(props.chapter))
 const visible = computed(() => near.value && expanded.value && !editing.value)
 let observer: IntersectionObserver
 function toggle() {
-  expanded.value = !!row.value?.closest('details')?.open
+  expanded.value = props.chapter.standalone || !!row.value?.closest('details')?.open
 }
 onMounted(() => {
-  const card = row.value!.closest('details')!
+  const card = row.value!.closest('[data-chapter]')!
   card.addEventListener('toggle', toggle)
   observer = new IntersectionObserver(
     ([entry]) => {
@@ -43,7 +43,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   observer?.disconnect()
-  row.value?.closest('details')?.removeEventListener('toggle', toggle)
+  row.value?.closest('[data-chapter]')?.removeEventListener('toggle', toggle)
 })
 watch(
   () =>
@@ -102,7 +102,7 @@ async function switchMode() {
 }
 </script>
 <template>
-  <div class="mode-row" ref="row">
+  <div class="mode-row" :class="{ standalone: chapter.standalone }" ref="row">
     <button class="switch" :disabled="frozen || session.locked" @click="switchMode">
       {{
         pending
@@ -171,6 +171,10 @@ async function switchMode() {
   font-size: 13px;
   height: 38px;
   z-index: 5;
+}
+.mode-row.standalone {
+  position: relative;
+  inset: auto;
 }
 .switch {
   margin-right: auto;

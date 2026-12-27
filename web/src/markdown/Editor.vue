@@ -22,7 +22,7 @@ import {
 } from 'lucide-vue-next'
 import { externalLink, openExternal } from '../links'
 import Embedded from '../Embedded.vue'
-import { atomic, project, locate, visibleOffset, splice, type Selection } from './document'
+import { atomic, project, pendingPrefix, locate, visibleOffset, splice, type Selection } from './document'
 import { instant, source, type Surface } from './surface'
 const props = defineProps<{
   launch?: (url: string) => void
@@ -45,6 +45,7 @@ const emit = defineEmits<{ drawing: [boolean]; dirty: [boolean] }>()
 const host = ref<HTMLElement>(),
   mode = ref(false),
   issue = ref(''),
+  saveIssue = ref(''),
   dirty = ref(false),
   saving = ref(false)
 const doc = computed(() => project(props.blocks))
@@ -127,11 +128,12 @@ async function persist() {
     if (failed !== undefined && !props.retry && doc.value.text === failed) {
       base = props.version
       failed = undefined
-      issue.value = ''
+      saveIssue.value = ''
       if (editor.read() === doc.value.text) editor.refresh(doc.value)
     }
     const value = editor.read()
     if (value === doc.value.text && failed === undefined) {
+      saveIssue.value = ''
       changed(false)
       break
     }
@@ -147,14 +149,14 @@ async function persist() {
         submitted = doc.value.text.slice(0, start) + action.text + doc.value.text.slice(tail)
         if (!(await props.send(action, base ?? props.version))) {
           if (props.retry) failed = submitted
-          issue.value = props.error || '尚未保存，请重试'
+          saveIssue.value = props.error || '尚未保存，请重试'
           return false
         }
       }
       await nextTick()
 
       failed = undefined
-      issue.value = ''
+      saveIssue.value = ''
       base = props.version
       if (disposed) return true
       if (composing) return false
@@ -176,7 +178,7 @@ async function persist() {
         } else editor.refresh(doc.value)
       }
     } catch (e) {
-      issue.value = String(e)
+      saveIssue.value = String(e)
       return false
     } finally {
       saving.value = false
@@ -231,7 +233,7 @@ async function paragraph(prefix: string) {
   const { head } = editor.selection(),
     text = editor.read(),
     start = text.slice(0, head).lastIndexOf('\n') + 1
-  const n = text.slice(start).match(/^(?:#{1,6} |[>*] |\d+\. |- (?:\[[x ]\] )?)/)?.[0].length ?? 0
+  const n = pendingPrefix(text.slice(start).split('\n', 1)[0]).length
   const pos = Math.max(start + prefix.length, head + prefix.length - n)
   editor.insert(start, start + n, prefix, { anchor: pos, head: pos })
   editor.focus()
@@ -276,6 +278,7 @@ function confirmField() {
       issue.value = '请输入有效的链接地址'
       return
     }
+    issue.value = ''
     wrap('[', `](${url})`, '链接文字')
   } else if (target.value !== undefined)
     void act({ op: 'write', block: target.value, text: draft.value })
@@ -446,7 +449,8 @@ defineExpose({ flush, focus: () => editor?.focus() })
       @click.self="editor?.focus()"
       @focusout="flush"
     />
-    <div role="alert" v-if="issue">{{ issue }} <button @click="flush">重试保存批注</button></div>
+    <div role="alert" v-if="saveIssue">{{ saveIssue }} <button @click="flush">重试保存原稿</button></div>
+    <div role="alert" v-if="issue">{{ issue }} <button @click="issue = ''">关闭提示</button></div>
     <Teleport v-for="{ i, b, el } in embeds" :key="b.id!" :to="el">
       <Embedded
         :pick-image="pickImage"
@@ -896,6 +900,9 @@ defineExpose({ flush, focus: () => editor?.focus() })
 }
 .md [role='alert'] {
   color: #a34922;
+}
+.md .selected-object + .embedded {
+  outline: 2px solid Highlight;
 }
 .md .embedded {
   display: block;

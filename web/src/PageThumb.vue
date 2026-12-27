@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import type { Client, DeletedSheet, Ink } from './types'
+import type { Client, Ink } from './types'
 import { buildStroke, draw, pageSpace, type CachedStroke } from './ink'
 import { loadPdf, type Pdf } from './pdf'
 import { requestPdfThumb } from './thumbs'
@@ -11,7 +11,7 @@ const props = defineProps<{
   rotation: number
   pdfIndex: number | null
   ink?: Ink[]
-  deleted?: DeletedSheet
+  deleted?: { id: string; strokes?: number }
   loadDeleted?: Client['deletedInk']
   pdf?: Pdf
   loadLayout?: Client['layoutAsset']
@@ -82,7 +82,7 @@ watch(
     if (!isNear || !canvas) return
     if (ink) return paintInk(canvas, ink, true)
     const load = props.loadDeleted
-    if (!deleted?.strokes || !load) return
+    if (!deleted || deleted.strokes === 0 || !load) return
     // Skip fast scrolls. Keep only the small canvas after drawing a deleted page.
     let stale = false
     const delay = window.setTimeout(async () => {
@@ -144,7 +144,7 @@ watch(
   <div ref="box" class="thumb-box" :style="thumbStyle">
     <template v-if="near">
       <canvas v-if="pdfIndex !== null && (pdf || loadLayout)" ref="backCanvas" />
-      <canvas v-if="ink?.length || deleted?.strokes" ref="inkCanvas" class="thumb-ink" />
+      <canvas v-if="ink?.length || (deleted && deleted.strokes !== 0)" ref="inkCanvas" class="thumb-ink" />
     </template>
   </div>
   <small v-if="pdfFailed || inkFailed" role="status"

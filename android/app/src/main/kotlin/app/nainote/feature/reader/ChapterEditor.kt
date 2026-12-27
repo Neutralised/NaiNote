@@ -151,7 +151,7 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
                     if (!(if (redo) reader.ink.canRedo else reader.ink.canUndo)) return@ui fail("暂无可执行的历史操作")
                     reader.ink.send(app.nainote.feature.ink.InkChange.History(redo)) {
                         val section = reader.document?.units?.find { it.unitId == id } as? MarkdownSection
-                        if (section != null) publish(section, true) else fail("批注已移除")
+                        if (section != null) publish(section, true) else fail("当前内容已移除")
                     }
                     return@ui
                 }

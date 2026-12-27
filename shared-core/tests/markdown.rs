@@ -494,6 +494,10 @@ fn offline_chapter_layers_converge_and_survive_reflow() -> Result<()> {
     assert_eq!(a.reading_order()?, b.reading_order()?);
     assert_eq!(a.reading_order()?[1].sheets.as_ref().unwrap().len(), 2);
     assert_eq!(pages[0].visible_strokes().count(), 2);
+    assert!(a.deleted_cover(id).is_err());
+    let mut hidden = NoteDoc::from_snapshot(&a.snapshot()?)?;
+    apply(&mut hidden, Delete { id })?;
+    assert_eq!(hidden.deleted_cover(id)?, pages[0]);
     let ids: Vec<_> = pages[0].strokes.iter().map(|s| s.object_id).collect();
     a.erase_strokes(pages[0].unit_id, &ids)?;
     assert_eq!(a.page_view(pages[0].unit_id)?.visible_strokes().count(), 0);
@@ -1301,5 +1305,47 @@ fn email_and_compact_table_auto_links_are_distinct_from_relative_files() -> Resu
     assert_eq!(b[2].style["marks"][1][3], "mailto:user@example.org");
     assert_eq!(b[2].style["marks"][3][3], "https://example.org");
     assert!(b[3].style["marks"].is_null());
+    Ok(())
+}
+
+#[test]
+fn list_prefixes_survive_source_edits_undo_and_snapshot() -> Result<()> {
+    use shared_core::markdown::SourcePoint;
+    let source = "  9. 题目\n    - [x] 完成\n  - 一级\n正文";
+    let mut n = NoteDoc::from_markdown(source.into())?;
+    let section = n.replica().markdown()?.remove(0);
+    let id = section.id;
+    let b = &section.blocks;
+    assert_eq!(b[0].continuation.as_deref(), Some("  10. "));
+    assert_eq!(b[1].continuation.as_deref(), Some("    - [ ] "));
+    assert_eq!(b[2].continuation.as_deref(), Some("  - "));
+    assert_eq!(b[3].continuation, None);
+    let point = SourcePoint {
+        block: 0,
+        offset: 7,
+    };
+    apply(
+        &mut n,
+        Replace {
+            id,
+            from: point,
+            to: point,
+            text: "\n  10. 下题".into(),
+        },
+    )?;
+    let reopened = NoteDoc::from_snapshot(&n.snapshot()?)?;
+    let model = reopened.replica().markdown()?.remove(0);
+    assert_eq!(model.blocks[1].style["depth"], 1);
+    assert_eq!(model.blocks[1].style["start"], 10);
+    assert!(n.undo()?);
+    assert_eq!(n.replica().markdown()?[0].blocks, *b);
+    assert!(n.redo()?);
+    apply(&mut n, Join { id, block: 2 })?;
+    assert_eq!(
+        n.replica().markdown()?[0].blocks[2]
+            .markdown_source()
+            .unwrap(),
+        "  - [x] 完成"
+    );
     Ok(())
 }

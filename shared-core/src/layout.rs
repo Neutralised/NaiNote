@@ -169,6 +169,23 @@ impl NoteDoc {
             .map(|(i, g)| page(&g, i, &layout, with_ink))
             .collect()
     }
+    /// Decode only the cover ink for an on-screen deleted item. Hidden creation
+    /// markers are not deletions, even when another replica also deleted it.
+    pub fn deleted_cover(&self, id: Uuid) -> Result<Page> {
+        let unit = self.unit(id)?;
+        let masks = schema::child_map(&unit, "hiddenBy")?;
+        if masks.is_empty() || masks.get("init").is_some() {
+            return Err(Error::Invalid("page is not deleted"));
+        }
+        let Some(layout) = publication(&unit)? else {
+            return self.page_view(id);
+        };
+        let groups = groups(&unit)?;
+        let first = groups
+            .get(&0)
+            .ok_or(Error::Invalid("missing first layer"))?;
+        page(first, 0, &layout, true)
+    }
     /// Clearing a surplus sheet is one undoable erasure. Concurrent new strokes survive.
     pub fn clear_overflow(&mut self, id: Uuid) -> Result<Vec<crate::InkUpdate>> {
         let (group, layout) = self.writing_target(id, true)?;

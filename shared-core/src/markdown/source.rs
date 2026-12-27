@@ -312,8 +312,8 @@ impl Line<'_> {
     pub fn insert(&self, flow: &LoroText, blocks: &LoroMap, pos: usize) -> Result<LoroMap> {
         match *self {
             Self::Text(line) => {
-                let (kind, plain, checked) = prefix(line);
-                let mask = marker(flow, blocks, pos, kind, checked)?;
+                let (kind, plain, checked, depth) = prefix(line);
+                let mask = marker(flow, blocks, pos, kind, checked, depth)?;
                 parse(plain).insert(flow, pos + 1, false)?;
                 Ok(mask)
             }
@@ -430,7 +430,28 @@ pub(super) fn lines(mut text: &str) -> Vec<Line<'_>> {
     result
 }
 
+pub(super) fn list_marker(style: &Value, checked: bool, next: bool) -> Option<String> {
+    let kind = style["listKind"].as_str()?;
+    let depth = style["depth"]
+        .as_u64()
+        .unwrap_or_default()
+        .min(MAX_DEPTH as u64);
+    let mut token = "  ".repeat(depth as usize);
+    match kind {
+        "task" => token.push_str(if checked && !next { "- [x] " } else { "- [ ] " }),
+        "ordered" => {
+            let n = style["start"].as_i64().unwrap_or(1);
+            token.push_str(&format!("{}. ", if next { n.checked_add(1)? } else { n }));
+        }
+        _ => token.push_str("- "),
+    }
+    Some(token)
+}
 impl Block {
+    pub(super) fn list_marker(&self, next: bool) -> Option<String> {
+        list_marker(&self.style, self.checked, next)
+    }
+
     /// Source offsets are measured in UTF-16. Store only delimiters in the bridge
     /// projection, so neither text nor embedded resources need a second copy.
     pub(super) fn delimiters(&self) -> Vec<(usize, String)> {
@@ -491,11 +512,7 @@ impl Block {
                 "{} ",
                 "#".repeat(self.style["level"].as_u64().unwrap_or(1).min(6) as usize)
             ),
-            "listItem" => match self.style["listKind"].as_str().unwrap_or_default() {
-                "task" => if self.checked { "- [x] " } else { "- [ ] " }.into(),
-                "ordered" => format!("{}. ", self.style["start"].as_i64().unwrap_or(1)),
-                _ => "- ".into(),
-            },
+            "listItem" => self.list_marker(false).unwrap_or_default(),
             _ if self.style["quoteDepth"].as_u64().unwrap_or(0) > 0 => "> ".into(),
             _ => String::new(),
         };
@@ -737,8 +754,12 @@ impl NoteDoc {
                     }
                     (Line::Code(lang, body, syntax), "codeBlock") => {
                         let m = record(&blocks, first.id.unwrap())?;
-                        if syntax!=&first.syntax {
-                            if let Some(s)=syntax {m.insert("fence",s.as_str())?;} else {m.delete("fence")?;}
+                        if syntax != &first.syntax {
+                            if let Some(s) = syntax {
+                                m.insert("fence", s.as_str())?;
+                            } else {
+                                m.delete("fence")?;
+                            }
                         }
                         if first.style["language"] != *lang {
                             m.insert("language", *lang)?;
@@ -766,7 +787,7 @@ impl NoteDoc {
             let mut pos = old[old.len() - 1].end;
             for (i, line) in lines.iter().enumerate().rev() {
                 if let Line::Text(raw) = line {
-                    let (kind, plain, checked) = prefix(raw);
+                    let (kind, plain, checked, depth) = prefix(raw);
                     let parsed = parse(plain);
                     let retain = if i == 0 && first.kind == "textBlock" {
                         first.id
@@ -799,9 +820,9 @@ impl NoteDoc {
                                 .unwrap()
                                 .raw(last.text.chars().count() - suffix.min(limit));
                         }
-                        created.push(marker(&flow, &blocks, pos, kind, checked)?);
+                        created.push(marker(&flow, &blocks, pos, kind, checked, depth)?);
                     }
-                    paragraphs.push((i, kind, checked, parsed));
+                    paragraphs.push((i, kind, checked, depth, parsed));
                 } else {
                     created.push(line.insert(&flow, &blocks, pos)?);
                 }
@@ -846,7 +867,7 @@ impl NoteDoc {
             };
             let current = revised.as_ref().unwrap_or(&projected);
             let mut formatted = Vec::new();
-            for (i, kind, checked, parsed) in paragraphs {
+            for (i, kind, checked, depth, parsed) in paragraphs {
                 let p = current
                     .get(from.block + i)
                     .filter(|p| p.block.kind == "textBlock")
@@ -855,16 +876,13 @@ impl NoteDoc {
                     &blocks,
                     p.block.id.ok_or(Error::Invalid("replacement marker"))?,
                 )?;
-                let mut value = style(kind)?;
-                let desired=value.to_json_value();
-                if p.block.style["listKind"].is_string() && p.block.style["listKind"] == desired["listKind"] {
-                    let depth=p.block.style["depth"].as_i64().unwrap_or_default();
-                    let name=desired["listKind"].as_str().unwrap();
-                    let start=desired["start"].as_i64().unwrap_or(1);
-                    value=loro_value!({"type":"listItem","listKind":name,"depth":depth,"start":start});
-                }
-                let same_quote = kind=="quote" && p.block.style["quoteDepth"].as_u64().unwrap_or(0)>0;
-                if !same_quote && p.block.style != value.to_json_value() && m.get_value()["style"] != value {
+                let value = style(kind, depth)?;
+                let same_quote =
+                    kind == "quote" && p.block.style["quoteDepth"].as_u64().unwrap_or(0) > 0;
+                if !same_quote
+                    && p.block.style != value.to_json_value()
+                    && m.get_value()["style"] != value
+                {
                     m.insert("style", value)?;
                 }
                 if kind == "task" && checked != p.block.checked {

@@ -39,6 +39,9 @@ pub struct Block {
     pub spans: Vec<Span>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub delimiters: Vec<(usize, String)>,
+    /// Next item marker for immediate editing, never persisted or typeset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ink: Vec<Trace>,
 }
@@ -177,7 +180,7 @@ fn insert_embed(
     content: EmbedContent,
 ) -> Result<()> {
     let (hidden, _) = embed_marker(flow, blocks, pos, content)?;
-    let right = marker(flow, blocks, pos + 1, "paragraph", false)?;
+    let right = marker(flow, blocks, pos + 1, "paragraph", false, 0)?;
     schema::reveal(doc, hidden)?;
     right.delete("init")?;
     Ok(())
@@ -231,12 +234,12 @@ fn embed_marker(
 fn paragraph() -> LoroValue {
     loro_value!({"type":"paragraph","quoteDepth":0})
 }
-fn style(name: &str) -> Result<LoroValue> {
+fn style(name: &str, depth: i64) -> Result<LoroValue> {
     Ok(match name {
         "paragraph" => paragraph(),
         "quote" => loro_value!({"type":"paragraph","quoteDepth":1}),
         "bullet" | "ordered" | "task" => {
-            loro_value!({"type":"listItem","listKind":name,"depth":0,"start":1})
+            loro_value!({"type":"listItem","listKind":name,"depth":depth,"start":1})
         }
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
             loro_value!({"type":"heading","level":(name.as_bytes()[1]-b'0') as i64})
@@ -248,12 +251,32 @@ fn style(name: &str) -> Result<LoroValue> {
             if start < 0 {
                 return Err(Error::Invalid("ordered start"));
             }
-            loro_value!({"type":"listItem","listKind":"ordered","depth":0,"start":start})
+            loro_value!({"type":"listItem","listKind":"ordered","depth":depth,"start":start})
         }
         _ => return Err(Error::Invalid("paragraph style")),
     })
 }
-fn prefix(line: &str) -> (&str, &str, bool) {
+// Canonical list indentation is two spaces per level. Keep excessive or
+// ambiguous indentation as literal text instead of allocating an unbounded prefix.
+const MAX_DEPTH: usize = 64;
+fn prefix(line: &str) -> (&str, &str, bool, i64) {
+    let body = line.trim_start_matches([' ', '\t']);
+    let (kind, text, checked) = unindented(body);
+    if body.len() == line.len() {
+        return (kind, text, checked, 0);
+    }
+    if matches!(kind, "bullet" | "ordered" | "task") || kind.ends_with('.') {
+        let spaces: usize = line[..line.len() - body.len()]
+            .bytes()
+            .map(|c| if c == b'\t' { 2 } else { 1 })
+            .sum();
+        if spaces <= MAX_DEPTH * 2 && spaces.is_multiple_of(2) {
+            return (kind, text, checked, (spaces / 2) as i64);
+        }
+    }
+    ("paragraph", line, false, 0)
+}
+fn unindented(line: &str) -> (&str, &str, bool) {
     if line.starts_with(['-', '*'])
         && line
             .bytes()
@@ -307,11 +330,12 @@ fn marker(
     pos: usize,
     kind: &str,
     checked: bool,
+    depth: i64,
 ) -> Result<LoroMap> {
     let id = Uuid::now_v7().to_string();
     let block = blocks.insert_container(&id, LoroMap::new())?;
     block.insert("kind", "textBlock")?;
-    block.insert("style", style(kind)?)?;
+    block.insert("style", style(kind, depth)?)?;
     if checked {
         block.insert("checked", true)?;
     }
@@ -342,6 +366,7 @@ impl Projected {
                 style: json!({"type":"paragraph","quoteDepth":0}),
                 checked: false,
                 delimiters: vec![],
+                continuation: None,
                 spans: vec![],
                 ink: vec![],
             },
@@ -533,6 +558,7 @@ fn project(unit: &LoroMap, mut removed: Option<&mut Vec<Removed>>) -> Result<Vec
             .chars()
             .any(|c| c == '\u{20e3}' || (!c.is_ascii() && c.is_emoji_char()));
         p.block.delimiters = p.block.delimiters();
+        p.block.continuation = p.block.list_marker(true);
     }
     // Derive presentation after source delimiters. A rule remains editable source text.
     for i in 0..output.len() {
@@ -763,7 +789,7 @@ fn write(
     text: &str,
 ) -> Result<()> {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let (kind, body, checked) = prefix(&text);
+    let (kind, body, checked, depth) = prefix(&text);
     let (start, end, insert) = diff(&p.block.text, body);
     let mut at = p.raw(start);
     let mut lines = insert.split('\n');
@@ -772,20 +798,26 @@ fn write(
     let mut parts = vec![first];
     let implicit = p.block.id.is_none() && kind != "paragraph";
     if implicit {
-        hidden.push(marker(flow, blocks, p.marker, kind, checked)?);
+        hidden.push(marker(flow, blocks, p.marker, kind, checked, depth)?);
         at += 1;
     }
-    let list = p.block.style["listKind"].as_str();
+    let mut continuation = if kind == "paragraph" {
+        p.block.continuation.clone()
+    } else {
+        source::list_marker(&style(kind, depth)?.to_json_value(), false, true)
+    };
     for (i, line) in lines.enumerate() {
-        let (mut name, plain, check) = prefix(line);
-        if name == "paragraph" {
-            name = list.unwrap_or(if matches!(kind, "task" | "bullet" | "ordered") {
-                kind
-            } else {
-                "paragraph"
-            });
-        }
-        hidden.push(marker(flow, blocks, at + i, name, check)?);
+        let (name, plain, check, indent) = prefix(line);
+        let (name, check, indent) = if name == "paragraph"
+            && let Some(token) = &continuation
+        {
+            let (kind, _, checked, depth) = prefix(token);
+            (kind, checked, depth)
+        } else {
+            (name, check, indent)
+        };
+        hidden.push(marker(flow, blocks, at + i, name, check, indent)?);
+        continuation = source::list_marker(&style(name, indent)?.to_json_value(), false, true);
         parts.push(plain);
     }
     let shift = hidden.len();
@@ -800,7 +832,7 @@ fn write(
         && kind != "paragraph"
     {
         let m = record(blocks, id)?;
-        m.insert("style", style(kind)?)?;
+        m.insert("style", style(kind, depth)?)?;
         if kind == "task" {
             m.insert("checked", checked)?;
         }
@@ -1106,9 +1138,9 @@ impl NoteDoc {
             }
             Write { text, .. } => write(doc, &flow, &blocks, p, &text),
             Style { style: name, .. } => {
-                let value = style(&name)?;
+                let value = style(&name, 0)?;
                 if p.block.id.is_none() {
-                    return schema::reveal(doc, marker(&flow, &blocks, p.marker, &name, false)?);
+                    return schema::reveal(doc, marker(&flow, &blocks, p.marker, &name, false, 0)?);
                 }
                 current()?.insert("style", value)?;
                 Ok(())
@@ -1145,9 +1177,16 @@ impl NoteDoc {
             }
             Join { .. } => {
                 if p.block.style["type"] == "listItem"
+                    || (p.block.style["type"] == "heading" && p.block.delimiters.first().is_some_and(|(i, token)| *i == 0 && token.starts_with('#')))
                     || p.block.style["quoteDepth"].as_i64().unwrap_or(0) > 0
                 {
-                    current()?.insert("style", paragraph())?;
+                    if let Some(depth) = p.block.style["depth"].as_i64().filter(|d| *d > 0) {
+                        let kind = p.block.style["listKind"].as_str().unwrap();
+                        let start = p.block.style["start"].as_i64().unwrap_or(1);
+                        current()?.insert("style", loro_value!({"type":"listItem", "listKind":kind,"depth":(depth-1),"start":start}))?;
+                    } else {
+                        current()?.insert("style", paragraph())?;
+                    }
                 } else {
                     if index == 0 || projected[index - 1].block.kind != "textBlock" {
                         return Err(Error::Invalid("previous paragraph"));

@@ -60,6 +60,7 @@ internal fun PageManagerPanel(
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val removed = remember(note) { note.units.filter { it.hiddenBy.isNotEmpty() } }
     val rows = chapters.display(note, reading = true).filterNot { it is MarkdownSection && it.content == null }
     val positions = remember(note) { note.visible.filterNot { it is MarkdownSection && it.content == null }
         .mapIndexed { i, unit -> unit.unitId to i }.toMap() }
@@ -95,7 +96,7 @@ internal fun PageManagerPanel(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
-                "页面管理（${numbers.size}）",
+                if (numbers.isEmpty()) "页面管理" else "页面管理（${numbers.size}）",
                 Modifier.weight(1f),
                 style = MaterialTheme.typography.titleSmall,
                 maxLines = 1,
@@ -177,30 +178,32 @@ internal fun PageManagerPanel(
                     }
                 }
             }
-            val removed = note.units.filterIsInstance<MarkdownSection>().filter { it.hiddenBy.isNotEmpty() }
             if (removed.isNotEmpty()) {
-                item { Text("已删除 Markdown（${removed.size}）") }
-                itemsIndexed(removed, key = { _, s -> s.unitId }) { _, s ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text((if (s.standalone) "Markdown 页面 · " else "批注 · ") + s.title(), Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        PanelAction("恢复", primary, !busy) { chapters.action(s, "restore") }
-                    }
-                }
-            }
-            if (note.deleted.isNotEmpty()) {
                 item(key = "deleted-header", contentType = "header") {
-                    Text(
-                        "已删除页面（${note.deleted.size}）",
-                        Modifier.padding(top = 6.dp, bottom = 2.dp, start = 4.dp),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = muted,
-                    )
+                    Text("已删除页面（${removed.size}）", Modifier.padding(top = 6.dp, bottom = 2.dp, start = 4.dp),
+                        style = MaterialTheme.typography.labelMedium, color = muted)
                 }
-                itemsIndexed(
-                    note.deleted,
-                    key = { _, p -> "del:${p.unitId}" },
-                    contentType = { _, _ -> "deleted" },
-                ) { _, page ->
+                itemsIndexed(removed, key = { _, item -> "del:${item.unitId}" }) { _, unit ->
+                    if (unit is MarkdownSection) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            val cover = unit.sheets.firstOrNull() as? Page
+                            if (cover != null) {
+                                val layer = ink.page(cover.unitId)
+                                val background = if (cache.get(cover.thumbKey()) == null)
+                                    chapterBackground(File(chapters.directory, "${cover.source.hash}.pdf"),
+                                        cover.source.hash, unit.sheets.count { it is Page }).pdf else null
+                                PageThumb(background, cover, layer.objects, layer.revision, cache)
+                            }
+                            Column(Modifier.weight(1f)) {
+                                Text(unit.title(), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text((if (unit.standalone) "Markdown 页面" else "批注") + if (unit.stale) " · 上次排版" else "",
+                                    style = MaterialTheme.typography.bodySmall, color = muted)
+                            }
+                            PanelAction("恢复", primary, !busy) { chapters.action(unit, "restore") }
+                        }
+                        return@itemsIndexed
+                    }
+                    val page = unit as WritingPage
                     val inkPage = ink.page(page.unitId)
                     val rev = inkPage.revision
                     val strokes = inkPage.objects
@@ -246,7 +249,13 @@ internal fun MarkdownSection.title(fallback: String = if (standalone) "空白 Ma
     val blocks = content ?: return fallback
     return (0 until blocks.length()).firstNotNullOfOrNull { i ->
         blocks.optJSONObject(i)?.optString("text")?.takeIf { it.isNotBlank() }?.take(48)
-    } ?: fallback
+    } ?: (0 until blocks.length()).firstNotNullOfOrNull { i ->
+        when (blocks.optJSONObject(i)?.optString("kind")) {
+            "imageBlock" -> "图片"
+            "inkBlock" -> "手写块"
+            else -> null
+        }
+    } ?: if (sheets.isNotEmpty()) "已排版 ${sheets.count { it is Page }} 页" else fallback
 }
 
 private fun Chapters.action(section: MarkdownSection, op: String) = finish {
@@ -264,7 +273,7 @@ private fun ChapterRow(s: MarkdownSection, pages: Int, index: Int, count: Int, b
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             PanelAction("整章上移", primary, !busy && index > 0) { onMove(s, index - 1) }
             PanelAction("整章下移", primary, !busy && index + 1 < count) { onMove(s, index + 1) }
-            PanelAction("删除", MaterialTheme.colorScheme.error, !busy) { chapters.action(s, "delete") }
+            PanelAction("删除", MaterialTheme.colorScheme.error, !busy) { chapters.remove(s) }
         }
     }
 }

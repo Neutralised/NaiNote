@@ -33,6 +33,7 @@ export type Paragraph = {
     start?: number
     depth?: number
   }
+  continuation?: string
   delimiters?: [number, string][]
   spans: {
     start: number

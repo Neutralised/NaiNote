@@ -56,6 +56,7 @@ const surface = ref<HTMLDivElement>(),
 const width = ref(0),
   near = ref(false),
   warning = ref(''),
+  detailWarning = ref(''),
   links = ref<Link[]>([])
 
 const detailStyle = ref<Record<string, string> | null>(null)
@@ -322,6 +323,7 @@ function cancelDetail() {
 function hideDetail() {
   cancelDetail()
   if (detailPdf.value) detailPdf.value.width = detailPdf.value.height = 0
+  detailWarning.value = ''
   detailActive.value = false
   detailStyle.value = null
   lastDetailCrop = null
@@ -373,10 +375,11 @@ async function renderDetail() {
         abort.signal,
         rotation,
       )
+      if (!abort.signal.aborted) detailWarning.value = ''
     } catch (e) {
       if (abort.signal.aborted) return
       hideDetail()
-      warning.value = '高清底图渲染失败 · ' + e
+      detailWarning.value = '高清底图渲染失败 · ' + e
     }
   }
 }
@@ -764,7 +767,7 @@ function finish(e: PointerEvent) {
           />
         </template>
       </template>
-      <span class="pdf-warning" v-if="warning">{{ warning }}</span>
+      <span class="pdf-warning" v-if="warning || detailWarning">{{ warning || detailWarning }}</span>
     </template>
   </div>
 </template>

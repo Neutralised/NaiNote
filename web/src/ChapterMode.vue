@@ -82,7 +82,11 @@ watch(
       if (opened.numPages !== props.chapter.layout?.count) throw Error('页数不符')
       pdf.value = opened
     } catch {
-      if (live) missing.value = true
+      if (live) {
+        void opened?.loadingTask.destroy()
+        opened = undefined
+        missing.value = true
+      }
     }
   },
 )

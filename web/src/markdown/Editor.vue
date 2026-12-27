@@ -238,9 +238,17 @@ async function paragraph(prefix: string) {
   void flush()
 }
 const selectedLink = ref('')
+const linkPosition = ref({})
 function selectLink(event: MouseEvent) {
   const link = (event.target as HTMLElement).closest<HTMLElement>('.link[title]')
   selectedLink.value = externalLink(link?.title) ?? ''
+  if (!selectedLink.value || !link) return
+  const root = link.closest<HTMLElement>('.md')!
+  const bounds = root.getBoundingClientRect()
+  const line = Array.from(link.getClientRects()).find(rect => event.clientY >= rect.top && event.clientY <= rect.bottom) ?? link.getBoundingClientRect()
+  const above = event.clientY > window.innerHeight / 2
+  const y = ((above ? line.top : line.bottom) - bounds.top) * root.offsetHeight / bounds.height
+  linkPosition.value = { top: `${y}px`, transform: above ? 'translateY(-100%)' : 'none' }
 }
 async function launchLink() {
   const url = selectedLink.value
@@ -409,7 +417,7 @@ defineExpose({ flush, focus: () => editor?.focus() })
         <TextCursorInput v-if="mode" /><CodeXml v-else />{{ mode ? '即时编辑' : '源码' }}
       </button>
     </div>
-    <div v-if="selectedLink" class="selected-link">
+    <div v-if="selectedLink" class="selected-link" :style="linkPosition">
       <span>{{ selectedLink }}</span><button @click="launchLink">打开链接</button>
       <button @click="selectedLink = ''">关闭</button>
     </div>
@@ -460,6 +468,9 @@ defineExpose({ flush, focus: () => editor?.focus() })
 </template>
 <style>
 .md .selected-link {
+  position: absolute;
+  inset-inline: 0;
+  z-index: 2;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -478,6 +489,7 @@ defineExpose({ flush, focus: () => editor?.focus() })
   color: #00685c;
 }
 .md {
+  position: relative;
   font:
     16px/1.75 system-ui,
     sans-serif;

@@ -1398,3 +1398,12 @@ test('chapter toolbar scrolls away with the start of a long draft', async ({ pag
     await expect.poll(() => bar.evaluate(el => el.getBoundingClientRect().bottom - el.closest('.reader')!.getBoundingClientRect().top)).toBeLessThanOrEqual(0)
   }
 })
+
+test('link actions open beside a link far below the toolbar', async ({ page }) => {
+  await page.goto('/')
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+  await page.locator('input[type=file]').setInputFiles({name:'长文.md',mimeType:'text/markdown',buffer:Buffer.from('正文\n'.repeat(100)+'[讲义](https://example.org)')})
+  await page.locator('.md .link').click()
+  await expect(page.getByRole('button',{name:'打开链接'})).toBeInViewport()
+  await expect(page.locator('.md-bar')).not.toBeInViewport()
+})

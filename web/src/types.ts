@@ -1,5 +1,6 @@
 export type ImageSource = { hash: string; width: number; height: number }
 export type Chapter = {
+  standalone: boolean
   layout: { hash: string; sourceHash: string; count: number } | null
   sourceHash: string
   sheets: Sheet[]
@@ -86,6 +87,7 @@ export type EditResult = Pick<View, 'entry' | 'undo' | 'redo'> &
       })
     | { page: string; appended: Ink }
     | { changed: InkDelta[] }
+    | (Order & { chapter: Chapter })
     | (Order & { added: Sheet })
     | {
         patch: Pick<Chapter, 'id' | 'sourceHash' | 'removed' | 'blocks'> & {
@@ -99,7 +101,8 @@ export type Source = { bounds: number[]; unit: number; rotation: number }
 export type Seed = { title: string; pages: Source[]; blankPages?: number; markdown?: string }
 export type Edit =
   | { type: 'markdown'; version: number[]; edit: Intent }
-  | { type: 'add' | 'undo' | 'redo' }
+  | { type: 'add' | 'addMarkdown'; after: string | null }
+  | { type: 'undo' | 'redo' }
   | { type: 'rotate'; page: string; rotation: number }
   | { type: 'move'; page: string; to: number }
   | { type: 'deletePage' | 'clearOverflow'; page: string }

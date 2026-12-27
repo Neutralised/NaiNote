@@ -1051,3 +1051,57 @@ fn markdown_note_starts_without_a_canvas_and_recovers() -> Result<()> {
     assert_eq!(restored.replica().markdown()?, [section]);
     Ok(())
 }
+
+#[test]
+fn independent_page_order_identity_and_offline_insertions() -> Result<()> {
+    let mut a = NoteDoc::from_markdown("甲".into())?;
+    let first = a.replica().markdown()?[0].id;
+    let last = a.insert_markdown_page(None)?.id;
+    let middle = a.insert_page(PageKind::default(), Some(first))?;
+    let ids = |doc: &NoteDoc| -> Result<Vec<_>> {
+        Ok(doc
+            .reading_order()?
+            .into_iter()
+            .filter(|u| !u.deleted)
+            .map(|u| u.id)
+            .collect())
+    };
+    assert_eq!(ids(&a)?, [first, middle, last]);
+    assert!(a.undo()?);
+    assert_eq!(ids(&a)?, [first, last]);
+    assert!(a.redo()?);
+    let m = a.insert_markdown_page(Some(first))?.id;
+    assert_eq!(ids(&a)?, [first, m, middle, last]);
+    assert!(a.undo()?);
+    assert_eq!(ids(&a)?, [first, middle, last]);
+    assert!(a.redo()?);
+    apply(
+        &mut a,
+        Insert {
+            after: Some(middle),
+            text: "批注".into(),
+        },
+    )?;
+    let annotation = ids(&a)?[3];
+    a.move_unit(annotation, 0)?;
+    apply(&mut a, Delete { id: m })?;
+    assert!(a.insert_markdown_page(Some(m)).is_err());
+    apply(&mut a, Restore { id: m })?;
+    let mut b = NoteDoc::from_snapshot(&a.snapshot()?)?;
+    let v = a.version();
+    a.insert_markdown_page(Some(first))?;
+    b.insert_page(PageKind::default(), Some(first))?;
+    let delta = a.updates_since(&v)?;
+    a.merge(&b.updates_since(&v)?)?;
+    b.merge(&delta)?;
+    assert_eq!(ids(&a)?, ids(&b)?);
+    let sections = NoteReplica::from_snapshot(&a.snapshot()?)?.markdown()?;
+    assert_eq!(sections, b.replica().markdown()?);
+    assert_eq!(sections.len(), 5);
+    assert!(
+        sections
+            .iter()
+            .all(|s| s.standalone == (s.id != annotation))
+    );
+    Ok(())
+}

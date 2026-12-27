@@ -159,11 +159,18 @@ impl NoteDoc {
     }
 
     pub fn add_page(&mut self, kind: PageKind) -> Result<Uuid> {
+        self.insert_page(kind, None)
+    }
+
+    /// Insert immediately after a visible top-level unit, or append when absent.
+    pub fn insert_page(&mut self, kind: PageKind, after: Option<Uuid>) -> Result<Uuid> {
         let asset = match &kind {
             PageKind::Pdf(source) => Some(AssetHash::parse(source.hash())?),
             PageKind::Canvas(_) => None,
         };
-        let id = self.edit(false, |doc| schema::append_page(doc, kind))?;
+        let id = self.edit(false, |doc| {
+            schema::insert_page(doc, kind, crate::markdown::page_position(doc, after)?)
+        })?;
         if let Some(hash) = asset {
             self.replica.require_asset(hash);
         }

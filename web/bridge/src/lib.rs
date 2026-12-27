@@ -53,7 +53,12 @@ enum Action {
         version: Vec<u8>,
         edit: shared_core::markdown::Edit,
     },
-    Add,
+    Add {
+        after: Option<Uuid>,
+    },
+    AddMarkdown {
+        after: Option<Uuid>,
+    },
     Undo,
     Redo,
     Rotate {
@@ -201,6 +206,9 @@ enum Change {
     },
     Ink {
         changed: Vec<InkDelta>,
+    },
+    AddChapter {
+        chapter: Box<Chapter>,
     },
     Add {
         added: Sheet,
@@ -419,10 +427,16 @@ impl Session {
                     },
                 }
             }
-            Action::Add => {
+            Action::AddMarkdown { after } => Change::AddChapter {
+                chapter: Box::new(Chapter {
+                    section: self.doc.insert_markdown_page(after)?,
+                    sheets: vec![],
+                }),
+            },
+            Action::Add { after } => {
                 let kind = PageKind::default();
                 let height = kind.height();
-                let id = self.doc.add_page(kind)?;
+                let id = self.doc.insert_page(kind, after)?;
                 self.entry.pages += 1;
                 Change::Add {
                     added: Sheet {
@@ -619,7 +633,10 @@ impl Session {
         Ok(serde_json::to_string(&View {
             order: matches!(
                 change,
-                Change::Full { .. } | Change::Markdown { .. } | Change::Add { .. }
+                Change::Full { .. }
+                    | Change::Markdown { .. }
+                    | Change::Add { .. }
+                    | Change::AddChapter { .. }
             )
             .then(|| self.doc.reading_order())
             .transpose()?,

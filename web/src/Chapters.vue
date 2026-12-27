@@ -47,7 +47,7 @@ async function fold(event: MouseEvent, id: string) {
   <div class="chapters">
     <details v-if="chapter" open :data-chapter="chapter.id">
       <summary @click.prevent="fold($event, chapter.id)">
-        {{ !anchor ? '篇首批注' : `第 ${numbers.get(anchor)} 页批注` }}
+        {{ chapter.standalone ? 'Markdown 页面' : !anchor ? '篇首批注' : `第 ${numbers.get(anchor)} 页批注` }}
         <span class="fold"></span>
       </summary>
       <ChapterMode
@@ -65,14 +65,14 @@ async function fold(event: MouseEvent, id: string) {
           ><Paper v-bind="paperProps" :page="sheet" :pdf="pdf" :pens="pens.get(sheet.id)"
         /></template>
         <template #actions>
-          <Menu label="批注选项" right>
+          <Menu :label="chapter.standalone ? '页面选项' : '批注选项'" right>
             <template #label><Ellipsis /></template>
             <button
               class="danger"
               :disabled="busy || session.locked"
               @click="send({ op: 'delete', id: chapter.id })"
             >
-              <Trash2 />删除批注
+              <Trash2 />{{ chapter.standalone ? '删除 Markdown 页面' : '删除批注' }}
             </button>
           </Menu>
         </template>

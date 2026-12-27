@@ -8,6 +8,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Section {
+    pub standalone: bool,
     pub id: Uuid,
     pub after: Option<Uuid>,
     pub deleted: bool,
@@ -553,6 +554,9 @@ fn fingerprint(blocks: &[Block]) -> Result<crate::AssetHash> {
 impl NoteReplica {
     /// Ordered chapters for export and readers. Skip `deleted` entries for publication.
     pub fn markdown(&self) -> Result<Vec<Section>> {
+        self.project_sections(None)
+    }
+    fn project_sections(&self, only: Option<Uuid>) -> Result<Vec<Section>> {
         let mut sections = vec![];
         let mut after = None;
         for unit in schema::maps(&self.raw_doc().get_movable_list("units")) {
@@ -564,12 +568,16 @@ impl NoteReplica {
             let deleted = !masks.is_empty();
             let id = schema::id(&unit, "unitId")?;
             if schema::string(&unit.get_value()["kind"])? == "markdownSection" {
+                if only.is_some_and(|wanted| wanted != id) {
+                    continue;
+                }
                 let mut removed = vec![];
                 let blocks: Vec<_> = project(&unit, Some(&mut removed))?
                     .into_iter()
                     .map(|p| p.block)
                     .collect();
                 sections.push(Section {
+                    standalone: unit.get("role").is_some(),
                     source_hash: fingerprint(&blocks)?,
                     layout: crate::layout::publication(&unit)?,
                     id,
@@ -637,12 +645,19 @@ fn anchor(doc: &loro::LoroDoc, after: Option<Uuid>) -> Result<usize> {
     }
     Err(Error::Invalid("section anchor"))
 }
+pub(crate) fn page_position(doc: &loro::LoroDoc, after: Option<Uuid>) -> Result<usize> {
+    if after.is_none() {
+        return Ok(doc.get_movable_list("units").len());
+    }
+    anchor(doc, after)
+}
 fn insertion(doc: &loro::LoroDoc, after: Option<Uuid>) -> Result<usize> {
     let start = anchor(doc, after)?;
     let units = doc.get_movable_list("units");
     for (i, unit) in schema::maps(&units).enumerate().skip(start) {
         let unit = unit?;
-        if schema::string(&unit.get_value()["kind"])? != "markdownSection"
+        if (schema::string(&unit.get_value()["kind"])? != "markdownSection"
+            || unit.get("role").is_some())
             && schema::child_map(&unit, "hiddenBy")?.is_empty()
         {
             return Ok(i);
@@ -748,11 +763,53 @@ impl NoteDoc {
             ));
         }
         let mut doc = Self::new()?;
-        doc.apply_markdown(Edit::Insert { after: None, text })?;
+        doc.insert_section(None, &text, true)?;
         doc.clear_history();
         Ok(doc)
     }
 
+    pub fn insert_markdown_page(&mut self, after: Option<Uuid>) -> Result<Section> {
+        let id = self.insert_section(after, "", true)?;
+        self.replica()
+            .project_sections(Some(id))?
+            .pop()
+            .ok_or(Error::PageNotFound(id))
+    }
+    fn insert_section(
+        &mut self,
+        after: Option<Uuid>,
+        text: &str,
+        standalone: bool,
+    ) -> Result<Uuid> {
+        self.edit(false, |doc| {
+            let pos = if standalone {
+                page_position(doc, after)?
+            } else {
+                insertion(doc, after)?
+            };
+            let m = doc
+                .get_movable_list("units")
+                .insert_container(pos, LoroMap::new())?;
+            m.insert("kind", "markdownSection")?;
+            m.insert_container("layers", loro::LoroMovableList::new())?;
+            let id = Uuid::now_v7();
+            m.insert("unitId", id.to_string())?;
+            if standalone {
+                m.insert("role", "page")?;
+            }
+            let mask = m.insert_container("hiddenBy", LoroMap::new())?;
+            mask.insert("init", true)?;
+            let flow = m.insert_container("flow", LoroText::new())?;
+            let blocks = m.insert_container("blocks", LoroMap::new())?;
+            // Insert from the right so trailing styles never expand into the next paragraph.
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            for line in source::lines(&normalized).into_iter().rev() {
+                line.insert(&flow, &blocks, 0)?.delete("init")?;
+            }
+            schema::reveal(doc, mask)?;
+            Ok(id)
+        })
+    }
     pub fn edit_markdown_with_patch(
         &mut self,
         version: &WireVersion,
@@ -796,25 +853,7 @@ impl NoteDoc {
                 });
             }
             Insert { after, text } => {
-                return self.edit(false, |doc| {
-                    let pos = insertion(doc, *after)?;
-                    let m = doc
-                        .get_movable_list("units")
-                        .insert_container(pos, LoroMap::new())?;
-                    m.insert("kind", "markdownSection")?;
-                    m.insert_container("layers", loro::LoroMovableList::new())?;
-                    m.insert("unitId", Uuid::now_v7().to_string())?;
-                    let mask = m.insert_container("hiddenBy", LoroMap::new())?;
-                    mask.insert("init", true)?;
-                    let flow = m.insert_container("flow", LoroText::new())?;
-                    let blocks = m.insert_container("blocks", LoroMap::new())?;
-                    // Insert from the right so trailing styles never expand into the next paragraph.
-                    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-                    for line in source::lines(&normalized).into_iter().rev() {
-                        line.insert(&flow, &blocks, 0)?.delete("init")?;
-                    }
-                    schema::reveal(doc, mask)
-                });
+                return self.insert_section(*after, text, false).map(|_| ());
             }
             Delete { id } | Restore { id } => {
                 let masks = section(&self.unit(*id)?)?;

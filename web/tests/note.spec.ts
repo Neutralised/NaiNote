@@ -65,7 +65,7 @@ test('ink, local erase, history, reload and tab handoff', async ({ page, context
   await other.goto('/')
   await other.locator('nav button').first().click()
   await expect(other.getByText('在此页编辑')).toBeVisible()
-  await page.getByTitle('追加空白页').click()
+  await appendBlank(page)
   await expect(other.locator('.pager')).toContainText('1 / 2')
   await other.getByTitle('页面管理', { exact: true }).click()
   await other.locator('.panel-jump').nth(1).click()
@@ -73,7 +73,7 @@ test('ink, local erase, history, reload and tab handoff', async ({ page, context
   await expect(other.getByTitle('删除此页').first()).toBeDisabled()
   await other.getByText('在此页编辑').click()
   await expect(page.getByText('在此页编辑')).toBeVisible()
-  await other.getByTitle('追加空白页').click()
+  await appendBlank(other)
   await expect(page.locator('.pager')).toContainText('2 / 3')
 })
 test('PDF reference renders annotations and follows internal link', async ({ page }) => {
@@ -138,9 +138,9 @@ test('workspace rename, trash and restore survive reload', async ({ page }) => {
 test('an aborted transaction blocks more edits until the original update is saved', async ({ page }) => {
   await blank(page)
   await abortNextWrite(page)
-  await page.getByTitle('追加空白页').click()
+  await appendBlank(page)
   await expect(page.getByText('重试保存')).toBeVisible()
-  await expect(page.getByTitle('追加空白页')).toBeDisabled()
+  await expect(page.getByTitle('添加页面')).toBeDisabled()
   await page.getByText('重试保存').click()
   await expect(page.locator('.pager')).toContainText('1 / 2')
   await page.reload()
@@ -211,7 +211,7 @@ test('continuous scroll shows multiple pages and zoom renders high-res detail la
 }) => {
   await blank(page)
   await stroke(page)
-  await page.getByTitle('追加空白页').click()
+  await appendBlank(page)
   await expect(page.locator('.pager')).toContainText('2 / 2')
   // Both pages are mounted in the continuous scroll container.
   await expect(page.locator('.sheet')).toHaveCount(2)
@@ -331,7 +331,7 @@ test('scrolling away during pen capture releases the editor and allows writing o
   await expect(first).toHaveCount(0)
   await page.mouse.up()
   await expect(page.locator('.pager')).toContainText('100 / 100')
-  await expect(page.getByTitle('追加空白页')).toBeEnabled()
+  await expect(page.getByTitle('添加页面')).toBeEnabled()
   await page.locator('.sheet').last().getByLabel('手写画布').click()
   await expect(page.getByTitle('撤销')).toBeEnabled()
 })
@@ -350,7 +350,7 @@ async function pauseSave(page: Page, fail: boolean) {
     await page.evaluate(() => window.dispatchEvent(new Event('resume-save')))
     if (fail) {
       await expect(page.getByText('重试保存')).toBeVisible()
-      await expect(page.getByTitle('追加空白页')).toBeDisabled()
+      await expect(page.getByTitle('添加页面')).toBeDisabled()
       await page.getByText('重试保存').click()
     }
     await expect(page.getByText('已保存到本机')).toBeVisible()
@@ -436,7 +436,7 @@ test('concurrent writing in different tabs preserves every dot after reload', as
 
 test('page navigation aligns with the reader padding at both widths', async ({page}) => {
   await blank(page)
-  for (let i = 0; i < 2; i++) await page.getByTitle('追加空白页').click()
+  for (let i = 0; i < 2; i++) await appendBlank(page)
   await page.getByTitle('上一页').click()
   await page.locator('.reader').evaluate((pane) => pane.scrollTo(0, pane.scrollHeight))
   await expect(page.locator('.pager')).toContainText('3 / 3')
@@ -464,7 +464,7 @@ test('scrolling within a page cancels the active pen and rolls back a live erase
     await page.locator('.reader').evaluate((el) => el.scrollBy(0, 150))
     await page.mouse.move(x + 90, y)
     await page.mouse.up()
-    await expect(page.getByTitle('追加空白页')).toBeEnabled()
+    await expect(page.getByTitle('添加页面')).toBeEnabled()
     await expect.poll(() => alpha(page)).toBe(255)
     await page.locator('.reader').evaluate((el) => el.scrollTo(0, 0))
   }
@@ -1304,7 +1304,7 @@ test('Markdown starts without a canvas, reopens as handwriting and accepts an or
   await page.reload()
   await page.locator('button.recent').first().click()
   await expect(page.locator('.fixed-page')).toHaveCount(1)
-  await page.getByTitle('追加空白页').click()
+  await appendBlank(page)
   await expect(page.locator('.pager')).toContainText('2 / 2')
 })
 
@@ -1406,4 +1406,23 @@ test('link actions open beside a link far below the toolbar', async ({ page }) =
   await page.locator('.md .link').click()
   await expect(page.getByRole('button',{name:'打开链接'})).toBeInViewport()
   await expect(page.locator('.md-bar')).not.toBeInViewport()
+})
+
+async function appendBlank(page: import('@playwright/test').Page) {
+  await page.getByTitle('添加页面').click()
+  await page.getByRole('button',{name:'纯手写页'}).click()
+}
+test('insert whole Markdown pages and handwriting between adjacent drafts', async ({page}) => {
+  await blank(page)
+  for (const text of ['甲','乙']) {
+    await page.getByTitle('添加页面').click()
+    await page.getByRole('button',{name:'Markdown 页面'}).click()
+    await page.getByLabel('即时编辑正文').fill(text)
+  }
+  await page.getByTitle('添加页面').click()
+  await page.getByLabel('插入位置').selectOption({index:2})
+  await page.getByRole('button',{name:'纯手写页'}).click()
+  await expect(page.locator('details[data-chapter] summary')).toHaveText([/Markdown 页面/,/Markdown 页面/])
+  await expect(page.locator('.page-slot')).toHaveCount(2)
+  expect(await page.locator('.page-slot,details[data-chapter]').evaluateAll(nodes=>nodes.map(n=>n.tagName))).toEqual(['DIV','DETAILS','DIV','DETAILS'])
 })

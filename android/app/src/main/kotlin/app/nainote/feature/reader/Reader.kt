@@ -52,7 +52,7 @@ internal fun Reader(
     listState: LazyListState = rememberLazyListState(),
     busy: Boolean = false,
     onRotate: ((WritingPage) -> Unit)? = null,
-    onAddBlank: (() -> Unit)? = null,
+    onAddPage: (() -> Unit)? = null,
     onOpenPages: (() -> Unit)? = null,
     onPdfChanged: (OpenPdf?) -> Unit = {},
     pdfRevision: Int = 0,
@@ -64,7 +64,7 @@ internal fun Reader(
             onPdfChanged(null)
             onDispose {}
         }
-        Pages(null, note, modifier, listState, busy, onRotate, onAddBlank, onOpenPages, overlay)
+        Pages(null, note, modifier, listState, busy, onRotate, onAddPage, onOpenPages, overlay)
         return
     }
     key(file, pdfRevision) {
@@ -93,10 +93,10 @@ internal fun Reader(
         when {
             error != null -> Column(modifier) {
                 Text(error!!)
-                Pages(null, note, Modifier.fillMaxSize(), listState, busy, onRotate, onAddBlank, onOpenPages, overlay)
+                Pages(null, note, Modifier.fillMaxSize(), listState, busy, onRotate, onAddPage, onOpenPages, overlay)
             }
             document == null -> CircularProgressIndicator()
-            else -> Pages(document, note, modifier, listState, busy, onRotate, onAddBlank, onOpenPages, overlay, reads)
+            else -> Pages(document, note, modifier, listState, busy, onRotate, onAddPage, onOpenPages, overlay, reads)
         }
     }
 }
@@ -136,7 +136,7 @@ private fun Pages(
     state: LazyListState,
     busy: Boolean,
     onRotate: ((WritingPage) -> Unit)?,
-    onAddBlank: (() -> Unit)?,
+    onAddPage: (() -> Unit)?,
     onOpenPages: (() -> Unit)?,
     overlay: @Composable (WritingPage, Int, PageZoom) -> Unit,
     reads: PdfReads? = null
@@ -149,8 +149,8 @@ private fun Pages(
             ) {
                 Text("当前没有可见页面", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (onAddBlank != null) {
-                        Button(onClick = onAddBlank, enabled = !busy) { Text("追加空白页") }
+                    if (onAddPage != null) {
+                        Button(onClick = onAddPage, enabled = !busy) { Text("添加页面") }
                     }
                     if (onOpenPages != null && note.units.isNotEmpty()) {
                         OutlinedButton(onClick = onOpenPages) {

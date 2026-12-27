@@ -106,7 +106,7 @@ async function switchMode() {
     <button class="switch" :disabled="frozen || session.locked" @click="switchMode">
       {{
         pending
-          ? '正在保存批注修改…'
+          ? '正在保存 Markdown 修改…'
           : editing
             ? writable
               ? '完成编辑'

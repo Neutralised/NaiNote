@@ -388,6 +388,21 @@ impl NoteSession {
             .map(Sheet::from)
             .collect())
     }
+    pub fn insert_markdown_page(&self, after: Option<String>) -> Result<String> {
+        let section = self
+            .doc()?
+            .insert_markdown_page(after.as_deref().map(id).transpose()?)?;
+        serde_json::to_string(&section).map_err(|_| Error::Invalid("Markdown projection").into())
+    }
+    pub fn insert_blank_page(&self, after: Option<String>) -> Result<String> {
+        Ok(self
+            .doc()?
+            .insert_page(
+                PageKind::Canvas(Canvas::A4),
+                after.as_deref().map(id).transpose()?,
+            )?
+            .to_string())
+    }
     pub fn add_blank_page(&self) -> Result<String> {
         Ok(self
             .doc()?

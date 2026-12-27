@@ -9,7 +9,7 @@ export function needsLayout(s: Chapter) {
   return s.layout?.sourceHash !== s.sourceHash
 }
 const warning =
-  '此批注已有手写笔迹。修改 Markdown 后将重新排版，保留原页码和笔迹坐标，文字和笔迹可能错位。继续吗？'
+  '此 Markdown 已有手写笔迹。修改 Markdown 后将重新排版，保留原页码和笔迹坐标，文字和笔迹可能错位。继续吗？'
 
 // One owner per open note, independent of the page that hosts the chapter.
 export function useChapters(

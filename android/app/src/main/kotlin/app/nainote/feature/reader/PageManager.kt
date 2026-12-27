@@ -52,7 +52,7 @@ internal fun PageManagerPanel(
     busy: Boolean,
     chapters: Chapters,
     onJump: (String) -> Unit,
-    onAddBlank: () -> Unit,
+    onAddPage: () -> Unit,
     onRotate: (WritingPage) -> Unit,
     onMove: (NoteUnit, Int) -> Unit,
     onDelete: (WritingPage) -> Unit,
@@ -101,7 +101,7 @@ internal fun PageManagerPanel(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            PanelAction("加页", primary, !busy, onAddBlank)
+            PanelAction("添加页面", primary, !busy, onAddPage)
             PanelAction("关闭", muted, true, onClose)
         }
         HorizontalDivider()
@@ -179,10 +179,10 @@ internal fun PageManagerPanel(
             }
             val removed = note.units.filterIsInstance<MarkdownSection>().filter { it.hiddenBy.isNotEmpty() }
             if (removed.isNotEmpty()) {
-                item { Text("已删除批注（${removed.size}）") }
+                item { Text("已删除 Markdown（${removed.size}）") }
                 itemsIndexed(removed, key = { _, s -> s.unitId }) { _, s ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(s.title(), Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text((if (s.standalone) "Markdown 页面 · " else "批注 · ") + s.title(), Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
                         PanelAction("恢复", primary, !busy) { chapters.action(s, "restore") }
                     }
                 }
@@ -242,11 +242,11 @@ internal fun PageManagerPanel(
     }
 }
 
-private fun MarkdownSection.title(): String {
-    val blocks = content ?: return "空白批注"
+internal fun MarkdownSection.title(): String {
+    val blocks = content ?: return if (standalone) "空白 Markdown 页面" else "空白批注"
     return (0 until blocks.length()).firstNotNullOfOrNull { i ->
         blocks.optJSONObject(i)?.optString("text")?.takeIf { it.isNotBlank() }?.take(48)
-    } ?: "空白批注"
+    } ?: if (standalone) "空白 Markdown 页面" else "空白批注"
 }
 
 private fun Chapters.action(section: MarkdownSection, op: String) = finish {
@@ -260,7 +260,7 @@ private fun ChapterRow(s: MarkdownSection, pages: Int, index: Int, count: Int, b
     Column(Modifier.fillMaxWidth().clip(CardShape).background(MaterialTheme.colorScheme.surfaceVariant)
         .clickable { onJump(s.unitId) }.padding(8.dp)) {
         Text(s.title(), maxLines = 2, overflow = TextOverflow.Ellipsis)
-        Text(if (s.sheets.isEmpty()) "Markdown · 尚未排版" else "Markdown · $pages 页", style = MaterialTheme.typography.bodySmall)
+        Text((if (s.standalone) "Markdown 页面" else "Markdown 批注") + if (s.sheets.isEmpty()) " · 尚未排版" else " · $pages 页", style = MaterialTheme.typography.bodySmall)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             PanelAction("整章上移", primary, !busy && index > 0) { onMove(s, index - 1) }
             PanelAction("整章下移", primary, !busy && index + 1 < count) { onMove(s, index + 1) }

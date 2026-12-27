@@ -87,7 +87,7 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
         val flushed: (Boolean) -> Unit = { saved ->
             val current = find(id)
             when {
-                !saved || pending[id] == true -> { switching = false; editor?.resume(); report("批注尚未保存，请重试") }
+                !saved || pending[id] == true -> { switching = false; editor?.resume(); report("原稿尚未保存，请重试") }
                 current != null && needsLayout(current) -> job = Layout(current, complete)
                 else -> complete()
             }
@@ -118,6 +118,12 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
     }
     val pending get() = reader.pendingChapters
     var focus by mutableStateOf<String?>(null)
+    fun addPage(after: String?, markdown: Boolean) = finish(reuse = markdown) {
+        val op = PageOp.Add(after, markdown)
+        reader.editPage(op, onError = { editor?.resume(); report(it) }) { updated ->
+            if (markdown) activate(op.id) else jump(updated, op.id)
+        }
+    }
     fun open(after: String?) = finish(reuse = true) {
         val known = reader.document?.units?.map { it.unitId }.orEmpty().toSet()
         val action = JSONObject().put("op", "insert").put("after", after).put("text", "")
@@ -133,7 +139,7 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
             report("请等待原稿保存后重试")
             return
         }
-        reader.editPage(PageOp.Markdown(reader.version) { action.toString() }, onError = report) { report("批注已保存") }
+        reader.editPage(PageOp.Markdown(reader.version) { action.toString() }, onError = report) { report("原稿已保存") }
     }
     fun close() { editor?.close(); editor = null }
     private fun stop(message: String? = null) {
@@ -174,7 +180,7 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
         }
         confirm?.let { action ->
             AlertDialog(onDismissRequest = { confirm = null }, title = { Text("重新排版可能导致笔迹错位") },
-                text = { Text("此批注已有手写笔迹。重排后将保留原页码和笔迹坐标，文字位置可能变化。") },
+                text = { Text("此 Markdown 已有手写笔迹。重排后将保留原页码和笔迹坐标，文字位置可能变化。") },
                 confirmButton = { TextButton(onClick = { confirm = null; action() }) { Text("继续") } },
                 dismissButton = { TextButton(onClick = { confirm = null }) { Text("取消") } })
         }
@@ -192,7 +198,7 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
                     if (!ready) return@LaunchedEffect
                     val current = find(section.unitId)
                     if (current == null || current.sourceHash != section.sourceHash || (task.next == null && hasInk(current))) {
-                        stop("批注已变化，请重新排版")
+                        stop("原稿已变化，请重新排版")
                         return@LaunchedEffect
                     }
                     val action = JSONObject().put("op", "publish").put("id", section.unitId)
@@ -231,12 +237,12 @@ internal fun ChapterCard(number: Int, section: MarkdownSection, busy: Boolean) {
     Surface(Modifier.widthIn(max = 760.dp).fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
         Column(Modifier.padding(12.dp)) {
             Row(Modifier.horizontalScroll(rememberScrollState())) {
-                TextButton(enabled = !locked, onClick = { leaveEditor(); actions.toggle(section) }) { Text((if (expanded) "▾ " else "▸ ") + (if (number == 0) "篇首批注" else "第 $number 页批注") + if (expanded) " · 收起" else " · 展开") }
+                TextButton(enabled = !locked, onClick = { leaveEditor(); actions.toggle(section) }) { Text((if (expanded) "▾ " else "▸ ") + (if (section.standalone) "Markdown 页面" else if (number == 0) "篇首批注" else "第 $number 页批注") + if (expanded) " · 收起" else " · 展开") }
                 FilledTonalButton(onClick = {
                     leaveEditor()
                     if (fixed) actions.edit(section) else actions.finish {}
                 }, enabled = !locked) { Text(if (fixed) "编辑 Markdown" else "完成编辑") }
-                TextButton(enabled = !locked, onClick = { leaveEditor(); actions.finish { actions.send(edit("delete")) } }) { Text("删除批注") }
+                TextButton(enabled = !locked, onClick = { leaveEditor(); actions.finish { actions.send(edit("delete")) } }) { Text(if (section.standalone) "删除 Markdown 页面" else "删除批注") }
             }
             if (fixed && expanded && actions.needsLayout(section)) {
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {

@@ -476,7 +476,14 @@ async function applyEdit(result: EditResult) {
         return { ...chapter, blocks: next, removed, sourceHash }
       })
     }
-    if ('added' in result) pages.push(result.added)
+    if ('added' in result) {
+      const index = result.order.slice(0, result.order.findIndex(u => u.id === result.added.id)).filter(u => !u.deleted && u.sheets === null).length
+      pages.splice(index, 0, result.added)
+    } else if ('chapter' in result) {
+      const byId = new Map(sections.map(s => [s.id,s]))
+      byId.set(result.chapter.id,result.chapter)
+      sections = result.order.flatMap(u => byId.get(u.id) ?? [])
+    }
     else if ('appended' in result) {
       const i = pages.findIndex((p) => p.id === result.page)
       pages[i] = { ...pages[i], ink: [...pages[i].ink, result.appended] }
@@ -551,6 +558,28 @@ const navigationLocked = computed(
 )
 async function leaveNote() {
   if (await chapters.change()) await run(home)
+}
+const addDialog = ref<HTMLDialogElement>()
+const choosingPage = ref(false)
+const insertAfter = ref<string | null>(null)
+function choosePage() {
+  choosingPage.value = true
+  insertAfter.value = null
+  addDialog.value?.showModal()
+}
+async function addPage(markdown: boolean) {
+  addDialog.value?.close()
+  const after = insertAfter.value
+  if (!markdown) return edit({type:'add', after})
+  await chapters.change(async () => {
+    let id: string | undefined
+    if (writable.value) await run(async () => {
+      const result = await client.edit({type:'addMarkdown', after})
+      await applyEdit(result)
+      if ('chapter' in result) id = result.chapter.id
+    })
+    return id
+  })
 }
 async function createChapter(after: string | null) {
   await chapters.change(async () => {
@@ -638,8 +667,9 @@ async function edit(action: Edit) {
     return
   if (!writable.value) return
   void run(async () => {
-    await applyEdit(await client.edit(action))
-    if (action.type === 'add') go(reading.value.length - 1)
+    const result = await client.edit(action)
+    await applyEdit(result)
+    if ('added' in result) jump(result.added.id)
     else if (action.type === 'move') jump(action.page)
   })
 }
@@ -955,7 +985,7 @@ onUnmounted(() => {
               </label>
             </template>
             <i />
-            <button title="追加空白页" @click="edit({ type: 'add' })"><FilePlus2 /></button>
+            <button title="添加页面" @mousedown.prevent @click="choosePage"><FilePlus2 /></button>
             <button
               title="顺时针旋转当前页"
               :disabled="!reading[page] || !!reading[page].chapter"
@@ -997,10 +1027,10 @@ onUnmounted(() => {
                 <button
                   class="primary"
                   :disabled="frozen || !writable"
-                  @click="edit({ type: 'add' })"
+                  @mousedown.prevent @click="choosePage"
                 >
                   <FilePlus2 />
-                  追加空白页
+                  添加页面
                 </button>
                 <button v-if="current.deleted.length || removed.length" @click="pagePanel = true">
                   <RotateCcw />
@@ -1009,7 +1039,7 @@ onUnmounted(() => {
               </div>
             </div>
             <div ref="pageWrap" :style="{ width: zoom + '%' }" class="page-wrap">
-              <Chapters v-if="!units[0]?.chapter" v-bind="chapterProps" :anchor="null" insert />
+              <Chapters v-if="!units[0]?.chapter || units[0].chapter.standalone" v-bind="chapterProps" :anchor="null" insert />
               <template v-for="(unit, i) in units" :key="unit.id">
                 <div v-if="!unit.chapter" class="page-slot reading-slot" :data-sheet="unit.id">
                   <Paper
@@ -1022,12 +1052,12 @@ onUnmounted(() => {
                   />
                 </div>
                 <Chapters
-                  v-if="unit.chapter || !units[i + 1]?.chapter"
+                  v-if="unit.chapter || !units[i + 1]?.chapter || units[i+1].chapter?.standalone"
                   v-bind="chapterProps"
                   @drawing="writing = $event"
                   :chapter="unit.chapter"
                   :anchor="unit.anchor"
-                  :insert="!units[i + 1]?.chapter"
+                  :insert="!unit.chapter?.standalone && (!units[i + 1]?.chapter || !!units[i+1].chapter?.standalone)"
                 />
               </template>
             </div>
@@ -1035,6 +1065,7 @@ onUnmounted(() => {
           <section v-if="pagePanel" class="page-panel" aria-label="页面管理">
             <div class="panel-head">
               <strong>页面管理（{{ reading.length }}）</strong>
+              <button :disabled="frozen || !writable" @mousedown.prevent @click="choosePage">添加页面</button>
               <button title="关闭页面管理" @click="pagePanel = false"><X /></button>
             </div>
             <div class="panel-list" ref="panelList">
@@ -1045,10 +1076,10 @@ onUnmounted(() => {
                     <div class="panel-meta">
                       <span>{{
                         unit.chapter.blocks.find((b) => b.text.trim())?.text.slice(0, 48) ||
-                        '空白批注'
+                        (unit.chapter.standalone ? '空白 Markdown 页面' : '空白批注')
                       }}</span>
                       <small
-                        >Markdown ·
+                        >{{ unit.chapter.standalone ? 'Markdown 页面' : 'Markdown 批注' }} ·
                         {{ unit.sheets.length ? `${unit.sheets.length} 页` : '尚未排版' }}</small
                       >
                     </div>
@@ -1069,7 +1100,7 @@ onUnmounted(() => {
                       <ArrowDown />
                     </button>
                     <button
-                      title="删除整章"
+                      :title="unit.chapter.standalone ? '删除 Markdown 页面' : '删除整章'"
                       :disabled="frozen || !writable"
                       @click="chapterAction(unit.id, 'delete')"
                     >
@@ -1149,15 +1180,15 @@ onUnmounted(() => {
                 </div>
               </template>
               <div v-if="removed.length" class="panel-divider">
-                已删除批注（{{ removed.length }}）
+                已删除 Markdown（{{ removed.length }}）
               </div>
               <div v-for="s in removed" :key="s.id" class="panel-item deleted">
                 <span>{{
-                  s.blocks.find((b) => b.text.trim())?.text.slice(0, 48) || '空白批注'
+                  (s.standalone ? 'Markdown 页面 · ' : '批注 · ') + (s.blocks.find((b) => b.text.trim())?.text.slice(0, 48) || '空白')
                 }}</span>
                 <button
                   class="restore-btn"
-                  title="恢复批注"
+                  :title="s.standalone ? '恢复 Markdown 页面' : '恢复批注'"
                   :disabled="frozen || !writable"
                   @click="chapterAction(s.id, 'restore')"
                 >
@@ -1223,6 +1254,24 @@ onUnmounted(() => {
       ref="file"
       @change="pick"
     />
+    <dialog ref="addDialog" @close="choosingPage = false" aria-label="添加页面">
+      <form @submit.prevent>
+        <h2>添加页面</h2>
+        <label v-if="choosingPage && units.length">插入位置
+          <select v-model="insertAfter" aria-label="插入位置">
+            <option :value="null">文末</option>
+            <option v-for="(u, i) in units" :value="u.id" :key="u.id">
+              {{ u.chapter ? `${i+1}. ${u.chapter.standalone ? 'Markdown 页面' : '批注'} ${u.chapter.blocks.find(b=>b.text.trim())?.text.slice(0,16) || ''} · 整章之后` : `第 ${numbers.get(u.id)} 页之后` }}
+            </option>
+          </select>
+        </label>
+        <div>
+          <button type="button" @click="addDialog?.close()">取消</button>
+          <button type="button" @click="addPage(false)">纯手写页</button>
+          <button type="button" @click="addPage(true)">Markdown 页面</button>
+        </div>
+      </form>
+    </dialog>
     <dialog ref="dialog">
       <form @submit.prevent="submit">
         <h2>{{ renaming ? '重命名' : '新建笔记' }}</h2>

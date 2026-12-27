@@ -44,7 +44,7 @@ async function fold(event: MouseEvent, id: string) {
 }
 </script>
 <template>
-  <div class="chapters">
+  <div class="chapters" :class="{ editing: chapter && session.state.active === chapter.id }">
     <component v-if="chapter" :is="chapter.standalone ? 'section' : 'details'"
       :open="chapter.standalone ? undefined : true" :data-chapter="chapter.id">
       <summary v-if="!chapter.standalone" @click.prevent="fold($event, chapter.id)">
@@ -107,10 +107,12 @@ async function fold(event: MouseEvent, id: string) {
 </template>
 <style scoped>
 .chapters {
-  max-width: 910px;
   width: 100%;
   margin: auto;
   color: #263b37;
+}
+.chapters.editing {
+  max-width: 910px;
 }
 .chapter-actions {
   display: flex;
@@ -123,11 +125,12 @@ async function fold(event: MouseEvent, id: string) {
 [data-chapter] {
   background: white;
   border-radius: 14px;
-  padding: 10px clamp(10px, 2vw, 26px) 16px;
+  --chapter-gutter: clamp(10px, 2vw, 26px);
+  padding: 10px var(--chapter-gutter) 16px;
   position: relative;
   container-type: inline-size;
   margin-bottom: 8px;
-  border: 1px solid var(--line);
+  box-shadow: inset 0 0 0 1px var(--line);
 }
 summary .fold::after {
   content: ' · 展开';

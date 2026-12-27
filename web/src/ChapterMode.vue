@@ -165,7 +165,7 @@ async function switchMode() {
   gap: 8px;
   align-items: center;
   position: absolute;
-  right: clamp(10px, 2vw, 26px);
+  right: var(--chapter-gutter);
   top: 10px;
   color: #526862;
   font-size: 13px;
@@ -190,9 +190,15 @@ async function switchMode() {
   }
 }
 .fixed-page {
-  padding: 8px;
+  /* Keep the chapter controls inset, but align the paper with ordinary pages. */
+  margin-inline: calc(-1 * var(--chapter-gutter));
+  padding-block: 8px;
   background: #edf3f1;
   margin-top: 8px;
+}
+small,
+.fixed-page > button {
+  margin-inline: 8px;
 }
 small {
   display: block;

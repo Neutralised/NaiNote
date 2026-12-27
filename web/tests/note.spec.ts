@@ -1430,6 +1430,34 @@ test('insert whole Markdown pages and handwriting between adjacent drafts', asyn
   expect(await page.locator('.page-slot,[data-chapter]').evaluateAll(nodes=>nodes.map(n=>n.tagName))).toEqual(['DIV','SECTION','DIV','SECTION'])
 })
 
+test('handwriting, standalone Markdown and annotation paper share both edges at every zoom', async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 900 })
+  await blank(page)
+  await page.getByText('＋ 页后批注').click()
+  await page.getByLabel('即时编辑正文').fill('注释')
+  await page.getByTitle('添加页面').click()
+  await page.getByRole('button', { name: 'Markdown 页面' }).click()
+  await page.getByLabel('即时编辑正文').fill('正文')
+  await page.getByText('完成编辑').click()
+  const sheets = page.locator('.reading-slot .sheet')
+  await expect(sheets).toHaveCount(3)
+  const checkEdges = async () => {
+    const edges = await sheets.evaluateAll(nodes => nodes.map(node => {
+      const { left, right } = node.getBoundingClientRect()
+      return [left, right]
+    }))
+    expect(edges.slice(1)).toEqual([edges[0], edges[0]])
+    return edges[0][1] - edges[0][0]
+  }
+  const width = await checkEdges()
+  await page.getByTitle('放大', { exact: true }).click()
+  expect(await checkEdges()).toBeGreaterThan(width)
+  await page.getByTitle('页面管理', { exact: true }).click()
+  await checkEdges()
+  await page.setViewportSize({ width: 760, height: 820 })
+  await checkEdges()
+})
+
 test('moving an annotation past a standalone page does not duplicate its insertion action', async ({page}) => {
   await blank(page)
   await page.getByText('＋ 页后批注').click()

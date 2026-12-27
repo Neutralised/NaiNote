@@ -61,6 +61,13 @@ fun LibraryScreen(model: LibraryModel, router: PenRouter, samples: (() -> Unit)?
                     val failed = note.reader.saveError != null
                     var confirm by rememberSaveable { mutableStateOf(false) }
                     val chapters = remember(note.reader) { Chapters(note.reader) { note.status = it } }
+                    LaunchedEffect(note) {
+                        if (note.editOnOpen) {
+                            note.editOnOpen = false
+                            val section = note.reader.document?.visible?.singleOrNull() as? app.nainote.feature.reader.MarkdownSection
+                            if (section != null) chapters.edit(section)
+                        }
+                    }
                     val leave = { if (failed) confirm = true else chapters.finish { model.close() } }
                     BackHandler(onBack = leave)
                     if (confirm && failed) AlertDialog(
@@ -132,6 +139,8 @@ private fun PdfOriginal(note: OpenNote, model: LibraryModel) {
 @Composable
 private fun Library(model: LibraryModel, samples: (() -> Unit)?) {
     val picker = rememberLauncherForActivityResult(OpenDocument()) { uri -> uri?.let(model::importPdf) }
+    val markdownPicker = rememberLauncherForActivityResult(OpenDocument()) { uri -> uri?.let(model::importMarkdown) }
+    var choosing by remember { mutableStateOf(false) }
     var trash by rememberSaveable { mutableStateOf(false) }
     var search by rememberSaveable { mutableStateOf("") }
     var dialog by rememberSaveable { mutableStateOf<String?>(null) }
@@ -146,7 +155,13 @@ private fun Library(model: LibraryModel, samples: (() -> Unit)?) {
         }
         if (!trash) Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button({ dialog = "" }, Modifier.weight(1f), enabled = !model.busy) { Text("新建笔记") }
-            OutlinedButton({ picker.launch(arrayOf("application/pdf")) }, Modifier.weight(1f), enabled = !model.busy) { Text("导入 PDF") }
+            Box(Modifier.weight(1f)) {
+                OutlinedButton({ choosing = true }, Modifier.fillMaxWidth(), enabled = !model.busy) { Text("导入文件") }
+                DropdownMenu(choosing, { choosing = false }) {
+                    DropdownMenuItem({ Text("导入 PDF") }, { choosing = false; picker.launch(arrayOf("application/pdf")) })
+                    DropdownMenuItem({ Text("导入 Markdown (.md)") }, { choosing = false; markdownPicker.launch(arrayOf("*/*")) })
+                }
+            }
         }
         OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("搜索笔记") })
         Spacer(Modifier.height(12.dp))
@@ -162,7 +177,7 @@ private fun Library(model: LibraryModel, samples: (() -> Unit)?) {
             Text(when {
                 search.isNotBlank() -> "没有匹配的笔记"
                 trash -> "回收站为空"
-                else -> "新建空白笔记，或导入 PDF 开始批注"
+                else -> "新建笔记，或导入 PDF、Markdown 文件"
             })
         }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 10.dp)) {
@@ -174,10 +189,10 @@ private fun Library(model: LibraryModel, samples: (() -> Unit)?) {
     }
     dialog?.let { id ->
         val entry = model.entries.find { it.docId == id }
-        NameDialog(entry, { dialog = null }) { name, pages ->
+        NameDialog(entry, { dialog = null }) { name, pages, markdown ->
             dialog = null
             search = ""
-            if (id.isEmpty()) model.create(name, pages) else model.rename(id, name)
+            if (id.isNotEmpty()) model.rename(id, name) else if (markdown) model.createMarkdown(name) else model.create(name, pages)
         }
     }
 }
@@ -192,7 +207,7 @@ private fun NoteRow(entry: LibraryEntry, enabled: Boolean, open: () -> Unit, ren
             verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(entry.name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-                Text("${if (entry.pdf) "PDF" else "手写"} · ${entry.pages} 页 · $modified",
+                Text(if (entry.pages == 0) "笔记 · $modified" else "${if (entry.pdf) "PDF" else "手写"} · ${entry.pages} 页 · $modified",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (entry.trashed) TextButton(trash, enabled = enabled) { Text("恢复") }
@@ -209,22 +224,27 @@ private fun NoteRow(entry: LibraryEntry, enabled: Boolean, open: () -> Unit, ren
 }
 
 @Composable
-private fun NameDialog(entry: LibraryEntry?, dismiss: () -> Unit, confirm: (String, Int) -> Unit) {
+private fun NameDialog(entry: LibraryEntry?, dismiss: () -> Unit, confirm: (String, Int, Boolean) -> Unit) {
     var name by rememberSaveable { mutableStateOf(entry?.name.orEmpty()) }
+    var markdown by rememberSaveable { mutableStateOf(false) }
     var pages by rememberSaveable { mutableStateOf("1") }
     val count = pages.toIntOrNull() ?: 0
     val valid = remember(name) { validNoteTitle(name) }
-    AlertDialog(onDismissRequest = dismiss, title = { Text(if (entry == null) "新建空白笔记" else "重命名") }, text = {
+    AlertDialog(onDismissRequest = dismiss, title = { Text(if (entry == null) "新建笔记" else "重命名") }, text = {
         Column {
             OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("笔记名称") },
                 isError = name.isNotEmpty() && !valid,
                 supportingText = { Text("1–255 个字符，不能包含换行或控制字符") })
-            if (entry == null) OutlinedTextField(pages, { pages = it }, singleLine = true,
+            if (entry == null) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(!markdown, { markdown = false }, { Text("空白画布") })
+                FilterChip(markdown, { markdown = true }, { Text("Markdown") })
+            }
+            if (entry == null && !markdown) OutlinedTextField(pages, { pages = it }, singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), isError = count !in 1..100,
                 label = { Text("A4 空白页数（1–100）") })
         }
     }, confirmButton = {
-        TextButton({ confirm(name, count) }, enabled = valid && count in 1..100) {
+        TextButton({ confirm(name, count, markdown) }, enabled = valid && (markdown || count in 1..100)) {
             Text(if (entry == null) "创建" else "保存")
         }
     }, dismissButton = { TextButton(dismiss) { Text("取消") } })

@@ -274,6 +274,11 @@ impl NoteSession {
     }
 
     #[uniffi::constructor]
+    pub fn from_markdown(text: String) -> Result<Arc<Self>> {
+        Ok(Self::wrap(NoteDoc::from_markdown(text)?))
+    }
+
+    #[uniffi::constructor]
     pub fn from_snapshot(snapshot: Vec<u8>) -> Result<Arc<Self>> {
         Ok(Self::wrap(NoteDoc::from_snapshot(&snapshot)?))
     }

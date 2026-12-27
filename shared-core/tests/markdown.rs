@@ -1036,3 +1036,18 @@ fn display_math_survives_autosave_before_typing() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn markdown_note_starts_without_a_canvas_and_recovers() -> Result<()> {
+    let mut n = NoteDoc::from_markdown("# Title\r\n$$x$$\n![image](file.png)".into())?;
+    assert!(!n.can_undo());
+    assert!(n.page_layout()?.pages.is_empty());
+    let section = n.replica().markdown()?.remove(0);
+    assert_eq!(section.blocks[1].kind, "mathBlock");
+    assert_eq!(section.blocks[2].text, "![image](file.png)");
+    n.add_page(PageKind::default())?;
+    let restored = NoteDoc::from_snapshot(&n.snapshot()?)?;
+    assert_eq!(restored.reading_order()?[0].id, section.id);
+    assert_eq!(restored.replica().markdown()?, [section]);
+    Ok(())
+}

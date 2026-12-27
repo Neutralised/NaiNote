@@ -408,6 +408,22 @@ mod tests {
     }
 
     #[test]
+    fn markdown_only_note_reopens_without_a_pdf_or_canvas() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let seed = json!({"title":"讲义", "pages":[], "markdown":"# 积分\n$$x$$"});
+        let created: Value =
+            serde_json::from_str(&host.execute("create", &seed.to_string(), 1.).unwrap()).unwrap();
+        let id = created["entry"]["id"].as_str().unwrap();
+        drop(host);
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let view: Value = serde_json::from_str(&host.execute("open", id, 2.).unwrap()).unwrap();
+        assert!(view["entry"]["asset"].is_null());
+        assert_eq!(view["pages"], json!([]));
+        assert_eq!(view["sections"][0]["blocks"][1]["kind"], "mathBlock");
+    }
+
+    #[test]
     fn desktop_reopen_keeps_the_directory_and_original_ink() {
         let folder = tempfile::tempdir().unwrap();
         let mut host = Store::open(folder.path().into()).unwrap();

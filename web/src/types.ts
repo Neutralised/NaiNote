@@ -96,7 +96,7 @@ export type EditResult = Pick<View, 'entry' | 'undo' | 'redo'> &
     | (Order & { sections: Chapter[] })
   )
 export type Source = { bounds: number[]; unit: number; rotation: number }
-export type Seed = { title: string; pages: Source[]; blankPages?: number }
+export type Seed = { title: string; pages: Source[]; blankPages?: number; markdown?: string }
 export type Edit =
   | { type: 'markdown'; version: number[]; edit: Intent }
   | { type: 'add' | 'undo' | 'redo' }

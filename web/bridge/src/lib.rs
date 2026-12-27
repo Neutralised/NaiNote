@@ -41,6 +41,7 @@ struct Seed {
     pages: Vec<Source>,
     #[serde(rename = "blankPages", default)]
     blank_pages: Option<usize>,
+    markdown: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -240,32 +241,41 @@ impl Session {
             title,
             pages,
             blank_pages,
+            markdown,
         } = serde_json::from_str(seed)?;
         let title = shared_core::WorkspaceDoc::parse_title(&title)?.to_owned();
         if pages.len() > 2000 || asset.is_some() == pages.is_empty() {
             return Err("invalid note".into());
         }
-        let mut doc = NoteDoc::new()?;
-        if let Some(hash) = &asset {
-            for (index, p) in pages.into_iter().enumerate() {
-                let src = PdfSource::new(
-                    hash,
-                    index as u32,
-                    p.bounds,
-                    p.unit,
-                    Rotation::try_from(p.rotation)?,
-                )?;
-                doc.add_page(PageKind::Pdf(src))?;
+        let mut doc = if let Some(text) = markdown {
+            if asset.is_some() || blank_pages.is_some() {
+                return Err("ambiguous note type".into());
             }
+            NoteDoc::from_markdown(text)?
         } else {
-            let count = blank_pages.unwrap_or(1);
-            if !(1..=100).contains(&count) {
-                return Err("blank pages must be between 1 and 100".into());
+            let mut doc = NoteDoc::new()?;
+            if let Some(hash) = &asset {
+                for (index, p) in pages.into_iter().enumerate() {
+                    let src = PdfSource::new(
+                        hash,
+                        index as u32,
+                        p.bounds,
+                        p.unit,
+                        Rotation::try_from(p.rotation)?,
+                    )?;
+                    doc.add_page(PageKind::Pdf(src))?;
+                }
+            } else {
+                let count = blank_pages.unwrap_or(1);
+                if !(1..=100).contains(&count) {
+                    return Err("blank pages must be between 1 and 100".into());
+                }
+                for _ in 0..count {
+                    doc.add_page(PageKind::Canvas(Canvas::A4))?;
+                }
             }
-            for _ in 0..count {
-                doc.add_page(PageKind::Canvas(Canvas::A4))?;
-            }
-        }
+            doc
+        };
         doc.clear_history();
         let pending = doc.snapshot()?;
         let writer = doc.writer_state();

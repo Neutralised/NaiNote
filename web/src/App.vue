@@ -93,12 +93,15 @@ const activeColor = computed(() => palette.value[slot.value])
 const dialog = ref<HTMLDialogElement>(),
   file = ref<HTMLInputElement>(),
   title = ref(''),
+  markdownNote = ref(false),
   blankPages = ref(1),
   reader = ref<HTMLElement>(),
   pageWrap = ref<HTMLElement>(),
   panelList = ref<HTMLElement>()
 const validBlankPages = computed(
-  () => Number.isInteger(blankPages.value) && blankPages.value >= 1 && blankPages.value <= 100,
+  () =>
+    markdownNote.value ||
+    (Number.isInteger(blankPages.value) && blankPages.value >= 1 && blankPages.value <= 100),
 )
 let anchorTop = 0
 // Explicit jumps align the top. After a scroll, keep the reading point within the sheet.
@@ -332,17 +335,29 @@ function slotTitle(index: number): string {
 async function create(file?: File) {
   if (!(await chapters.change())) return
   void run(async () => {
-    const name = (file ? file.name.replace(/\.pdf$/i, '') : title.value).trim() || '未命名笔记'
-    const pages = file ? await inspect(file) : []
+    const name = (file ? file.name.replace(/\.(pdf|md)$/i, '') : title.value).trim() || '未命名笔记'
+    const markdown = file ? /\.md$/i.test(file.name) : markdownNote.value
+    let text = ''
+    if (markdown && file) {
+      if (file.size > 1024 * 1024) throw Error('Markdown 文件超过 1 MiB，请拆分后导入')
+      try {
+        text = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer())
+      } catch {
+        throw Error('无法读取文件，请选择 UTF-8 编码的 Markdown 文件')
+      }
+    }
+    const pages = file && !markdown ? await inspect(file) : []
     const view = await client.create(
       {
         title: name,
         pages,
-        blankPages: file ? undefined : blankPages.value,
+        blankPages: file || markdown ? undefined : blankPages.value,
+        markdown: markdown ? text : undefined,
       },
-      file,
+      markdown ? undefined : file,
     )
     await show(view)
+    if (markdown) chapters.state.active = view.sections[0].id
     query.value = ''
     trash.value = false
     const created: Entry = { ...view.entry, title: name, trashed: false }
@@ -360,6 +375,7 @@ function newNote() {
   editingSlot.value = null
   renaming.value = ''
   title.value = ''
+  markdownNote.value = false
   blankPages.value = 1
   dialog.value?.showModal()
 }
@@ -538,9 +554,16 @@ async function leaveNote() {
 }
 async function createChapter(after: string | null) {
   await chapters.change(async () => {
-    const known = new Set(current.value!.sections.map(s => s.id))
-    if (!(await saveChapter({type:'markdown', version:current.value!.entry.version, edit:{op:'insert',text:'',after}}))) return
-    return current.value!.sections.find(s => !known.has(s.id))?.id
+    const known = new Set(current.value!.sections.map((s) => s.id))
+    if (
+      !(await saveChapter({
+        type: 'markdown',
+        version: current.value!.entry.version,
+        edit: { op: 'insert', text: '', after },
+      }))
+    )
+      return
+    return current.value!.sections.find((s) => !known.has(s.id))?.id
   })
 }
 const chapterProps = computed(() => ({
@@ -709,7 +732,7 @@ onUnmounted(() => {
           class="square"
           @click="file?.click()"
           :disabled="navigationLocked || !ready"
-          title="导入 PDF"
+          title="导入 PDF 或 Markdown"
         >
           <FileUp />
         </button>
@@ -734,7 +757,8 @@ onUnmounted(() => {
           <span>
             {{ n.title }}
             <small>
-              {{ trash ? '点击恢复 · ' : '' }}{{ n.pages }} 页 · {{ date.format(n.modified) }}
+              {{ trash ? '点击恢复 · ' : '' }}{{ n.pages ? `${n.pages} 页` : '笔记' }} ·
+              {{ date.format(n.modified) }}
             </small>
           </span>
         </button>
@@ -828,15 +852,15 @@ onUnmounted(() => {
               <span><FilePlus2 /></span>
               <div>
                 新建空白笔记
-                <small>A4 空白画布</small>
+                <small>A4 画布或 Markdown</small>
               </div>
               <ArrowUpRight />
             </button>
             <button :disabled="navigationLocked || !ready" @click="file?.click()">
               <span><Files /></span>
               <div>
-                导入 PDF
-                <small>保留原件，独立批注</small>
+                导入 PDF 或 Markdown
+                <small>PDF 课件或 UTF-8 .md 文件</small>
               </div>
               <ArrowUpRight />
             </button>
@@ -852,7 +876,7 @@ onUnmounted(() => {
             >
               <component :is="n.asset ? FileText : NotebookPen" />
               <strong>{{ n.title }}</strong>
-              <small>{{ n.pages }} 页</small>
+              <small>{{ n.pages ? `${n.pages} 页` : '笔记' }}</small>
               <small>{{ date.format(n.modified) }}</small>
               <ChevronRight />
             </button>
@@ -1192,7 +1216,13 @@ onUnmounted(() => {
         </fieldset>
       </template>
     </main>
-    <input hidden type="file" accept="application/pdf,.pdf" ref="file" @change="pick" />
+    <input
+      hidden
+      type="file"
+      accept="application/pdf,.pdf,.md,text/markdown"
+      ref="file"
+      @change="pick"
+    />
     <dialog ref="dialog">
       <form @submit.prevent="submit">
         <h2>{{ renaming ? '重命名' : '新建笔记' }}</h2>
@@ -1200,7 +1230,14 @@ onUnmounted(() => {
           笔记名称
           <input autofocus v-model="title" placeholder="未命名笔记" />
         </label>
-        <label v-if="!renaming">
+        <label v-if="!renaming"
+          >起始内容
+          <select v-model="markdownNote">
+            <option :value="false">空白画布</option>
+            <option :value="true">Markdown</option>
+          </select>
+        </label>
+        <label v-if="!renaming && !markdownNote">
           空白页数（1–100）
           <input
             type="number"

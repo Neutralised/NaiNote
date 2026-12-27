@@ -731,6 +731,19 @@ pub struct Patch {
 }
 
 impl NoteDoc {
+    /// A Markdown note starts as a single editable section without a canvas or PDF asset.
+    pub fn from_markdown(text: String) -> Result<Self> {
+        if text.contains('\0') || text.contains('\u{fffc}') {
+            return Err(Error::Invalid(
+                "Markdown contains a binary or reserved character",
+            ));
+        }
+        let mut doc = Self::new()?;
+        doc.apply_markdown(Edit::Insert { after: None, text })?;
+        doc.clear_history();
+        Ok(doc)
+    }
+
     pub fn edit_markdown_with_patch(
         &mut self,
         version: &WireVersion,

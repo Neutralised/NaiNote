@@ -47,6 +47,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
     var openPdf by remember(reader, pdfRevision) { mutableStateOf<OpenPdf?>(null) }
     var showPages by rememberSaveable { mutableStateOf(false) }
 
+    val drafting by remember(reader) { derivedStateOf { reader.chapterDraft != null } }
     val busy = reader.pageBusy || session.busy || session.editing || reader.saveError != null
     val chapters = owner ?: remember(reader) { Chapters(reader, report) }
     DisposableEffect(chapters) { onDispose { chapters.close() } }
@@ -109,7 +110,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
             report(if (index >= 0) "第 ${index + 1} 页 · $action" else action)
         },
         select = select,
-        pageBusy = reader.pageBusy || chapters.pending.isNotEmpty() || chapters.switching,
+        pageBusy = reader.pageBusy || drafting || chapters.switching,
         pagesOpen = showPages,
         onAddPage = if (currentDoc != null) choosePage else null,
         onManagePages = if (currentDoc != null) { { showPages = !showPages } } else null,
@@ -126,7 +127,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
             }
             currentDoc != null -> Text(when {
                 session.editing -> "编辑中"
-                session.busy || reader.pageBusy || chapters.pending.isNotEmpty() -> "保存中"
+                session.busy || reader.pageBusy || drafting -> "保存中"
                 else -> "已保存到本机"
             },
                 style = MaterialTheme.typography.labelMedium)

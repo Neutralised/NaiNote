@@ -81,20 +81,21 @@ impl Store {
     }
     pub fn import_image(&self, data: &[u8], expected: Option<&str>) -> Result<String> {
         let source = note_client::ImageSource::inspect(data)?;
-        if expected.is_some_and(|key| key != source.hash) {
+        let hash = source.hash.to_hex();
+        if expected.is_some_and(|key| key != hash) {
             return Err("所选图片与原件不一致".into());
         }
-        self.publish(&source.hash, data, true)?;
+        self.publish(&hash, data, true)?;
         Ok(serde_json::to_string(&source)?)
     }
     pub fn image(&self, key: &str) -> Result<Vec<u8>> {
-        note_client::AssetHash::parse(key)?;
+        let hash = note_client::AssetHash::parse(key)?;
         let file = self.root.join(key);
         if file.metadata()?.len() > note_client::MAX_IMAGE_BYTES {
             return Err("image too large".into());
         }
         let bytes = fs::read(file)?;
-        if note_client::ImageSource::inspect(&bytes)?.hash != key {
+        if note_client::ImageSource::inspect(&bytes)?.hash != hash {
             return Err("image digest mismatch".into());
         }
         Ok(bytes)

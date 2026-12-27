@@ -306,6 +306,7 @@ async function layout(
             width: w * scale,
             height: h * scale,
             assumePt: true,
+            fontCallback: () => 'body',
           })
         },
       }

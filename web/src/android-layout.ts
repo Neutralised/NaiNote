@@ -14,7 +14,6 @@ async function publish() {
       if (!response.ok) throw Error('图片原件不可用')
       return response.arrayBuffer()
     },
-    new AbortController().signal,
   )
   const bytes = new Uint8Array(result.pdf)
   for (let i = 0; i < bytes.length; i += 32768) {

@@ -1,4 +1,4 @@
-import type { Paragraph } from '../types'
+import type { Paragraph, Intent } from '../types'
 
 // Only for a prefix typed since the last projection and the paragraph menu.
 // Saved paragraphs carry their canonical delimiters and next marker from Rust.
@@ -7,6 +7,13 @@ export function pendingPrefix(line: string) {
   return line.match(/^(?:#{1,6} |> |(?:  |\t){0,64}(?:\* |\d+\. |- (?:\[[x ]\] )?))/)?.[0] ?? ''
 }
 export type Selection = { anchor: number; head: number }
+export type Draft = {
+  text: string
+  selection: Selection
+  positions: number[]
+  source: boolean
+  submitted?: string
+}
 export type Segment = {
   block: Paragraph
   start: number
@@ -38,6 +45,21 @@ export function project(blocks: Paragraph[]): Document {
   })
   return { text, parts }
 }
+// Offsets remain valid after an unrelated page edit only if the same blocks
+// still occupy the same ranges of the chapter source.
+export function sameSource(a: Document, b: Document) {
+  return (
+    a === b ||
+    (a.text === b.text &&
+      a.parts.length === b.parts.length &&
+      a.parts.every(({ block, start }, i) => {
+        const other = b.parts[i]
+        return (
+          other.block.id === block.id && other.block.kind === block.kind && other.start === start
+        )
+      }))
+  )
+}
 export function locate(doc: Document, at: number) {
   const block = doc.parts.findIndex((p) => at <= p.end)
   if (block < 0 || at < 0) throw Error('选区已变化')
@@ -56,7 +78,26 @@ export function sourceOffset(part: Segment, at: number, right: boolean) {
 
 // Diff on Unicode grapheme boundaries, including combining accents and ZWJ emoji.
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
-export function splice(doc: Document, next: string, positions: number[]) {
+export function difference(old: string, next: string) {
+  let start = 0,
+    tail = 0
+  while (start < old.length && old[start] === next[start]) start++
+  while (
+    tail < Math.min(old.length, next.length) - start &&
+    old[old.length - 1 - tail] === next[next.length - 1 - tail]
+  )
+    tail++
+  const s = segmenter.segment(old)
+  start = s.containing(start)?.index ?? start
+  const end = s.containing(old.length - tail)
+  if (end && end.index < old.length - tail) tail = old.length - end.index - end.segment.length
+  return { start, tail }
+}
+export function splice(
+  doc: Document,
+  next: string,
+  positions: number[],
+): Extract<Intent, { op: 'replace' }> {
   // Two bursts on opposite sides of an embed must never replace the embed.
   let old = doc.text,
     index = 0
@@ -73,18 +114,7 @@ export function splice(doc: Document, next: string, positions: number[]) {
       break
     }
   }
-  let start = 0,
-    tail = 0
-  while (start < old.length && old[start] === next[start]) start++
-  while (
-    tail < Math.min(old.length, next.length) - start &&
-    old[old.length - 1 - tail] === next[next.length - 1 - tail]
-  )
-    tail++
-  const s = segmenter.segment(old)
-  start = s.containing(start)?.index ?? start
-  const end = s.containing(old.length - tail)
-  if (end && end.index < old.length - tail) tail = old.length - end.index - end.segment.length
+  const { start, tail } = difference(old, next)
   const from = locate(doc, start),
     to = locate(doc, old.length - tail)
   const text = next.slice(start, next.length - tail)

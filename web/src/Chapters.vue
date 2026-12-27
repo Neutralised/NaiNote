@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import Menu from './markdown/Menu.vue'
 import { Ellipsis, Trash2 } from 'lucide-vue-next'
-import Editor from './markdown/Editor.vue'
+import { defineAsyncComponent } from 'vue'
 import ChapterMode from './ChapterMode.vue'
 import Paper from './Paper.vue'
 import type { PenEdit } from './types'
 
 import type { Client, Chapter, View, Edit, Intent } from './types'
 import type { ChaptersSession } from './useChapters'
+const Editor = defineAsyncComponent(() => import('./markdown/Editor.vue'))
 const props = defineProps<{
   session: ChaptersSession
   paperProps: Omit<InstanceType<typeof Paper>['$props'], 'page' | 'pdf'>
@@ -31,11 +32,9 @@ const props = defineProps<{
   save: (e: Edit) => Promise<boolean>
 }>()
 const emit = defineEmits<{ drawing: [boolean] }>()
-async function send(edit: Intent, version?: number[]) {
-  if (!version && !(await props.session.flush())) return false
-  version ??= props.view.entry.version
-  if (edit.op === 'undo' || edit.op === 'redo') return props.save({ type: edit.op })
-  return props.save({ type: 'markdown', edit, version })
+function send(action: Intent, version: number[]) {
+  if (action.op === 'undo' || action.op === 'redo') return props.save({ type: action.op })
+  return props.save({ type: 'markdown', edit: { ...action, id: props.chapter!.id }, version })
 }
 async function fold(event: MouseEvent, id: string) {
   const details = (event.currentTarget as HTMLElement).closest('details')!
@@ -92,7 +91,8 @@ async function fold(event: MouseEvent, id: string) {
           :pen="pen"
           :width="width"
           :color="color"
-          :send="(action, version) => send({ ...action, id: chapter!.id }, version)"
+          :idle="session.idle"
+          :send="send"
           @dirty="session.state.dirty = $event"
           @drawing="emit('drawing', $event)"
         />

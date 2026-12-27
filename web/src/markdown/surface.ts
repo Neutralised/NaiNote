@@ -41,7 +41,7 @@ type Options = {
   boundary: () => void
   input: (text: string) => void
   object: (index: number) => HTMLElement
-  check: (index: number) => void
+  check: (id: string, checked: boolean) => void
   protected: () => void
 }
 // One linear source coordinate system in both engines. ProseMirror decorations
@@ -55,31 +55,19 @@ const schema = new Schema({
 })
 // Each embed occupies a whole line. Map its known position with the editor's
 // transaction, never infer identity from a pasted object replacement character.
-function track(o: Options) {
-  let positions = o.doc.parts.filter((p) => atomic(p.block)).map((p) => p.start)
-  return {
-    positions: () => positions,
-    update(text: string, map: (p: number, side: number) => number) {
-      const next = positions.map((p) => map(p, 1))
-      if (
-        next.some(
-          (p, i) =>
-            map(positions[i] + 1, -1) !== p + 1 ||
-            text[p] !== '\ufffc' ||
-            (p > 0 && text[p - 1] !== '\n') ||
-            (p + 1 < text.length && text[p + 1] !== '\n'),
-        )
-      ) {
-        o.protected()
-        return false
-      }
-      positions = next
-      return true
-    },
+function mapObjects(o: Options, positions: number[], text: string, map: (p: number, side: number) => number) {
+  const next = positions.map((p) => map(p, 1))
+  if (next.some((p, i) =>
+    map(positions[i] + 1, -1) !== p + 1 || text[p] !== '\ufffc' ||
+    (p > 0 && text[p - 1] !== '\n') || (p + 1 < text.length && text[p + 1] !== '\n'),
+  )) {
+    o.protected()
+    return undefined
   }
+  return next
 }
 export function instant(o: Options): Surface {
-  const objects = track(o)
+  let positions = o.doc.parts.filter((p) => atomic(p.block)).map((p) => p.start)
   const body = schema.node('body', null, o.doc.text ? schema.text(o.doc.text) : undefined)
   const doc = schema.node('doc', null, body)
   const range = (s: Selection) => TextSelection.create(doc, s.anchor + 1, s.head + 1)
@@ -126,7 +114,7 @@ export function instant(o: Options): Surface {
   }
   let visible = decorations
   function withSelection({ doc, selection: { from, to } }: EditorState) {
-    if (to !== from + 1 || !objects.positions().includes(from - 1)) return visible
+    if (to !== from + 1 || !positions.includes(from - 1)) return visible
     return visible.add(doc, [Decoration.inline(from, to, { class: 'selected-object' })])
   }
   const formulas = new Map<string, ReturnType<typeof typeset>>()
@@ -353,7 +341,7 @@ export function instant(o: Options): Surface {
       .find((d) => d.from === start + 1 && line.startsWith(d.spec.prefix))
     const prefix: string = marker?.spec.prefix ?? pendingPrefix(line)
     const body = start + prefix.length
-    if (back && at === start && start >= 2 && objects.positions().includes(start - 2)) {
+    if (back && at === start && start >= 2 && positions.includes(start - 2)) {
       // The object is a protected one-character source range. Select it before
       // any attempt to join across it, without ever deleting its identity.
       v.dispatch(v.state.tr.setSelection(TextSelection.create(v.state.doc, from - 2, from - 1)))
@@ -598,12 +586,23 @@ export function instant(o: Options): Surface {
         view.updateState(view.state)
         return
       }
-      if (
-        tr.docChanged &&
-        !objects.update(tr.doc.textContent, (p, side) => tr.mapping.map(p + 1, side) - 1)
-      ) {
-        view.updateState(view.state)
-        return
+      if (tr.docChanged) {
+        // Typing at an exposed edge creates the missing neighbouring paragraph.
+        if (empty && tr.mapping.map(head, 1) > head && tr.mapping.map(head, -1) === head) {
+          const right = tr.mapping.map(head, 1)
+          if (head === 1 && positions.includes(0) && tr.doc.textContent[right - 2] !== '\n') {
+            tr.insertText('\n', right, right)
+            tr.setSelection(TextSelection.create(tr.doc, right))
+          } else if (head === end && positions.includes(end - 2) && tr.doc.textContent[head - 1] !== '\n') {
+            tr.insertText('\n', head, head)
+          }
+        }
+        const next = mapObjects(o, positions, tr.doc.textContent, (p, side) => tr.mapping.map(p + 1, side) - 1)
+        if (!next) {
+          view.updateState(view.state)
+          return
+        }
+        positions = next
       }
       if (!editing && !arrow && !tr.docChanged && tr.selectionSet && tr.selection.empty) {
         const pos = tr.selection.head
@@ -850,6 +849,10 @@ export function instant(o: Options): Surface {
         }
         label.onchange = () => {
           if (!o.writable || label.value === language) return
+          if (label.value.includes('`')) {
+            label.value = language
+            return
+          }
           const pos = view.posAtDOM(
             label.parentNode!,
             Array.prototype.indexOf.call(label.parentNode!.childNodes, label),
@@ -900,7 +903,7 @@ export function instant(o: Options): Surface {
           el.setAttribute('aria-label', '完成任务')
           el.disabled = !o.writable
           el.checked = b.checked
-          el.onchange = () => o.check(i)
+          el.onchange = () => o.check(b.id!, !b.checked)
         } else el.textContent = b.style.listKind === 'ordered' ? `${b.style.start}. ` : '• '
         el.style.marginInlineStart = `${Math.min(150, (b.style.depth ?? 0) * 16) / 12}em`
         widget(
@@ -946,7 +949,7 @@ export function instant(o: Options): Surface {
   refresh(o.doc)
   return {
     caretTop: () => view.coordsAtPos(view.state.selection.head).top,
-    positions: objects.positions,
+    positions: () => positions,
     read: () => view.state.doc.textContent,
     refresh,
     selection() {
@@ -997,7 +1000,6 @@ class ObjectWidget extends WidgetType {
   }
 }
 export function source(o: Options): Surface {
-  const tracker = track(o)
   const objects = CodeDecoration.set(
     o.doc.parts.flatMap((p, i) =>
       atomic(p.block)
@@ -1017,6 +1019,11 @@ export function source(o: Options): Surface {
       CodeView.atomicRanges.of((v) => v.state.field(f)),
     ],
   })
+  function positions(state: CodeState) {
+    const result: number[] = []
+    for (const it = state.field(field).iter(); it.value; it.next()) result.push(it.from)
+    return result
+  }
   const view = new CodeView({
     parent: o.root,
     doc: o.doc.text,
@@ -1025,7 +1032,7 @@ export function source(o: Options): Surface {
       CodeState.changeFilter.of(
         (tr) =>
           !tr.docChanged ||
-          tracker.update(tr.newDoc.toString(), (p, side) => tr.changes.mapPos(p, side)),
+          !!mapObjects(o, positions(tr.startState), tr.newDoc.toString(), (p, side) => tr.changes.mapPos(p, side)),
       ),
       CodeState.readOnly.of(!o.writable),
       CodeView.editable.of(o.writable),
@@ -1043,7 +1050,7 @@ export function source(o: Options): Surface {
   })
   return {
     caretTop: () => view.coordsAtPos(view.state.selection.main.head)?.top,
-    positions: tracker.positions,
+    positions: () => positions(view.state),
     read: () => view.state.doc.toString(),
     selection: () => view.state.selection.main,
     insert(from, to, text, selection) {

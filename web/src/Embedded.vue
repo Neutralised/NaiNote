@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { ref, watch, watchEffect, onUnmounted } from 'vue'
-import type { Client, Paragraph, Intent, Point } from './types'
-import { buildStroke, draw, drawPreviewSegment, pageSpace } from './ink'
+import type { Client, Paragraph, BlockEdit, Point } from './types'
+import { buildStroke, draw, drawPreviewSegment, pageSpace, pressureOf } from './ink'
 const props = defineProps<{
   index: number
   count: number
-  save: (edit: Intent) => Promise<boolean>
+  save: (edit: BlockEdit) => Promise<boolean>
   block: Paragraph
   client: Pick<Client, 'image'> & Partial<Pick<Client, 'importImage'>>
   pickImage?: (expected?: string) => Promise<import('./types').ImageSource | undefined>
@@ -70,10 +70,11 @@ function paint() {
   )
 }
 watchEffect(paint, { flush: 'post' })
+const stylus = ref(false)
 let id: number | undefined,
   samples: Point[] = []
 function down(e: PointerEvent) {
-  if (id !== undefined || !props.pen || props.busy || e.button !== 0) return
+  if (id !== undefined || e.pointerType === 'touch' || !props.writable || !props.pen || props.busy || e.button !== 0) return
   id = e.pointerId
   canvas.value!.setPointerCapture(id)
   emit('drawing', true)
@@ -90,7 +91,7 @@ function move(e: PointerEvent) {
     samples.push([
       (v.clientX - rect.left) / rect.width,
       (v.clientY - rect.top) / rect.width,
-      v.pointerType === 'mouse' ? 0.5 : v.pressure,
+      pressureOf(v),
     ])
   }
   drawPreviewSegment(
@@ -153,7 +154,9 @@ onUnmounted(() => end(false))
       aria-label="批注手写块"
       :width="1024"
       :height="Math.round(1024 * block.style.height)"
-      :style="{ touchAction: pen ? 'none' : 'auto' }"
+      :style="{ touchAction: pen && stylus ? 'none' : 'pan-x pan-y' }"
+      @pointerenter="stylus = $event.pointerType === 'pen'"
+      @pointerleave="stylus = false"
       @pointerdown="down"
       @pointermove="move"
       @pointerup="end(true, $event)"

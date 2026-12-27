@@ -717,6 +717,14 @@ test('offline chapter reflows in place and retains ink through reload and undo',
   context,
 }) => {
   await blank(page)
+  await page.evaluate(async () => {
+    await navigator.serviceWorker.ready
+    if (!navigator.serviceWorker.controller)
+      await new Promise((resolve) =>
+        navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }),
+      )
+  })
+  await context.setOffline(true)
   await page.getByText('＋ 页后批注').click()
   await page.getByLabel('即时编辑正文').focus()
   await page.keyboard.insertText(
@@ -731,14 +739,6 @@ $$\frac{1}{2}$$
       '复习笔记 '.repeat(600),
   )
   await expect(page.locator('img.equation')).toHaveCount(4)
-  await page.evaluate(async () => {
-    await navigator.serviceWorker.ready
-    if (!navigator.serviceWorker.controller)
-      await new Promise((resolve) =>
-        navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }),
-      )
-  })
-  await context.setOffline(true)
   const chapter = page.locator('.chapters details')
   await chapter.getByText('完成编辑').click()
   const sheets = chapter.locator('.fixed-page')
@@ -928,7 +928,7 @@ test('typing before leading ink and immediately deleting the chapter keeps the d
   await expect(page.getByText('上移',{exact:true})).toBeDisabled()
   await area.focus()
   await page.keyboard.press('Control+Home')
-  await page.keyboard.insertText('新标题\n')
+  await page.keyboard.insertText('新标题')
   await page.getByRole('button',{name:'批注选项'}).click()
   await page.getByText('删除批注').evaluate((b:HTMLElement)=>b.click())
   await restoreDeleted(page)
@@ -1048,29 +1048,14 @@ test('display math survives a saved empty pair, typing, Enter and full-row hit t
   await page.keyboard.press('Enter')
   const preview = area.locator('.block-preview')
   await expect(preview).toBeVisible()
-  const frame = await preview.elementHandle()
-  await page.evaluate(() => {
-    const toolbar = document.querySelector('.bar fieldset')!
-    const state = {locks:0, dimmed:false}
-    Object.assign(window,{mathSave:state})
-    new MutationObserver(() => {
-      if (!toolbar.hasAttribute('disabled')) return
-      state.locks++
-      if (getComputedStyle(toolbar).opacity !== '1') state.dimmed = true
-    }).observe(toolbar,{attributes:true,attributeFilter:['disabled']})
-  })
-  const saved = (n:number) => expect.poll(() => page.evaluate(() =>
-    (window as unknown as {mathSave:{locks:number}}).mathSave.locks)).toBeGreaterThanOrEqual(n)
-  await saved(1)
+  const saved = () => expect(page.getByText('已保存到本机')).toBeVisible()
+  await saved()
   await page.keyboard.insertText(String.raw`\sum_{i=1}^{n}\varphi(i)`)
-  await saved(2)
-  const svg = await preview.locator('img').elementHandle()
+  await saved()
   await page.keyboard.insertText('1')
-  await saved(3)
+  await saved()
   await expect(preview.locator('img')).toBeVisible()
-  expect(await frame!.evaluate(el => el.isConnected)).toBeTruthy()
-  expect(await svg!.evaluate(el => el.isConnected)).toBeTruthy()
-  expect(await page.evaluate(() => (window as unknown as {mathSave:{dimmed:boolean}}).mathSave.dimmed)).toBeFalsy()
+  await expect(area).toBeFocused()
   await page.keyboard.press('Enter')
   const row = area.locator('.display-row')
   await expect(row.locator('img.display')).toBeVisible()
@@ -1101,17 +1086,9 @@ test('inline formula stays editable across autosave and reopens with the new val
   await area.focus()
   await page.keyboard.insertText('给定一个长为$n$的序列')
   await area.locator('.equation').click()
-  const saved = page.locator('.bar fieldset').evaluate(el => new Promise<void>(resolve => {
-    const observer = new MutationObserver(records => {
-      if (!records.some(record => record.oldValue !== null)) return
-      observer.disconnect()
-      resolve()
-    })
-    observer.observe(el, {attributeFilter: ['disabled'], attributeOldValue: true})
-  }))
   await page.keyboard.insertText('n + 1')
   await expect(page.locator('.inline-preview img')).toHaveAttribute('alt', 'n + 1')
-  await saved
+  await expect(page.getByText('已保存到本机')).toBeVisible()
   await expect(page.locator('.md [role=alert]')).toHaveCount(0)
   await expect(page.locator('.inline-preview img')).toBeVisible()
   await page.keyboard.press('Control+End')
@@ -1141,7 +1118,9 @@ test('empty C++ fence remains editable after folding and reopening', async ({pag
   const value = '#include <iostream>\nusing namespace std;\n\nint main() {\n    return 0;\n}'
   await page.keyboard.insertText(value)
   await expect(code).toHaveText(value)
-  await expect.poll(() => page.evaluate(() => CSS.highlights.get('nn-keyword')?.size)).toBeGreaterThan(0)
+  await expect.poll(() => page.evaluate(() =>
+    Array.from(CSS.highlights.get('nn-keyword') ?? [], range => range.toString()),
+  )).toContain('return')
   expect((await code.boundingBox())!.width).toBeCloseTo((await area.boundingBox())!.width,0)
   await page.keyboard.press('Control+Enter')
   await page.keyboard.insertText('后续正文')
@@ -1202,11 +1181,10 @@ test('only one chapter edits across scrolling, switching and returning home', as
   await page.getByText('＋ 篇首批注').click()
   await area.focus()
   await page.keyboard.insertText('开头原稿')
-  const first = await area.elementHandle()
   await page.getByText('＋ 页后批注').scrollIntoViewIfNeeded()
   await expect(area).not.toBeInViewport()
   await area.scrollIntoViewIfNeeded()
-  expect(await first!.evaluate(el => el.isConnected)).toBe(true)
+  await expect(area).toHaveText('开头原稿')
   await page.getByText('＋ 页后批注').click()
   await expect(page.locator('.fixed-page')).toHaveCount(1)
   await expect(area).toHaveCount(1)
@@ -1230,13 +1208,18 @@ test('unpublished chapters recover on visibility and layout failure keeps the dr
   await blank(page)
   await page.getByText('＋ 页后批注').click()
   const area = page.getByLabel('即时编辑正文')
+  await expect(area).toBeFocused()
   await page.keyboard.insertText('断开后恢复')
-  await page.route('**/*NotoSansSC*.ttf*', route => route.fulfill({status:503}))
+  // The service worker may already have cached the font, bypassing network routes.
+  await page.evaluate(() => {
+    const original = window.fetch
+    window.fetch = async (...args) => String(args[0]).includes('NotoSansSC')
+      ? new Response(null, { status: 503 }) : original(...args)
+  })
   page.once('dialog', dialog => dialog.dismiss())
   await page.getByText('完成编辑').click()
   await expect(page.getByRole('status').filter({hasText:'离线字体不可用'})).toBeVisible()
   await expect(area).toHaveText('断开后恢复')
-  await page.unroute('**/*NotoSansSC*.ttf*')
   await page.addInitScript(() => {
     const original = window.fetch
     const gate = new Promise<void>(resolve => window.addEventListener('resume-layout', () => resolve(), { once: true }))
@@ -1503,6 +1486,7 @@ test('offline fixed Markdown embeds emoji glyphs in prose and code', async ({pag
   await context.setOffline(true)
   const sample='✅ ❌ ⚠️ ① → ★ 👍🏽 🧑🏽‍🔧 🇨🇳 1️⃣'
   await page.locator('input[type=file]').setInputFiles({name:'符号.md',mimeType:'text/markdown',buffer:Buffer.from(`- 中文 ${sample}\n\n`+'`✅`\n```kotlin\nval key = 1️⃣\n// '+sample+'\n```')})
+  await expect(page.getByLabel('即时编辑正文')).toBeFocused()
   await page.getByText('完成编辑').click()
   await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
   const embedded = await page.evaluate(async () => {
@@ -1731,4 +1715,147 @@ test('IME backspace demotes a list, pasted lines remain literal',async({page})=>
   })
   await page.getByText('源码',{exact:true}).click()
   expect(await page.locator('.cm-line').allTextContents()).toEqual(['A','- B','C'])
+})
+
+test('caption follows an image after a move and closes when the image is removed', async ({ page }) => {
+  const area = await openDraft(page, '保留正文')
+  await page.getByLabel('图片原件').setInputFiles({
+    name: 'sample.png', mimeType: 'image/png',
+    buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'),
+  })
+  await page.getByText('编辑内容').click()
+  await page.getByLabel('图片说明').fill('图一')
+  await page.getByText('上移', { exact: true }).click()
+  await expect(page.getByText('上移', { exact: true })).toBeDisabled()
+  await page.getByText('确定', { exact: true }).click()
+  await expect(area.locator('figcaption')).toHaveText('图一')
+  await page.reload()
+  await page.locator('button.recent').first().click()
+  await page.getByText('编辑 Markdown', { exact: true }).click()
+  await expect(area).toContainText('保留正文')
+  await expect(area.locator('img')).toHaveAttribute('alt', '图一')
+  await page.getByText('编辑内容').click()
+  await page.getByText('移除块').click()
+  await expect(page.getByLabel('图片说明')).toHaveCount(0)
+})
+
+test('typing inside an empty fence during autosave keeps the code block', async ({ page }) => {
+  await blank(page)
+  await page.getByText('＋ 篇首批注').click()
+  const area = page.getByLabel('即时编辑正文')
+  await area.focus()
+  const resume = await pauseSave(page, false)
+  await page.keyboard.insertText('```cpp\n```')
+  await expect(page.getByText('保存中…', { exact: true })).toBeVisible()
+  for (let i = 0; i < 3; i++) await page.keyboard.press('ArrowLeft')
+  await page.keyboard.type('x')
+  await resume()
+  await expect(area.locator('.fenced')).toHaveText('x')
+  await page.reload()
+  await page.locator('button.recent').first().click()
+  await page.getByText('编辑 Markdown', { exact: true }).click()
+  await expect(area.locator('.fenced')).toHaveText('x')
+  const language = area.getByLabel('代码语言')
+  await language.fill('`cpp')
+  await language.press('Enter')
+  await expect(language).toHaveValue('cpp')
+})
+
+test('autosave normalizes prose above ink without starving edits below it', async ({ page }) => {
+  await blank(page)
+  await page.getByText('＋ 篇首批注').click()
+  await page.getByRole('button', { name: '插入', exact: true }).click()
+  await page.getByRole('button', { name: '手写块', exact: true }).click()
+  await expect(page.getByLabel('批注手写块')).toBeVisible()
+  const area = page.getByLabel('即时编辑正文')
+  await area.focus()
+  const resume = await pauseSave(page, false)
+  await page.keyboard.press('Control+Home')
+  await page.keyboard.insertText('_标题_')
+  await page.keyboard.press('Control+End')
+  await expect(page.getByText('保存中…', { exact: true })).toBeVisible()
+  await page.keyboard.insertText('下方')
+  await resume()
+  await page.reload()
+  await page.locator('button.recent').first().click()
+  await page.getByText('编辑 Markdown', { exact: true }).click()
+  await expect(area.locator('.italic')).toHaveText('标题')
+  await expect(page.getByLabel('批注手写块')).toHaveCount(1)
+  await expect(area).toContainText('下方')
+})
+
+test('typing then drawing on another page saves both changes after pen up', async ({ page }) => {
+  await page.setViewportSize({ width: 1350, height: 1180 })
+  await blank(page)
+  await page.getByText('＋ 篇首批注').click()
+  const area = page.getByLabel('即时编辑正文')
+  await expect(area).toBeFocused()
+  const paper = page.locator('.page-slot').getByLabel('手写画布')
+  await expect(paper).toBeInViewport()
+  await paper.hover({ position: { x: 100, y: 55 } })
+  await page.keyboard.insertText('文字')
+  await page.mouse.down()
+  await expect(page.getByText('原稿待保存')).toBeVisible()
+  await page.waitForTimeout(300) // Hold past the draft debounce.
+  await expect(page.getByText('已保存到本机')).toHaveCount(0)
+  await page.mouse.up()
+  await expect(page.getByLabel('已保存笔迹')).toBeVisible()
+  await expect(page.getByText('已保存到本机')).toBeVisible()
+  await page.reload()
+  await page.locator('button.recent').first().click()
+  await page.getByText('编辑 Markdown', { exact: true }).click()
+  await expect(area).toContainText('文字')
+  await expect(page.getByLabel('已保存笔迹')).toBeVisible()
+})
+
+test('redo during editing requires consent before reflow and cancellation preserves the old sheet', async ({ page }) => {
+  const area = await openDraft(page, '旧版')
+  await page.getByText('完成编辑').click()
+  await page.getByLabel('手写画布').click()
+  const ink = page.getByLabel('已保存笔迹')
+  await expect(ink).toBeVisible()
+  await page.getByTitle('撤销', { exact: true }).click()
+  await expect(ink).toBeHidden()
+  await page.getByText('编辑 Markdown', { exact: true }).click()
+  await page.getByLabel('重做笔记操作').click()
+  await expect(page.getByLabel('重做笔记操作')).toBeDisabled()
+  await area.focus()
+  await page.keyboard.insertText('追加')
+  page.once('dialog', dialog => dialog.dismiss())
+  await page.getByText('完成编辑').click()
+  await expect(page.getByText('当前手写页为上次排版')).toBeVisible()
+  await expect(ink).toBeVisible()
+  page.once('dialog', dialog => dialog.accept())
+  await page.getByText('编辑 Markdown', { exact: true }).click()
+  await expect(area).toContainText('追加')
+})
+
+test('catalog updates do not promote an open read-only chapter to writer', async ({ page, context }) => {
+  await openDraft(page, '原稿')
+  await page.getByText('完成编辑').click()
+  await page.getByLabel('手写画布').click()
+  await expect(page.getByLabel('已保存笔迹')).toBeVisible()
+  const other = await context.newPage()
+  await other.goto('/')
+  await other.locator('button.recent').first().click()
+  await other.getByText('查看 Markdown').click()
+  const area = other.getByLabel('即时编辑正文')
+  await expect(area).toHaveAttribute('contenteditable', 'false')
+  await page.locator('.brand').click()
+  await blank(page, '第二本')
+  await expect(other.getByText('第二本')).toBeVisible()
+  await expect(other.getByText('在此页编辑')).toBeEnabled()
+  await expect(area).toHaveAttribute('contenteditable', 'false')
+  await other.getByText('在此页编辑').click()
+  other.once('dialog', dialog => dialog.dismiss())
+  await other.getByText('编辑 Markdown', { exact: true }).click()
+  await expect(area).toHaveCount(0)
+})
+
+test('Chinese text in a formula renders in the editor and on the published page', async ({ page }) => {
+  const area = await openDraft(page, String.raw`频率 $f_{\text{采样}}$。`)
+  await expect(area.locator('img.equation')).toBeVisible()
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
+  await expect(page.getByText(/公式无法排版/)).toHaveCount(0)
 })

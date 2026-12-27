@@ -14,15 +14,9 @@ pub struct Section {
     pub after: Option<Uuid>,
     pub deleted: bool,
     pub blocks: Vec<Block>,
-    pub removed: Vec<Removed>,
     #[serde(rename = "sourceHash")]
     pub source_hash: crate::AssetHash,
     pub layout: Option<crate::layout::Layout>,
-}
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct Removed {
-    pub id: Uuid,
-    pub kind: String,
 }
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Block {
@@ -118,7 +112,7 @@ pub enum Edit {
     Restore {
         id: Uuid,
     },
-    Write {
+    Caption {
         id: Uuid,
         block: usize,
         text: String,
@@ -158,7 +152,7 @@ pub enum EmbedContent {
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ImageSource {
-    pub hash: String,
+    pub hash: crate::AssetHash,
     pub width: u32,
     pub height: u32,
 }
@@ -166,7 +160,7 @@ impl ImageSource {
     pub fn inspect(bytes: &[u8]) -> Result<Self> {
         let (_, width, height) = crate::inspect_image(bytes)?;
         Ok(Self {
-            hash: crate::AssetHash::digest(bytes).to_hex(),
+            hash: crate::AssetHash::digest(bytes),
             width,
             height,
         })
@@ -214,8 +208,7 @@ fn embed_marker(
         }
         EmbedContent::ImageBlock { source, text } => {
             m.insert("kind", "imageBlock")?;
-            let value =
-                loro_value!({"hash":source.hash,"width":source.width,"height":source.height});
+            let value = loro_value!({"hash":source.hash.to_hex(),"width":source.width,"height":source.height});
             m.insert("source", value)?;
             m.insert("widthRatio", 1.0)?;
             field("alt", text)?;
@@ -399,7 +392,7 @@ impl Projected {
         out
     }
 }
-fn project(unit: &LoroMap, mut removed: Option<&mut Vec<Removed>>) -> Result<Vec<Projected>> {
+fn project(unit: &LoroMap, include_ink: bool) -> Result<Vec<Projected>> {
     let flow = schema::child_text(unit, "flow")?;
     let blocks = schema::child_map(unit, "blocks")?;
     let mut positions = std::collections::HashMap::new();
@@ -481,7 +474,7 @@ fn project(unit: &LoroMap, mut removed: Option<&mut Vec<Removed>>) -> Result<Vec
                             b.style = json!({"source":fields["source"].to_json_value(),"widthRatio":fields["widthRatio"].to_json_value()});
                         }
                         "inkBlock" => {
-                            if removed.is_some() {
+                            if include_ink {
                                 b.ink = schema::block_strokes(&m)?
                                     .into_iter()
                                     .map(|s| Trace {
@@ -501,14 +494,6 @@ fn project(unit: &LoroMap, mut removed: Option<&mut Vec<Removed>>) -> Result<Vec
             } else {
                 if let Some(last) = output.last_mut() {
                     last.end = pos + 1;
-                }
-                if let Some(deleted) = removed.as_deref_mut()
-                    && schema::child_map(&m, "hiddenBy")?.get("init").is_none()
-                {
-                    let kind = schema::string(&m.get_value()["kind"])?.to_owned();
-                    if kind != "textBlock" {
-                        deleted.push(Removed { id, kind });
-                    }
                 }
             }
             pos += 1;
@@ -671,11 +656,7 @@ impl NoteReplica {
                 if only.is_some_and(|wanted| wanted != id) {
                     continue;
                 }
-                let mut removed = vec![];
-                let blocks: Vec<_> = project(&unit, Some(&mut removed))?
-                    .into_iter()
-                    .map(|p| p.block)
-                    .collect();
+                let blocks: Vec<_> = project(&unit, true)?.into_iter().map(|p| p.block).collect();
                 sections.push(Section {
                     standalone: unit.get("role").is_some(),
                     source_hash: fingerprint(&blocks)?,
@@ -684,7 +665,6 @@ impl NoteReplica {
                     after,
                     deleted,
                     blocks,
-                    removed,
                 });
             } else if !deleted {
                 after = Some(id)
@@ -779,74 +759,6 @@ fn attribute(mark: &str, value: Option<String>) -> Result<Option<LoroValue>> {
         _ => return Err(Error::Invalid("inline mark")),
     })
 }
-// Initialise immutable marker/record pairs outside the undo stack. Only their visibility
-// and ordinary text participate in the user's undo step, including multiline pastes.
-fn write(
-    doc: &loro::LoroDoc,
-    flow: &LoroText,
-    blocks: &LoroMap,
-    p: &Projected,
-    text: &str,
-) -> Result<()> {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let (kind, body, checked, depth) = prefix(&text);
-    let (start, end, insert) = diff(&p.block.text, body);
-    let mut at = p.raw(start);
-    let mut lines = insert.split('\n');
-    let first = lines.next().unwrap();
-    let mut hidden = Vec::new();
-    let mut parts = vec![first];
-    let implicit = p.block.id.is_none() && kind != "paragraph";
-    if implicit {
-        hidden.push(marker(flow, blocks, p.marker, kind, checked, depth)?);
-        at += 1;
-    }
-    let mut continuation = if kind == "paragraph" {
-        p.block.continuation.clone()
-    } else {
-        source::list_marker(&style(kind, depth)?.to_json_value(), false, true)
-    };
-    for (i, line) in lines.enumerate() {
-        let (name, plain, check, indent) = prefix(line);
-        let (name, check, indent) = if name == "paragraph"
-            && let Some(token) = &continuation
-        {
-            let (kind, _, checked, depth) = prefix(token);
-            (kind, checked, depth)
-        } else {
-            (name, check, indent)
-        };
-        hidden.push(marker(flow, blocks, at + i, name, check, indent)?);
-        continuation = source::list_marker(&style(name, indent)?.to_json_value(), false, true);
-        parts.push(plain);
-    }
-    let shift = hidden.len();
-    if shift > 0 {
-        doc.set_next_commit_origin("init");
-        doc.commit();
-        for mask in hidden {
-            mask.delete("init")?;
-        }
-    }
-    if let Some(id) = p.block.id
-        && kind != "paragraph"
-    {
-        let m = record(blocks, id)?;
-        m.insert("style", style(kind, depth)?)?;
-        if kind == "task" {
-            m.insert("checked", checked)?;
-        }
-    }
-    for range in p.selected(start, end).into_iter().rev() {
-        flow.delete(range.start + shift, range.len())?;
-    }
-    for (i, part) in parts.iter().enumerate().rev() {
-        if !part.is_empty() {
-            source::parse(part).insert(flow, at + i, i > 0)?;
-        }
-    }
-    Ok(())
-}
 /// Applying the splice to the host's existing projection avoids sending unrelated
 /// chapters, PDF pages or their ink through the language bridge on every edit.
 #[derive(Debug, Serialize)]
@@ -856,7 +768,6 @@ pub struct Patch {
     pub start: usize,
     pub delete_count: usize,
     pub blocks: Vec<Block>,
-    pub removed: Vec<Removed>,
     pub source_hash: crate::AssetHash,
 }
 
@@ -947,10 +858,7 @@ impl NoteDoc {
                 if !section(&unit)?.is_empty() {
                     return Err(Error::HiddenPage(*id));
                 }
-                let blocks: Vec<_> = project(&unit, Some(&mut vec![]))?
-                    .into_iter()
-                    .map(|p| p.block)
-                    .collect();
+                let blocks: Vec<_> = project(&unit, true)?.into_iter().map(|p| p.block).collect();
                 if fingerprint(&blocks)? != *source_hash {
                     return Err(Error::VersionChanged);
                 }
@@ -1006,7 +914,7 @@ impl NoteDoc {
             | RemoveBlock { id, block }
             | Resize { id, block, .. }
             | Embed { id, block, .. }
-            | Write { id, block, .. }
+            | Caption { id, block, .. }
             | Mark { id, block, .. }
             | Style { id, block, .. }
             | Check { id, block, .. }
@@ -1018,7 +926,7 @@ impl NoteDoc {
         }
         let flow = schema::child_text(&unit, "flow")?;
         let blocks = schema::child_map(&unit, "blocks")?;
-        let projected = project(&unit, None)?;
+        let projected = project(&unit, false)?;
         let p = projected
             .get(index)
             .ok_or(Error::Invalid("section block"))?;
@@ -1086,14 +994,8 @@ impl NoteDoc {
                         )?;
                         Ok(())
                     }
-                    (kind, Write { text, .. }) => {
-                        let key = match kind {
-                            "codeBlock" => "code",
-                            "mathBlock" => "latex",
-                            "imageBlock" => "alt",
-                            _ => return Err(Error::Invalid("embed text")),
-                        };
-                        let field = schema::child_text(&m, key)?;
+                    ("imageBlock", Caption { text, .. }) => {
+                        let field = schema::child_text(&m, "alt")?;
                         let (a, b, part) = diff(&p.block.text, &text);
                         if b > a {
                             field.delete(a, b - a)?;
@@ -1113,7 +1015,6 @@ impl NoteDoc {
         {
             let pos = p.raw(boundary(&p.block.text, offset)?);
             if let EmbedContent::ImageBlock { source, .. } = &content {
-                crate::AssetHash::parse(&source.hash)?;
                 crate::media::check_dimensions(source.width, source.height)?;
             }
             let refresh = matches!(content, EmbedContent::ImageBlock { .. });
@@ -1128,15 +1029,6 @@ impl NoteDoc {
             )
         };
         self.edit(false, |doc| match edit {
-            Write { ref text, .. }
-                if text == "\n"
-                    && p.block.text.is_empty()
-                    && p.block.style["type"] == "listItem" =>
-            {
-                current()?.insert("style", paragraph())?;
-                Ok(())
-            }
-            Write { text, .. } => write(doc, &flow, &blocks, p, &text),
             Style { style: name, .. } => {
                 let value = style(&name, 0)?;
                 if p.block.id.is_none() {
@@ -1196,7 +1088,7 @@ impl NoteDoc {
                 }
                 Ok(())
             }
-            _ => unreachable!(),
+            _ => Err(Error::Invalid("paragraph operation")),
         })
     }
 }

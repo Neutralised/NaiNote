@@ -4,7 +4,6 @@ export type Chapter = {
   layout: { hash: string; sourceHash: string; count: number } | null
   sourceHash: string
   sheets: Sheet[]
-  removed: { id: string; kind: string }[]
   id: string
   after: string | null
   deleted: boolean
@@ -42,12 +41,28 @@ export type Paragraph = {
     attrs: Record<string, string | number | boolean>
   }[]
 }
-export type Intent = {
-  op: string
-  id?: string
-  block?: number
-  [key: string]: unknown
-}
+export type BlockEdit =
+  | { op: 'moveBlock'; before: number }
+  | { op: 'removeBlock' }
+  | { op: 'resize'; size: number }
+  | { op: 'draw'; samples: Point[]; width: number; color: number }
+  | { op: 'caption'; text: string }
+  | { op: 'check'; checked: boolean }
+type SourcePoint = { block: number; offset: number }
+export type Intent =
+  | { op: 'undo' }
+  | { op: 'redo' }
+  | { op: 'replace'; from: SourcePoint; to: SourcePoint; text: string }
+  | (BlockEdit & { block: number })
+  | (SourcePoint & {
+      op: 'embed'
+      content: { kind: 'imageBlock'; source: ImageSource; text: string } | { kind: 'inkBlock' }
+    })
+type ChapterEdit =
+  | (Exclude<Intent, { op: 'undo' } | { op: 'redo' }> & { id: string })
+  | { op: 'insert'; after: string | null; text: string }
+  | { op: 'delete' | 'restore'; id: string }
+  | { op: 'publish'; id: string; hash: string; sourceHash: string; count: number }
 export type Header = {
   version: number[]
   id: string
@@ -95,7 +110,7 @@ export type EditResult = Pick<View, 'entry' | 'undo' | 'redo'> &
     | (Order & { chapter: Chapter })
     | (Order & { added: Sheet })
     | {
-        patch: Pick<Chapter, 'id' | 'sourceHash' | 'removed' | 'blocks'> & {
+        patch: Pick<Chapter, 'id' | 'sourceHash' | 'blocks'> & {
           start: number
           deleteCount: number
         }
@@ -105,7 +120,7 @@ export type EditResult = Pick<View, 'entry' | 'undo' | 'redo'> &
 export type Source = { bounds: number[]; unit: number; rotation: number }
 export type Seed = { title: string; pages: Source[]; blankPages?: number; markdown?: string }
 export type Edit =
-  | { type: 'markdown'; version: number[]; edit: Intent }
+  | { type: 'markdown'; version: number[]; edit: ChapterEdit }
   | { type: 'add' | 'addMarkdown'; after: string | null }
   | { type: 'undo' | 'redo' }
   | { type: 'rotate'; page: string; rotation: number }
@@ -156,6 +171,7 @@ export interface Client {
 }
 export type Events = {
   refresh: () => void
+  restored: (hash: string) => void
   canYield: () => boolean
   readOnly: () => void
 }

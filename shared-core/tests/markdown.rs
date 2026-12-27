@@ -1,3 +1,4 @@
+use shared_core::markdown::SourcePoint;
 use shared_core::{Error, NoteDoc, NoteReplica, PageKind, Result, WireVersion, markdown::Edit::*};
 fn apply(n: &mut NoteDoc, e: shared_core::markdown::Edit) -> Result<()> {
     n.edit_markdown(&WireVersion::from_vv(&n.version())?, e)
@@ -108,18 +109,32 @@ fn split_preserves_concurrent_characters_and_undo_retains_markers() -> Result<()
     let base = n.version();
     apply(
         &mut n,
-        Write {
+        Replace {
             id,
-            block: 0,
-            text: "甲\n乙丙".into(),
+            from: SourcePoint {
+                block: 0,
+                offset: 1,
+            },
+            to: SourcePoint {
+                block: 0,
+                offset: 1,
+            },
+            text: "\n".into(),
         },
     )?;
     apply(
         &mut other,
-        Write {
+        Replace {
             id,
-            block: 0,
-            text: "甲乙X丙".into(),
+            from: SourcePoint {
+                block: 0,
+                offset: 2,
+            },
+            to: SourcePoint {
+                block: 0,
+                offset: 2,
+            },
+            text: "X".into(),
         },
     )?;
     let update = n.updates_since(&base)?;
@@ -134,10 +149,17 @@ fn split_preserves_concurrent_characters_and_undo_retains_markers() -> Result<()
     apply(&mut n, Join { id, block: 1 })?;
     apply(
         &mut n,
-        Write {
+        Replace {
             id,
-            block: 0,
-            text: "丙".into(),
+            from: SourcePoint {
+                block: 0,
+                offset: 0,
+            },
+            to: SourcePoint {
+                block: 0,
+                offset: 3,
+            },
+            text: "".into(),
         },
     )?;
     assert_eq!(
@@ -199,9 +221,16 @@ fn unicode_marks_and_stale_edits() -> Result<()> {
     assert_eq!(s[0].blocks[0].spans[0].end, 4);
     apply(
         &mut n,
-        Write {
+        Replace {
             id,
-            block: 0,
+            from: SourcePoint {
+                block: 0,
+                offset: 0,
+            },
+            to: SourcePoint {
+                block: 0,
+                offset: 9,
+            },
             text: "A\nB\nC".into(),
         },
     )?;
@@ -242,10 +271,17 @@ fn pasted_lines_do_not_inherit_bold_from_split() -> Result<()> {
     let id = n.replica().markdown()?[0].id;
     apply(
         &mut n,
-        Write {
+        Replace {
             id,
-            block: 0,
-            text: "甲\n中*间*\n乙".into(),
+            from: SourcePoint {
+                block: 0,
+                offset: 3,
+            },
+            to: SourcePoint {
+                block: 0,
+                offset: 3,
+            },
+            text: "**\n中*间*\n**".into(),
         },
     )?;
     let view = NoteReplica::from_snapshot(&n.snapshot()?)?.markdown()?;
@@ -281,7 +317,7 @@ fn embedded_blocks_keep_assets_and_ink_through_history() -> Result<()> {
         },
         ImageBlock {
             source: ImageSource {
-                hash: hash.to_hex(),
+                hash,
                 width: 12,
                 height: 13,
             },
@@ -327,10 +363,30 @@ fn embedded_blocks_keep_assets_and_ink_through_history() -> Result<()> {
     assert_eq!(blocks[8].text, "乙");
     assert_eq!(blocks[7].text, "one\ntwo");
     let image = blocks[3].id.unwrap();
+    assert!(
+        apply(
+            &mut n,
+            Caption {
+                id,
+                block: 0,
+                text: "wrong".into()
+            }
+        )
+        .is_err()
+    );
+    apply(
+        &mut n,
+        Caption {
+            id,
+            block: 3,
+            text: "caption".into(),
+        },
+    )?;
+    let view = n.replica().markdown()?;
+    assert_eq!(view[0].blocks[3].text, "caption");
     assert!(n.replica().assets()[&hash].required);
     apply(&mut n, RemoveBlock { id, block: 3 })?;
     assert!(!n.replica().assets()[&hash].required);
-    assert_eq!(n.replica().markdown()?[0].removed[0].id, image);
     apply(&mut n, RestoreBlock { id, target: image })?;
     assert!(n.replica().assets()[&hash].required);
     assert_eq!(
@@ -358,7 +414,7 @@ fn hidden_ink_merges_and_image_limits_apply_before_mutation() -> Result<()> {
     let before = left.version();
     for (width, height) in [(32769, 1), (20000, 20000)] {
         let source = ImageSource {
-            hash: "0".repeat(64),
+            hash: shared_core::AssetHash::digest(b"image"),
             width,
             height,
         };
@@ -390,6 +446,7 @@ fn hidden_ink_merges_and_image_limits_apply_before_mutation() -> Result<()> {
     )?;
     let mut right = NoteDoc::from_snapshot(&left.snapshot()?)?;
     let base = left.version();
+    let target = left.replica().markdown()?[0].blocks[1].id.unwrap();
     apply(&mut left, RemoveBlock { id, block: 1 })?;
     apply(
         &mut right,
@@ -402,7 +459,6 @@ fn hidden_ink_merges_and_image_limits_apply_before_mutation() -> Result<()> {
         },
     )?;
     left.merge(&right.updates_since(&base)?)?;
-    let target = left.replica().markdown()?[0].removed[0].id;
     apply(&mut left, RestoreBlock { id, target })?;
     assert_eq!(left.replica().markdown()?[0].blocks[1].ink.len(), 1);
     Ok(())
@@ -506,9 +562,16 @@ fn offline_chapter_layers_converge_and_survive_reflow() -> Result<()> {
     assert!(undo.iter().all(|u| u.0 == pages[0].unit_id));
     apply(
         &mut a,
-        Write {
+        Replace {
             id,
-            block: 0,
+            from: SourcePoint {
+                block: 0,
+                offset: 0,
+            },
+            to: SourcePoint {
+                block: 0,
+                offset: 5,
+            },
             text: "short".into(),
         },
     )?;
@@ -688,7 +751,6 @@ fn concurrent_embed_moves_converge_without_copying_ink() -> Result<()> {
 
 #[test]
 fn source_splice_roundtrips_and_keeps_the_other_writers_suffix() -> Result<()> {
-    use shared_core::markdown::SourcePoint;
     let mut note = NoteDoc::new()?;
     apply(
         &mut note,
@@ -756,7 +818,6 @@ fn source_splice_roundtrips_and_keeps_the_other_writers_suffix() -> Result<()> {
 
 #[test]
 fn syntax_only_changes_keep_layout_and_reopen_exactly() -> Result<()> {
-    use shared_core::markdown::SourcePoint;
     let mut note = NoteDoc::new()?;
     let original = r"$a$$b$$c$ 和 \(d\)\(e\) `\$x$` \$ \*文字\*
 $$
@@ -867,7 +928,6 @@ fn reject_unknown_syntax_and_dangling_move_targets() -> Result<()> {
 }
 #[test]
 fn closing_a_multiline_block_after_reopening_preserves_its_neighbours() -> Result<()> {
-    use shared_core::markdown::SourcePoint;
     for (open, close, kind) in [
         ("```rs", "```", "codeBlock"),
         ("$$", "$$", "mathBlock"),
@@ -914,7 +974,6 @@ fn closing_a_multiline_block_after_reopening_preserves_its_neighbours() -> Resul
 
 #[test]
 fn offline_append_preserves_concurrent_formatting() -> Result<()> {
-    use shared_core::markdown::SourcePoint;
     let mut a = NoteDoc::new()?;
     apply(
         &mut a,
@@ -954,7 +1013,7 @@ fn offline_append_preserves_concurrent_formatting() -> Result<()> {
 }
 #[test]
 fn insert_before_leading_ink_preserves_identity_and_undo() -> Result<()> {
-    use shared_core::markdown::{EmbedContent, SourcePoint};
+    use shared_core::markdown::EmbedContent;
     let mut n = NoteDoc::new()?;
     apply(
         &mut n,
@@ -1005,7 +1064,6 @@ fn insert_before_leading_ink_preserves_identity_and_undo() -> Result<()> {
 
 #[test]
 fn display_math_survives_autosave_before_typing() -> Result<()> {
-    use shared_core::markdown::SourcePoint;
     for (open, close) in [("$$", "$$"), (r"\[", r"\]")] {
         let mut note = NoteDoc::new()?;
         apply(
@@ -1112,7 +1170,6 @@ fn independent_page_order_identity_and_offline_insertions() -> Result<()> {
 
 #[test]
 fn indented_code_and_rules_survive_import_source_edits_and_reopen() -> Result<()> {
-    use shared_core::markdown::SourcePoint;
     let sample = "- 列表\n    中文`a.b()`和`` x ` y ``与\\`\n    ````kotlin\n    val x = \"***\"\n    ```\n    ````\n***\n\n---\n标题\n---\n**强调**\n- - -";
     let mut n = NoteDoc::from_markdown(sample.into())?;
     let check = |n: &NoteDoc| -> Result<()> {
@@ -1185,7 +1242,6 @@ fn flag_only_and_keycap_blocks_request_the_emoji_font() -> Result<()> {
 
 #[test]
 fn table_projection_preserves_source_and_updates_the_whole_affected_range() -> Result<()> {
-    use shared_core::markdown::SourcePoint;
     let sample = "用途 | 文件 | 阅读提示\n:--|:-:|--:\n🚀 | [开发](./a.md) | `x|y`\n|a\\|b||$x|y$|\n正文\nA|B\n---|---|---\n```\nA|B\n---|---\n```";
     let mut n = NoteDoc::from_markdown(sample.into())?;
     let check = |doc: &NoteDoc| -> Result<()> {
@@ -1310,7 +1366,6 @@ fn email_and_compact_table_auto_links_are_distinct_from_relative_files() -> Resu
 
 #[test]
 fn list_prefixes_survive_source_edits_undo_and_snapshot() -> Result<()> {
-    use shared_core::markdown::SourcePoint;
     let source = "  9. 题目\n    - [x] 完成\n  - 一级\n正文";
     let mut n = NoteDoc::from_markdown(source.into())?;
     let section = n.replica().markdown()?.remove(0);
@@ -1347,5 +1402,47 @@ fn list_prefixes_survive_source_edits_undo_and_snapshot() -> Result<()> {
             .unwrap(),
         "  - [x] 完成"
     );
+    Ok(())
+}
+#[test]
+fn inserting_adjacent_paragraphs_preserves_concurrent_code_and_math() -> Result<()> {
+    for (source, offset) in [("```rs\nabc\n```", 9), ("$$abc$$", 5)] {
+        for (edge, text) in [
+            (0, "before\n"),
+            (source.len(), "\n"),
+            (source.len(), "\nafter"),
+        ] {
+            let mut a = NoteDoc::new()?;
+            apply(
+                &mut a,
+                Insert {
+                    after: None,
+                    text: source.into(),
+                },
+            )?;
+            let original = a.replica().markdown()?.remove(0);
+            let mut b = NoteDoc::from_snapshot(&a.snapshot()?)?;
+            let version = a.version();
+            let insert = |offset, text: &str| Replace {
+                id: original.id,
+                from: SourcePoint { block: 0, offset },
+                to: SourcePoint { block: 0, offset },
+                text: text.into(),
+            };
+            apply(&mut a, insert(edge, text))?;
+            apply(&mut b, insert(offset, "-peer"))?;
+            let update = a.updates_since(&version)?;
+            a.merge(&b.updates_since(&version)?)?;
+            b.merge(&update)?;
+            let merged = a.replica().markdown()?.remove(0);
+            assert_eq!(merged, b.replica().markdown()?[0]);
+            assert_eq!(merged.blocks.len(), 2);
+            let block = &merged.blocks[usize::from(edge == 0)];
+            assert_eq!(block.text, "abc-peer");
+            assert_eq!(block.id, original.blocks[0].id);
+            assert!(a.undo()?);
+            assert_eq!(a.replica().markdown()?[0].blocks[0].text, "abc-peer");
+        }
+    }
     Ok(())
 }

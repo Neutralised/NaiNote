@@ -25,8 +25,7 @@ export function typeset(tex: string, display: boolean) {
   if (
     !Number.isFinite(top + w + h) ||
     !(w > 0 && h > 0) ||
-    svg.includes('data-mml-node="merror"') ||
-    svg.includes('<text')
+    svg.includes('data-mml-node="merror"')
   ) {
     throw Error('公式无法排版')
   }

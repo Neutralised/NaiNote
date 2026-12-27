@@ -30,6 +30,7 @@ export function useChapters(
   })
   type Host = { flush(): Promise<boolean>; focus(): void }
   let editor: Host | undefined
+  let confirmed = false
   function attach(id: string, host: Host | null) {
     if (state.active === id) editor = host ?? undefined
   }
@@ -39,6 +40,7 @@ export function useChapters(
   watch(
     () => state.active,
     () => {
+      confirmed = false
       editor = undefined
       state.dirty = false
     },
@@ -71,23 +73,20 @@ export function useChapters(
           }
         })
       })
+    await nextTick()
     return !frozen.value && writable.value
   }
-  async function publish(s: Chapter, automatic: boolean) {
+  async function publish(s: Chapter, inkAccepted: boolean) {
     const id = s.id,
       note = view.value!.entry.id
     state.working = id
     state.issues.delete(id)
     try {
-      const result = await layoutChapter(
-        s.blocks,
-        (key) => client().image(key),
-        new AbortController().signal,
-      )
+      const result = await layoutChapter(s.blocks, (key) => client().image(key))
       const valid = () =>
         view.value?.entry.id === note &&
         find(id)?.sourceHash === s.sourceHash &&
-        (!automatic || !hasInk(find(id)!))
+        (inkAccepted || !hasInk(find(id)!))
       if (!(await idle()) || !valid()) return false
       const hash = await client().storeLayout(result.pdf)
       if (!(await idle()) || !valid()) return false
@@ -112,18 +111,14 @@ export function useChapters(
   }
   function generate(id: string, automatic = false): Promise<boolean | undefined> | undefined {
     const s = find(id)
-    if (
-      !s ||
-      !writable.value ||
-      locked.value ||
-      (automatic && (state.active || hasInk(s) || !needsLayout(s)))
-    )
-      return
+    if (!s || !writable.value || locked.value) return
+    const ink = hasInk(s)
+    if (automatic && (state.active || ink || !needsLayout(s))) return
     if (!automatic && state.active) {
-      return change().then(ok => ok ? generate(id) : false)
+      return change().then((ok) => (ok ? generate(id) : false))
     }
-    if (!automatic && hasInk(s) && !confirm(warning)) return
-    task = publish(s, automatic)
+    if (ink && !confirm(warning)) return
+    task = publish(s, ink)
     return task
   }
   // Deleting the active chapter needs a durable draft, but no new PDF. Keep
@@ -136,7 +131,11 @@ export function useChapters(
         if (!(await flush()) || !(await idle())) return
       } else if (!(await finish())) return
       if (!find(id)) return
-      await save({ type: 'markdown', version: view.value!.entry.version, edit: { op: 'delete', id } })
+      await save({
+        type: 'markdown',
+        version: view.value!.entry.version,
+        edit: { op: 'delete', id },
+      })
     } finally {
       state.switching = false
     }
@@ -145,8 +144,11 @@ export function useChapters(
     if (task) await task
     if (!(await flush()) || (frozen.value && !(await idle()))) return false
     const s = find(state.active)
-    if (s && writable.value && needsLayout(s)) {
-      task = publish(s, false)
+    const reflow = s && writable.value && needsLayout(s)
+    const ink = reflow && hasInk(s)
+    if (ink && !confirmed) confirmed = confirm(warning)
+    if (reflow && (!ink || confirmed)) {
+      task = publish(s, confirmed)
       if (
         !(await task) &&
         (retry.value || !confirm('排版未完成。原稿已保存，保留已有手写页并退出编辑？'))
@@ -159,9 +161,12 @@ export function useChapters(
   }
   async function change(target?: string | (() => Promise<string | undefined>)) {
     if (state.switching) return false
+    let accepted = false
     if (typeof target === 'string') {
       const s = find(target)
-      if (!s || (writable.value && hasInk(s) && !confirm(warning))) return false
+      if (!s) return false
+      accepted = writable.value && hasInk(s)
+      if (accepted && !confirm(warning)) return false
     }
     state.switching = true
     try {
@@ -170,6 +175,7 @@ export function useChapters(
         const id = typeof target === 'string' ? target : await target()
         if (!id || !find(id)) return false
         state.active = id
+        confirmed = accepted
         state.issues.delete(id)
       }
       return true
@@ -179,6 +185,6 @@ export function useChapters(
       if (target && state.active) editor?.focus()
     }
   }
-  return reactive({ state, locked, change, generate, attach, flush, remove })
+  return reactive({ state, locked, change, generate, attach, flush, idle, remove })
 }
 export type ChaptersSession = ReturnType<typeof useChapters>

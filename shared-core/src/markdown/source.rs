@@ -277,25 +277,11 @@ impl Inline {
         Ok(())
     }
 
-    pub fn insert(&self, flow: &LoroText, pos: usize, fresh: bool) -> Result<()> {
+    pub fn insert(&self, flow: &LoroText, pos: usize) -> Result<()> {
         if self.text.is_empty() {
             return Ok(());
         }
         flow.insert(pos, &self.text)?;
-        if fresh {
-            for key in [
-                "bold",
-                "italic",
-                "strikethrough",
-                "highlight",
-                "code",
-                "math",
-                "link",
-                "mdSyntax",
-            ] {
-                flow.unmark(pos..pos + self.text.chars().count(), key)?;
-            }
-        }
         for t in &self.marks {
             flow.mark(pos + t.body.start..pos + t.body.end, t.key, t.value.clone())?;
         }
@@ -314,7 +300,7 @@ impl Line<'_> {
             Self::Text(line) => {
                 let (kind, plain, checked, depth) = prefix(line);
                 let mask = marker(flow, blocks, pos, kind, checked, depth)?;
-                parse(plain).insert(flow, pos + 1, false)?;
+                parse(plain).insert(flow, pos + 1)?;
                 Ok(mask)
             }
             Self::Math(text, brackets) => {
@@ -637,41 +623,38 @@ impl NoteDoc {
         }
         let flow = schema::child_text(&unit, "flow")?;
         let blocks = schema::child_map(&unit, "blocks")?;
-        let mut projected = project(&unit, None)?;
-        // An atomic block at either edge has no neighbouring paragraph. Treat a
-        // newline at that boundary as insertion into a virtual empty paragraph.
+        let mut projected = project(&unit, false)?;
+        // Inserting a neighbouring paragraph must not replace a code/math block's
+        // text container. Use the same empty gap as at an exposed image/ink edge.
         let mut to = to;
         let mut text = text;
-        let boundary = from.block == to.block
+        let mut boundary = false;
+        if from.block == to.block
             && from.offset == to.offset
-            && projected
-                .get(from.block)
-                .is_some_and(|p| matches!(p.block.kind.as_str(), "imageBlock" | "inkBlock"));
-        if boundary {
-            let pos = match (from.block, from.offset) {
-                (0, 0) => {
-                    text = text
-                        .strip_suffix('\n')
-                        .ok_or(Error::Invalid("expected line break"))?;
-                    projected[0].marker
-                }
-                (i, 1) if i + 1 == projected.len() => {
-                    text = text
-                        .strip_prefix('\n')
-                        .ok_or(Error::Invalid("expected line break"))?;
-                    from = SourcePoint {
-                        block: i + 1,
-                        offset: 0,
-                    };
-                    to = SourcePoint {
-                        block: i + 1,
-                        offset: 0,
-                    };
-                    projected[i].end
-                }
-                _ => return Err(Error::Invalid("atomic boundary")),
+            && let Some(p) = projected.get(from.block)
+        {
+            let atomic = matches!(p.block.kind.as_str(), "imageBlock" | "inkBlock");
+            let structured = matches!(p.block.kind.as_str(), "codeBlock" | "mathBlock");
+            let gap = if from.offset == 0 && (structured || (atomic && from.block == 0)) {
+                text.strip_suffix('\n')
+                    .map(|body| (from.block, p.marker, body))
+            } else if (atomic && from.block + 1 == projected.len() && from.offset == 1)
+                || (structured
+                    && text.starts_with('\n')
+                    && from.offset == p.block.markdown_source().unwrap().encode_utf16().count())
+            {
+                text.strip_prefix('\n')
+                    .map(|body| (from.block + 1, p.end, body))
+            } else {
+                None
             };
-            projected.insert(from.block, Projected::new(None, pos));
+            if let Some((block, pos, body)) = gap {
+                text = body;
+                from = SourcePoint { block, offset: 0 };
+                to = SourcePoint { block, offset: 0 };
+                projected.insert(block, Projected::new(None, pos));
+                boundary = true;
+            }
         }
         let selected = projected
             .get(from.block..=to.block)
@@ -861,7 +844,7 @@ impl NoteDoc {
             }
             let changed_structure = old.len() != 1 || lines.len() != 1 || keep.is_empty();
             let revised = if changed_structure {
-                Some(project(&unit, None)?)
+                Some(project(&unit, false)?)
             } else {
                 None
             };
@@ -910,7 +893,7 @@ impl NoteDoc {
                 }
             }
             if !formatted.is_empty() {
-                let next = project(&unit, None)?;
+                let next = project(&unit, false)?;
                 for (i, parsed) in formatted {
                     let p = &next[from.block + i];
                     parsed.reconcile(&flow, p)?;
@@ -918,8 +901,7 @@ impl NoteDoc {
             }
             Ok(())
         })?;
-        let mut removed = vec![];
-        let mut blocks = project(&unit, Some(&mut removed))?
+        let mut blocks = project(&unit, true)?
             .into_iter()
             .map(|p| p.block)
             .collect::<Vec<_>>();
@@ -942,7 +924,6 @@ impl NoteDoc {
             delete_count: old.len() - usize::from(boundary) + from.block - start + end
                 - (blocks.len() - trailing),
             blocks: blocks.drain(start..end).collect(),
-            removed,
             source_hash,
         })
     }

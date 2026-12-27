@@ -66,7 +66,8 @@ export async function connect(events: Events): Promise<Client> {
     if (data.type === 'take' && data.id === id && release && !unsaved && events.canYield()) {
       unlock()
       events.readOnly()
-    } else if (data.type === 'changed' && (!release || id !== data.id)) events.refresh()
+    } else if (data.type === 'restored') events.restored(data.hash)
+    else if (data.type === 'changed' && (!release || id !== data.id)) events.refresh()
   }
   function close() {
     if (unsaved) throw Error('请先重试保存')
@@ -220,8 +221,8 @@ export async function connect(events: Events): Promise<Client> {
       if (key !== id) {
         close()
         id = key
+        await lock(key)
       }
-      if (!release) await lock(key)
       try {
         return await read(key)
       } catch (e) {
@@ -303,6 +304,7 @@ export async function connect(events: Events): Promise<Client> {
       const original = new File([bytes], `${key}.pdf`, { type: 'application/pdf' })
       const tx = db.transaction('assets', 'readwrite', { durability: 'strict' })
       await Promise.all([tx.store.put(original, key), tx.done])
+      channel.postMessage({ type: 'restored', hash: key })
       return bytes
     },
   }

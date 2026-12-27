@@ -222,13 +222,13 @@ async function show(view: View) {
   status.value = writable.value ? '已保存到本机' : '只读 · 其他标签页正在编辑'
 }
 // A background can arrive after its note. Keep the live writer, page selection and history.
-async function readOriginal(key: string, verify = false, replacement?: File) {
+async function readOriginal(key: string, mode: 'open' | 'check' | 'recover' = 'open', replacement?: File) {
   // If the selection is rejected the previous background must remain usable.
   let bytes = replacement && (await client.restoreAsset(key, replacement))
   try {
-    checkedPdf = verify
-    bytes ??= await client.asset(key, !verify ? 'open' : pdf.value ? 'check' : 'recover')
-    if (!pdf.value || replacement) {
+    checkedPdf = mode !== 'open'
+    bytes ??= await client.asset(key, mode)
+    if (mode !== 'check') {
       const old = pdf.value
       pdf.value = await loadPdf(bytes)
       if (old) {
@@ -247,21 +247,35 @@ async function readOriginal(key: string, verify = false, replacement?: File) {
     await old?.loadingTask.destroy()
   }
 }
-function recoverPdf(id: string, file?: File) {
+function recoverPdf(id: string, file?: File, mode: 'check' | 'recover' = file || !pdf.value ? 'recover' : 'check') {
   const entry = current.value?.entry
   if (entry?.id !== id || !entry.asset) return
   const key = entry.asset
   void run(async () => {
-    await readOriginal(key, true, file)
+    await readOriginal(key, mode, file)
     if (pdfIssue.value) error.value = pdfIssue.value + '已保留笔记和批注。'
     if (!writable.value) status.value = '只读 · 其他标签页正在编辑'
     else if (pdfIssue.value) status.value = '已保存到本机'
     else status.value = file ? '已补回 PDF 原件' : 'PDF 原件校验通过'
   })
 }
+let restoredAsset: string | undefined
+function restored(hash: string) {
+  if (current.value?.entry.asset !== hash) return
+  if (frozen.value) {
+    restoredAsset = hash
+    return
+  }
+  recoverPdf(current.value.entry.id, undefined, 'recover')
+}
 let refreshPending = false
 let refreshing = false
 watch(frozen, (locked) => {
+  if (!locked && restoredAsset) {
+    const hash = restoredAsset
+    restoredAsset = undefined
+    restored(hash)
+  }
   if (!locked && refreshPending) void refresh()
 })
 async function refresh() {
@@ -474,12 +488,12 @@ async function applyEdit(result: EditResult) {
         : current.value!.pages.slice()
     let sections = 'sections' in result ? result.sections : current.value!.sections
     if ('patch' in result) {
-      const { id, start, deleteCount, blocks, removed, sourceHash } = result.patch
+      const { id, start, deleteCount, blocks, sourceHash } = result.patch
       sections = sections.map((chapter) => {
         if (chapter.id !== id) return chapter
         const next = chapter.blocks.slice()
         next.splice(start, deleteCount, ...blocks)
-        return { ...chapter, blocks: next, removed, sourceHash }
+        return { ...chapter, blocks: next, sourceHash }
       })
     }
     if ('added' in result) {
@@ -757,6 +771,7 @@ onMounted(async () => {
   try {
     client = await connect({
       refresh,
+      restored,
       canYield: () =>
         !chapters.state.dirty &&
         !chapters.locked &&
@@ -869,8 +884,8 @@ onUnmounted(() => {
           @recover="recoverPdf"
         />
         <div class="status">
-          <Check v-if="current && writable && (!frozen || autosaving) && !error" />
-          {{ status }}
+          <Check v-if="current && writable && !frozen && !chapters.state.dirty && !error" />
+          {{ chapters.state.dirty && !error && status === '已保存到本机' ? '原稿待保存' : status }}
         </div>
         <button v-if="current && !writable" class="primary" :disabled="frozen" @click="takeover">
           在此页编辑

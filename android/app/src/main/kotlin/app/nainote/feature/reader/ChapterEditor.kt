@@ -2,6 +2,7 @@ package app.nainote.feature.reader
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.view.MotionEvent
 import android.widget.FrameLayout
 import android.os.Handler
 import android.os.Looper
@@ -19,6 +20,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.nainote.data.core.PageOp
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -30,6 +32,7 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
     private val reader = actions.reader
     private val client = LayoutClient(context.applicationContext, requireNotNull(initial.content))
     private val main = Handler(Looper.getMainLooper())
+    private val scope = MainScope()
     private var ready by mutableStateOf(false)
     private var closed = false
     private var focusWhenReady = true
@@ -41,7 +44,17 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
     private var authorizedImage: JSONObject? = null
     private var choose: (() -> Unit)? = null
     private var sentVersion: ByteArray? = null
-    val view = WebView(context).apply {
+    val view = object : WebView(context) {
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> parent?.requestDisallowInterceptTouchEvent(true)
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> parent?.requestDisallowInterceptTouchEvent(false)
+                }
+            }
+            return super.onTouchEvent(event)
+        }
+    }.apply {
         settings.allowFileAccess = false
         settings.allowContentAccess = false
         settings.blockNetworkLoads = true
@@ -52,10 +65,11 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
         loadUrl("$origin/editor.html")
     }
     private fun js(script: String) { if (!closed && ready) view.evaluateJavascript(script, null) }
-    private fun fail(message: String) { js("failed(${JSONObject.quote(message)})") }
+    private fun fail(message: String) { js("failed(${JSONObject.quote(id)},${JSONObject.quote(message)})") }
     fun close() {
         if (closed) return
         closed = true
+        scope.cancel()
         view.removeJavascriptInterface("NativeEditor")
         if (view.isAttachedToWindow) view.doOnDetach { view.destroy() } else view.destroy()
     }
@@ -71,7 +85,7 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
     }
     fun flush(done: (Boolean) -> Unit) {
         view.clearFocus()
-        if (!ready) return done(true)
+        if (!ready) return done(reader.chapterDraft == null)
         onFlush = done
         js("flush()")
     }
@@ -107,7 +121,8 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
             }
         }
         val delta = patch?.let { "JSON.parse(${JSONObject.quote(it)})" } ?: "null"
-        js("chapter(${JSONObject.quote(id)},${reader.version.contentToString()},$reload,$ack,$focus,$delta)")
+        val draft = if (focus) reader.chapterDraft?.let { "JSON.parse(${JSONObject.quote(it)})" } else null
+        js("chapter(${JSONObject.quote(id)},${reader.version.contentToString()},${JSONObject.quote(section.sourceHash)},$reload,$ack,$focus,$delta,$draft)")
     }
     fun picked(source: JSONObject?) {
         authorizedImage = source.takeIf { expectedImage == null }
@@ -121,9 +136,9 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
             val section = reader.document?.units?.find { it.unitId == id } as? MarkdownSection ?: return@ui
             publish(section, false)
         }
-        @JavascriptInterface fun dirty(owner: String, value: Boolean) = ui {
-            if (owner != id) return@ui
-            if (value) actions.pending[id] = true else actions.pending.remove(id)
+        @JavascriptInterface fun remember(owner: String, draft: String?) {
+            // A final input event can arrive while the old Activity is being detached.
+            main.post { if (reader.activeChapter == owner) reader.chapterDraft = draft }
         }
         @JavascriptInterface fun flushed(saved: Boolean) = ui {
             val done = onFlush
@@ -139,29 +154,36 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
         @JavascriptInterface fun launch(owner: String, url: String) = ui {
             if (owner == id && view.isAttachedToWindow) externalUri(url)?.let { openExternal(view.context, it) }
         }
-        @JavascriptInterface fun send(owner: String, version: String, json: String) {
+        @JavascriptInterface fun send(owner: String, version: String, sourceHash: String, json: String) {
             val action = JSONObject(json).put("id", owner)
             val op = action.getString("op")
             val bytes = JSONArray(version).let { a -> ByteArray(a.length()) { a.getInt(it).toByte() } }
-            ui {
-                if (owner != id) return@ui
-                if (!reader.version.contentEquals(bytes)) return@ui fail("笔记已变化，请重新定位选区")
+            scope.launch {
+                if (owner != id) return@launch
+                // A pen gesture on another page can advance the note version while the
+                // draft debounce expires. Only rebase text if its chapter is unchanged.
+                if (op == "replace") {
+                    snapshotFlow { !reader.ink.editing && !reader.ink.busy || reader.saveError != null }.first { it }
+                    if (owner != id) return@launch
+                    val section = reader.document?.visible?.find { it.unitId == owner } as? MarkdownSection
+                    if (section?.sourceHash != sourceHash) return@launch fail("章节已变化，请重新定位选区")
+                } else if (!reader.version.contentEquals(bytes)) return@launch fail("笔记已变化，请重新定位选区")
                 if (op == "undo" || op == "redo") {
                     val redo = op == "redo"
-                    if (!(if (redo) reader.ink.canRedo else reader.ink.canUndo)) return@ui fail("暂无可执行的历史操作")
+                    if (!(if (redo) reader.ink.canRedo else reader.ink.canUndo)) return@launch fail("暂无可执行的历史操作")
                     reader.ink.send(app.nainote.feature.ink.InkChange.History(redo)) {
                         val section = reader.document?.units?.find { it.unitId == id } as? MarkdownSection
                         if (section != null) publish(section, true) else fail("当前内容已移除")
                     }
-                    return@ui
+                    return@launch
                 }
-                if (op !in setOf("replace", "check", "embed", "draw", "removeBlock", "moveBlock", "resize", "write")) return@ui fail("不支持的编辑操作")
+                if (op !in setOf("replace", "check", "embed", "draw", "removeBlock", "moveBlock", "resize", "caption")) return@launch fail("不支持的编辑操作")
                 if (op == "embed" && action.getJSONObject("content").getString("kind") == "imageBlock") {
-                    val source = authorizedImage ?: return@ui fail("请重新选择图片")
+                    val source = authorizedImage ?: return@launch fail("请重新选择图片")
                     action.getJSONObject("content").put("source", source)
                     authorizedImage = null
                 }
-                val edit = PageOp.Markdown(bytes) { action.toString() }
+                val edit = PageOp.Markdown(reader.version) { action.toString() }
                 reader.editPage(edit, onError = ::fail) { doc ->
                     val chapter = doc.units.first { it.unitId == id } as MarkdownSection
                     publish(chapter, true, edit.patch)
@@ -193,7 +215,7 @@ internal fun EditorSurface(actions: Chapters, section: MarkdownSection) {
         modifier = Modifier.fillMaxWidth().height(420.dp),
         onRelease = { it.removeAllViews() },
         update = { host ->
-            if (!actions.fixed(section)) {
+            if (!actions.fixed(section) && (actions.editor != null || !actions.reader.pageBusy)) {
                 val editor = actions.editor ?: ChapterEditor(host.context, actions, section).also { actions.editor = it }
                 if (editor.view.parent !== host) {
                     (editor.view.parent as? FrameLayout)?.removeView(editor.view)

@@ -4,6 +4,7 @@ import type { PenEdit, EraseBatch, InkDelta, Point, Sheet } from './types'
 import type { useEditor } from './useEditor'
 import {
   buildStroke,
+  pressureOf,
   clearCanvas,
   displayRectToIntrinsic,
   draw,
@@ -603,10 +604,6 @@ function start(e: PointerEvent) {
   sample(e)
 }
 
-function pressureOf(e: PointerEvent): number {
-  if (e.pointerType !== 'pen') return 0.5
-  return Number.isFinite(e.pressure) ? Math.min(1, Math.max(0, e.pressure)) : 0.5
-}
 
 function cancelIfMoved() {
   if (!gesture || !surface.value) return

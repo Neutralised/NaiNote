@@ -4,9 +4,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /** Local coordinates use intrinsic page widths on both axes. Clip only when drawing. */
-interface Position { val x: Float; val y: Float }
-
-data class InkPoint(override val x: Float, override val y: Float, val pressure: Float) : Position {
+data class InkPoint(val x: Float, val y: Float, val pressure: Float) {
     init {
         require(x.isFinite() && y.isFinite() && pressure in 0f..1f)
     }

@@ -54,7 +54,9 @@ internal class ReaderSession {
         if (it is Command.Snapshot) it.result.cancel()
     })
     private val retry = Channel<Unit>(Channel.CONFLATED)
-    val pendingChapters = androidx.compose.runtime.mutableStateMapOf<String, Boolean>()
+    // Activity recreation disposes the WebView. Only the open chapter and its unsaved source survive.
+    var activeChapter by mutableStateOf<String?>(null)
+    var chapterDraft by mutableStateOf<String?>(null)
     var version by mutableStateOf(byteArrayOf())
         private set
     lateinit var layoutDirectory: java.io.File
@@ -232,7 +234,7 @@ internal class ReaderSession {
         repeat(changed.length()) { next.put(changed.getJSONObject(it)) }
         for (i in start + delta.getInt("deleteCount") until previous.length()) next.put(previous.getJSONObject(i))
         val hash = delta.getString("sourceHash")
-        item.copy(content = next, sourceHash = hash, removed = delta.getJSONArray("removed"),
+        item.copy(content = next, sourceHash = hash,
             stale = item.layoutSource != null && hash != item.layoutSource)
     })
 
@@ -261,7 +263,7 @@ internal class ReaderSession {
             val layout = s.optJSONObject("layout")
             val hash = s.getString("sourceHash")
             return MarkdownSection(id, emptyList(), if (s.getBoolean("deleted")) setOf("deleted") else emptySet(),
-                s.getJSONArray("blocks"), s.getJSONArray("removed"), hash,
+                s.getJSONArray("blocks"), hash,
                 layout != null && hash != layout.getString("sourceHash"),
                 if (layout == null) emptyList() else chapterPages(id, loadInk).map(::projectSheet), layout?.getString("sourceHash"),
                 standalone = s.getBoolean("standalone"))

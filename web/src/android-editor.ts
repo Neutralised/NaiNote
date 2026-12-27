@@ -1,12 +1,13 @@
 import { createApp, h, nextTick, ref, shallowRef } from 'vue'
 import Editor from './markdown/Editor.vue'
+import type { Draft } from './markdown/document'
 import type { Paragraph, Intent, ImageSource } from './types'
 
 declare const NativeEditor: {
-  send(owner: string, version: string, action: string): void
+  send(owner: string, version: string, sourceHash: string, action: string): void
   pick(owner: string, expected: string): void
   launch(owner: string, url: string): void
-  dirty(owner: string, value: boolean): void
+  remember(owner: string, draft: string | null): void
   ready(): void
   flushed(saved: boolean): void
 }
@@ -17,7 +18,7 @@ const blocks = shallowRef<Paragraph[]>([]),
 const historyState = ref({ undo: false, redo: false })
 const brush = ref({ pen: false, color: 0, width: 0.0045 })
 const editor = ref<InstanceType<typeof Editor>>()
-let finish: ((saved: boolean) => void) | undefined,
+let pending: PromiseWithResolvers<boolean> | undefined,
   picked: ((image?: ImageSource) => void) | undefined
 const client = {
   async image(hash: string) {
@@ -27,13 +28,18 @@ const client = {
   },
 }
 function send(owner: string, action: Intent, v: number[]) {
-  if (owner !== chapterId.value || finish) return Promise.resolve(false)
+  if (owner !== chapterId.value || pending) return Promise.resolve(false)
   busy.value = true
   error.value = ''
-  return new Promise<boolean>((resolve) => {
-    finish = resolve
-    NativeEditor.send(owner, JSON.stringify(v), JSON.stringify(action))
-  })
+  pending = Promise.withResolvers<boolean>()
+  NativeEditor.send(owner, JSON.stringify(v), sourceHash, JSON.stringify(action))
+  return pending.promise
+}
+function complete(saved: boolean, message = '') {
+  error.value = message
+  busy.value = false
+  pending?.resolve(saved)
+  pending = undefined
 }
 function pickImage(owner: string, expected = '') {
   if (picked) return Promise.resolve(undefined)
@@ -43,19 +49,23 @@ function pickImage(owner: string, expected = '') {
   })
 }
 const chapterId = ref('')
+let sourceHash = ''
 let mounted = false
 let updates = Promise.resolve()
 Object.assign(window, {
   chapter(
     id: string,
     v: number[],
+    hash: string,
     reload: boolean,
     ack: boolean,
     focus: boolean,
     patch?: { start: number; deleteCount: number; blocks: Paragraph[] },
+    draft?: Draft & { sourceHash: string },
   ) {
     updates = updates
       .then(async () => {
+        if (ack && id !== chapterId.value) return
         if (patch && mounted) {
           blocks.value = [
             ...blocks.value.slice(0, patch.start),
@@ -68,6 +78,7 @@ Object.assign(window, {
           blocks.value = await response.json()
         }
         if (id !== chapterId.value) {
+          if (pending) complete(false)
           picked?.()
           picked = undefined
           error.value = ''
@@ -76,8 +87,11 @@ Object.assign(window, {
           window.scrollTo(0, 0)
         }
         version.value = v
+        sourceHash = hash
         if (!mounted) {
           mounted = true
+          // Only reconcile a submitted splice if this chapter changed while the WebView was gone.
+          if (draft && draft.sourceHash === hash) draft.submitted = undefined
           createApp({
             render: () => {
               const owner = chapterId.value
@@ -95,33 +109,25 @@ Object.assign(window, {
                 error: error.value,
                 ...brush.value,
                 ...historyState.value,
-                onDirty: (v: boolean) => NativeEditor.dirty(owner, v),
+                draft: owner === id ? draft : undefined,
+                remember: (saved?: Draft) =>
+                  NativeEditor.remember(
+                    owner,
+                    saved ? JSON.stringify({ ...saved, sourceHash }) : null,
+                  ),
               })
             },
           }).mount('#app')
+          draft = undefined
         }
         await nextTick()
-        if (ack) {
-          busy.value = false
-          const resolve = finish
-          finish = undefined
-          resolve?.(true)
-        }
+        if (ack) complete(true)
         if (focus) editor.value?.focus()
       })
-      .catch((e) => {
-        error.value = String(e)
-        busy.value = false
-        finish?.(false)
-        finish = undefined
-      })
+      .catch((e) => complete(false, String(e)))
   },
-  failed(message: string) {
-    error.value = message
-    busy.value = false
-    const resolve = finish
-    finish = undefined
-    resolve?.(false)
+  failed(owner: string, message: string) {
+    if (owner === chapterId.value) complete(false, message)
   },
   imagePicked(source?: ImageSource) {
     const resolve = picked
@@ -135,11 +141,14 @@ Object.assign(window, {
     brush.value = { pen, color, width }
   },
   async flush() {
+    // Blurring commits an IME composition before we inspect the editor document.
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
     document.body.inert = true
     let saved = false
     try {
       await updates
-      saved = !editor.value || (await editor.value.flush())
+      if (pending && !(await pending.promise)) return
+      saved = !!editor.value && (await editor.value.flush())
     } finally {
       NativeEditor.flushed(saved)
     }

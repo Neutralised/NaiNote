@@ -1236,9 +1236,6 @@ pub fn history_stroke(
         }
         _ => return Ok(None),
     };
-    if key.as_str() != "erasedSpans" {
-        return Ok(None);
-    }
     let Some(Container::Map(page)) = doc.get_container(page.clone()) else {
         return Err(Error::Invalid("history page"));
     };

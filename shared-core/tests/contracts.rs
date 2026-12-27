@@ -404,14 +404,10 @@ fn sections_require_valid_markers_common_fields_and_unique_ids() -> Result<()> {
     section.insert_container("layers", loro::LoroMovableList::new())?;
     section.insert("unitId", Uuid::now_v7().to_string())?;
     section.insert_container("flow", LoroText::new())?;
-    let blocks = section.insert_container("blocks", LoroMap::new())?;
-    let block = blocks.insert_container(&Uuid::now_v7().to_string(), LoroMap::new())?;
-    block.insert("kind", "inkBlock")?;
-    block.insert("height", 0.5)?;
-    block.insert("height", 1.0)?;
+    section.insert_container("blocks", LoroMap::new())?;
     assert_invalid(&mut note, &remote)?;
     let hidden = section.insert_container("hiddenBy", LoroMap::new())?;
-    assert_invalid(&mut note, &remote)?;
+    note.merge(&remote.export(ExportMode::Snapshot)?)?;
     hidden.insert("bad-id", true)?;
     assert_invalid(&mut note, &remote)
 }

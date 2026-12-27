@@ -8,23 +8,31 @@ const bytes = readFileSync(path)
 const digest = createHash('sha256').update(bytes).digest('hex')
 
 // This runs only in Playwright's disposable browser context. Keep the note and the journal intact.
-async function originals(page: Page, remove = false) {
-  return page.evaluate(async (remove) => {
-    const db = await new Promise<IDBDatabase>((resolve, reject) => {
-      const req = indexedDB.open('nainote:local')
-      req.onsuccess = () => resolve(req.result)
-      req.onerror = () => reject(req.error)
-    })
-    const tx = db.transaction('assets', 'readwrite')
-    const store = tx.objectStore('assets')
-    if (remove) store.clear()
-    const keys = store.getAllKeys()
-    db.close()
-    return await new Promise<IDBValidKey[]>((resolve, reject) => {
-      tx.oncomplete = () => resolve(keys.result)
-      tx.onabort = () => reject(tx.error)
-    })
-  }, remove)
+async function originals(page: Page, change?: 'remove' | Buffer) {
+  return page.evaluate(
+    async ({ key, change }) => {
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const req = indexedDB.open('nainote:local')
+        req.onsuccess = () => resolve(req.result)
+        req.onerror = () => reject(req.error)
+      })
+      const tx = db.transaction('assets', 'readwrite')
+      const store = tx.objectStore('assets')
+      if (change === 'remove') store.delete(key)
+      else if (change)
+        store.put(
+          new File([new Uint8Array(change)], 'damaged.pdf', { type: 'application/pdf' }),
+          key,
+        )
+      const keys = store.getAllKeys()
+      db.close()
+      return await new Promise<IDBValidKey[]>((resolve, reject) => {
+        tx.oncomplete = () => resolve(keys.result)
+        tx.onabort = () => reject(tx.error)
+      })
+    },
+    { key: digest, change: change instanceof Buffer ? Array.from(change) : change },
+  )
 }
 
 async function supply(page: Page, buffer: Buffer) {
@@ -45,7 +53,7 @@ test('missing PDF keeps ink editable, verifies the exact original and preserves 
   await expect(page.getByText('新建空白笔记')).toBeEnabled()
   await page.locator('input[type=file]').setInputFiles(path)
   await expect(page.getByText('已保存到本机')).toBeVisible()
-  expect(await originals(page, true)).toEqual([])
+  expect(await originals(page, 'remove')).toEqual([])
   await page.reload()
   await page.locator('nav button').click()
   const missing = page.getByRole('button', { name: /补回原件/ })
@@ -100,8 +108,6 @@ test('missing PDF keeps ink editable, verifies the exact original and preserves 
   await page.getByTitle('撤销').click()
   await expect.poll(alpha).toBe(255)
   await other.bringToFront()
-  await other.getByTitle('PDF 原件').click()
-  await other.getByText('重试加载').click()
   await expect(other.getByRole('button', { name: /补回原件/ })).toHaveCount(0)
   await expect(other.getByText('在此页编辑')).toBeVisible()
   await other.close()
@@ -110,4 +116,30 @@ test('missing PDF keeps ink editable, verifies the exact original and preserves 
   await expect.poll(alpha).toBe(255)
   await page.getByTitle('下一页').click()
   await expect(page.getByLabel('跳转到原件页')).toBeVisible()
+})
+
+test('repair in another tab replaces an already open, damaged PDF', async ({ page, context }) => {
+  await page.goto('/')
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+  await page.locator('input[type=file]').setInputFiles(path)
+  await expect(page.getByText('已保存到本机')).toBeVisible()
+  const link = page.getByLabel('跳转到原件页')
+  const left = () => link.evaluate((el: HTMLElement) => el.style.left)
+  await page.getByTitle('下一页').click()
+  const original = await left()
+  // Move the reference link without changing any PDF object offsets.
+  const damaged = bytes.toString('latin1').replace('/Rect [42 43 250 71]', '/Rect [82 43 250 71]')
+  await originals(page, Buffer.from(damaged, 'latin1'))
+  await page.reload()
+  await page.locator('nav button').click()
+  await page.getByTitle('下一页').click()
+  expect(await left()).not.toBe(original)
+  const other = await context.newPage()
+  await other.goto('/')
+  await other.locator('nav button').click()
+  await supply(other, bytes)
+  await expect(other.getByRole('dialog')).toBeHidden()
+  await page.bringToFront()
+  await expect.poll(left).toBe(original)
+  await expect(other.getByText('在此页编辑')).toBeVisible()
 })

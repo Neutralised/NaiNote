@@ -19,18 +19,20 @@ import org.json.JSONObject
 internal val LocalChapters = staticCompositionLocalOf<Chapters?> { null }
 internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit) {
     val directory get() = reader.layoutDirectory
-    private var active by mutableStateOf<String?>(null)
+    private var active by reader::activeChapter
+    private var confirmed = false
     var switching by mutableStateOf(false)
         private set
     var editor: ChapterEditor? = null
     private val failures = mutableStateMapOf<String, String>()
-    private data class Layout(val section: MarkdownSection, val next: (() -> Unit)?)
+    private data class Layout(val section: MarkdownSection, val inkAccepted: Boolean, val next: (() -> Unit)?)
     private data class Result(val hash: String, val count: Int, val warnings: Int)
     private var result by mutableStateOf<Result?>(null)
     private var job by mutableStateOf<Layout?>(null)
     private var leaveAfterFailure by mutableStateOf<(() -> Unit)?>(null)
     val refreshed = mutableStateMapOf<String, Int>()
-    private var confirm by mutableStateOf<(() -> Unit)?>(null)
+    private data class Confirmation(val proceed: () -> Unit, val cancel: () -> Unit = {})
+    private var confirm by mutableStateOf<Confirmation?>(null)
     val locked get() = switching || job != null
     private fun find(id: String?) = reader.document?.visible?.find { it.unitId == id } as? MarkdownSection
     fun needsLayout(s: MarkdownSection) = s.layoutSource != s.sourceHash
@@ -43,12 +45,12 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
     fun clearOverflow(page: BlankPage) {
         reader.editPage(PageOp.ClearOverflow(page.unitId), onError = report) { report("已删除余页，可撤销") }
     }
-    private fun checked(section: MarkdownSection, action: () -> Unit) {
+    private fun checked(section: MarkdownSection, action: (Boolean) -> Unit) {
         if (locked) return
-        if (hasInk(section)) confirm = action else action()
+        if (hasInk(section)) confirm = Confirmation({ action(true) }) else action(false)
     }
-    fun start(section: MarkdownSection) = checked(section) {
-        finish { find(section.unitId)?.let { job = Layout(it) {} } }
+    fun start(section: MarkdownSection) = checked(section) { accepted ->
+        finish { find(section.unitId)?.let { job = Layout(it, accepted) {} } }
     }
     fun expanded(section: MarkdownSection) = section.standalone || collapsed[section.unitId] != true
     fun toggle(section: MarkdownSection) {
@@ -57,17 +59,19 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
         else finish { collapsed[section.unitId] = true }
     }
     fun fixed(section: MarkdownSection) = active != section.unitId
-    private fun activate(id: String) {
+    private fun activate(id: String, accepted: Boolean = false) {
+        confirmed = accepted
         collapsed.remove(id)
         active = id
         focus = id
         find(id)?.let { editor?.bind(it) }
     }
-    fun edit(section: MarkdownSection) = checked(section) {
-        finish(reuse = true) { find(section.unitId)?.let { activate(it.unitId) } ?: reset() }
+    fun edit(section: MarkdownSection) = checked(section) { accepted ->
+        finish(reuse = true) { find(section.unitId)?.let { activate(it.unitId, accepted) } ?: reset() }
     }
     private fun reset() {
         active = null
+        reader.chapterDraft = null
         focus = null
         close()
     }
@@ -105,9 +109,13 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
         val flushed: (Boolean) -> Unit = { saved ->
             val current = find(id)
             when {
-                !saved || pending[id] == true -> { switching = false; editor?.resume(); report("原稿尚未保存，请重试") }
+                !saved || reader.chapterDraft != null -> { switching = false; editor?.resume(); report("原稿尚未保存，请重试") }
                 deleting -> next() // Keep the session until the deletion is durable.
-                current != null && needsLayout(current) -> job = Layout(current, complete)
+                current != null && needsLayout(current) -> {
+                    if (!confirmed && hasInk(current)) {
+                        confirm = Confirmation({ job = Layout(current, true, complete) }, complete)
+                    } else job = Layout(current, confirmed, complete)
+                }
                 else -> complete()
             }
         }
@@ -135,8 +143,7 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
             }
         }
     }
-    val pending get() = reader.pendingChapters
-    var focus by mutableStateOf<String?>(null)
+    var focus by mutableStateOf(active)
     fun addPage(after: String?, markdown: Boolean) = finish(reuse = markdown) {
         val op = PageOp.Add(after, markdown)
         reader.editPage(op, onError = { editor?.resume(); report(it) }) { updated ->
@@ -154,7 +161,7 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
         }
     }
     fun send(action: JSONObject) {
-        if (pending.isNotEmpty()) {
+        if (reader.chapterDraft != null) {
             report("请等待原稿保存后重试")
             return
         }
@@ -180,13 +187,13 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
         val visible by remember(list) { derivedStateOf { list.layoutInfo.visibleItemsInfo.map { it.key } } }
         val candidate = if (active == null && !locked && job == null && !list.isScrollInProgress) {
             visible.firstNotNullOfOrNull { key -> sections[key as? String]?.takeIf {
-                expanded(it) && needsLayout(it) && !failed(it) && !hasInk(it)
+                it.content != null && expanded(it) && needsLayout(it) && !failed(it) && !hasInk(it)
             } }
         } else null
         LaunchedEffect(candidate) {
             if (candidate != null) {
                 delay(150)
-                if (!this@Chapters.locked && active == null) job = Layout(candidate, null)
+                if (!this@Chapters.locked && active == null) job = Layout(candidate, false, null)
             }
         }
         LaunchedEffect(note, active) { if (active != null && find(active) == null) reset() }
@@ -198,10 +205,11 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
                 dismissButton = { TextButton(onClick = stay) { Text("继续编辑") } })
         }
         confirm?.let { action ->
-            AlertDialog(onDismissRequest = { confirm = null }, title = { Text("重新排版可能导致笔迹错位") },
+            val cancel = { confirm = null; action.cancel() }
+            AlertDialog(onDismissRequest = cancel, title = { Text("重新排版可能导致笔迹错位") },
                 text = { Text("此 Markdown 已有手写笔迹。重排后将保留原页码和笔迹坐标，文字位置可能变化。") },
-                confirmButton = { TextButton(onClick = { confirm = null; action() }) { Text("继续") } },
-                dismissButton = { TextButton(onClick = { confirm = null }) { Text("取消") } })
+                confirmButton = { TextButton(onClick = { confirm = null; action.proceed() }) { Text("继续") } },
+                dismissButton = { TextButton(onClick = cancel) { Text("取消") } })
         }
         if (note.visible.isNotEmpty()) {
             TextButton(enabled = !locked, onClick = { open(null) }) { Text("篇首批注") }
@@ -218,7 +226,7 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
                 LaunchedEffect(task, ready) {
                     if (!ready) return@LaunchedEffect
                     val current = find(section.unitId)
-                    if (current == null || current.sourceHash != section.sourceHash || (task.next == null && hasInk(current))) {
+                    if (current == null || current.sourceHash != section.sourceHash || (!task.inkAccepted && hasInk(current))) {
                         stop("原稿已变化，请重新排版")
                         return@LaunchedEffect
                     }

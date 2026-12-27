@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import type { Client, Intent, Paragraph } from '../types'
+import type { BlockEdit, Client, Intent, Paragraph } from '../types'
 import { codeVariables } from './code'
 import Menu from './Menu.vue'
 import {
@@ -22,7 +22,18 @@ import {
 } from 'lucide-vue-next'
 import { externalLink, openExternal } from '../links'
 import Embedded from '../Embedded.vue'
-import { atomic, project, pendingPrefix, locate, visibleOffset, splice, type Selection } from './document'
+import {
+  atomic,
+  project,
+  pendingPrefix,
+  locate,
+  visibleOffset,
+  splice,
+  sameSource,
+  difference,
+  type Selection,
+  type Draft,
+} from './document'
 import { instant, source, type Surface } from './surface'
 const props = defineProps<{
   launch?: (url: string) => void
@@ -33,6 +44,9 @@ const props = defineProps<{
   client: Pick<Client, 'image'> & Partial<Pick<Client, 'importImage'>>
   send: (action: Intent, version: number[]) => Promise<boolean>
   retry?: () => Promise<boolean>
+  idle?: () => Promise<boolean>
+  draft?: Draft
+  remember?: (value?: Draft) => void
   undo: boolean
   redo: boolean
   busy: boolean
@@ -43,7 +57,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ drawing: [boolean]; dirty: [boolean] }>()
 const host = ref<HTMLElement>(),
-  mode = ref(false),
+  mode = ref(props.draft?.source ?? false),
   issue = ref(''),
   saveIssue = ref(''),
   dirty = ref(false),
@@ -59,8 +73,9 @@ let editor: Surface | undefined,
   composing = false,
   timer: number | undefined,
   pending: Promise<boolean> | undefined
-let base: number[] | undefined,
-  failed: string | undefined,
+let base = doc.value,
+  submitted: string | undefined,
+  retrying = false,
   disposed = false
 function mount(selection: Selection = { anchor: 0, head: 0 }, focus = false) {
   editor?.destroy()
@@ -88,8 +103,8 @@ function mount(selection: Selection = { anchor: 0, head: 0 }, focus = false) {
       nodes.set(props.blocks[i].id!, el)
       return el
     },
-    check(i) {
-      void act({ op: 'check', block: i, checked: !props.blocks[i].checked })
+    check(id, checked) {
+      void act({ op: 'check', checked }, id)
     },
   })
   objects.value = nodes
@@ -99,19 +114,32 @@ function changed(value: boolean) {
   if (dirty.value === value) return
   dirty.value = value
   emit('dirty', value)
+  if (!value) props.remember?.()
+}
+function remember(text: string) {
+  if (editor && dirty.value)
+    props.remember?.({
+      text,
+      positions: editor.positions(),
+      selection: editor.selection(),
+      source: mode.value,
+      submitted,
+    })
 }
 function input(text: string) {
   clearTimeout(timer)
-  if (!dirty.value) base = props.version
+  if (!dirty.value) base = doc.value
   changed(composing || text !== doc.value.text || saving.value)
-  if (!composing && dirty.value && failed === undefined)
+  remember(text)
+  if (!composing && dirty.value && !retrying && !saving.value)
     timer = window.setTimeout(() => void flush(), 180)
 }
 function compositionStart() {
   if (dirty.value) void flush()
   composing = true
-  if (!dirty.value) base = props.version
+  if (!dirty.value) base = doc.value
   changed(true)
+  remember(editor!.read())
 }
 function compositionEnd() {
   composing = false
@@ -122,81 +150,112 @@ function compositionEnd() {
     }
   })
 }
+// Apply only the normalization of the acknowledged splice. A second edit can
+// already be present, even on the other side of an embedded object.
+function accept(raw: string) {
+  const surface = editor!
+  const current = surface.read()
+  const canonical = doc.value.text
+  if (canonical !== raw && current !== canonical) {
+    const { start, tail } = difference(raw, canonical)
+    let from = start,
+      to = raw.length - tail
+    const insert = canonical.slice(start, canonical.length - tail)
+    if (current !== raw) {
+      const local = difference(raw, current)
+      if (raw.length - local.tail <= from) {
+        from += current.length - raw.length
+        to += current.length - raw.length
+      } else if (local.start < to) return // The user edited the same source. Parse it afresh.
+    }
+    const { anchor, head } = surface.selection()
+    const map = (p: number) =>
+      p <= from
+        ? p
+        : p >= to
+          ? p + insert.length - (to - from)
+          : from + Math.min(p - from, insert.length)
+    let selection = { anchor: map(anchor), head: map(head) }
+    if (current === raw && !mode.value && anchor === head) {
+      const empty = doc.value.parts.find(
+        (p) => p.block.kind === 'codeBlock' && !p.block.text && head === p.end - 1,
+      )
+      if (empty) selection = { anchor: empty.syntax[0][1], head: empty.syntax[0][1] }
+    }
+    surface.insert(from, to, insert, selection)
+    // A protected range can reject a transaction. Never resubmit the same diff indefinitely.
+    if (surface.read() === current) throw Error('原稿格式未能更新，请检查选区后重试')
+  }
+}
 async function persist() {
   if (!editor || composing) return false
-  while (dirty.value && !disposed) {
-    if (failed !== undefined && !props.retry && doc.value.text === failed) {
-      base = props.version
-      failed = undefined
-      saveIssue.value = ''
-      if (editor.read() === doc.value.text) editor.refresh(doc.value)
-    }
-    const value = editor.read()
-    if (value === doc.value.text && failed === undefined) {
-      saveIssue.value = ''
-      changed(false)
-      break
-    }
-    let submitted = failed ?? value
-    saving.value = true
-    try {
-      if (failed !== undefined && props.retry) {
-        if (!(await props.retry())) return false
-      } else {
-        const action = splice(doc.value, value, editor.positions())
-        const tail = doc.value.parts[action.to.block].start + action.to.offset
-        const start = doc.value.parts[action.from.block].start + action.from.offset
-        submitted = doc.value.text.slice(0, start) + action.text + doc.value.text.slice(tail)
-        if (!(await props.send(action, base ?? props.version))) {
-          if (props.retry) failed = submitted
-          saveIssue.value = props.error || '尚未保存，请重试'
-          return false
-        }
+  saving.value = true
+  try {
+    while (dirty.value && !disposed) {
+      if (retrying) {
+        if (props.retry && !(await props.retry())) return false
+        await nextTick()
+        retrying = false
+        base = doc.value
+      }
+      if (props.idle && !(await props.idle())) return false
+      if (disposed || composing) return false
+      const current = doc.value
+      if (!sameSource(base, current)) throw Error('章节已变化，请重新定位选区')
+      if (submitted !== undefined) {
+        const raw = submitted
+        submitted = undefined
+        accept(raw)
+      }
+      const value = editor.read()
+      if (value === current.text) {
+        editor.refresh(current)
+        saveIssue.value = ''
+        changed(false)
+        break
+      }
+      const action = splice(current, value, editor.positions())
+      const start = current.parts[action.from.block].start + action.from.offset
+      const tail = current.parts[action.to.block].start + action.to.offset
+      submitted = current.text.slice(0, start) + action.text + current.text.slice(tail)
+      remember(value)
+      if (!(await props.send(action, props.version))) {
+        retrying = !!props.retry
+        if (!retrying) submitted = undefined
+        saveIssue.value = props.error || '尚未保存，请重试'
+        return false
       }
       await nextTick()
-
-      failed = undefined
-      saveIssue.value = ''
-      base = props.version
-      if (disposed) return true
-      if (composing) return false
-      if (editor.read() === submitted) {
-        changed(false)
-        if (editor.read() !== doc.value.text) {
-          let selection = editor.selection()
-          // The core normalizes adjacent fences to a block with one editable line.
-          const empty = doc.value.parts.find(
-            (p) =>
-              p.block.kind === 'codeBlock' &&
-              !p.block.text &&
-              selection.head === p.end - 1 &&
-              selection.head === selection.anchor,
-          )
-          if (empty && !mode.value)
-            selection = { anchor: empty.syntax[0][1], head: empty.syntax[0][1] }
-          mount(selection, host.value!.contains(document.activeElement))
-        } else editor.refresh(doc.value)
-      }
-    } catch (e) {
-      saveIssue.value = String(e)
-      return false
-    } finally {
-      saving.value = false
+      base = doc.value
     }
+    return !dirty.value
+  } catch (e) {
+    saveIssue.value = String(e)
+    return false
+  } finally {
+    saving.value = false
   }
-  return !dirty.value
 }
 function flush(): Promise<boolean> {
   clearTimeout(timer)
   return (pending ??= persist().finally(() => (pending = undefined)))
 }
-async function act(action: Intent) {
-  if (await flush()) {
-    const ok = await props.send(action, props.version)
-    issue.value = ok ? '' : props.error || '操作未保存，请重试'
-    return ok
+async function act(action: BlockEdit | { op: 'undo' } | { op: 'redo' }, id?: string) {
+  const before = action.op === 'moveBlock' ? props.blocks.findIndex((b) => b.id === id) : 0
+  if (!(await flush()) || disposed) return false
+  let intent: Intent
+  if (action.op === 'undo' || action.op === 'redo') intent = action
+  else {
+    const block = props.blocks.findIndex((b) => b.id === id)
+    if (block < 0) return false
+    intent =
+      action.op === 'moveBlock'
+        ? { ...action, block, before: action.before + block - before }
+        : { ...action, block }
   }
-  return false
+  const ok = await props.send(intent, props.version)
+  issue.value = ok ? '' : props.error || '操作未保存，请重试'
+  return ok
 }
 async function switchMode(next: boolean) {
   if (mode.value === next || !(await flush()) || !editor) return
@@ -247,9 +306,12 @@ function selectLink(event: MouseEvent) {
   if (!selectedLink.value || !link) return
   const root = link.closest<HTMLElement>('.md')!
   const bounds = root.getBoundingClientRect()
-  const line = Array.from(link.getClientRects()).find(rect => event.clientY >= rect.top && event.clientY <= rect.bottom) ?? link.getBoundingClientRect()
+  const line =
+    Array.from(link.getClientRects()).find(
+      (rect) => event.clientY >= rect.top && event.clientY <= rect.bottom,
+    ) ?? link.getBoundingClientRect()
   const above = event.clientY > window.innerHeight / 2
-  const y = ((above ? line.top : line.bottom) - bounds.top) * root.offsetHeight / bounds.height
+  const y = (((above ? line.top : line.bottom) - bounds.top) * root.offsetHeight) / bounds.height
   linkPosition.value = { top: `${y}px`, transform: above ? 'translateY(-100%)' : 'none' }
 }
 async function launchLink() {
@@ -264,9 +326,16 @@ async function launchLink() {
 }
 const field = ref<HTMLInputElement>(),
   draft = ref(''),
-  target = ref<number | 'link'>()
+  target = ref<string>()
+watch(
+  () => props.blocks,
+  (blocks) => {
+    if (target.value && target.value !== 'link' && !blocks.some((b) => b.id === target.value))
+      target.value = undefined
+  },
+)
 async function editField(index: number | 'link') {
-  target.value = index
+  target.value = index === 'link' ? index : props.blocks[index].id!
   draft.value = index === 'link' ? '' : props.blocks[index].text
   await nextTick()
   field.value?.focus()
@@ -281,7 +350,7 @@ function confirmField() {
     issue.value = ''
     wrap('[', `](${url})`, '链接文字')
   } else if (target.value !== undefined)
-    void act({ op: 'write', block: target.value, text: draft.value })
+    void act({ op: 'caption', text: draft.value }, target.value)
   target.value = undefined
 }
 const file = ref<HTMLInputElement>()
@@ -303,7 +372,9 @@ async function embed(image?: File | true) {
           ? await props.client.importImage?.(image)
           : undefined
     if (image && !source) return
-    const content = source ? { kind: 'imageBlock', text: '', source } : { kind: 'inkBlock' }
+    const content: Extract<Intent, { op: 'embed' }>['content'] = source
+      ? { kind: 'imageBlock', text: '', source }
+      : { kind: 'inkBlock' }
     if (!(await props.send({ op: 'embed', block, offset: visibleOffset(p, at), content }, version)))
       issue.value = props.error || '插入失败，请重新选择位置'
   } catch (e) {
@@ -337,7 +408,25 @@ watch([() => props.blocks, () => props.writable], () => {
   if (!editor || saving.value || dirty.value || composing) return
   mount(editor.selection(), host.value!.contains(document.activeElement))
 })
-onMounted(() => mount())
+onMounted(() => {
+  const saved = props.draft
+  mount(saved?.selection, props.writable)
+  if (!saved || !editor) return
+  const old = [-1, ...editor.positions(), doc.value.text.length]
+  const next = [-1, ...saved.positions, saved.text.length]
+  // Restore each editable span separately, leaving the embedded widgets intact.
+  for (let i = old.length - 1; i > 0; i--) {
+    const start = old[i - 1] + 1
+    const text = saved.text.slice(next[i - 1] + 1, next[i])
+    if (text !== doc.value.text.slice(start, old[i]))
+      editor.insert(start, old[i], text, { anchor: start, head: start })
+  }
+  const { head } = saved.selection
+  editor.insert(head, head, '', saved.selection)
+  if (saved.submitted !== undefined) accept(saved.submitted)
+  input(editor.read())
+  if (!dirty.value) props.remember?.()
+})
 onBeforeUnmount(() => {
   disposed = true
   clearTimeout(timer)
@@ -464,7 +553,7 @@ defineExpose({ flush, focus: () => editor?.focus() })
         :color="color"
         :width="width"
         @drawing="emit('drawing', $event)"
-        :save="(edit) => act({ ...edit, block: i })"
+        :save="(edit) => act(edit, b.id!)"
         @edit="editField(i)"
       />
     </Teleport>

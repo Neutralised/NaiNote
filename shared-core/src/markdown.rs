@@ -796,8 +796,12 @@ impl NoteDoc {
             }
             Delete { id } | Restore { id } => {
                 let masks = section(&self.unit(*id)?)?;
-                if masks.get("init").is_some() {
+                if masks.get("init").is_some() || matches!(edit, Delete { .. }) && !masks.is_empty()
+                {
                     return Err(Error::HiddenPage(*id));
+                }
+                if matches!(edit, Restore { .. }) && masks.is_empty() {
+                    return Ok(());
                 }
                 return self.edit(true, |_| {
                     if matches!(edit, Delete { .. }) {

@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { nextTick } from 'vue'
 import Menu from './markdown/Menu.vue'
 import { Ellipsis, Trash2 } from 'lucide-vue-next'
 import Editor from './markdown/Editor.vue'
@@ -19,10 +18,12 @@ const props = defineProps<{
   pen: boolean
   width: number
   color: number
-  items: Chapter[]
+  chapter?: Chapter
+  insert: boolean
+  create: (anchor: string | null) => void
   view: View
   numbers: Map<string, number>
-  index: number
+  anchor: string | null
   frozen: boolean
   busy: boolean
   error: string
@@ -36,15 +37,6 @@ async function send(edit: Intent, version?: number[]) {
   if (edit.op === 'undo' || edit.op === 'redo') return props.save({ type: edit.op })
   return props.save({ type: 'markdown', edit, version })
 }
-async function create() {
-  const known = new Set(props.view.sections.map((s) => s.id))
-  await props.session.change(async () => {
-    if (!(await send({ op: 'insert', text: '', after: props.view.pages[props.index]?.id ?? null })))
-      return
-    await nextTick()
-    return props.view.sections.find((s) => !known.has(s.id))?.id
-  })
-}
 async function fold(event: MouseEvent, id: string) {
   const details = (event.currentTarget as HTMLElement).closest('details')!
   if (details.open && props.session.state.active === id && !(await props.session.change())) return
@@ -53,62 +45,61 @@ async function fold(event: MouseEvent, id: string) {
 </script>
 <template>
   <div class="chapters">
-    <template v-for="s in items" :key="s.id">
-      <details v-if="!s.deleted" open :data-chapter="s.id">
-        <summary @click.prevent="fold($event, s.id)">
-          {{ index < 0 ? '篇首批注' : `第 ${index + 1} 页批注` }}
-          <span class="fold"></span>
-        </summary>
-        <ChapterMode
-          :session="session"
-          :writable="writable"
-          :chapter="s"
-          :numbers="numbers"
+    <details v-if="chapter" open :data-chapter="chapter.id">
+      <summary @click.prevent="fold($event, chapter.id)">
+        {{ !anchor ? '篇首批注' : `第 ${numbers.get(anchor)} 页批注` }}
+        <span class="fold"></span>
+      </summary>
+      <ChapterMode
+        :session="session"
+        :writable="writable"
+        :chapter="chapter"
+        :numbers="numbers"
+        :client="client"
+        :frozen="frozen"
+        :save="save"
+        :busy="busy"
+        @handwrite="onHandwrite"
+      >
+        <template #paper="{ sheet, pdf }"
+          ><Paper v-bind="paperProps" :page="sheet" :pdf="pdf" :pens="pens.get(sheet.id)"
+        /></template>
+        <template #actions>
+          <Menu label="批注选项" right>
+            <template #label><Ellipsis /></template>
+            <button
+              class="danger"
+              :disabled="busy || session.locked"
+              @click="send({ op: 'delete', id: chapter.id })"
+            >
+              <Trash2 />删除批注
+            </button>
+          </Menu>
+        </template>
+        <Editor
+          :key="chapter.id"
+          :ref="(el) => session.attach(chapter!.id, el as InstanceType<typeof Editor> | null)"
           :client="client"
-          :frozen="frozen"
-          :save="save"
+          :writable="writable"
+          :undo="view.undo"
+          :redo="view.redo"
+          :blocks="chapter.blocks"
+          :version="view.entry.version"
+          :error="error"
+          :retry="retry"
           :busy="busy"
-          @handwrite="onHandwrite"
-        >
-          <template #paper="{ sheet, pdf }"
-            ><Paper v-bind="paperProps" :page="sheet" :pdf="pdf" :pens="pens.get(sheet.id)"
-          /></template>
-          <template #actions>
-            <Menu label="批注选项" right>
-              <template #label><Ellipsis /></template>
-              <button
-                class="danger"
-                :disabled="busy || session.locked"
-                @click="send({ op: 'delete', id: s.id })"
-              >
-                <Trash2 />删除批注
-              </button>
-            </Menu>
-          </template>
-          <Editor
-            :key="s.id"
-            :ref="(el) => session.attach(s.id, el as InstanceType<typeof Editor> | null)"
-            :client="client"
-            :writable="writable"
-            :undo="view.undo"
-            :redo="view.redo"
-            :blocks="s.blocks"
-            :version="view.entry.version"
-            :error="error"
-            :retry="retry"
-            :busy="busy"
-            :pen="pen"
-            :width="width"
-            :color="color"
-            :send="(action, version) => send({ ...action, id: s.id }, version)"
-            @dirty="session.state.dirty = $event"
-            @drawing="emit('drawing', $event)"
-          />
-        </ChapterMode></details
-    ></template>
-    <div class="chapter-actions">
-      <button class="insert" :disabled="busy || session.locked" @click="create">
-        ＋ {{ index < 0 ? '篇首批注' : '页后批注' }}
+          :pen="pen"
+          :width="width"
+          :color="color"
+          :send="(action, version) => send({ ...action, id: chapter!.id }, version)"
+          @dirty="session.state.dirty = $event"
+          @drawing="emit('drawing', $event)"
+        />
+      </ChapterMode>
+    </details>
+    <div v-if="insert" class="chapter-actions">
+      <button class="insert" :disabled="busy || session.locked" @click="create(anchor)">
+        ＋ {{ !anchor ? '篇首批注' : '页后批注' }}
       </button>
     </div>
   </div>

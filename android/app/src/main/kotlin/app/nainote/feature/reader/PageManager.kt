@@ -67,9 +67,14 @@ internal fun PageManagerPanel(
     val owners = remember(note) { buildMap {
         for (s in note.visible.filterIsInstance<MarkdownSection>()) for (p in s.sheets) put(p.unitId,s)
     } }
+    val children = remember(rows) { rows.filterIsInstance<Page>().associateBy { it.unitId } }
     val list = rememberLazyListState()
-    val visibleSections by remember(list, owners) {
-        derivedStateOf { list.layoutInfo.visibleItemsInfo.mapNotNull { owners[it.key as? String] }.distinct() }
+    val visibleSections by remember(list, owners, children, cache) {
+        derivedStateOf { list.layoutInfo.visibleItemsInfo.mapNotNull {
+            val id = it.key as? String
+            val page = children[id] ?: return@mapNotNull null
+            owners[id]?.takeIf { cache.get(page.thumbKey()) == null }
+        }.distinct() }
     }
     val backgrounds = visibleSections.associate { s ->
         val hash = (s.sheets.first() as Page).source.hash
@@ -113,7 +118,7 @@ internal fun PageManagerPanel(
             ) { _, unit ->
                 val index = positions[unit.unitId]
                 if (unit is MarkdownSection) {
-                    ChapterRow(unit, requireNotNull(index), positions.size, busy, chapters, onMove, onJump)
+                    ChapterRow(unit, unit.sheets.count { it.unitId in numbers }, requireNotNull(index), positions.size, busy, chapters, onMove, onJump)
                     return@itemsIndexed
                 }
                 val page = unit as WritingPage
@@ -131,6 +136,7 @@ internal fun PageManagerPanel(
                 Column(
                     Modifier
                         .fillMaxWidth()
+                        .padding(start = if (owner != null) 14.dp else 0.dp)
                         .clip(CardShape)
                         .background(Color.White)
                         .border(1.dp, CardBorderColor, CardShape)
@@ -248,13 +254,13 @@ private fun Chapters.action(section: MarkdownSection, op: String) = finish {
 }
 
 @Composable
-private fun ChapterRow(s: MarkdownSection, index: Int, count: Int, busy: Boolean, chapters: Chapters,
+private fun ChapterRow(s: MarkdownSection, pages: Int, index: Int, count: Int, busy: Boolean, chapters: Chapters,
                        onMove: (NoteUnit, Int) -> Unit, onJump: (String) -> Unit) {
     val primary = MaterialTheme.colorScheme.primary
     Column(Modifier.fillMaxWidth().clip(CardShape).background(MaterialTheme.colorScheme.surfaceVariant)
         .clickable { onJump(s.unitId) }.padding(8.dp)) {
         Text(s.title(), maxLines = 2, overflow = TextOverflow.Ellipsis)
-        Text(if (s.sheets.isEmpty()) "Markdown · 尚未排版" else "Markdown", style = MaterialTheme.typography.bodySmall)
+        Text(if (s.sheets.isEmpty()) "Markdown · 尚未排版" else "Markdown · $pages 页", style = MaterialTheme.typography.bodySmall)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             PanelAction("整章上移", primary, !busy && index > 0) { onMove(s, index - 1) }
             PanelAction("整章下移", primary, !busy && index + 1 < count) { onMove(s, index + 1) }
@@ -276,6 +282,9 @@ private fun PanelAction(label: String, color: Color, enabled: Boolean, onClick: 
     )
 }
 
+private fun WritingPage.thumbWidth() = (160f * minOf(1f, space.displayWidth / space.displayHeight)).roundToInt().coerceAtLeast(1)
+private fun Page.thumbKey() = "${source.hash}:${source.pageIndex}:$extraRotation:${thumbWidth()}"
+
 @Composable
 private fun PageThumb(
     pdf: OpenPdf?,
@@ -286,17 +295,18 @@ private fun PageThumb(
 ) {
     val ratio = page.space.displayWidth / page.space.displayHeight
     val wDp = minOf(54f, 72f * ratio)
-    val width = (160f * minOf(1f, ratio)).roundToInt().coerceAtLeast(1)
+    val width = page.thumbWidth()
     var failed by remember(pdf, page) { mutableStateOf(false) }
     val bitmap by produceState<Bitmap?>(null, pdf, page) {
         value = null
-        if (pdf == null || page !is Page) return@produceState
-        val key = "${page.source.hash}:${page.source.pageIndex}:${page.extraRotation}:$width"
+        if (page !is Page) return@produceState
+        val key = page.thumbKey()
         val cached = cache.get(key)
         if (cached != null) {
             value = cached
             return@produceState
         }
+        if (pdf == null) return@produceState
         // Brief debounce so fast LazyColumn flings cancel before calling PDFium.
         delay(60)
         try {

@@ -31,7 +31,7 @@ import {
   ArrowDown,
 } from 'lucide-vue-next'
 import { connect } from '@host'
-import type { Client, Edit, EditResult, Entry, Ink, View, Chapter } from './types'
+import type { Client, Edit, EditResult, Entry, Ink, View } from './types'
 import { useEditor } from './useEditor'
 import { loadPdf, inspect, type Pdf } from './pdf'
 import { argbToCss } from './ink'
@@ -474,6 +474,7 @@ async function applyEdit(result: EditResult) {
       })
       pages[i] = { ...pages[i], ink }
     }
+    const selectedId = reading.value[page.value]?.id
     current.value = {
       ...current.value!,
       order: 'order' in result ? result.order : current.value!.order,
@@ -484,6 +485,10 @@ async function applyEdit(result: EditResult) {
       entry,
       undo,
       redo,
+    }
+    if ('order' in result || parent) {
+      const index = numbers.value.get(selectedId)
+      page.value = index ? index - 1 : Math.max(0, Math.min(page.value, reading.value.length - 1))
     }
   }
   entries.value = [
@@ -531,7 +536,15 @@ const navigationLocked = computed(
 async function leaveNote() {
   if (await chapters.change()) await run(home)
 }
+async function createChapter(after: string | null) {
+  await chapters.change(async () => {
+    const known = new Set(current.value!.sections.map(s => s.id))
+    if (!(await saveChapter({type:'markdown', version:current.value!.entry.version, edit:{op:'insert',text:'',after}}))) return
+    return current.value!.sections.find(s => !known.has(s.id))?.id
+  })
+}
 const chapterProps = computed(() => ({
+  create: createChapter,
   numbers: numbers.value,
   session: chapters,
   writable: writable.value,
@@ -555,6 +568,7 @@ const units = computed(() => {
   const view = current.value
   if (!view) return []
   const pages = new Map(view.pages.map((p) => [p.id, p]))
+  let anchor: string | null = null
   const sections = new Map(view.sections.map((s) => [s.id, s]))
   return view.order
     .filter((u) => !u.deleted)
@@ -563,7 +577,8 @@ const units = computed(() => {
       const sheets = chapter
         ? chapter.sheets.filter((p) => p.pdf !== null || p.ink.some((s) => s.paths.length))
         : [pages.get(u.id)!]
-      return { id: u.id, chapter, sheets }
+      if (!chapter) anchor = u.id
+      return { id: u.id, chapter, sheets, anchor }
     })
 })
 const reading = computed(() =>
@@ -573,25 +588,6 @@ const reading = computed(() =>
 )
 const numbers = computed(() => new Map(reading.value.map((p, i) => [p.id, i + 1])))
 const removed = computed(() => current.value?.sections.filter((s) => s.deleted) ?? [])
-watch(
-  () => reading.value.length,
-  (length) => {
-    page.value = Math.max(0, Math.min(page.value, length - 1))
-  },
-)
-const byPage = computed(() => {
-  const map = new Map<string | null, Chapter[]>()
-  let key: string | null = null
-  for (const u of units.value) {
-    if (!u.chapter) {
-      key = u.id
-      continue
-    }
-    if (!map.has(key)) map.set(key, [])
-    map.get(key)!.push(u.chapter)
-  }
-  return map
-})
 function expand(id: string) {
   const card = pageWrap.value?.querySelector<HTMLDetailsElement>(`[data-chapter="${id}"]`)
   if (card && !card.open) {
@@ -989,28 +985,25 @@ onUnmounted(() => {
               </div>
             </div>
             <div ref="pageWrap" :style="{ width: zoom + '%' }" class="page-wrap">
-              <Chapters
-                v-bind="chapterProps"
-                @drawing="writing = $event"
-                :items="byPage.get(null) ?? []"
-                :index="-1"
-              />
-              <template v-for="(p, i) in current.pages" :key="p.id">
-                <div class="page-slot reading-slot" :data-sheet="p.id">
+              <Chapters v-if="!units[0]?.chapter" v-bind="chapterProps" :anchor="null" insert />
+              <template v-for="(unit, i) in units" :key="unit.id">
+                <div v-if="!unit.chapter" class="page-slot reading-slot" :data-sheet="unit.id">
                   <Paper
-                    :page="p"
+                    :page="unit.sheets[0]"
                     :pdf="pdf"
                     v-bind="paperProps"
-                    :pens="pensByPage.get(p.id)"
+                    :pens="pensByPage.get(unit.id)"
                     @pdf-error="diagnosePdf()"
                     @jump="(idx) => go(reading.findIndex((s) => !s.chapter && s.pdf === idx))"
                   />
                 </div>
                 <Chapters
+                  v-if="unit.chapter || !units[i + 1]?.chapter"
                   v-bind="chapterProps"
                   @drawing="writing = $event"
-                  :items="byPage.get(p.id) ?? []"
-                  :index="i"
+                  :chapter="unit.chapter"
+                  :anchor="unit.anchor"
+                  :insert="!units[i + 1]?.chapter"
                 />
               </template>
             </div>
@@ -1077,6 +1070,7 @@ onUnmounted(() => {
                       :pdf-index="p.pdf"
                       :ink="p.ink"
                       :pdf="unit.chapter ? undefined : pdf"
+                      :key="chapters.state.refreshed.get(unit.id)"
                       :load-layout="unit.chapter ? client.layoutAsset : undefined"
                       :root-el="panelList"
                     />

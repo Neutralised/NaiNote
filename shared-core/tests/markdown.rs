@@ -76,7 +76,14 @@ fn chapter_history_order_and_roundtrip() -> Result<()> {
     assert!(n.set_rotation(id, shared_core::Rotation::Deg90).is_err());
     apply(&mut n, Delete { id })?;
     assert!(n.replica().markdown()?[0].deleted);
+    assert!(matches!(
+        apply(&mut n, Delete { id }),
+        Err(Error::HiddenPage(_))
+    ));
     apply(&mut n, Restore { id })?;
+    let restored = n.version();
+    apply(&mut n, Restore { id })?;
+    assert_eq!(restored, n.version());
     let snapshot = n.snapshot()?;
     let chapters = NoteReplica::from_snapshot(&snapshot)?.markdown()?;
     assert_eq!(

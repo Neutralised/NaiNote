@@ -22,6 +22,7 @@ export function useChapters(
 ) {
   const state = reactive({
     active: '',
+    refreshed: new Map<string, number>(),
     working: '',
     switching: false,
     dirty: false,
@@ -50,6 +51,7 @@ export function useChapters(
     () => {
       state.active = ''
       state.issues.clear()
+      state.refreshed.clear()
     },
   )
   watch(
@@ -97,6 +99,7 @@ export function useChapters(
         }))
       )
         throw Error('排版未保存，请重试')
+      if (hash === s.layout?.hash) state.refreshed.set(id, (state.refreshed.get(id) ?? 0) + 1)
       if (result.warnings) state.issues.set(id, `${result.warnings} 处公式无法排版，已显示源码`)
       return true
     } catch (error) {

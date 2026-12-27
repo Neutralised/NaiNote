@@ -1,3 +1,4 @@
+import { runs, rowCells } from './markdown/runs'
 import { externalLink } from './links'
 import PDFDocument from 'pdfkit'
 import svgToPdf from '@pdfmake/svg-to-pdfkit'
@@ -19,31 +20,43 @@ type Box = {
 }
 
 // All dimensions are PDF points. Buffer at most one page of code or a single line of prose.
-async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer, emoji?: ArrayBuffer) {
+async function layout(
+  blocks: Paragraph[],
+  font: ArrayBuffer,
+  mono?: ArrayBuffer,
+  emoji?: ArrayBuffer,
+) {
   const doc = new PDFDocument({ size: [595, 842], margin: 0, font: '' })
   doc.registerFont('body', new Uint8Array(font)).font('body')
   if (mono) doc.registerFont('mono', new Uint8Array(mono))
   if (emoji) doc.registerFont('emoji', new Uint8Array(emoji))
-  const segmenter = emoji && new Intl.Segmenter(undefined, {granularity:'grapheme'})
+  const segmenter = emoji && new Intl.Segmenter(undefined, { granularity: 'grapheme' })
   let mixed = false
-  function fontFor(cluster:string, code=false) {
-    if (mixed && (/^(?![\x00-\x7f])\p{Emoji}/u.test(cluster) || cluster.includes('\u20e3'))) return 'emoji'
-    return code && cluster.charCodeAt(0)<128 ? 'mono' : 'body'
+  function fontFor(cluster: string, code = false) {
+    if (mixed && (/^(?![\x00-\x7f])\p{Emoji}/u.test(cluster) || cluster.includes('\u20e3')))
+      return 'emoji'
+    return code && cluster.charCodeAt(0) < 128 ? 'mono' : 'body'
   }
-  function* clusters(value:string) {
-    if (!mixed || !segmenter) { yield* value; return }
+  function* clusters(value: string) {
+    if (!mixed || !segmenter) {
+      yield* value
+      return
+    }
     for (const item of segmenter.segment(value)) yield item.segment
   }
-  function* words(value:string) {
+  function* words(value: string) {
     if (!mixed) {
       for (const [token] of value.matchAll(/\n|\w{1,128}|[^\n\w]/gu)) yield token
       return
     }
-    let word=''
+    let word = ''
     for (const char of clusters(value)) {
-      if (/^\w$/.test(char) && word.length<128) { word+=char; continue }
+      if (/^\w$/.test(char) && word.length < 128) {
+        word += char
+        continue
+      }
       if (word) yield word
-      word=''
+      word = ''
       yield char
     }
     if (word) yield word
@@ -64,10 +77,19 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer
       y = margin
     }
   }
+  type CellLine = { boxes: Box[]; above: number; height: number; used: number }
+  let cell: CellLine[] | undefined
+  let measure = width
   function flush(center = false) {
     if (!line.length) return
     const above = Math.max(size, ...line.map((b) => b.above)),
       below = Math.max(size * 0.3, ...line.map((b) => b.below))
+    if (cell) {
+      cell.push({ boxes: line, above, height: above + below + size * 0.42, used })
+      used = 0
+      line = []
+      return
+    }
     reserve(above + below)
     let x = margin + indent + (center ? (width - indent - used) / 2 : 0)
     for (const box of line) {
@@ -79,33 +101,37 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer
     used = 0
   }
   function place(box: Box) {
-    if (used + box.width > width - indent) flush()
+    if (used + box.width > measure - indent) flush()
     line.push(box)
     used += box.width
   }
   function text(value: string, attrs: Attributes = {}) {
-    doc.font('body').fontSize(size)
+    const script = attrs.sup || attrs.sub
+    const em = script ? size * 0.75 : size
+    doc.font('body').fontSize(em)
     const link = externalLink(attrs.link)
     let face = 'body'
     let run = '',
       length = 0
     function commit() {
       if (!run) return
-      const token = run, font = face,
+      const token = run,
+        font = face,
         advance = length
       place({
         width: advance,
         above: size,
         below: size * 0.3,
         paint(x, baseline) {
-          const color = attrs.link ? '#007060' : '#26312f'
+          if (script) baseline += attrs.sup ? -size * 0.38 : size * 0.2
+          const color = attrs.link || attrs.relative ? '#007060' : '#26312f'
           if (attrs.highlight || attrs.code)
             doc
               .rect(x, baseline - size, advance, size * 1.3)
               .fill(attrs.code ? '#eef3f3' : '#fff0ab')
           doc
             .font(font)
-            .fontSize(size)
+            .fontSize(em)
             .fillColor(color)
             .strokeColor(color)
             .lineWidth(0.36)
@@ -116,7 +142,7 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer
               fill: true,
               stroke: !!attrs.bold || heading,
               link,
-              underline: !!attrs.link,
+              underline: !!(attrs.link || attrs.relative || attrs.underline),
               strike: !!attrs.strikethrough,
             })
         },
@@ -129,11 +155,11 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer
       if (face !== next) commit()
       face = next
       const advance = (mixed ? doc.font(face) : doc).widthOfString(token)
-      if (advance > width - indent && /^\w{2,}$/.test(token)) {
+      if (advance > measure - indent && /^\w{2,}$/.test(token)) {
         for (const c of token) append(c)
         return
       }
-      if (used + length + advance > width - indent) {
+      if (used + length + advance > measure - indent) {
         commit()
         flush()
       }
@@ -267,7 +293,7 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer
       const { svg, top, w, h } = typeset(tex, display)
       const scale = Math.min(
         (size * (display ? 1.25 : 1)) / 1000,
-        (width - indent) / w,
+        (measure - indent) / w,
         (bottom - margin - size * 2) / h,
       )
       const image = svg.replace(/(width|height)="[^" ]+ex"/g, '$1="100%"')
@@ -288,9 +314,100 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer
     }
   }
   function prose(value: string, a: Attributes = {}) {
+    if (a.lineBreak) {
+      if (line.length) flush()
+      else if (cell) cell.push({ boxes: [], above: size, height: size * 1.72, used: 0 })
+      else y += size * 1.72
+      return
+    }
     if (a.code) return text(value, a)
     if (a.math) return equation(value, false)
     text(value, a)
+  }
+  // Collect just one row. Paint synchronized line bands so a tall cell can
+  // continue on the next sheet without clipping its neighbours or their links.
+  let columns: NonNullable<Paragraph['style']['align']> = []
+  let repeatHeader: (() => void) | undefined
+  function tableRow(block: Paragraph) {
+    const header = block.style.align
+    if (header) {
+      columns = header
+      repeatHeader = undefined
+    }
+    const n = Math.min(columns.length, 12),
+      w = width / n,
+      pad = 6
+    measure = w - 2 * pad
+    size = 12
+    heading = !!header
+    const parts = rowCells(block)
+    for (let offset = 0; offset < parts.length; offset += n) {
+      const lines = parts.slice(offset, offset + n).map((parts) => {
+        cell = []
+        for (const s of parts) prose(block.text.slice(s.start, s.end), s.attrs)
+        flush()
+        const result = cell
+        cell = undefined
+        return result
+      })
+      const count = Math.max(1, ...lines.map((c) => c.length))
+      const heights = Array.from({ length: count }, (_, i) =>
+        Math.max(size * 1.72, ...lines.map((c) => c[i]?.height ?? 0)),
+      )
+      const total = heights.reduce((sum, h) => sum + h, 2 * pad)
+      function paint(first: number, end: number, height: number) {
+        if (header) doc.rect(margin, y, width, height).fill('#eff5f4')
+        doc.lineWidth(0.65).strokeColor('#c9d5d3').rect(margin, y, width, height).stroke()
+        for (let col = 0; col < n; col++) {
+          const left = margin + col * w
+          if (col)
+            doc
+              .moveTo(left, y)
+              .lineTo(left, y + height)
+              .stroke('#c9d5d3')
+          let top = y + pad
+          const align = columns[col + offset]
+          for (let i = first; i < end; i++) {
+            const l = lines[col]?.[i]
+            if (l) {
+              let x =
+                left +
+                pad +
+                (w - 2 * pad - l.used) * (align === 'center' ? 0.5 : align === 'right' ? 1 : 0)
+              for (const box of l.boxes) {
+                box.paint(x, top + l.above)
+                x += box.width
+              }
+            }
+            top += heights[i]
+          }
+        }
+        y += height
+      }
+      let first = 0
+      while (first < count) {
+        const required =
+          first === 0 && total <= bottom - margin - 100 ? total : 2 * pad + heights[first]
+        if (y + required > bottom) {
+          doc.addPage()
+          y = margin
+          if (required <= bottom - margin - 100) repeatHeader?.()
+        }
+        let height = 2 * pad,
+          end = first
+        while (end < count && (end === first || y + height + heights[end] <= bottom))
+          height += heights[end++]
+        paint(first, end, height)
+        first = end
+      }
+      if (header && total <= 100 && columns.length <= n)
+        repeatHeader = () => {
+          heading = true
+          paint(0, count, total)
+          heading = false
+        }
+    }
+    measure = width
   }
   let heading = false
   for (const block of blocks) {
@@ -299,10 +416,23 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer
     heading = !!style.level
     size = style.level ? (30 - 2 * style.level) * 0.75 : 12
     indent = Math.min(150, (style.depth ?? 0) * 16 + (style.quoteDepth ? 16 : 0))
-    if (style.type === 'setext') continue
+    if (style.type === 'setext' || style.type === 'tableDelimiter') continue
+    if (style.cells) {
+      tableRow(block)
+      continue
+    }
+    if (columns.length) {
+      y += 6
+      columns = []
+      repeatHeader = undefined
+    }
     if (style.type === 'rule') {
       reserve(20)
-      doc.lineWidth(0.75).moveTo(margin,y+10).lineTo(margin+width,y+10).stroke('#bac5c3')
+      doc
+        .lineWidth(0.75)
+        .moveTo(margin, y + 10)
+        .lineTo(margin + width, y + 10)
+        .stroke('#bac5c3')
       y += 20
     } else if (kind === 'mathBlock') equation(block.text, true)
     else if (kind === 'codeBlock') codeBlock(block.text, style.language ?? '')
@@ -318,9 +448,9 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer
               : '• ',
         )
       let start = 0
-      for (const span of block.spans) {
+      for (const span of runs(block)) {
         prose(block.text.slice(start, span.start))
-        prose(block.text.slice(span.start, span.end), span.attrs)
+        if (!span.attrs.hidden) prose(block.text.slice(span.start, span.end), span.attrs)
         start = span.end
       }
       prose(block.text.slice(start))

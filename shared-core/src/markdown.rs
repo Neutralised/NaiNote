@@ -294,6 +294,7 @@ fn record(blocks: &LoroMap, id: Uuid) -> Result<LoroMap> {
         _ => Err(Error::Invalid("block record")),
     }
 }
+mod presentation;
 pub(crate) mod source;
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub struct SourcePoint {
@@ -565,6 +566,7 @@ fn project(unit: &LoroMap, mut removed: Option<&mut Vec<Removed>>) -> Result<Vec
             b.style = json!({"type":"rule"});
         }
     }
+    presentation::derive(&mut output);
     Ok(output)
 }
 // Hash the typesetter's inputs, not editor identities or display-only previews.

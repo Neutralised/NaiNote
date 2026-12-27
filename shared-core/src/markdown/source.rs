@@ -350,7 +350,10 @@ impl Line<'_> {
 
 fn opening(line: &str) -> Option<(&str, &str)> {
     let trimmed = line.trim_start_matches([' ', '\t']);
-    let ticks = trimmed.bytes().take_while(|b| *b == b'`').count();
+    let marker @ (b'`' | b'~') = *trimmed.as_bytes().first()? else {
+        return None;
+    };
+    let ticks = trimmed.bytes().take_while(|b| *b == marker).count();
     (ticks >= 3 && !trimmed[ticks..].contains('`'))
         .then(|| line.split_at(line.len() - trimmed.len() + ticks))
 }
@@ -362,13 +365,13 @@ pub(crate) fn valid_fence(s: &str) -> bool {
         return false;
     };
     let end = b.trim_matches([' ', '\t']);
-    end.len() >= a.trim_start().len() && end.bytes().all(|c| c == b'`')
+    end.len() >= a.trim_start().len() && end.bytes().all(|c| c == a.trim_start().as_bytes()[0])
 }
 
 pub(super) fn lines(mut text: &str) -> Vec<Line<'_>> {
     let mut result = vec![];
     // A failed search already establishes the longest possible closer in the remaining suffix.
-    let mut max_closer = usize::MAX;
+    let mut max_closer = [usize::MAX; 2];
     loop {
         let (line, next) = text
             .split_once('\n')
@@ -390,14 +393,15 @@ pub(super) fn lines(mut text: &str) -> Vec<Line<'_>> {
             }
         } else if let Some(code) = next
             && let Some((open, language)) = opening(line)
-            && open.trim_start().len() <= max_closer
+            && let marker = open.trim_start().as_bytes()[0]
+            && open.trim_start().len() <= max_closer[usize::from(marker == b'~')]
         {
             let needed = open.trim_start().len();
             let mut longest = 0;
             let mut offset = 0;
             for closing in code.split('\n') {
                 let ticks = closing.trim_matches([' ', '\t']);
-                if ticks.bytes().all(|c| c == b'`') {
+                if ticks.bytes().all(|c| c == marker) {
                     longest = longest.max(ticks.len());
                 }
                 if longest >= needed {
@@ -414,7 +418,7 @@ pub(super) fn lines(mut text: &str) -> Vec<Line<'_>> {
                 offset += closing.len() + 1;
             }
             if longest < needed {
-                max_closer = longest;
+                max_closer[usize::from(marker == b'~')] = longest;
             }
         }
         result.push(block);
@@ -902,15 +906,17 @@ impl NoteDoc {
             .map(|p| p.block)
             .collect::<Vec<_>>();
         let source_hash = fingerprint(&blocks)?;
-        // Setext underlines change the preceding heading, and editing a blank line can turn the next rule into an underline.
-        let mut start = from.block;
-        let mut end = blocks.len() - trailing;
-        if start > 0 && projected[start - 1].block.style != blocks[start - 1].style {
-            start -= 1;
-        }
-        if trailing > 0 && projected[to.block + 1].block.style != blocks[end].style {
-            end += 1;
-        }
+        // A delimiter edit can restyle a whole table without touching its text.
+        let start = (0..from.block)
+            .find(|&i| projected[i].block.style != blocks[i].style)
+            .unwrap_or(from.block);
+        let end = blocks.len()
+            - (0..trailing)
+                .find(|&i| {
+                    projected[projected.len() - 1 - i].block.style
+                        != blocks[blocks.len() - 1 - i].style
+                })
+                .unwrap_or(trailing);
 
         Ok(Patch {
             id,

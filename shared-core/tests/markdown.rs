@@ -1178,3 +1178,114 @@ fn flag_only_and_keycap_blocks_request_the_emoji_font() -> Result<()> {
     assert!(!blocks[2].emoji);
     Ok(())
 }
+
+#[test]
+fn table_projection_preserves_source_and_updates_the_whole_affected_range() -> Result<()> {
+    use shared_core::markdown::SourcePoint;
+    let sample = "用途 | 文件 | 阅读提示\n:--|:-:|--:\n🚀 | [开发](./a.md) | `x|y`\n|a\\|b||$x|y$|\n正文\nA|B\n---|---|---\n```\nA|B\n---|---\n```";
+    let mut n = NoteDoc::from_markdown(sample.into())?;
+    let check = |doc: &NoteDoc| -> Result<()> {
+        let sections = doc.replica().markdown()?;
+        let b = &sections[0].blocks;
+        assert_eq!(
+            b.iter()
+                .map(|b| b.markdown_source().unwrap())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            sample
+        );
+        assert_eq!(
+            b[0].style["align"],
+            serde_json::json!(["left", "center", "right"])
+        );
+        assert_eq!(b[2].style["cells"][0], serde_json::json!([0, 2]));
+        assert_eq!(b[2].style["marks"][1][3], "./a.md");
+        assert_eq!(
+            b[3].style["cells"],
+            serde_json::json!([[1, 4], [5, 5], [6, 9]])
+        );
+        assert_eq!(b[4].style["type"], "paragraph");
+        assert_eq!(b[5].style["type"], "paragraph");
+        assert_eq!(b[7].kind, "codeBlock");
+        Ok(())
+    };
+    check(&n)?;
+    check(&NoteDoc::from_snapshot(&n.snapshot()?)?)?;
+    let id = n.replica().markdown()?[0].id;
+    let from = SourcePoint {
+        block: 1,
+        offset: 0,
+    };
+    let patch = n
+        .edit_markdown_with_patch(
+            &WireVersion::from_vv(&n.version())?,
+            Replace {
+                id,
+                from,
+                to: from,
+                text: "x".into(),
+            },
+        )?
+        .unwrap();
+    assert_eq!(
+        (patch.start, patch.delete_count, patch.blocks.len()),
+        (0, 4, 4)
+    );
+    assert!(patch.blocks.iter().all(|b| b.style["type"] == "paragraph"));
+    Ok(())
+}
+
+#[test]
+fn derived_inline_styles_are_lossless_and_respect_literal_ranges() -> Result<()> {
+    let sample = "H~2~O X^2^ <u>中文</u><br>下一行\n[文档][id] 和 [^fn]\n[id]: https://example.org\n[^fn]: 注释\n<https://example.org>\n`<u>literal</u>` 和 $x^2^$ 和 \\~a\\~\n> [!TIP]\n[拒绝](javascript:alert)";
+    let n = NoteDoc::from_markdown(sample.into())?;
+    let sections = n.replica().markdown()?;
+    let b = &sections[0].blocks;
+    assert_eq!(
+        b.iter()
+            .map(|b| b.markdown_source().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        sample
+    );
+    for (i, key) in [
+        (0, "sub"),
+        (0, "sup"),
+        (0, "underline"),
+        (0, "lineBreak"),
+        (1, "link"),
+        (1, "sup"),
+        (3, "sup"),
+        (4, "link"),
+        (6, "bold"),
+    ] {
+        assert!(
+            b[i].style["marks"]
+                .as_array()
+                .is_some_and(|m| m.iter().any(|s| s[2] == key)),
+            "{} {key}",
+            b[i].style
+        );
+    }
+    for i in [5, 7] {
+        assert!(b[i].style["marks"].is_null());
+    }
+    Ok(())
+}
+
+#[test]
+fn tilde_fences_do_not_close_on_backticks_or_parse_tables() -> Result<()> {
+    let sample = "~~~rust\n```\nA|B\n---|---\n~~~\n链接 https://example.org。";
+    let n = NoteDoc::from_markdown(sample.into())?;
+    let restored = NoteDoc::from_snapshot(&n.snapshot()?)?;
+    let sections = restored.replica().markdown()?;
+    let b = &sections[0].blocks;
+    assert_eq!(b.len(), 2);
+    assert_eq!(b[0].kind, "codeBlock");
+    assert_eq!(
+        b[0].markdown_source().unwrap(),
+        sample.split_once("\n链接").unwrap().0
+    );
+    assert_eq!(b[1].style["marks"][0][3], "https://example.org");
+    Ok(())
+}

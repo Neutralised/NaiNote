@@ -20,6 +20,9 @@ export type Paragraph = {
   syntax?: string
   style: {
     type?: string
+    cells?: [number, number][]
+    align?: ('left' | 'center' | 'right')[]
+    marks?: [number, number, string, string | boolean][]
     language?: string
     height?: number
     source?: ImageSource

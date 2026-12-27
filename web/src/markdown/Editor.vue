@@ -773,6 +773,34 @@ defineExpose({ flush, focus: () => editor?.focus() })
     transition: none;
   }
 }
+.md .table-row {
+  display: grid;
+  border: 1px solid #c9d5d3;
+  border-bottom: 0;
+  background: white;
+  line-height: 1.55;
+  cursor: text;
+}
+.md .table-row > span {
+  padding: 6px 9px;
+  box-shadow: inset -1px -1px #dce4e2;
+  overflow-wrap: anywhere;
+  min-height: 1.55em;
+}
+.md .table-row > span:hover { background: #edf7f5; }
+.md .table-head { font-weight: 700; background: #eff5f4; }
+.md .table-source {
+  display: block;
+  padding: 6px 10px;
+  background: #f2f7f6;
+  box-shadow: inset 3px 0 #61a698;
+  font: 14px/1.65 NaiNoteMono, NaiNoteBody, monospace;
+}
+.md .relative { color: #31685f; text-decoration: underline dotted; }
+.md .underline { text-decoration: underline; }
+.md .sub, .md .sup { font-size: 75%; line-height: 0; }
+.md .sub { vertical-align: sub; }
+.md .sup { vertical-align: super; }
 .md .md-rule {
   display: inline-block;
   width: 100%;

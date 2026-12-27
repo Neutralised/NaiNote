@@ -1,3 +1,4 @@
+import { rowCells, runs } from './runs'
 import { Schema } from '@milkdown/prose/model'
 import { EditorState, TextSelection } from '@milkdown/prose/state'
 import { Decoration, DecorationSet, EditorView } from '@milkdown/prose/view'
@@ -13,7 +14,7 @@ import { defaultKeymap } from '@codemirror/commands'
 import { markdown } from '@codemirror/lang-markdown'
 import { codeColors } from './code'
 import { typeset } from '../math'
-import { atomic, sourceOffset, type Document, type Selection } from './document'
+import { atomic, sourceOffset, type Document, type Selection, type Segment } from './document'
 
 export type Surface = {
   caretTop: () => number | undefined
@@ -108,6 +109,13 @@ export function instant(o: Options): Surface {
     if (editing?.from === range.from && editing.to === range.to) return
     editing = { from: range.from, to: range.to, display: false }
     redraw()
+  }
+  let activeRow: Decoration | undefined
+  function selectedRow() {
+    const { head } = view.state.selection
+    return o.writable && view.hasFocus()
+      ? decorations.find(head, head, (s) => s.table).find((d) => head < d.to || d.spec.last)
+      : undefined
   }
   let visible = decorations
   const formulas = new Map<string, ReturnType<typeof typeset>>()
@@ -210,6 +218,21 @@ export function instant(o: Options): Surface {
       bubble = undefined
     }
     visible = decorations
+    activeRow = selectedRow()
+    if (activeRow) {
+      const { from, to, spec } = activeRow
+      visible = decorations
+        .remove([activeRow])
+        .add(view.state.doc, [
+          Decoration.inline(
+            from,
+            to - (spec.last ? 0 : 1),
+            { class: 'table-source' },
+            { inclusiveStart: true, inclusiveEnd: true },
+          ),
+          ...(!spec.last ? [Decoration.inline(to - 1, to, { class: 'fence' })] : []),
+        ])
+    }
     if (editing) {
       const { from, to, display } = editing
       const text = view.state.doc.textContent
@@ -305,10 +328,10 @@ export function instant(o: Options): Surface {
       return false
     if (decorations.find(from - 2, from, (s) => s.code || s.display).length) return false
     // An unfinished fence has no decoration yet. Shorter runs inside it are literal code.
-    let fence = 0
-    for (const [, ticks, info] of text.slice(0, at).matchAll(/^[ \t]*(`{3,})([^`\n]*)$/gm)) {
-      if (!fence) fence = ticks.length
-      else if (ticks.length >= fence && !info.trim()) fence = 0
+    let fence = ''
+    for (const [, ticks, info] of text.slice(0, at).matchAll(/^[ \t]*(`{3,}|~{3,})([^`\n]*)$/gm)) {
+      if (!fence) fence = ticks
+      else if (ticks.startsWith(fence) && !info.trim()) fence = ''
     }
     if (fence) return false
     const tr = v.state.tr.insertText('\n\n' + (open === '$$' ? '$$' : '\\]'), from, to)
@@ -369,10 +392,12 @@ export function instant(o: Options): Surface {
         return false
       },
       focus() {
+        if (selectedRow()) redraw()
         inlineAtCaret()
         return false
       },
       blur() {
+        if (activeRow) redraw()
         stopEditing()
         return false
       },
@@ -533,6 +558,7 @@ export function instant(o: Options): Surface {
         else if (tr.docChanged) redraw()
       }
       view.updateState(view.state.apply(tr))
+      if ((tr.docChanged || tr.selectionSet) && (activeRow || selectedRow())) redraw()
       if (tr.docChanged) o.input(tr.doc.textContent)
       else if (tr.selectionSet && tr.selection.empty && !editing) inlineAtCaret()
       if (arrow && o.writable && !editing && tr.selectionSet && tr.selection.empty) {
@@ -629,8 +655,89 @@ export function instant(o: Options): Surface {
       inline(a, b, display ? 'tex-source display-tex' : 'tex-source')
       widget(a, hit, `math:${display}:${tex}:${a}`)
     }
+    let align: NonNullable<Segment['block']['style']['align']> = []
     projection.parts.forEach((p, i) => {
       const { block: b, start, end } = p
+      if (b.style.cells || b.style.type === 'tableDelimiter') {
+        const last = end === projection.text.length
+        items.push(
+          Decoration.inline(
+            start + 1,
+            end + (last ? 1 : 2),
+            { class: 'fence' },
+            { table: true, last, inclusiveStart: true, inclusiveEnd: last },
+          ),
+        )
+        if (!b.style.cells) return
+        if (b.style.align) align = b.style.align
+        const row = document.createElement('span')
+        row.className = 'table-row' + (b.style.align ? ' table-head' : '')
+        row.style.gridTemplateColumns = `repeat(${Math.min(12, align.length)}, minmax(0, 1fr))`
+        const contents = rowCells(b)
+        let token = 0,
+          skipped = 0
+        for (const [col, parts] of contents.entries()) {
+          const cell = document.createElement('span')
+          cell.style.textAlign = align[col]
+          cell.title = '点击编辑这一行'
+          for (const { start: a, end: z, attrs } of parts) {
+            const value = b.text.slice(a, z)
+            const el = document.createElement('span')
+            el.className = Object.keys(attrs).join(' ')
+            el.title = String(attrs.link ?? attrs.relative ?? '')
+            if (attrs.lineBreak) el.append(document.createElement('br'))
+            else if (attrs.math && !attrs.code) {
+              try {
+                const rendered = image(value, false)
+                used.add(rendered.key)
+                formulas.set(rendered.key, rendered.result)
+                el.append(rendered.img)
+              } catch {
+                el.textContent = value
+                el.className = 'math-error'
+              }
+            } else el.textContent = value
+            cell.append(el)
+          }
+          const at = b.style.cells[col][0]
+          while (token < p.syntax.length && p.syntax[token][0] <= start + at + skipped) {
+            const [a, z] = p.syntax[token++]
+            skipped += z - a
+          }
+          const offset = at + skipped
+          cell.onmousedown = (e) => e.preventDefault()
+          cell.onclick = () => {
+            if (!o.writable) return
+            const pos = view.posAtDOM(
+              row.parentNode!,
+              Array.prototype.indexOf.call(row.parentNode!.childNodes, row),
+            )
+            const tr = view.state.tr
+            view.dispatch(
+              tr.setSelection(
+                TextSelection.create(tr.doc, Math.min(pos + offset, tr.doc.content.size - 1)),
+              ),
+            )
+            view.focus()
+            redraw()
+          }
+          row.append(cell)
+        }
+        widget(
+          start,
+          row,
+          JSON.stringify([
+            'row',
+            b.style,
+            b.text,
+            b.spans,
+            b.delimiters,
+            align.slice(0, contents.length),
+            align.length,
+          ]),
+        )
+        return
+      }
       if (atomic(b)) {
         inline(start, end, 'syntax')
         // Leave the text anchor before the non-editable widget for Chromium IMEs.
@@ -702,12 +809,23 @@ export function instant(o: Options): Surface {
         } else el.textContent = b.style.listKind === 'ordered' ? `${b.style.start}. ` : '• '
         widget(start, el, `list:${b.id}:${b.checked}:${i}:${b.style.listKind}`)
       }
-      for (const span of b.spans) {
+      for (const span of runs(b)) {
         const a = sourceOffset(p, span.start, true),
           z = sourceOffset(p, span.end, false)
-        if (span.attrs.math && !span.attrs.code)
+        if (span.attrs.lineBreak) {
+          inline(a, z, 'syntax')
+          widget(a, document.createElement('br'), 'break:' + a)
+        } else if (span.attrs.hidden) inline(a, z, 'syntax')
+        else if (span.attrs.math && !span.attrs.code)
           equation(a, z, b.text.slice(span.start, span.end), false)
-        else inline(a, z, Object.keys(span.attrs).join(' '), '', String(span.attrs.link ?? ''))
+        else
+          inline(
+            a,
+            z,
+            Object.keys(span.attrs).join(' '),
+            '',
+            String(span.attrs.link ?? span.attrs.relative ?? ''),
+          )
       }
     })
     for (const key of formulas.keys()) if (!used.has(key)) formulas.delete(key)

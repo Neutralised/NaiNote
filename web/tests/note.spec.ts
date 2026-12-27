@@ -1491,3 +1491,47 @@ test('offline fixed Markdown embeds emoji glyphs in prose and code', async ({pag
   await page.locator('button.recent').first().click()
   await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
 })
+
+test('Markdown table cells keep source, links, formatting and edits across PDF publication', async ({page})=>{
+  await page.goto('/')
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+  const source=['# 资料索引','','| 用途 | 文件 | 阅读提示 |','|:---|:---:|---:|',
+    '| Android | [开发计划](./android/plan.md) | 从**本地**起步 |',
+    '| 🚀 | `x|y` | a\\|b<br>下一行 |','| 公式 | $x^2$ | [资料][site] |','',
+    'H~2~O X^2^ <u>下划线</u> [^fn]','[^fn]: 正文','[site]: https://example.org'].join('\n')
+  await page.locator('input[type=file]').setInputFiles({name:'资料.md',mimeType:'text/markdown',buffer:Buffer.from(source)})
+  const rows=page.locator('.table-row')
+  await expect(rows).toHaveCount(4)
+  await expect(rows.first().locator(':scope>span')).toHaveText(['用途','文件','阅读提示'])
+  await expect(rows.nth(1).locator('.relative')).toHaveAttribute('title','./android/plan.md')
+  await expect(rows.nth(1).locator('.bold')).toHaveText('本地')
+  await expect(rows.nth(2).locator('.code')).toHaveText('x|y')
+  await expect(rows.nth(2).locator('br')).toHaveCount(1)
+  await expect(rows.nth(3).locator('img')).toHaveAttribute('alt','x^2')
+  await expect(rows.nth(3).locator('.link')).toHaveAttribute('title','https://example.org')
+  await expect(page.locator('.md .sub')).toHaveText('2')
+  await expect(page.locator('.md .sup')).toHaveText(['2','fn','fn'])
+  await expect(page.locator('.md .underline')).toHaveText('下划线')
+  await rows.nth(1).locator(':scope>span').last().click()
+  await expect(page.locator('.table-source')).toContainText('从**本地**')
+  await page.keyboard.insertText('先')
+  await expect(rows.nth(1)).toContainText('先从本地')
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
+  await page.reload()
+  await page.locator('button.recent').first().click()
+  await page.getByText('编辑 Markdown',{exact:true}).click()
+  await expect(rows.nth(1)).toContainText('先从本地')
+  await page.getByText('源码',{exact:true}).click()
+  expect(await page.locator('.cm-line').allTextContents()).toEqual(source.replace('从**','先从**').split('\n'))
+})
+
+test('Markdown table wraps a long cell across fixed sheets',async ({page})=>{
+  await page.goto('/')
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+  const source='编号 | 内容\n---|---\n1 | '+ '多行内容'.repeat(300)+'结束\n2 | 最后一行'
+  await page.locator('input[type=file]').setInputFiles({name:'跨页.md',mimeType:'text/markdown',buffer:Buffer.from(source)})
+  await expect(page.locator('.table-row')).toHaveCount(3)
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page')).toHaveCount(2)
+})

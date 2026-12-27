@@ -15,23 +15,35 @@ export type EraseBatch = {
   partial: boolean
   window?: [number, number, number, number]
 }
-export type Sheet = {
+type Paper = {
   id: string
   rotation: number
   pdf: number | null
   height: number
-  ink: Ink[]
 }
-export type View = { entry: Header; pages: Sheet[]; undo: boolean; redo: boolean }
-export type EditResult = View | (Pick<View, 'entry' | 'undo' | 'redo'> & (
+export type Sheet = Paper & { ink: Ink[] }
+export type DeletedSheet = Paper & { strokes: number }
+export type View = {
+  entry: Header
+  pages: Sheet[]
+  deleted: DeletedSheet[]
+  undo: boolean
+  redo: boolean
+}
+export type EditResult = Pick<View, 'entry' | 'undo' | 'redo'> & (
+  | { pages: (Paper & { ink?: Ink[] })[]; deleted: DeletedSheet[] }
   | { page: string; appended: Ink }
   | { changed: InkDelta[] }
   | { added: Sheet }
-))
+)
 export type Source = { bounds: number[]; unit: number; rotation: number }
 export type Seed = { title: string; pages: Source[]; blankPages?: number }
 export type Edit =
   | { type: 'add' | 'undo' | 'redo' }
+  | { type: 'rotate'; page: string; rotation: number }
+  | { type: 'move'; page: string; to: number }
+  | { type: 'deletePage'; page: string }
+  | { type: 'restorePage'; page: string }
   | { type: 'pen'; page: string; samples: Point[]; color: number; width: number }
   | ({ type: 'erase' } & EraseBatch)
 export type PenEdit = Extract<Edit, { type: 'pen' }>
@@ -54,6 +66,7 @@ export interface Client {
   create(seed: Seed, data?: File): Promise<View>
   open(id: string): Promise<View>
   edit(action: Edit): Promise<EditResult>
+  deletedInk(page: string): Promise<Ink[]>
   erasePreview(batch: EraseBatch): Promise<InkDelta[]>
   cancelErase(): Promise<InkDelta[]>
   retry(): Promise<View>

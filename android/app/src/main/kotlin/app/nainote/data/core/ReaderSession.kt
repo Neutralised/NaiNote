@@ -25,10 +25,23 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
 
+internal sealed interface PageOp {
+    data object AddBlank : PageOp
+    class Rotate(val unitId: String, val degrees: Int) : PageOp
+    class Move(val unitId: String, val to: Int) : PageOp
+    class Delete(val unitId: String) : PageOp
+    class Restore(val unitId: String) : PageOp
+}
+
 /** One FIFO per open note. No native calls or document copies on the input thread. */
 internal class ReaderSession {
     private sealed interface Command {
         class Edit(val change: InkChange, val accept: (InkDelta) -> Unit) : Command
+        class PageAction(
+            val op: PageOp,
+            val accept: (NoteView) -> Unit,
+            val onError: (String) -> Unit,
+        ) : Command
         class Snapshot(val result: CompletableDeferred<ByteArray>) : Command
     }
 
@@ -38,6 +51,10 @@ internal class ReaderSession {
     private val retry = Channel<Unit>(Channel.CONFLATED)
     private var opened = false
     val closing get() = ink.closed
+    var document by mutableStateOf<NoteView?>(null)
+        private set
+    var pageBusy by mutableStateOf(false)
+        private set
     var saveError by mutableStateOf<SQLiteException?>(null)
         private set
 
@@ -52,16 +69,35 @@ internal class ReaderSession {
         retry.close()
     }
 
-    val ink = InkSession { change, accept ->
+    val ink = InkSession(::submit)
+
+    private fun submit(change: InkChange, accept: (InkDelta) -> Unit) {
+        // History can remove or rotate the page. Resume input when the new layout is published.
+        if (change is InkChange.History) ink.paused = true
         // A detached view may deliver a final gesture after the worker stops.
         val result = commands.trySend(Command.Edit(change, accept))
         if (!result.isClosed) result.getOrThrow()
     }
 
+    fun editPage(
+        op: PageOp,
+        onError: (String) -> Unit = {},
+        onDone: (NoteView) -> Unit = {},
+    ) {
+        if (!opened || closing || ink.paused || ink.editing || ink.busy || pageBusy || saveError != null) return
+        pageBusy = true
+        ink.paused = true
+        val result = commands.trySend(Command.PageAction(op, onDone, onError))
+        if (result.isClosed) {
+            pageBusy = false
+            ink.paused = false
+        }
+    }
+
     /** Main-thread barrier for PDF and ink only. Markdown is a separate fixture overlay. */
     fun pdfSnapshot(): Deferred<ByteArray> {
         check(opened && saveError == null) { "PDF session is not ready" }
-        check(!ink.editing) { "Unfinished ink gesture" }
+        check(!ink.editing && !pageBusy) { "Unfinished edit" }
         val result = CompletableDeferred<ByteArray>()
         if (commands.trySend(Command.Snapshot(result)).isClosed) result.cancel()
         return result
@@ -70,22 +106,59 @@ internal class ReaderSession {
     suspend fun run(local: LocalNote, template: NoteView? = null, ready: (NoteView) -> Unit) = withContext(Dispatchers.IO) {
         try {
             local.open { importPages(checkNotNull(template) { "本地快照缺失" }) }.use { core ->
-                val projection = core.project(template)
+                val projection = core.project(template, loadInk = true)
+                val initialUndo = core.canUndo()
+                val initialRedo = core.canRedo()
                 withContext(Dispatchers.Main) {
                     opened = true
+                    document = projection
+                    ink.syncHistory(initialUndo, initialRedo)
                     ready(projection)
                 }
                 for (command in commands) when (command) {
                     is Command.Edit -> {
                         val change = command.change
                         val delta = core.execute(change)
+                        val nextView = if (change is InkChange.History && delta.updates.isEmpty()) {
+                            core.project(template, loadInk = false)
+                        } else null
                         if (change != InkChange.Cancel && (change !is InkChange.Erase || change.finish)) {
-                            val commit = local.prepare(core)
+                            val commit = local.prepare(core, nextView?.sheets?.size)
                             if (commit != null && !save(commit)) return@withContext
                         }
                         withContext(Dispatchers.Main) {
-                            if (!closing) ink.paused = false
+                            if (nextView != null) document = nextView
+                            if (!closing && !pageBusy) ink.paused = false
                             command.accept(delta)
+                        }
+                    }
+                    is Command.PageAction -> {
+                        try {
+                            when (val op = command.op) {
+                                PageOp.AddBlank -> core.addBlankPage()
+                                is PageOp.Rotate -> core.setRotation(op.unitId, op.degrees)
+                                is PageOp.Move -> core.movePage(op.unitId, op.to.toUInt())
+                                is PageOp.Delete -> core.deletePage(op.unitId)
+                                is PageOp.Restore -> core.restorePage(op.unitId)
+                            }
+                            val nextView = core.project(template, loadInk = false)
+                            val commit = local.prepare(core, nextView.sheets.size)
+                            if (commit != null && !save(commit)) return@withContext
+                            val canUndo = core.canUndo()
+                            val canRedo = core.canRedo()
+                            withContext(Dispatchers.Main) {
+                                document = nextView
+                                ink.syncHistory(canUndo, canRedo)
+                                pageBusy = false
+                                if (!closing) ink.paused = false
+                                command.accept(nextView)
+                            }
+                        } catch (error: CoreException) {
+                            withContext(Dispatchers.Main) {
+                                pageBusy = false
+                                if (!closing) ink.paused = false
+                                command.onError(error.message ?: "页面操作失败")
+                            }
                         }
                     }
                     is Command.Snapshot -> try {
@@ -119,27 +192,42 @@ internal class ReaderSession {
     }
 
     // Build the cache off-thread, before the UI can access any of its pages.
-    private fun NoteSession.project(template: NoteView?): NoteView {
-        val sheets = view().pages.filter { !it.creationUndone && it.hiddenBy.isEmpty() }.map { sheet ->
-            val page = ink.page(sheet.unitId)
-            for (stroke in sheet.strokes) page.add(stroke.toStroke())
+    private fun NoteSession.project(template: NoteView?, loadInk: Boolean): NoteView {
+        val source = if (loadInk) view().pages else pageLayout()
+        val sheets = source.filter { !it.creationUndone }.map { sheet ->
+            if (loadInk) {
+                val page = ink.page(sheet.unitId)
+                for (stroke in sheet.strokes) page.add(stroke.toStroke())
+            }
+            val hidden = sheet.hiddenBy.toSet()
             when (val paper = sheet.paper) {
-                is Paper.Blank -> BlankPage(sheet.unitId, PageSpace(paper.height.toFloat(), sheet.extraRotation))
+                is Paper.Blank -> BlankPage(sheet.unitId, PageSpace(paper.height.toFloat(), sheet.extraRotation), hidden)
                 is Paper.Pdf -> {
                     val box = paper.viewBox.map { it.toFloat() }
                     Page(sheet.unitId, PdfSource(paper.hash, paper.pageIndex.toInt(),
                         ViewBox(box[0], box[1], box[2], box[3]), paper.rotation, paper.userUnit.toFloat()),
-                        sheet.extraRotation)
+                        sheet.extraRotation, hidden)
                 }
             }
         }
         if (template == null) return NoteView(sheets)
-        // Debug fixtures interleave read-only Markdown sections with their PDF pages.
-        check(sheets.size == template.pages.size) { "本地页数与样本不符" }
-        val pages = sheets.iterator()
-        return NoteView(template.visible.map { unit ->
-            if (unit is MarkdownSection) unit else pages.next().also {
-                check(unit is Page && unit.copy(unitId = it.unitId) == it) { "本地页面与样本不符" }
+        // Fixture PDFs are imported in one batch. The core's monotonic UUIDv7s preserve
+        // that import order even after a move, including copies of the same PDF page.
+        val imported = sheets.filterIsInstance<Page>().sortedBy { it.unitId }
+        check(imported.map { it.source } == template.pages.map { it.source }) { "本地页面与样本不符" }
+        val pages = imported.iterator()
+        val sections = mutableMapOf<String?, MutableList<MarkdownSection>>()
+        var anchor: String? = null
+        for (unit in template.visible) when (unit) {
+            is Page -> anchor = pages.next().unitId
+            is MarkdownSection -> sections.getOrPut(anchor) { mutableListOf() }.add(unit)
+            is BlankPage -> Unit
+        }
+        return NoteView(buildList {
+            addAll(sections[null].orEmpty())
+            for (sheet in sheets) {
+                add(sheet)
+                if (sheet.hiddenBy.isEmpty()) addAll(sections[sheet.unitId].orEmpty())
             }
         })
     }

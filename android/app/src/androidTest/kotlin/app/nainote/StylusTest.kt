@@ -108,7 +108,7 @@ class StylusTest {
         ui.onNodeWithText("已保存到本机").assertIsDisplayed()
         ui.runOnIdle {
             val opened = checkNotNull(model.editor)
-            val pageId = opened.document.pages.first().unitId
+            val pageId = checkNotNull(opened.reader.document).pages.first().unitId
             assertEquals(1, opened.reader.ink.page(pageId).objects.size)
         }
         ui.onNodeWithText("返回笔记库").assertIsDisplayed().performClick()
@@ -124,7 +124,7 @@ class StylusTest {
         ui.runOnIdle {
             assertTrue(!note.session.undo())
             assertTrue(!note.session.redo())
-            val id = note.fixture!!.note.pages.first().unitId
+            val id = checkNotNull(note.reader.document).pages.first().unitId
             assertEquals(1, note.session.page(id).objects.size)
         }
     }
@@ -159,7 +159,7 @@ class StylusTest {
         write(MotionEvent.ACTION_UP)
         val cut = firstStroke()
         val note = currentNote()
-        val id = ui.runOnIdle { note.fixture!!.note.pages.first().unitId }
+        val id = ui.runOnIdle { checkNotNull(note.reader.document).pages.first().unitId }
         click("撤销")
         assertTrue(firstStroke().partialErases.isEmpty())
         val reopened = ui.runOnIdle {
@@ -168,10 +168,10 @@ class StylusTest {
             PreviewInk().open(storage.context, false)
         }
         try {
-            ui.waitUntil(10000) { reopened.fixture != null || reopened.failure != null }
+            ui.waitUntil(10000) { reopened.reader.document != null || reopened.failure != null }
             ui.runOnIdle {
                 reopened.failure?.let { throw it }
-                assertEquals(id, reopened.fixture!!.note.pages.first().unitId)
+                assertEquals(id, checkNotNull(reopened.reader.document).pages.first().unitId)
                 val stroke = reopened.session.page(id).objects.single()
                 assertEquals(cut.objectId, stroke.objectId)
                 assertEquals(cut.toStroke().visible.map { it.span }, stroke.visible.map { it.span })
@@ -192,7 +192,7 @@ class StylusTest {
         assertEquals(2, cut.toStroke().visible.size)
         val note = currentNote()
         val preview = ui.runOnIdle {
-            val page = checkNotNull(note.fixture).note.pages.first()
+            val page = checkNotNull(note.reader.document).pages.first()
             note.session.page(page.unitId).objects.single().visible.map { it.span }
         }
         assertEquals(preview, cut.toStroke().visible.map { it.span })
@@ -223,7 +223,7 @@ class StylusTest {
         val note = currentNote()
         write(MotionEvent.ACTION_CANCEL)
         val original = NoteSession.fromSnapshot(snapshot()).use { it.view() }
-        val pages = ui.runOnIdle { checkNotNull(note.fixture).note.pages }
+        val pages = ui.runOnIdle { checkNotNull(note.reader.document).pages }
         assertEquals(4, original.pages.size)
         assertEquals(pages.map { it.unitId }, original.pages.map { it.unitId })
         assertEquals(pages.map { it.source.toPaper() }, original.pages.map { it.paper })

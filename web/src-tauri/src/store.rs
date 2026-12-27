@@ -164,6 +164,9 @@ impl Store {
                 self.session = Some(session);
                 self.log_bytes = total;
             }
+            "deleted_ink" => {
+                return self.session.as_ref().ok_or("open a note")?.deleted_ink(arg);
+            }
             "erase_preview" => {
                 return self
                     .session
@@ -304,6 +307,42 @@ mod tests {
         assert!(host.import_pdf(&body, 1.).is_err());
         assert!(!folder.path().join(note_client::hash(pdf)).exists());
         assert_eq!(host.execute("list", "", 2.).unwrap(), "[[],[]]");
+    }
+
+    #[test]
+    fn deleted_preview_is_read_only_after_reopen() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let note: Value = serde_json::from_str(
+            &host
+                .execute("create", r#"{"title":"Preview","pages":[]}"#, 1.)
+                .unwrap(),
+        )
+        .unwrap();
+        let id = note["entry"]["id"].as_str().unwrap();
+        let page = note["pages"][0]["id"].as_str().unwrap();
+        let pen = json!({"type":"pen","page":page,"samples":[[0.1,0.2,0.2],[0.6,0.2,0.8]],"width":0.01,"color":2147483648u32});
+        host.execute("edit", &pen.to_string(), 2.).unwrap();
+        let erase = json!({"type":"erase","page":page,"samples":[[0.3,0.2,0.5]],"partial":true,"radius":0.03});
+        let cut: Value =
+            serde_json::from_str(&host.execute("edit", &erase.to_string(), 3.).unwrap()).unwrap();
+        let visible: Value = serde_json::from_str(&host.execute("open", id, 3.).unwrap()).unwrap();
+        let ink = &visible["pages"][0]["ink"];
+        assert_eq!(cut["changed"][0]["paths"], ink[0]["paths"]);
+        assert_eq!(ink[0]["paths"].as_array().unwrap().len(), 2);
+        host.execute(
+            "edit",
+            &json!({"type":"deletePage","page":page}).to_string(),
+            4.,
+        )
+        .unwrap();
+        drop(host);
+        let mut host = Store::open(folder.path().into()).unwrap();
+        let before = host.execute("open", id, 5.).unwrap();
+        let preview: Value =
+            serde_json::from_str(&host.execute("deleted_ink", page, 6.).unwrap()).unwrap();
+        assert_eq!(&preview, ink);
+        assert_eq!(host.execute("open", id, 7.).unwrap(), before);
     }
 
     #[test]

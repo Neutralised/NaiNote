@@ -1,4 +1,4 @@
-import { AnnotationMode, GlobalWorkerOptions, getDocument, type PDFDocumentProxy } from 'pdfjs-dist'
+import { AnnotationMode, GlobalWorkerOptions, getDocument, type PDFDocumentProxy, type PDFPageProxy } from 'pdfjs-dist'
 import worker from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import type { Source } from './types'
 GlobalWorkerOptions.workerSrc = worker
@@ -33,21 +33,20 @@ export async function inspect(file: File) {
   }
 }
 export type Link = { target: number | string; style: Record<string, string> }
+function pageViewport(page: PDFPageProxy, width: number, extraRotation: number) {
+  const rotation = (page.rotate + extraRotation) % 360
+  const scale = width / page.getViewport({ scale: 1, rotation }).width
+  return page.getViewport({ scale, rotation })
+}
 export async function render(
   pdf: Pdf,
   index: number,
   width: number,
   canvas: HTMLCanvasElement,
   signal: AbortSignal,
+  extraRotation = 0,
 ) {
-  const page = await pdf.getPage(index + 1)
-  const viewport = page.getViewport({ scale: width / page.getViewport({ scale: 1 }).width })
-  signal.throwIfAborted()
-  canvas.width = Math.ceil(viewport.width)
-  canvas.height = Math.ceil(viewport.height)
-  const task = page.render({ canvas, viewport, annotationMode: AnnotationMode.ENABLE })
-  signal.addEventListener('abort', () => task.cancel(), { once: true })
-  await task.promise
+  const { page, viewport } = await renderPage(pdf, index, width, canvas, signal, extraRotation)
   const links: Link[] = []
   let warning = false
   for (const a of await page.getAnnotations({ intent: 'display' })) {
@@ -85,10 +84,10 @@ export async function renderCrop(
   cropH: number,
   canvas: HTMLCanvasElement,
   signal: AbortSignal,
+  extraRotation = 0,
 ) {
   const page = await pdf.getPage(index + 1)
-  const scale = pageWidthPx / page.getViewport({ scale: 1 }).width
-  const viewport = page.getViewport({ scale })
+  const viewport = pageViewport(page, pageWidthPx, extraRotation)
   signal.throwIfAborted()
   canvas.width = Math.max(1, Math.ceil(cropW))
   canvas.height = Math.max(1, Math.ceil(cropH))
@@ -100,4 +99,22 @@ export async function renderCrop(
   })
   signal.addEventListener('abort', () => task.cancel(), { once: true })
   await task.promise
+}
+export async function renderPage(
+  pdf: Pdf,
+  index: number,
+  width: number,
+  canvas: HTMLCanvasElement,
+  signal: AbortSignal,
+  extraRotation = 0,
+) {
+  const page = await pdf.getPage(index + 1)
+  const viewport = pageViewport(page, width, extraRotation)
+  signal.throwIfAborted()
+  canvas.width = Math.max(1, Math.ceil(viewport.width))
+  canvas.height = Math.max(1, Math.ceil(viewport.height))
+  const task = page.render({ canvas, viewport, annotationMode: AnnotationMode.ENABLE })
+  signal.addEventListener('abort', () => task.cancel(), { once: true })
+  await task.promise
+  return { page, viewport }
 }

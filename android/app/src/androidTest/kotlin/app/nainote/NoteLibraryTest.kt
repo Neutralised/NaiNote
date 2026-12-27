@@ -8,6 +8,8 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
 import android.net.Uri
 import app.nainote.core.CoreException
+import app.nainote.data.core.ReaderSession
+import app.nainote.data.local.NoteDatabase
 import app.nainote.data.local.NoteLibrary
 import java.io.File
 import java.io.IOException
@@ -24,6 +26,24 @@ import org.junit.Test
 class NoteLibraryTest {
     @get:Rule val storage = PreviewStorage()
     private fun library() = NoteLibrary(storage.context, storage.name)
+
+    @Test fun readingAnExistingNoteDoesNotRequireAStatsWrite() = runBlocking {
+        val library = library()
+        val entry = library.create("两页", 2)
+        val reader = ReaderSession()
+        val handle = library.open(entry.docId) { reader.closing }
+        try {
+            val db = NoteDatabase.shared(storage.context, storage.name).openHelper.writableDatabase
+            db.execSQL("CREATE TRIGGER fail BEFORE UPDATE ON note_stats BEGIN SELECT RAISE(ABORT, 'read only'); END")
+            reader.run(handle.local) { note ->
+                reader.close()
+                assertEquals(2, note.sheets.size)
+            }
+        } finally {
+            handle.release()
+        }
+        Unit
+    }
 
     @Test fun offlineNotesRetainIdentityThroughRenameTrashAndRecovery() = runBlocking {
         val first = library().create("  代数  ", 3)

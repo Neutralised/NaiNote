@@ -337,6 +337,17 @@ impl NoteSession {
         })
     }
 
+    /// Page layout only, for clients that already hold the ink projection.
+    pub fn page_layout(&self) -> Result<Vec<Sheet>> {
+        Ok(self
+            .doc()?
+            .page_layout()?
+            .pages
+            .into_iter()
+            .map(Sheet::from)
+            .collect())
+    }
+
     pub fn add_blank_page(&self) -> Result<String> {
         Ok(self
             .doc()?

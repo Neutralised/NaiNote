@@ -446,7 +446,7 @@ impl Reader {
         Ok(())
     }
 
-    fn unit(&mut self, page: &LoroMap) -> Result<Option<Page>> {
+    fn unit(&mut self, page: &LoroMap, with_ink: bool) -> Result<Option<Page>> {
         let fields = page.get_value();
         let unit_id = self.entity_id(string(&fields["unitId"])?)?;
         let (creation_undone, hidden_by) = Self::parse_hidden_by(page, "hiddenBy")?;
@@ -513,9 +513,11 @@ impl Reader {
         };
         let extra_rotation = Rotation::try_from(integer(&fields["extraRotation"])?)?;
         let mut strokes = Vec::new();
-        for map in maps(&ink(page)?) {
-            if let Some(stroke) = self.stroke(&map?)? {
-                strokes.push(stroke);
+        if with_ink {
+            for map in maps(&ink(page)?) {
+                if let Some(stroke) = self.stroke(&map?)? {
+                    strokes.push(stroke);
+                }
             }
         }
         Ok(Some(Page {
@@ -1081,7 +1083,7 @@ fn validate_shape_geometry(
 
 pub fn page_for_ink(page: &LoroMap) -> Result<Page> {
     let mut reader = Reader::new();
-    let result = reader.unit(page)?;
+    let result = reader.unit(page, true)?;
     if let Some((feature, _)) = reader.unprojected_invalid {
         return Err(Error::UnsupportedFeature(feature));
     }
@@ -1116,6 +1118,16 @@ pub fn history_stroke(doc: &LoroDoc, container: &ContainerID) -> Result<Option<(
 /// Single-pass inspection of a `schemaVersion = 1` note document, shared by
 /// `NoteReplica` (full v1 validation) and `NoteDoc` (client editing view projection).
 pub fn inspect(doc: &LoroDoc) -> Result<InspectedNote> {
+    inspect_units(doc, true)
+}
+
+/// Only for an already validated client session. Imports always use `inspect`.
+pub fn page_layout(doc: &LoroDoc) -> Result<NoteView> {
+    let (_, _, view) = inspect_units(doc, false)?.into_client_view()?;
+    Ok(view)
+}
+
+fn inspect_units(doc: &LoroDoc, with_ink: bool) -> Result<InspectedNote> {
     let fields = doc.get_map("meta").get_value();
     exact_fields(&fields, META_FIELDS, "note meta")?;
     let version = integer(&fields["schemaVersion"])?;
@@ -1128,7 +1140,7 @@ pub fn inspect(doc: &LoroDoc) -> Result<InspectedNote> {
     let doc_id = reader.entity_id(string(&fields["docId"])?)?;
     let mut pages = Vec::new();
     for map in maps(&doc.get_movable_list("units")) {
-        if let Some(page) = reader.unit(&map?)? {
+        if let Some(page) = reader.unit(&map?, with_ink)? {
             pages.push(page);
         }
     }

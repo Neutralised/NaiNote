@@ -28,8 +28,10 @@ fun InkOverlay(router: PenRouter, space: PageSpace, zoom: PageZoom, ink: InkPage
     AndroidView(
         modifier = Modifier.fillMaxSize().onGloballyPositioned { page.layout = it },
         factory = { context -> InkView(context, ink) { status.value(it) } },
+        onReset = { it.resetForReuse() },
         update = {
             page.view = it
+            it.bind(ink)
             it.tools = tools
             it.inkColor = color
             it.setPageSpace(space)

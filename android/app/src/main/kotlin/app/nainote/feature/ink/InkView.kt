@@ -26,15 +26,48 @@ import kotlinx.coroutines.withContext
 @SuppressLint("ClickableViewAccessibility") // Freehand input has no click action.
 class InkView(
     context: Context,
-    val page: InkPage,
+    page: InkPage,
     private val report: (String) -> Unit
 ) : View(context) {
+    var page: InkPage = page
+        private set
     private val strokes get() = page.objects
     private val refresh: (RectF) -> Unit = { dirty ->
         history?.markDirty(dirty)
         detail?.markDirty(dirty)
         requestDetail()
         invalidate()
+    }
+    private fun stashBaseLayer() {
+        val layer = history ?: return
+        history = null
+        if (historyRevision == page.revision && width > 0 && height > 0) {
+            page.session.putBaseLayer(page.unitId, CachedBaseLayer(width, height, space, historyRevision, layer))
+        }
+    }
+    fun bind(next: InkPage) {
+        if (page === next) return
+        if (active != MotionEvent.INVALID_POINTER_ID) cancel("已取消 · 页面切换")
+        stashBaseLayer()
+        if (isAttachedToWindow) page.listeners.remove(refresh)
+        page = next
+        removeCallbacks(renderDetail)
+        redraw?.cancel()
+        detail = null
+        mask = null
+        if (isAttachedToWindow) {
+            page.listeners.add(refresh)
+            requestDetail()
+        }
+        invalidate()
+    }
+    fun resetForReuse() {
+        if (active != MotionEvent.INVALID_POINTER_ID) cancel("已取消 · 页面离开视口")
+        stashBaseLayer()
+        removeCallbacks(renderDetail)
+        redraw?.cancel()
+        detail = null
+        mask = null
     }
     private var space = PageSpace(1f)
     fun setPageSpace(value: PageSpace) {
@@ -64,6 +97,7 @@ class InkView(
     private var zoom = original
     private var mask: InkLayer? = null
     private var history: InkLayer? = null
+    private var historyRevision = -1
     private var detail: InkLayer? = null
     private var redraw: Job? = null
     private val destination = Rect()
@@ -212,11 +246,11 @@ class InkView(
 
     override fun onDetachedFromWindow() {
         if (active != MotionEvent.INVALID_POINTER_ID) cancel("已取消 · 页面离开视口")
+        stashBaseLayer()
         removeCallbacks(renderDetail)
         redraw?.cancel()
         detail = null
         mask = null
-        history = null
         page.listeners.remove(refresh)
         super.onDetachedFromWindow()
     }
@@ -235,7 +269,14 @@ class InkView(
         requestDetail()
     }
 
-    private fun baseLayer() = history ?: InkLayer(width, height, original, space).also { history = it }
+    private fun baseLayer(): InkLayer {
+        history?.let { return it }
+        val cached = page.session.takeBaseLayer(page.unitId, width, height, space, page.revision)
+        val layer = cached ?: InkLayer(width, height, original, space)
+        history = layer
+        historyRevision = page.revision
+        return layer
+    }
 
     override fun onDraw(canvas: Canvas) {
         if (width <= 0 || height <= 0) return
@@ -261,6 +302,7 @@ class InkView(
         if (strokes.isNotEmpty() && sharp?.window != zoom) {
             val base = baseLayer()
             base.catchUp(strokes)
+            historyRevision = page.revision
             canvas.translate(zoom.x * width, zoom.y * height)
             canvas.scale(zoom.scale, zoom.scale)
             canvas.drawBitmap(base.bitmap, null, destination, filter)

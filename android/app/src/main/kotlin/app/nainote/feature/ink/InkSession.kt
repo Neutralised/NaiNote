@@ -1,6 +1,7 @@
 package app.nainote.feature.ink
 
 import android.graphics.RectF
+import android.util.LruCache
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -8,11 +9,23 @@ import androidx.compose.runtime.setValue
 import app.nainote.core.InkDelta
 import app.nainote.core.InkUpdate
 import app.nainote.core.InkWindow
+import app.nainote.feature.reader.PageSpace
+
+internal class CachedBaseLayer(
+    val width: Int,
+    val height: Int,
+    val space: PageSpace,
+    val revision: Int,
+    val layer: InkLayer,
+)
 
 /** Main-thread render cache. History availability comes from the same native
  * call that applied the edit. Never speculate about which step Loro will undo. */
 class InkSession internal constructor(private val submit: (InkChange, (InkDelta) -> Unit) -> Unit) {
     private val pages = mutableMapOf<String, InkPage>()
+    // Keep up to 4 rendered base InkLayers across LazyColumn detach/reattach cycles
+    // so scrolling back to pages with ink never re-allocates or re-rasterizes on UI thread.
+    private val baseCache = LruCache<String, CachedBaseLayer>(4)
     internal var editing by mutableStateOf(false)
         private set
     private var pending by mutableIntStateOf(0)
@@ -24,6 +37,16 @@ class InkSession internal constructor(private val submit: (InkChange, (InkDelta)
     internal fun close() {
         closed = true
         paused = true
+        baseCache.evictAll()
+    }
+    internal fun putBaseLayer(unitId: String, entry: CachedBaseLayer) {
+        if (!closed) baseCache.put(unitId, entry)
+    }
+    internal fun takeBaseLayer(unitId: String, width: Int, height: Int, space: PageSpace, revision: Int): InkLayer? {
+        val entry = baseCache.remove(unitId) ?: return null
+        return if (entry.width == width && entry.height == height && entry.space == space && entry.revision == revision) {
+            entry.layer
+        } else null
     }
     internal val busy get() = pending > 0
     val canUndo get() = !paused && !editing && !busy && undoAvailable
@@ -39,6 +62,11 @@ class InkSession internal constructor(private val submit: (InkChange, (InkDelta)
 
     internal fun finish() { editing = false }
 
+    internal fun syncHistory(canUndo: Boolean, canRedo: Boolean) {
+        undoAvailable = canUndo
+        redoAvailable = canRedo
+    }
+
     internal fun send(change: InkChange, accept: (InkDelta) -> Unit = {}) {
         if (closed) return
         pending++
@@ -51,13 +79,13 @@ class InkSession internal constructor(private val submit: (InkChange, (InkDelta)
         }
     }
 
-    fun undo(onPage: (String) -> Unit = {}) = move(false, onPage)
-    fun redo(onPage: (String) -> Unit = {}) = move(true, onPage)
+    fun undo(onPage: (String?) -> Unit = {}) = move(false, onPage)
+    fun redo(onPage: (String?) -> Unit = {}) = move(true, onPage)
 
-    private fun move(redo: Boolean, onPage: (String) -> Unit): Boolean {
+    private fun move(redo: Boolean, onPage: (String?) -> Unit): Boolean {
         val available = if (redo) canRedo else canUndo
         if (!available) return false
-        send(InkChange.History(redo)) { it.updates.firstOrNull()?.let { change -> onPage(change.unitId) } }
+        send(InkChange.History(redo)) { onPage(it.updates.firstOrNull()?.unitId) }
         return true
     }
 }
@@ -67,6 +95,8 @@ class InkSession internal constructor(private val submit: (InkChange, (InkDelta)
 class InkPage internal constructor(internal val session: InkSession, val unitId: String) {
     private val strokes = mutableListOf<Stroke>()
     val objects: List<Stroke> get() = strokes
+    var revision by mutableIntStateOf(0)
+        private set
     internal val listeners = mutableSetOf<(RectF) -> Unit>()
     private val slots = mutableMapOf<String, Int>()
 
@@ -74,6 +104,7 @@ class InkPage internal constructor(internal val session: InkSession, val unitId:
         if (session.closed) return
         val index = strokes.size
         strokes.add(stroke)
+        revision++
         val id = stroke.objectId
         if (id != null) slots[id] = index
         else session.send(InkChange.Append(unitId, stroke)) { delta ->
@@ -92,7 +123,10 @@ class InkPage internal constructor(internal val session: InkSession, val unitId:
             strokes[index] = new
             old.damage(new, dirty)
         }
-        if (!dirty.isEmpty) listeners.forEach { it(dirty) }
+        if (!dirty.isEmpty) {
+            revision++
+            listeners.forEach { it(dirty) }
+        }
     }
 }
 

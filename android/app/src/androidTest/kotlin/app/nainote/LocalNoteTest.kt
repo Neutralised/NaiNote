@@ -6,12 +6,18 @@ import app.nainote.core.Paper
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.random.Random
+import app.nainote.data.core.PageOp
+import app.nainote.data.core.ReaderSession
 import app.nainote.data.core.appendStroke
+import app.nainote.feature.reader.MarkdownSection
+import app.nainote.feature.reader.NoteView
 import app.nainote.data.local.LocalNote
 import app.nainote.data.local.NoteDatabase
 import app.nainote.data.local.PdfAsset
 import app.nainote.feature.ink.InkPoint
 import app.nainote.feature.ink.Stroke
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -24,6 +30,32 @@ class LocalNoteTest {
     private fun database(block: (NoteDatabase) -> Unit) {
         val db = NoteDatabase.open(storage.context, storage.name)
         try { block(db) } finally { db.close() }
+    }
+
+    @Test fun repeatedPdfReferencesKeepTheirOwnAnnotations() = runBlocking {
+        val fixture = storage.context.loadFixture()
+        val page = fixture.note.pages.first()
+        val section = fixture.note.visible.filterIsInstance<MarkdownSection>().first()
+        val template = NoteView(listOf(page, section, page.copy(unitId = "copy")))
+        val db = NoteDatabase.shared(storage.context, storage.name)
+        val pdf = PdfAsset(page.source.hash, fixture.file.length(), fixture.note.pages.size)
+        val reader = ReaderSession()
+        withTimeout(10_000) {
+            reader.run(LocalNote(db, "repeat", pdf), template) { note ->
+                val (first, second) = note.pages
+                assertEquals(listOf(first, section, second), note.visible)
+                reader.editPage(PageOp.Move(first.unitId, 1)) { moved ->
+                    reader.close()
+                    assertEquals(listOf(second, first, section), moved.visible)
+                }
+            }
+            val reopened = ReaderSession()
+            reopened.run(LocalNote(db, "repeat", pdf), template) { note ->
+                reopened.close()
+                assertEquals(section, note.visible.last())
+            }
+        }
+        Unit
     }
 
     @Test fun reopenContinuesWriterAndKeepsReplicasSeparate() {

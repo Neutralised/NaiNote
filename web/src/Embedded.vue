@@ -7,19 +7,42 @@ const props = defineProps<{
   count: number
   save: (edit: Intent) => Promise<boolean>
   block: Paragraph
-  client: Pick<Client, 'image'>
+  client: Pick<Client, 'image'> & Partial<Pick<Client, 'importImage'>>
+  pickImage?: (expected?: string) => Promise<import('./types').ImageSource | undefined>
+  writable: boolean
   busy: boolean
   pen: boolean
   width: number
   color: number
 }>()
 const emit = defineEmits<{ edit: []; drawing: [boolean] }>()
+const picker = ref<HTMLInputElement>()
+const failure = ref('')
+const restoring = ref(false)
+const revision = ref(0)
+async function restore(file?: File) {
+  const hash = props.block.style.source?.hash
+  if (!hash || restoring.value || !props.writable || (!file && !props.pickImage)) return
+  failure.value = ''
+  restoring.value = true
+  try {
+    const source = file
+      ? await props.client.importImage?.(file, hash)
+      : await props.pickImage?.(hash)
+    if (source?.hash === hash) revision.value++
+  } catch (e) {
+    failure.value = String(e)
+  } finally {
+    restoring.value = false
+    if (picker.value) picker.value.value = ''
+  }
+}
 const url = ref(''),
   canvas = ref<HTMLCanvasElement>(),
   missing = ref(false)
 watch(
-  () => props.block.style.source?.hash,
-  async (key, _, cleanup) => {
+  [() => props.block.style.source?.hash, revision],
+  async ([key], _, cleanup) => {
     if (!key) return
     let alive = true
     missing.value = false
@@ -101,7 +124,27 @@ onUnmounted(() => end(false))
         :alt="block.text"
         :style="{ width: block.style.widthRatio! * 100 + '%' }"
         @error="missing = true"
-      /><small v-if="missing">图片原件不可用</small>
+      />
+      <div v-if="missing">
+        <small>图片原件不可用</small>
+        <button
+          v-if="writable"
+          :disabled="busy || restoring"
+          @click="pickImage ? restore() : picker?.click()"
+        >
+          补回原图
+        </button>
+        <input
+          v-if="!pickImage && writable"
+          hidden
+          ref="picker"
+          type="file"
+          accept="image/png,image/jpeg,image/webp"
+          aria-label="补回图片原件"
+          @change="restore(picker?.files?.[0])"
+        />
+        <small v-if="failure" role="alert">{{ failure }}</small>
+      </div>
       <figcaption>{{ block.text }}</figcaption>
     </figure>
     <canvas

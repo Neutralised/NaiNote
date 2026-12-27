@@ -20,8 +20,16 @@ import {
   type CachedStroke,
   type PageSpace,
 } from './ink'
+import { openExternal } from './links'
 import { render, renderCrop, type Link, type Pdf } from './pdf'
 
+async function followLink(target: string) {
+  try {
+    await openExternal(target)
+  } catch {
+    window.alert('无法打开链接，请检查系统默认应用')
+  }
+}
 const props = defineProps<{
   page: Sheet
   pdf?: Pdf
@@ -735,12 +743,13 @@ function finish(e: PointerEvent) {
         @lostpointercapture="cancel"
         @pointercancel="cancel"
       />
-      <template v-if="tool === 'read' || disabled">
+      <template v-if="tool === 'read'">
         <template v-for="(link, i) in links" :key="i">
           <a
             v-if="typeof link.target === 'string'"
             :style="link.style"
             :href="link.target"
+            @click.prevent="followLink(link.target)"
             target="_blank"
             rel="noopener noreferrer"
             aria-label="打开链接"

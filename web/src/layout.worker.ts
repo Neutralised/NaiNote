@@ -1,3 +1,4 @@
+import { externalLink } from './links'
 import PDFDocument from 'pdfkit'
 import svgToPdf from '@pdfmake/svg-to-pdfkit'
 import { codeStyle as code, highlightCode } from './markdown/code'
@@ -59,6 +60,7 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer
   }
   function text(value: string, attrs: Attributes = {}) {
     doc.fontSize(size)
+    const link = externalLink(attrs.link)
     let run = '',
       length = 0
     function commit() {
@@ -85,6 +87,7 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer
               oblique: !!attrs.italic,
               fill: true,
               stroke: !!attrs.bold || heading,
+              link,
               underline: !!attrs.link,
               strike: !!attrs.strikethrough,
             })

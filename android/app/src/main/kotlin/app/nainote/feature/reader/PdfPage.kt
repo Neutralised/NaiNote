@@ -36,9 +36,18 @@ internal suspend fun OpenPdf.linkAt(page: Page, x: Float, y: Float): PdfLink? = 
     if (target in 0 until count) return@read PdfLink.Destination(target)
     val end = bytes.indexOf(0)
     if (end <= 0) return@read null
-    val uri = bytes.decodeToString(0, end).toUri()
-    if (uri.scheme?.lowercase() in setOf("https", "http") && !uri.host.isNullOrBlank()) PdfLink.Web(uri)
-    else null
+    externalUri(bytes.decodeToString(0, end))?.let { PdfLink.Web(it) }
+}
+
+internal fun externalUri(value: String): Uri? {
+    if (value.any { it.isWhitespace() || it.isISOControl() || it == '\\' } ||
+        value.contains("%0a", true) || value.contains("%0d", true)) return null
+    val uri = value.toUri().normalizeScheme()
+    return when (uri.scheme) {
+        "http", "https" -> uri.takeIf { !it.host.isNullOrBlank() && it.userInfo == null }
+        "mailto" -> uri.takeIf { !it.schemeSpecificPart.substringBefore('?').isBlank() }
+        else -> null
+    }
 }
 
 internal suspend fun OpenPdf.renderPage(page: Page, widthPx: Int): RenderedPage = read(page.source.pageIndex) { handle, g ->

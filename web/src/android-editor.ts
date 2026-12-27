@@ -4,7 +4,8 @@ import type { Paragraph, Intent, ImageSource } from './types'
 
 declare const NativeEditor: {
   send(owner: string, version: string, action: string): void
-  pick(owner: string): void
+  pick(owner: string, expected: string): void
+  launch(owner: string, url: string): void
   dirty(owner: string, value: boolean): void
   ready(): void
   flushed(saved: boolean): void
@@ -34,11 +35,11 @@ function send(owner: string, action: Intent, v: number[]) {
     NativeEditor.send(owner, JSON.stringify(v), JSON.stringify(action))
   })
 }
-function pickImage(owner: string) {
+function pickImage(owner: string, expected = '') {
   if (picked) return Promise.resolve(undefined)
   return new Promise<ImageSource | undefined>((resolve) => {
     picked = resolve
-    NativeEditor.pick(owner)
+    NativeEditor.pick(owner, expected)
   })
 }
 const chapterId = ref('')
@@ -88,7 +89,8 @@ Object.assign(window, {
                 client,
                 writable: true,
                 send: (action: Intent, version: number[]) => send(owner, action, version),
-                pickImage: () => pickImage(owner),
+                pickImage: (expected?: string) => pickImage(owner, expected),
+                launch: (url: string) => NativeEditor.launch(owner, url),
                 busy: busy.value,
                 error: error.value,
                 ...brush.value,

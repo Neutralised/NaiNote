@@ -79,8 +79,11 @@ impl Store {
         }
         Ok(data)
     }
-    pub fn import_image(&self, data: &[u8]) -> Result<String> {
+    pub fn import_image(&self, data: &[u8], expected: Option<&str>) -> Result<String> {
         let source = note_client::ImageSource::inspect(data)?;
+        if expected.is_some_and(|key| key != source.hash) {
+            return Err("所选图片与原件不一致".into());
+        }
         self.publish(&source.hash, data, true)?;
         Ok(serde_json::to_string(&source)?)
     }
@@ -372,13 +375,17 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let host = Store::open(folder.path().into()).unwrap();
         let bytes = include_bytes!("../icons/icon.png");
-        let source: Value = serde_json::from_str(&host.import_image(bytes).unwrap()).unwrap();
+        let source: Value = serde_json::from_str(&host.import_image(bytes, None).unwrap()).unwrap();
         let key = source["hash"].as_str().unwrap();
         drop(host);
         let host = Store::open(folder.path().into()).unwrap();
         assert_eq!(host.image(key).unwrap(), bytes);
         std::fs::write(folder.path().join(key), b"broken").unwrap();
         assert!(host.image(key).is_err());
+        assert!(host.import_image(bytes, Some(&"0".repeat(64))).is_err());
+        assert!(host.image(key).is_err());
+        host.import_image(bytes, Some(key)).unwrap();
+        assert_eq!(host.image(key).unwrap(), bytes);
     }
 
     #[test]

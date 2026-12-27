@@ -129,7 +129,7 @@ export function catalog(headers: Header[], items: DirectoryItem[]): Entry[] {
 export interface Client {
   storeLayout(pdf: ArrayBuffer): Promise<string>
   layoutAsset(key: string): Promise<ArrayBuffer>
-  importImage(file: File): Promise<ImageSource>
+  importImage(file: File, expected?: string): Promise<ImageSource>
   image(key: string): Promise<ArrayBuffer>
   change(action: Change): Promise<void>
   list(): Promise<Entry[]>

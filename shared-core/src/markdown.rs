@@ -520,6 +520,15 @@ fn fingerprint(blocks: &[Block]) -> Result<crate::AssetHash> {
     if blocks.iter().any(|block| block.kind == "codeBlock") {
         hash.update(b"code-layout:1\n");
     }
+    if blocks.iter().any(|b| {
+        b.spans.iter().any(|s| {
+            s.attrs["link"]
+                .as_str()
+                .is_some_and(|url| !url.starts_with('#'))
+        })
+    }) {
+        hash.update(b"link-layout:1\n");
+    }
     for block in blocks {
         let spans = block
             .spans

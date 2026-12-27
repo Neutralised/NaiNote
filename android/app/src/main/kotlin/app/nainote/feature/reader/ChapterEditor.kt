@@ -36,6 +36,8 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
     private var onFlush: ((Boolean) -> Unit)? = null
     private var history: Pair<Boolean, Boolean>? = null
     private var brush: BlockBrush? = null
+    var expectedImage: String? = null
+        private set
     private var authorizedImage: JSONObject? = null
     private var choose: (() -> Unit)? = null
     private var sentVersion: ByteArray? = null
@@ -60,6 +62,7 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
     fun bind(section: MarkdownSection) {
         if (section.unitId == id) return
         choose = null
+        expectedImage = null
         authorizedImage = null
         id = section.unitId
         focusWhenReady = true
@@ -107,7 +110,8 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
         js("chapter(${JSONObject.quote(id)},${reader.version.contentToString()},$reload,$ack,$focus,$delta)")
     }
     fun picked(source: JSONObject?) {
-        authorizedImage = source
+        authorizedImage = source.takeIf { expectedImage == null }
+        expectedImage = null
         js("imagePicked($source)")
     }
     private inner class Bridge {
@@ -126,7 +130,15 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
             onFlush = null
             done?.invoke(saved)
         }
-        @JavascriptInterface fun pick(owner: String) = ui { if (owner == id) choose?.invoke() ?: picked(null) }
+        @JavascriptInterface fun pick(owner: String, expected: String) = ui {
+            if (owner == id) {
+                expectedImage = expected.ifEmpty { null }
+                choose?.invoke() ?: picked(null)
+            }
+        }
+        @JavascriptInterface fun launch(owner: String, url: String) = ui {
+            if (owner == id && view.isAttachedToWindow) externalUri(url)?.let { openExternal(view.context, it) }
+        }
         @JavascriptInterface fun send(owner: String, version: String, json: String) {
             val action = JSONObject(json).put("id", owner)
             val op = action.getString("op")
@@ -168,10 +180,11 @@ internal fun EditorSurface(actions: Chapters, section: MarkdownSection) {
         val editor = actions.editor?.takeIf { it.id == id } ?: return@rememberLauncherForActivityResult
         if (uri == null) editor.picked(null) else scope.launch {
             try {
-                val image = withContext(Dispatchers.IO) { importImage(context.applicationContext, uri) }
+                val expected = editor.expectedImage
+                val image = withContext(Dispatchers.IO) { importImage(context.applicationContext, uri, expected) }
                 if (editor.id == id) editor.picked(image)
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { editor.picked(null); actions.report(e.message ?: "图片无法导入") }
+            catch (e: Exception) { if (editor.id == id) { editor.picked(null); actions.report(e.message ?: "图片无法导入") } }
         }
     }
     val brush = LocalBlockBrush.current

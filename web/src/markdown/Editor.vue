@@ -20,11 +20,13 @@ import {
   CodeXml,
   TextCursorInput,
 } from 'lucide-vue-next'
+import { externalLink, openExternal } from '../links'
 import Embedded from '../Embedded.vue'
 import { atomic, project, locate, visibleOffset, splice, type Selection } from './document'
 import { instant, source, type Surface } from './surface'
 const props = defineProps<{
-  pickImage?: () => Promise<import('../types').ImageSource | undefined>
+  launch?: (url: string) => void
+  pickImage?: (expected?: string) => Promise<import('../types').ImageSource | undefined>
   blocks: Paragraph[]
   version: number[]
   writable: boolean
@@ -198,6 +200,7 @@ async function switchMode(next: boolean) {
   if (mode.value === next || !(await flush()) || !editor) return
   const sel = editor.selection(),
     pos = editor.caretTop()
+  selectedLink.value = ''
   mode.value = next
   mount(sel, true)
   await nextTick()
@@ -233,6 +236,21 @@ async function paragraph(prefix: string) {
   editor.insert(start, start + n, prefix, { anchor: pos, head: pos })
   editor.focus()
   void flush()
+}
+const selectedLink = ref('')
+function selectLink(event: MouseEvent) {
+  const link = (event.target as HTMLElement).closest<HTMLElement>('.link[title]')
+  selectedLink.value = externalLink(link?.title) ?? ''
+}
+async function launchLink() {
+  const url = selectedLink.value
+  selectedLink.value = ''
+  try {
+    if (props.launch) props.launch(url)
+    else await openExternal(url)
+  } catch {
+    issue.value = '无法打开链接，请检查系统默认应用'
+  }
 }
 const field = ref<HTMLInputElement>(),
   draft = ref(''),
@@ -391,6 +409,10 @@ defineExpose({ flush, focus: () => editor?.focus() })
         <TextCursorInput v-if="mode" /><CodeXml v-else />{{ mode ? '即时编辑' : '源码' }}
       </button>
     </div>
+    <div v-if="selectedLink" class="selected-link">
+      <span>{{ selectedLink }}</span><button @click="launchLink">打开链接</button>
+      <button @click="selectedLink = ''">关闭</button>
+    </div>
     <form
       v-if="target !== undefined"
       @submit.prevent="confirmField"
@@ -411,12 +433,16 @@ defineExpose({ flush, focus: () => editor?.focus() })
       @paste.capture="flush"
       class="editing-area"
       ref="host"
+      @click.capture="selectLink"
+      @keydown="selectedLink = ''"
       @click.self="editor?.focus()"
       @focusout="flush"
     />
     <div role="alert" v-if="issue">{{ issue }} <button @click="flush">重试保存批注</button></div>
     <Teleport v-for="{ i, b, el } in embeds" :key="b.id!" :to="el">
       <Embedded
+        :pick-image="pickImage"
+        :writable="writable"
         :index="i"
         :count="blocks.length"
         :client="client"
@@ -433,6 +459,27 @@ defineExpose({ flush, focus: () => editor?.focus() })
   </section>
 </template>
 <style>
+.md .selected-link {
+  position: sticky;
+  top: 44px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: #edf6f3;
+  font-size: 14px;
+}
+.md .selected-link span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  max-height: 5em;
+  overflow: auto;
+}
+.md .selected-link button {
+  color: #00685c;
+}
 .md {
   font:
     16px/1.75 system-ui,

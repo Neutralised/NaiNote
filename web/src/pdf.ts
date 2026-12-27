@@ -1,4 +1,5 @@
 import { AnnotationMode, GlobalWorkerOptions, getDocument, type PDFDocumentProxy, type PDFPageProxy } from 'pdfjs-dist'
+import { externalLink } from './links'
 import worker from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import type { Source } from './types'
 GlobalWorkerOptions.workerSrc = worker
@@ -55,7 +56,8 @@ export async function render(
       continue
     }
     let target: number | string
-    if (a.url && /^https?:\/\//i.test(a.url)) target = a.url
+    const url = externalLink(a.url)
+    if (url) target = url
     else {
       const dest = typeof a.dest === 'string' ? await pdf.getDestination(a.dest) : a.dest
       if (!dest?.length) continue

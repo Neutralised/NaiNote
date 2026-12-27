@@ -1324,3 +1324,43 @@ test('UTF-8 Markdown import is atomic and does not fetch external images', async
   await expect(page.getByLabel('即时编辑正文')).toContainText('https://example.org/x.png')
   expect(requests).toEqual([])
 })
+
+test('Markdown opens only explicit external links and preserves them on the fixed PDF', async ({page}) => {
+  await page.goto('/')
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+  await page.locator('input[type=file]').setInputFiles({name:'链接.md', mimeType:'text/markdown', buffer:Buffer.from('[讲义](https://example.org/notes) [不允许](javascript:alert)')})
+  await page.locator('.md .link').first().click()
+  await expect(page.getByRole('button',{name:'打开链接'})).toBeVisible()
+  await page.evaluate(()=>{ window.open = url => {document.body.dataset.open=String(url);return null} })
+  await page.getByRole('button',{name:'打开链接'}).click()
+  await expect(page.locator('body')).toHaveAttribute('data-open','https://example.org/notes')
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
+  await expect(page.locator('.fixed-page a')).toHaveCount(0)
+  await page.getByTitle('阅读与链接',{exact:true}).click()
+  await expect(page.locator('.fixed-page a').first()).toHaveAttribute('href','https://example.org/notes')
+  await expect(page.locator('.fixed-page a:not([href="https://example.org/notes"])')).toHaveCount(0)
+})
+
+test('missing image repair rejects different bytes and retains the original block',async({page})=>{
+  await blank(page)
+  await page.getByText('＋ 页后批注').click()
+  const original={name:'sample.png',mimeType:'image/png',buffer:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64')}
+  await page.getByLabel('图片原件',{exact:true}).setInputFiles(original)
+  await expect(page.locator('figure img')).toBeVisible()
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page')).toBeVisible()
+  await page.evaluate(async()=>{
+    const db=await new Promise<IDBDatabase>(resolve=>{const r=indexedDB.open('nainote:local');r.onsuccess=()=>resolve(r.result)})
+    const tx=db.transaction('assets','readwrite'), cursor=tx.objectStore('assets').openCursor()
+    cursor.onsuccess=()=>{const c=cursor.result;if(!c)return;if(String(c.key).length===64)c.delete();c.continue()}
+    await new Promise<void>(resolve=>{tx.oncomplete=()=>resolve()});db.close()
+  })
+  await page.getByText('编辑 Markdown',{exact:true}).click()
+  const picker=page.getByLabel('补回图片原件')
+  await picker.setInputFiles(resolve('src-tauri/icons/icon.png'))
+  await expect(page.getByText(/所选图片与原件不一致/)).toBeVisible()
+  await picker.setInputFiles(original)
+  await expect(page.locator('figure img')).toBeVisible()
+  await expect(page.locator('figure')).toHaveCount(1)
+})

@@ -540,7 +540,7 @@ const paperProps = computed(() => ({
   readerEl: reader.value,
   disabled: disabled.value,
   canStart,
-  tool: tool.value,
+  tool: writable.value ? tool.value : 'read',
   beginErase,
   onDrawing: (value: boolean) => (writing.value = value),
   onPen: pen,

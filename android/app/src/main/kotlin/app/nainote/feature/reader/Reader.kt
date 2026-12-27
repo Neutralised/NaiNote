@@ -340,6 +340,18 @@ private fun ZoomReset(zoom: PageZoom) {
 
 private data class Detail(val window: PdfWindow, val image: ImageBitmap)
 
+internal fun openExternal(context: android.content.Context, uri: android.net.Uri) {
+    try {
+        val intent = if (uri.scheme == "mailto") Intent(Intent.ACTION_SENDTO, uri)
+            else Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
+        context.startActivity(intent)
+    } catch (_: ActivityNotFoundException) {
+        Toast.makeText(context, "没有可打开此链接的应用", Toast.LENGTH_SHORT).show()
+    } catch (_: SecurityException) {
+        Toast.makeText(context, "系统拒绝打开此链接", Toast.LENGTH_SHORT).show()
+    }
+}
+
 @OptIn(FlowPreview::class)
 @Composable
 private fun PageImage(pdf: OpenPdf, reads: PdfReads, page: Page, zoom: PageZoom, ordinal: Int,
@@ -366,11 +378,7 @@ private fun PageImage(pdf: OpenPdf, reads: PdfReads, page: Page, zoom: PageZoom,
                     reads.run({ Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }) {
                         when (val link = pdf.linkAt(page, x, y)) {
                             is PdfLink.Destination -> onNavigate(link.index)
-                            is PdfLink.Web -> try {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, link.uri).addCategory(Intent.CATEGORY_BROWSABLE))
-                            } catch (_: ActivityNotFoundException) {
-                                Toast.makeText(context, "没有可打开此链接的浏览器", Toast.LENGTH_SHORT).show()
-                            }
+                            is PdfLink.Web -> openExternal(context, link.uri)
                             null -> Unit
                         }
                     }

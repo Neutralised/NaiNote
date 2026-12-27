@@ -47,24 +47,47 @@ internal class OpenPdf(private val handle: Long) {
     private var closed = false
     private val warnings = mutableSetOf<Int>()
 
+    // The JNI reader owns one FPDF_PAGE. Keep its parsed paths for zoom/pan,
+    // never a second page or a zoom-level bitmap cache. All access holds engine.
+    private var loaded = -1
+    private val geometry = FloatArray(8)
+
+    private fun unload() {
+        if (loaded == -1) return
+        Pdfium.unload(handle)
+        loaded = -1
+    }
+
     suspend fun close() = engine.withLock {
-        if (!closed) Pdfium.close(handle)
+        if (closed) return@withLock
+        unload()
+        Pdfium.close(handle)
         closed = true
     }
 
-    suspend fun <T> read(index: Int, block: (Long, FloatArray) -> T): T = withContext(Dispatchers.IO) {
+    suspend fun releasePage(index: Int) = withContext(NonCancellable + Dispatchers.IO) {
+        engine.withLock { if (loaded == index) unload() }
+    }
+
+    suspend fun <T> read(index: Int, retain: Boolean = false, block: (Long, FloatArray) -> T): T = withContext(Dispatchers.IO) {
         engine.withLock {
             ensureActive()
             if (closed || index !in 0 until count) throw IOException("PDF page unavailable")
-            val geometry = FloatArray(8)
-            Pdfium.load(handle, index, geometry)
-            try {
+            val reuse = loaded == index
+            if (!reuse) {
+                unload()
+                Pdfium.load(handle, index, geometry)
+                loaded = index
                 // PDFium may synthesize appearances after a page was first loaded.
                 if (geometry[7] != 0f) warnings.add(index)
                 if (index in warnings) geometry[7] = 1f
-                block(handle, geometry)
+            }
+            var keep = false
+            try {
+                ensureActive() // Parsing a complex page may outlast the requested viewport.
+                block(handle, geometry).also { keep = retain || reuse }
             } finally {
-                Pdfium.unload(handle)
+                if (!keep) unload()
             }
         }
     }

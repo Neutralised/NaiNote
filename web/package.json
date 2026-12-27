@@ -22,8 +22,11 @@
   "dependencies": {
     "@codemirror/commands": "^6.11.2",
     "@codemirror/lang-markdown": "^6.5.3",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/legacy-modes": "^6.5.5",
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.44.5",
+    "@expo-google-fonts/noto-emoji": "^0.4.8",
     "@expo-google-fonts/noto-sans-sc": "0.4.4",
     "@expo-google-fonts/roboto-mono": "^0.4.2",
     "@lezer/cpp": "^1.1.6",
@@ -36,7 +39,7 @@
     "idb": "^8.0.4",
     "lucide-vue-next": "^1.0.0",
     "mathjax-full": "3.2.2",
-    "pdfjs-dist": "^5.4.624",
+    "pdfjs-dist": "^6.5.438",
     "pdfkit": "0.21.0",
     "vue": "^3.5.48"
   },

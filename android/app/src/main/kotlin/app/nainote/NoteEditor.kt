@@ -20,16 +20,18 @@ import app.nainote.feature.ink.InkToolbar
 import app.nainote.feature.ink.InkTools
 import app.nainote.feature.ink.PenRouter
 import app.nainote.feature.ink.rememberInkPalette
-import app.nainote.feature.reader.NoteView
 import app.nainote.data.pdf.OpenPdf
 import app.nainote.feature.reader.PageManagerPanel
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import app.nainote.feature.reader.MarkdownSection
+import app.nainote.feature.reader.title
 import app.nainote.feature.reader.Chapters
 import app.nainote.feature.reader.LocalChapters
 import app.nainote.feature.reader.LocalBlockBrush
 import app.nainote.feature.reader.BlockBrush
 import app.nainote.feature.reader.Reader
 import app.nainote.feature.reader.WritingPage
-import kotlinx.coroutines.launch
 import java.io.File
 
 @Composable
@@ -41,7 +43,6 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
     val palette = rememberInkPalette()
     val currentDoc = reader.document
     val listState = rememberLazyListState()
-    val scope = rememberCoroutineScope()
     val thumbCache = remember(reader, pdfRevision) { LruCache<String, Bitmap>(24) }
     var openPdf by remember(reader, pdfRevision) { mutableStateOf<OpenPdf?>(null) }
     var showPages by rememberSaveable { mutableStateOf(false) }
@@ -55,22 +56,47 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
         if (index >= 0) listState.scrollToItem(index)
         if (chapters.focus == id) chapters.focus = null
     }
-    val scrollToSheet: (NoteView, Int) -> Unit = { doc, sheetIndex ->
-        val sheet = doc.sheets.getOrNull(sheetIndex)
-        val itemIndex = if (sheet != null) chapters.display(doc).indexOfFirst { it.unitId == sheet.unitId } else -1
-        if (itemIndex >= 0) scope.launch { listState.scrollToItem(itemIndex) }
-    }
     val pageError: (String) -> Unit = { report("页面操作失败 · $it") }
-    val addBlank: () -> Unit = {
-        reader.editPage(PageOp.AddBlank, onError = pageError) { updated ->
-            scrollToSheet(updated, updated.sheets.lastIndex)
-            report("已追加第 ${updated.sheets.size} 页")
-        }
+    var adding by remember(reader) { mutableStateOf(false) }
+    val choosePage: () -> Unit = { adding = true }
+    if (adding && currentDoc != null) {
+        var after by remember { mutableStateOf<String?>(null) }
+        val units = remember(currentDoc) { currentDoc.visible.filterNot { it is MarkdownSection && it.content == null } }
+        val numbers = chapters.display(currentDoc, true).filterIsInstance<WritingPage>().mapIndexed { i, p -> p.unitId to i+1 }.toMap()
+        fun insert(markdown: Boolean) { adding = false; chapters.addPage(after, markdown) }
+        AlertDialog(onDismissRequest = { adding = false }, title = { Text("添加页面") }, text = {
+            Column {
+                Text("插入位置")
+                LazyColumn(Modifier.heightIn(max = 240.dp)) {
+                    item { TextButton(onClick = { after = null }) { Text(if (after == null) "✓ 文末" else "文末") } }
+                    itemsIndexed(units, key = { _, unit -> unit.unitId }) { _, unit ->
+                        val label = if (unit is MarkdownSection) {
+                            val first = unit.sheets.firstNotNullOfOrNull { numbers[it.unitId] }
+                            val last = unit.sheets.asReversed().firstNotNullOfOrNull { numbers[it.unitId] }
+                            val range = when {
+                                first == null -> "尚未排版"
+                                first == last -> "第 $first 页"
+                                else -> "第 $first–$last 页"
+                            }
+                            "$range · " + (if (unit.standalone) "Markdown 页面" else "批注") + " ${unit.title().take(16)} · 整章之后"
+                        } else "第 ${numbers[unit.unitId]} 页之后"
+                        TextButton(onClick = { after = unit.unitId }) { Text((if (after == unit.unitId) "✓ " else "") + label) }
+                    }
+                }
+            }
+        }, confirmButton = {
+            Row {
+                TextButton(onClick = { insert(false) }) { Text("纯手写页") }
+                TextButton(onClick = { insert(true) }) { Text("Markdown 页面") }
+            }
+        }, dismissButton = { TextButton(onClick = { adding = false }) { Text("取消") } })
     }
     val rotatePage: (WritingPage) -> Unit = { page ->
         val next = (page.space.degrees + 90) % 360
-        reader.editPage(PageOp.Rotate(page.unitId, next), onError = pageError) {
-            report("已旋转至 ${next}°")
+        chapters.finish {
+            reader.editPage(PageOp.Rotate(page.unitId, next), onError = pageError) {
+                report("已旋转至 ${next}°")
+            }
         }
     }
 
@@ -79,13 +105,13 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
         palette = palette,
         session = session,
         onHistory = { id, action ->
-            val index = currentDoc?.sheets?.indexOfFirst { it.unitId == id } ?: -1
+            val index = currentDoc?.let { chapters.display(it, true).filterIsInstance<WritingPage>() }?.indexOfFirst { it.unitId == id } ?: -1
             report(if (index >= 0) "第 ${index + 1} 页 · $action" else action)
         },
         select = select,
         pageBusy = reader.pageBusy || chapters.pending.isNotEmpty() || chapters.switching,
         pagesOpen = showPages,
-        onAddBlank = if (currentDoc != null) addBlank else null,
+        onAddPage = if (currentDoc != null) choosePage else null,
         onManagePages = if (currentDoc != null) { { showPages = !showPages } } else null,
     )
     Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
@@ -119,7 +145,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
                 listState = listState,
                 busy = busy,
                 onRotate = rotatePage,
-                onAddBlank = addBlank,
+                onAddPage = choosePage,
                 onOpenPages = { showPages = true },
                 onPdfChanged = { openPdf = it },
                 pdfRevision = pdfRevision,
@@ -137,24 +163,29 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
                     pdf = openPdf,
                     ink = session,
                     cache = thumbCache,
-                    busy = busy,
-                    onJump = { idx -> scrollToSheet(currentDoc, idx) },
-                    onAddBlank = addBlank,
+                    busy = busy || chapters.locked,
+                    chapters = chapters,
+                    onJump = { id -> chapters.jump(currentDoc, id) },
+                    onAddPage = choosePage,
                     onRotate = rotatePage,
                     onMove = { page, to ->
-                        reader.editPage(PageOp.Move(page.unitId, to), onError = pageError) { updated ->
-                            scrollToSheet(updated, to)
-                            report("已移动至第 ${to + 1} 页")
+                        chapters.finish { reader.editPage(PageOp.Move(page.unitId, to), onError = pageError) { updated ->
+                            chapters.jump(updated, page.unitId)
+                            report("已移动") }
                         }
                     },
                     onDelete = { page ->
-                        reader.editPage(PageOp.Delete(page.unitId), onError = pageError) {
-                            report("已移入已删除页面")
+                        chapters.finish {
+                            reader.editPage(PageOp.Delete(page.unitId), onError = pageError) {
+                                report("已移入已删除页面")
+                            }
                         }
                     },
                     onRestore = { page ->
-                        reader.editPage(PageOp.Restore(page.unitId), onError = pageError) {
-                            report("已恢复页面")
+                        chapters.finish {
+                            reader.editPage(PageOp.Restore(page.unitId), onError = pageError) {
+                                report("已恢复页面")
+                            }
                         }
                     },
                     onClose = { showPages = false },

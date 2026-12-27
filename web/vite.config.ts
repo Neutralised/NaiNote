@@ -1,7 +1,7 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { resolve } from 'node:path'
-import { cpSync, mkdirSync, readFileSync } from 'node:fs'
+import { cpSync, rmSync, mkdirSync, readFileSync } from 'node:fs'
 const resources = ['cmaps', 'standard_fonts', 'wasm', 'iccs']
 export default defineConfig(({ mode }) => ({
   publicDir: mode === 'android' ? false : 'public',
@@ -15,6 +15,11 @@ export default defineConfig(({ mode }) => ({
           fileName: 'RobotoMono-OFL.txt',
           source: readFileSync('node_modules/@expo-google-fonts/roboto-mono/LICENSE_FONT'),
         })
+        this.emitFile({
+          type: 'asset',
+          fileName: 'NotoEmoji-OFL.txt',
+          source: readFileSync('node_modules/@expo-google-fonts/noto-emoji/LICENSE_FONT'),
+        })
         if (mode === 'android') {
           this.emitFile({
             type: 'asset',
@@ -23,6 +28,7 @@ export default defineConfig(({ mode }) => ({
           })
           return
         }
+        rmSync('public/pdf', { recursive: true, force: true })
         mkdirSync('public/pdf', { recursive: true })
         cpSync(
           'node_modules/@expo-google-fonts/noto-sans-sc/LICENSE_FONT',

@@ -141,7 +141,7 @@ internal fun ChapterLayout(root: File, blocks: JSONArray, done: (String, Int, In
     if (cancel != null) Dialog(onDismissRequest = cancel) {
         Surface {
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, modifier = Modifier.padding(16.dp)) {
-                Text("正在保存批注修改…", Modifier.weight(1f))
+                Text("正在保存 Markdown 修改…", Modifier.weight(1f))
                 TextButton(onClick = cancel) { Text("取消") }
             }
         }

@@ -113,6 +113,48 @@ fn page(group: &[LoroMap], index: u32, layout: &Layout, with_ink: bool) -> Resul
     })
 }
 
+/// Top-level document order. `None` denotes an ordinary page; `Some([])` an
+/// unpublished chapter. Keep surplus slots addressable for ink undo/redo. The
+/// reader shows a surplus slot only while its live ink has a visible stroke.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct ReadingUnit {
+    pub id: Uuid,
+    pub deleted: bool,
+    pub sheets: Option<Vec<Uuid>>,
+}
+
+impl NoteDoc {
+    /// Structural metadata only. Do not decode a chapter's text or stroke paths.
+    pub fn reading_order(&self) -> Result<Vec<ReadingUnit>> {
+        let mut order = Vec::new();
+        for item in schema::maps(&self.replica().raw_doc().get_movable_list("units")) {
+            let unit = item?;
+            let masks = schema::child_map(&unit, "hiddenBy")?;
+            if masks.get("init").is_some() {
+                continue;
+            }
+            let deleted = !masks.is_empty();
+            let sheets = if unit.get("layers").is_some() {
+                let mut ids = Vec::new();
+                if !deleted && publication(&unit)?.is_some() {
+                    for group in groups(&unit)?.values() {
+                        ids.push(schema::id(&group[0], "unitId")?);
+                    }
+                }
+                Some(ids)
+            } else {
+                None
+            };
+            order.push(ReadingUnit {
+                id: schema::id(&unit, "unitId")?,
+                deleted,
+                sheets,
+            });
+        }
+        Ok(order)
+    }
+}
+
 type WritingTarget = (Vec<LoroMap>, Option<(u32, Layout)>);
 
 impl NoteDoc {
@@ -126,6 +168,23 @@ impl NoteDoc {
             .into_iter()
             .map(|(i, g)| page(&g, i, &layout, with_ink))
             .collect()
+    }
+    /// Decode only the cover ink for an on-screen deleted item. Hidden creation
+    /// markers are not deletions, even when another replica also deleted it.
+    pub fn deleted_cover(&self, id: Uuid) -> Result<Page> {
+        let unit = self.unit(id)?;
+        let masks = schema::child_map(&unit, "hiddenBy")?;
+        if masks.is_empty() || masks.get("init").is_some() {
+            return Err(Error::Invalid("page is not deleted"));
+        }
+        let Some(layout) = publication(&unit)? else {
+            return self.page_view(id);
+        };
+        let groups = groups(&unit)?;
+        let first = groups
+            .get(&0)
+            .ok_or(Error::Invalid("missing first layer"))?;
+        page(first, 0, &layout, true)
     }
     /// Clearing a surplus sheet is one undoable erasure. Concurrent new strokes survive.
     pub fn clear_overflow(&mut self, id: Uuid) -> Result<Vec<crate::InkUpdate>> {

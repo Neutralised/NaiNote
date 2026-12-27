@@ -1,5 +1,6 @@
 export type ImageSource = { hash: string; width: number; height: number }
 export type Chapter = {
+  standalone: boolean
   layout: { hash: string; sourceHash: string; count: number } | null
   sourceHash: string
   sheets: Sheet[]
@@ -10,6 +11,7 @@ export type Chapter = {
   blocks: Paragraph[]
 }
 export type Paragraph = {
+  emoji?: boolean
   id: string | null
   text: string
   kind: string
@@ -18,6 +20,9 @@ export type Paragraph = {
   syntax?: string
   style: {
     type?: string
+    cells?: [number, number][]
+    align?: ('left' | 'center' | 'right')[]
+    marks?: [number, number, string, string | boolean][]
     language?: string
     height?: number
     source?: ImageSource
@@ -28,6 +33,7 @@ export type Paragraph = {
     start?: number
     depth?: number
   }
+  continuation?: string
   delimiters?: [number, string][]
   spans: {
     start: number
@@ -68,7 +74,8 @@ type Paper = {
 }
 export type Sheet = Paper & { ink: Ink[] }
 export type DeletedSheet = Paper & { strokes: number }
-export type View = {
+type Order = { order: { id: string; deleted: boolean; sheets: string[] | null }[] }
+export type View = Order & {
   sections: Chapter[]
   entry: Header
   pages: Sheet[]
@@ -76,24 +83,31 @@ export type View = {
   undo: boolean
   redo: boolean
 }
-export type EditResult = Pick<View, 'entry' | 'undo' | 'redo'> & (
-  | { pages: (Paper & { ink?: Ink[] })[]; deleted: DeletedSheet[]; sections: Chapter[] }
-  | { page: string; appended: Ink }
-  | { changed: InkDelta[] }
-  | { added: Sheet }
-  | {
-      patch: Pick<Chapter, 'id' | 'sourceHash' | 'removed' | 'blocks'> & {
-        start: number
-        deleteCount: number
+export type EditResult = Pick<View, 'entry' | 'undo' | 'redo'> &
+  (
+    | (Order & {
+        pages: (Paper & { ink?: Ink[] })[]
+        deleted: DeletedSheet[]
+        sections?: Chapter[]
+      })
+    | { page: string; appended: Ink }
+    | { changed: InkDelta[] }
+    | (Order & { chapter: Chapter })
+    | (Order & { added: Sheet })
+    | {
+        patch: Pick<Chapter, 'id' | 'sourceHash' | 'removed' | 'blocks'> & {
+          start: number
+          deleteCount: number
+        }
       }
-    }
-  | { sections: Chapter[] }
-)
+    | (Order & { sections: Chapter[] })
+  )
 export type Source = { bounds: number[]; unit: number; rotation: number }
-export type Seed = { title: string; pages: Source[]; blankPages?: number }
+export type Seed = { title: string; pages: Source[]; blankPages?: number; markdown?: string }
 export type Edit =
   | { type: 'markdown'; version: number[]; edit: Intent }
-  | { type: 'add' | 'undo' | 'redo' }
+  | { type: 'add' | 'addMarkdown'; after: string | null }
+  | { type: 'undo' | 'redo' }
   | { type: 'rotate'; page: string; rotation: number }
   | { type: 'move'; page: string; to: number }
   | { type: 'deletePage' | 'clearOverflow'; page: string }
@@ -123,7 +137,7 @@ export function catalog(headers: Header[], items: DirectoryItem[]): Entry[] {
 export interface Client {
   storeLayout(pdf: ArrayBuffer): Promise<string>
   layoutAsset(key: string): Promise<ArrayBuffer>
-  importImage(file: File): Promise<ImageSource>
+  importImage(file: File, expected?: string): Promise<ImageSource>
   image(key: string): Promise<ArrayBuffer>
   change(action: Change): Promise<void>
   list(): Promise<Entry[]>

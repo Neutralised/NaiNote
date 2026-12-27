@@ -4,10 +4,12 @@ use crate::{Error, NoteDoc, NoteReplica, Result, Uuid, WireVersion, schema};
 use loro::{Container, LoroMap, LoroText, LoroValue, ToJson, ValueOrContainer, loro_value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use unicode_properties::UnicodeEmoji;
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Section {
+    pub standalone: bool,
     pub id: Uuid,
     pub after: Option<Uuid>,
     pub deleted: bool,
@@ -27,6 +29,8 @@ pub struct Block {
     /// Implicit paragraphs have no permanent ID until styled.
     pub id: Option<Uuid>,
     pub kind: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub emoji: bool,
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub syntax: Option<String>,
@@ -35,6 +39,9 @@ pub struct Block {
     pub spans: Vec<Span>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub delimiters: Vec<(usize, String)>,
+    /// Next item marker for immediate editing, never persisted or typeset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ink: Vec<Trace>,
 }
@@ -111,10 +118,6 @@ pub enum Edit {
     Restore {
         id: Uuid,
     },
-    Move {
-        id: Uuid,
-        after: Option<Uuid>,
-    },
     Write {
         id: Uuid,
         block: usize,
@@ -177,7 +180,7 @@ fn insert_embed(
     content: EmbedContent,
 ) -> Result<()> {
     let (hidden, _) = embed_marker(flow, blocks, pos, content)?;
-    let right = marker(flow, blocks, pos + 1, "paragraph", false)?;
+    let right = marker(flow, blocks, pos + 1, "paragraph", false, 0)?;
     schema::reveal(doc, hidden)?;
     right.delete("init")?;
     Ok(())
@@ -231,12 +234,12 @@ fn embed_marker(
 fn paragraph() -> LoroValue {
     loro_value!({"type":"paragraph","quoteDepth":0})
 }
-fn style(name: &str) -> Result<LoroValue> {
+fn style(name: &str, depth: i64) -> Result<LoroValue> {
     Ok(match name {
         "paragraph" => paragraph(),
         "quote" => loro_value!({"type":"paragraph","quoteDepth":1}),
         "bullet" | "ordered" | "task" => {
-            loro_value!({"type":"listItem","listKind":name,"depth":0,"start":1})
+            loro_value!({"type":"listItem","listKind":name,"depth":depth,"start":1})
         }
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
             loro_value!({"type":"heading","level":(name.as_bytes()[1]-b'0') as i64})
@@ -248,12 +251,40 @@ fn style(name: &str) -> Result<LoroValue> {
             if start < 0 {
                 return Err(Error::Invalid("ordered start"));
             }
-            loro_value!({"type":"listItem","listKind":"ordered","depth":0,"start":start})
+            loro_value!({"type":"listItem","listKind":"ordered","depth":depth,"start":start})
         }
         _ => return Err(Error::Invalid("paragraph style")),
     })
 }
-fn prefix(line: &str) -> (&str, &str, bool) {
+// Canonical list indentation is two spaces per level. Keep excessive or
+// ambiguous indentation as literal text instead of allocating an unbounded prefix.
+const MAX_DEPTH: usize = 64;
+fn prefix(line: &str) -> (&str, &str, bool, i64) {
+    let body = line.trim_start_matches([' ', '\t']);
+    let (kind, text, checked) = unindented(body);
+    if body.len() == line.len() {
+        return (kind, text, checked, 0);
+    }
+    if matches!(kind, "bullet" | "ordered" | "task") || kind.ends_with('.') {
+        let spaces: usize = line[..line.len() - body.len()]
+            .bytes()
+            .map(|c| if c == b'\t' { 2 } else { 1 })
+            .sum();
+        if spaces <= MAX_DEPTH * 2 && spaces.is_multiple_of(2) {
+            return (kind, text, checked, (spaces / 2) as i64);
+        }
+    }
+    ("paragraph", line, false, 0)
+}
+fn unindented(line: &str) -> (&str, &str, bool) {
+    if line.starts_with(['-', '*'])
+        && line
+            .bytes()
+            .all(|b| b == line.as_bytes()[0] || b.is_ascii_whitespace())
+        && line.bytes().filter(|c| *c == line.as_bytes()[0]).count() >= 3
+    {
+        return ("paragraph", line, false);
+    }
     for (token, kind) in [
         ("###### ", "h6"),
         ("##### ", "h5"),
@@ -286,7 +317,8 @@ fn record(blocks: &LoroMap, id: Uuid) -> Result<LoroMap> {
         _ => Err(Error::Invalid("block record")),
     }
 }
-mod source;
+mod presentation;
+pub(crate) mod source;
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub struct SourcePoint {
     pub block: usize,
@@ -298,11 +330,12 @@ fn marker(
     pos: usize,
     kind: &str,
     checked: bool,
+    depth: i64,
 ) -> Result<LoroMap> {
     let id = Uuid::now_v7().to_string();
     let block = blocks.insert_container(&id, LoroMap::new())?;
     block.insert("kind", "textBlock")?;
-    block.insert("style", style(kind)?)?;
+    block.insert("style", style(kind, depth)?)?;
     if checked {
         block.insert("checked", true)?;
     }
@@ -327,11 +360,13 @@ impl Projected {
             block: Block {
                 id,
                 kind: "textBlock".into(),
+                emoji: false,
                 text: String::new(),
                 syntax: None,
                 style: json!({"type":"paragraph","quoteDepth":0}),
                 checked: false,
                 delimiters: vec![],
+                continuation: None,
                 spans: vec![],
                 ink: vec![],
             },
@@ -423,6 +458,12 @@ fn project(unit: &LoroMap, mut removed: Option<&mut Vec<Removed>>) -> Result<Vec
                 } else {
                     match b.kind.as_str() {
                         "codeBlock" => {
+                            b.syntax = fields
+                                .as_map()
+                                .and_then(|m| m.get("fence"))
+                                .map(schema::string)
+                                .transpose()?
+                                .map(str::to_owned);
                             b.text = schema::child_text(&m, "code")?.to_string();
                             b.style = json!({"language":schema::string(&fields["language"])?});
                         }
@@ -511,8 +552,47 @@ fn project(unit: &LoroMap, mut removed: Option<&mut Vec<Removed>>) -> Result<Vec
         output.push(Projected::new(None, pos));
     }
     for p in &mut output {
+        p.block.emoji = p
+            .block
+            .text
+            .chars()
+            .any(|c| c == '\u{20e3}' || (!c.is_ascii() && c.is_emoji_char()));
         p.block.delimiters = p.block.delimiters();
+        p.block.continuation = p.block.list_marker(true);
     }
+    // Derive presentation after source delimiters. A rule remains editable source text.
+    for i in 0..output.len() {
+        let (before, rest) = output.split_at_mut(i);
+        let b = &mut rest[0].block;
+        if b.kind != "textBlock"
+            || b.style["type"] != "paragraph"
+            || b.style["quoteDepth"] != 0
+            || !b.spans.is_empty()
+        {
+            continue;
+        }
+        let line = b.text.trim_matches([' ', '\t']);
+        let Some(marker @ (b'-' | b'*' | b'_' | b'=')) = line.bytes().next() else {
+            continue;
+        };
+        if !line.bytes().all(|c| c == marker || c == b' ' || c == b'\t') {
+            continue;
+        }
+        if matches!(marker, b'-' | b'=')
+            && line.bytes().all(|c| c == marker)
+            && let Some(prev) = before.last_mut().map(|p| &mut p.block)
+            && prev.kind == "textBlock"
+            && prev.style["type"] == "paragraph"
+            && prev.style["quoteDepth"] == 0
+            && !prev.text.trim().is_empty()
+        {
+            prev.style = json!({"type":"heading","level":if marker==b'=' {1} else {2}});
+            b.style = json!({"type":"setext"});
+        } else if marker != b'=' && line.bytes().filter(|c| *c == marker).count() >= 3 {
+            b.style = json!({"type":"rule"});
+        }
+    }
+    presentation::derive(&mut output);
     Ok(output)
 }
 // Hash the typesetter's inputs, not editor identities or display-only previews.
@@ -523,6 +603,32 @@ fn fingerprint(blocks: &[Block]) -> Result<crate::AssetHash> {
     // Existing ink stays on the published PDF until the user confirms a reflow.
     if blocks.iter().any(|block| block.kind == "codeBlock") {
         hash.update(b"code-layout:1\n");
+        if blocks.iter().any(|b| {
+            b.kind == "codeBlock"
+                && matches!(
+                    b.style["language"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "kt" | "kotlin" | "kts"
+                )
+        }) {
+            hash.update(b"kotlin:1\n");
+        }
+    }
+    if blocks.iter().any(|b| {
+        b.spans.iter().any(|s| {
+            s.attrs["link"]
+                .as_str()
+                .is_some_and(|url| !url.starts_with('#'))
+        })
+    }) {
+        hash.update(b"link-layout:1\n");
+    }
+    if blocks.iter().any(|b| b.emoji) {
+        hash.update(b"emoji-layout:1\n");
     }
     for block in blocks {
         let spans = block
@@ -548,6 +654,9 @@ fn fingerprint(blocks: &[Block]) -> Result<crate::AssetHash> {
 impl NoteReplica {
     /// Ordered chapters for export and readers. Skip `deleted` entries for publication.
     pub fn markdown(&self) -> Result<Vec<Section>> {
+        self.project_sections(None)
+    }
+    fn project_sections(&self, only: Option<Uuid>) -> Result<Vec<Section>> {
         let mut sections = vec![];
         let mut after = None;
         for unit in schema::maps(&self.raw_doc().get_movable_list("units")) {
@@ -559,12 +668,16 @@ impl NoteReplica {
             let deleted = !masks.is_empty();
             let id = schema::id(&unit, "unitId")?;
             if schema::string(&unit.get_value()["kind"])? == "markdownSection" {
+                if only.is_some_and(|wanted| wanted != id) {
+                    continue;
+                }
                 let mut removed = vec![];
                 let blocks: Vec<_> = project(&unit, Some(&mut removed))?
                     .into_iter()
                     .map(|p| p.block)
                     .collect();
                 sections.push(Section {
+                    standalone: unit.get("role").is_some(),
                     source_hash: fingerprint(&blocks)?,
                     layout: crate::layout::publication(&unit)?,
                     id,
@@ -632,12 +745,19 @@ fn anchor(doc: &loro::LoroDoc, after: Option<Uuid>) -> Result<usize> {
     }
     Err(Error::Invalid("section anchor"))
 }
+pub(crate) fn page_position(doc: &loro::LoroDoc, after: Option<Uuid>) -> Result<usize> {
+    if after.is_none() {
+        return Ok(doc.get_movable_list("units").len());
+    }
+    anchor(doc, after)
+}
 fn insertion(doc: &loro::LoroDoc, after: Option<Uuid>) -> Result<usize> {
     let start = anchor(doc, after)?;
     let units = doc.get_movable_list("units");
     for (i, unit) in schema::maps(&units).enumerate().skip(start) {
         let unit = unit?;
-        if schema::string(&unit.get_value()["kind"])? != "markdownSection"
+        if (schema::string(&unit.get_value()["kind"])? != "markdownSection"
+            || unit.get("role").is_some())
             && schema::child_map(&unit, "hiddenBy")?.is_empty()
         {
             return Ok(i);
@@ -669,7 +789,7 @@ fn write(
     text: &str,
 ) -> Result<()> {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let (kind, body, checked) = prefix(&text);
+    let (kind, body, checked, depth) = prefix(&text);
     let (start, end, insert) = diff(&p.block.text, body);
     let mut at = p.raw(start);
     let mut lines = insert.split('\n');
@@ -678,20 +798,26 @@ fn write(
     let mut parts = vec![first];
     let implicit = p.block.id.is_none() && kind != "paragraph";
     if implicit {
-        hidden.push(marker(flow, blocks, p.marker, kind, checked)?);
+        hidden.push(marker(flow, blocks, p.marker, kind, checked, depth)?);
         at += 1;
     }
-    let list = p.block.style["listKind"].as_str();
+    let mut continuation = if kind == "paragraph" {
+        p.block.continuation.clone()
+    } else {
+        source::list_marker(&style(kind, depth)?.to_json_value(), false, true)
+    };
     for (i, line) in lines.enumerate() {
-        let (mut name, plain, check) = prefix(line);
-        if name == "paragraph" {
-            name = list.unwrap_or(if matches!(kind, "task" | "bullet" | "ordered") {
-                kind
-            } else {
-                "paragraph"
-            });
-        }
-        hidden.push(marker(flow, blocks, at + i, name, check)?);
+        let (name, plain, check, indent) = prefix(line);
+        let (name, check, indent) = if name == "paragraph"
+            && let Some(token) = &continuation
+        {
+            let (kind, _, checked, depth) = prefix(token);
+            (kind, checked, depth)
+        } else {
+            (name, check, indent)
+        };
+        hidden.push(marker(flow, blocks, at + i, name, check, indent)?);
+        continuation = source::list_marker(&style(name, indent)?.to_json_value(), false, true);
         parts.push(plain);
     }
     let shift = hidden.len();
@@ -706,7 +832,7 @@ fn write(
         && kind != "paragraph"
     {
         let m = record(blocks, id)?;
-        m.insert("style", style(kind)?)?;
+        m.insert("style", style(kind, depth)?)?;
         if kind == "task" {
             m.insert("checked", checked)?;
         }
@@ -735,6 +861,61 @@ pub struct Patch {
 }
 
 impl NoteDoc {
+    /// A Markdown note starts as a single editable section without a canvas or PDF asset.
+    pub fn from_markdown(text: String) -> Result<Self> {
+        if text.contains('\0') || text.contains('\u{fffc}') {
+            return Err(Error::Invalid(
+                "Markdown contains a binary or reserved character",
+            ));
+        }
+        let mut doc = Self::new()?;
+        doc.insert_section(None, &text, true)?;
+        doc.clear_history();
+        Ok(doc)
+    }
+
+    pub fn insert_markdown_page(&mut self, after: Option<Uuid>) -> Result<Section> {
+        let id = self.insert_section(after, "", true)?;
+        self.replica()
+            .project_sections(Some(id))?
+            .pop()
+            .ok_or(Error::PageNotFound(id))
+    }
+    fn insert_section(
+        &mut self,
+        after: Option<Uuid>,
+        text: &str,
+        standalone: bool,
+    ) -> Result<Uuid> {
+        self.edit(false, |doc| {
+            let pos = if standalone {
+                page_position(doc, after)?
+            } else {
+                insertion(doc, after)?
+            };
+            let m = doc
+                .get_movable_list("units")
+                .insert_container(pos, LoroMap::new())?;
+            m.insert("kind", "markdownSection")?;
+            m.insert_container("layers", loro::LoroMovableList::new())?;
+            let id = Uuid::now_v7();
+            m.insert("unitId", id.to_string())?;
+            if standalone {
+                m.insert("role", "page")?;
+            }
+            let mask = m.insert_container("hiddenBy", LoroMap::new())?;
+            mask.insert("init", true)?;
+            let flow = m.insert_container("flow", LoroText::new())?;
+            let blocks = m.insert_container("blocks", LoroMap::new())?;
+            // Insert from the right so trailing styles never expand into the next paragraph.
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            for line in source::lines(&normalized).into_iter().rev() {
+                line.insert(&flow, &blocks, 0)?.delete("init")?;
+            }
+            schema::reveal(doc, mask)?;
+            Ok(id)
+        })
+    }
     pub fn edit_markdown_with_patch(
         &mut self,
         version: &WireVersion,
@@ -778,30 +959,16 @@ impl NoteDoc {
                 });
             }
             Insert { after, text } => {
-                return self.edit(false, |doc| {
-                    let pos = insertion(doc, *after)?;
-                    let m = doc
-                        .get_movable_list("units")
-                        .insert_container(pos, LoroMap::new())?;
-                    m.insert("kind", "markdownSection")?;
-                    m.insert_container("layers", loro::LoroMovableList::new())?;
-                    m.insert("unitId", Uuid::now_v7().to_string())?;
-                    let mask = m.insert_container("hiddenBy", LoroMap::new())?;
-                    mask.insert("init", true)?;
-                    let flow = m.insert_container("flow", LoroText::new())?;
-                    let blocks = m.insert_container("blocks", LoroMap::new())?;
-                    // Insert from the right so trailing styles never expand into the next paragraph.
-                    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-                    for line in source::lines(&normalized).into_iter().rev() {
-                        line.insert(&flow, &blocks, 0)?.delete("init")?;
-                    }
-                    schema::reveal(doc, mask)
-                });
+                return self.insert_section(*after, text, false).map(|_| ());
             }
             Delete { id } | Restore { id } => {
                 let masks = section(&self.unit(*id)?)?;
-                if masks.get("init").is_some() {
+                if masks.get("init").is_some() || matches!(edit, Delete { .. }) && !masks.is_empty()
+                {
                     return Err(Error::HiddenPage(*id));
+                }
+                if matches!(edit, Restore { .. }) && masks.is_empty() {
+                    return Ok(());
                 }
                 return self.edit(true, |_| {
                     if matches!(edit, Delete { .. }) {
@@ -810,20 +977,6 @@ impl NoteDoc {
                         for k in masks.keys() {
                             masks.delete(&k)?;
                         }
-                    }
-                    Ok(())
-                });
-            }
-            Move { id, after } => {
-                if !section(&self.unit(*id)?)?.is_empty() {
-                    return Err(Error::HiddenPage(*id));
-                }
-                return self.edit(false, |doc| {
-                    let from = anchor(doc, Some(*id))? - 1;
-                    let to = insertion(doc, *after)?;
-                    let target = to - usize::from(to > from);
-                    if from != target {
-                        doc.get_movable_list("units").mov(from, target)?;
                     }
                     Ok(())
                 });
@@ -985,9 +1138,9 @@ impl NoteDoc {
             }
             Write { text, .. } => write(doc, &flow, &blocks, p, &text),
             Style { style: name, .. } => {
-                let value = style(&name)?;
+                let value = style(&name, 0)?;
                 if p.block.id.is_none() {
-                    return schema::reveal(doc, marker(&flow, &blocks, p.marker, &name, false)?);
+                    return schema::reveal(doc, marker(&flow, &blocks, p.marker, &name, false, 0)?);
                 }
                 current()?.insert("style", value)?;
                 Ok(())
@@ -1024,9 +1177,16 @@ impl NoteDoc {
             }
             Join { .. } => {
                 if p.block.style["type"] == "listItem"
+                    || (p.block.style["type"] == "heading" && p.block.delimiters.first().is_some_and(|(i, token)| *i == 0 && token.starts_with('#')))
                     || p.block.style["quoteDepth"].as_i64().unwrap_or(0) > 0
                 {
-                    current()?.insert("style", paragraph())?;
+                    if let Some(depth) = p.block.style["depth"].as_i64().filter(|d| *d > 0) {
+                        let kind = p.block.style["listKind"].as_str().unwrap();
+                        let start = p.block.style["start"].as_i64().unwrap_or(1);
+                        current()?.insert("style", loro_value!({"type":"listItem", "listKind":kind,"depth":(depth-1),"start":start}))?;
+                    } else {
+                        current()?.insert("style", paragraph())?;
+                    }
                 } else {
                     if index == 0 || projected[index - 1].block.kind != "textBlock" {
                         return Err(Error::Invalid("previous paragraph"));

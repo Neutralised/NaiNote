@@ -275,10 +275,11 @@ export async function connect(events: Events): Promise<Client> {
     layoutAsset(key) {
       return asset(key, 'check', `layout:${id}:${key}`)
     },
-    async importImage(file) {
+    async importImage(file, expected) {
       if (!file.size || file.size > 20 * 1024 * 1024) throw Error('图片大小应在 20 MiB 以内')
       const bytes = await file.arrayBuffer()
       const source = JSON.parse(inspect_image(new Uint8Array(bytes)))
+      if (expected && source.hash !== expected) throw Error('所选图片与原件不一致')
       await db.put('assets', new File([bytes], source.hash), source.hash)
       return source
     },

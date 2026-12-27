@@ -10,8 +10,9 @@ async function blank(page: Page, title = '线性代数', pages = 1) {
   await expect(page.getByText('已保存到本机')).toBeVisible()
 }
 async function restoreDeleted(page: Page) {
-  await page.getByRole('button',{name:/批注回收站/}).click()
-  await page.getByRole('dialog',{name:'批注回收站'}).getByRole('button',{name:'恢复',exact:true}).first().click()
+  await page.getByTitle('页面管理', {exact:true}).click()
+  await page.getByTitle('恢复批注').first().click()
+  await page.getByTitle('关闭页面管理').click()
 }
 async function stroke(page: Page, vertical = false) {
   const box = (await page.getByLabel('手写画布').boundingBox())!
@@ -64,7 +65,7 @@ test('ink, local erase, history, reload and tab handoff', async ({ page, context
   await other.goto('/')
   await other.locator('nav button').first().click()
   await expect(other.getByText('在此页编辑')).toBeVisible()
-  await page.getByTitle('追加空白页').click()
+  await appendBlank(page)
   await expect(other.locator('.pager')).toContainText('1 / 2')
   await other.getByTitle('页面管理', { exact: true }).click()
   await other.locator('.panel-jump').nth(1).click()
@@ -72,7 +73,7 @@ test('ink, local erase, history, reload and tab handoff', async ({ page, context
   await expect(other.getByTitle('删除此页').first()).toBeDisabled()
   await other.getByText('在此页编辑').click()
   await expect(page.getByText('在此页编辑')).toBeVisible()
-  await other.getByTitle('追加空白页').click()
+  await appendBlank(other)
   await expect(page.locator('.pager')).toContainText('2 / 3')
 })
 test('PDF reference renders annotations and follows internal link', async ({ page }) => {
@@ -137,9 +138,9 @@ test('workspace rename, trash and restore survive reload', async ({ page }) => {
 test('an aborted transaction blocks more edits until the original update is saved', async ({ page }) => {
   await blank(page)
   await abortNextWrite(page)
-  await page.getByTitle('追加空白页').click()
+  await appendBlank(page)
   await expect(page.getByText('重试保存')).toBeVisible()
-  await expect(page.getByTitle('追加空白页')).toBeDisabled()
+  await expect(page.getByTitle('添加页面')).toBeDisabled()
   await page.getByText('重试保存').click()
   await expect(page.locator('.pager')).toContainText('1 / 2')
   await page.reload()
@@ -210,7 +211,7 @@ test('continuous scroll shows multiple pages and zoom renders high-res detail la
 }) => {
   await blank(page)
   await stroke(page)
-  await page.getByTitle('追加空白页').click()
+  await appendBlank(page)
   await expect(page.locator('.pager')).toContainText('2 / 2')
   // Both pages are mounted in the continuous scroll container.
   await expect(page.locator('.sheet')).toHaveCount(2)
@@ -330,7 +331,7 @@ test('scrolling away during pen capture releases the editor and allows writing o
   await expect(first).toHaveCount(0)
   await page.mouse.up()
   await expect(page.locator('.pager')).toContainText('100 / 100')
-  await expect(page.getByTitle('追加空白页')).toBeEnabled()
+  await expect(page.getByTitle('添加页面')).toBeEnabled()
   await page.locator('.sheet').last().getByLabel('手写画布').click()
   await expect(page.getByTitle('撤销')).toBeEnabled()
 })
@@ -349,7 +350,7 @@ async function pauseSave(page: Page, fail: boolean) {
     await page.evaluate(() => window.dispatchEvent(new Event('resume-save')))
     if (fail) {
       await expect(page.getByText('重试保存')).toBeVisible()
-      await expect(page.getByTitle('追加空白页')).toBeDisabled()
+      await expect(page.getByTitle('添加页面')).toBeDisabled()
       await page.getByText('重试保存').click()
     }
     await expect(page.getByText('已保存到本机')).toBeVisible()
@@ -435,7 +436,7 @@ test('concurrent writing in different tabs preserves every dot after reload', as
 
 test('page navigation aligns with the reader padding at both widths', async ({page}) => {
   await blank(page)
-  for (let i = 0; i < 2; i++) await page.getByTitle('追加空白页').click()
+  for (let i = 0; i < 2; i++) await appendBlank(page)
   await page.getByTitle('上一页').click()
   await page.locator('.reader').evaluate((pane) => pane.scrollTo(0, pane.scrollHeight))
   await expect(page.locator('.pager')).toContainText('3 / 3')
@@ -463,7 +464,7 @@ test('scrolling within a page cancels the active pen and rolls back a live erase
     await page.locator('.reader').evaluate((el) => el.scrollBy(0, 150))
     await page.mouse.move(x + 90, y)
     await page.mouse.up()
-    await expect(page.getByTitle('追加空白页')).toBeEnabled()
+    await expect(page.getByTitle('添加页面')).toBeEnabled()
     await expect.poll(() => alpha(page)).toBe(255)
     await page.locator('.reader').evaluate((el) => el.scrollTo(0, 0))
   }
@@ -609,7 +610,9 @@ test('page history restores erased strokes without counting hidden ink', async (
   await expect(meta).toContainText('90°')
   await expect(meta).not.toContainText('1 笔')
   await page.getByTitle('删除此页').click()
-  await expect(page.locator('.pager')).toContainText('0 / 0')
+  await expect(page.locator('.pager')).not.toContainText('0 / 0')
+  await expect(page.getByTitle('下一页')).toHaveCount(0)
+  await expect(page.getByText('＋ 篇首批注')).toHaveCount(0)
   await page.getByTitle('撤销').click()
   await expect(meta).toContainText('90°')
   await page.getByTitle('撤销').click()
@@ -666,7 +669,7 @@ test('retry from the Markdown editor persists the same edit once', async ({ page
   await abortNextWrite(page)
   await page.getByLabel('即时编辑正文').focus()
   await page.keyboard.insertText('只提交一次')
-  await page.getByText('重试保存批注').click()
+  await page.getByText('重试保存原稿').click()
   await expect(page.getByText('只提交一次', { exact: true })).toBeVisible()
   await page.reload()
   await page.locator('button.recent').first().click()
@@ -899,7 +902,7 @@ test('top bar retry resumes autosave and writer transfer makes the old chapter r
   await area.focus()
   await page.keyboard.insertText('测试')
   await page.getByRole('button',{name:'重试保存',exact:true}).click()
-  await expect(page.getByText('重试保存批注')).toHaveCount(0)
+  await expect(page.getByText('重试保存原稿')).toHaveCount(0)
   await area.focus()
   await page.keyboard.press('Control+End')
   await page.keyboard.insertText(' **后续**')
@@ -1260,4 +1263,472 @@ test('unpublished chapters recover on visibility and layout failure keeps the dr
   await expect(page.locator('.fixed-page')).toHaveCount(1)
   await page.getByText('编辑 Markdown',{exact:true}).click()
   await expect(area).toHaveText('断开后恢复')
+})
+
+test('mixed page manager moves whole chapters and expands a folded sheet without renumbering', async ({page}) => {
+  await blank(page)
+  await page.getByText('＋ 页后批注').click()
+  await page.getByLabel('即时编辑正文').fill('向量空间')
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page')).toHaveCount(1)
+  await page.getByTitle('页面管理',{exact:true}).click()
+  const panel = page.getByRole('region',{name:'页面管理'})
+  await expect(panel.locator('.panel-item')).toHaveCount(3)
+  await panel.getByTitle('整章上移').click()
+  await expect(panel.locator('.panel-item').first()).toContainText('向量空间')
+  await page.locator('.chapters summary').click()
+  await expect(page.locator('.fixed-page')).toHaveCount(0)
+  await expect(page.locator('.pager')).toContainText('/ 2')
+  await panel.getByTitle('上移一页').click()
+  await expect(panel.locator('.panel-item').first()).toContainText('空白页')
+  await expect(page.locator('.fixed-page')).toHaveCount(0)
+  await panel.getByTitle('下移一页').click()
+  await expect(panel.locator('.panel-item').first()).toContainText('向量空间')
+  await panel.getByText('第 1 页',{exact:true}).click()
+  await expect(page.locator('.fixed-page')).toBeInViewport()
+  await panel.getByTitle('删除整章').click()
+  await expect(page.locator('.pager')).toContainText('/ 1')
+  await panel.getByTitle('恢复批注').click()
+  await expect(page.locator('.pager')).toContainText('/ 2')
+  await expect(panel.locator('.panel-item').first()).toContainText('向量空间')
+})
+
+test('Markdown starts without a canvas, reopens as handwriting and accepts an ordinary page', async ({page}) => {
+  await page.goto('/')
+  await page.getByText('新建空白笔记').click()
+  await page.getByLabel('起始内容').selectOption({label:'Markdown'})
+  await page.getByPlaceholder('未命名笔记').fill('纯文本')
+  await page.getByText('创建',{exact:true}).click()
+  await page.getByLabel('即时编辑正文').fill('初始正文')
+  await expect(page.locator('.page-slot')).toHaveCount(0)
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page')).toHaveCount(1)
+  await page.reload()
+  await page.locator('button.recent').first().click()
+  await expect(page.locator('.fixed-page')).toHaveCount(1)
+  await appendBlank(page)
+  await expect(page.locator('.pager')).toContainText('2 / 2')
+})
+
+test('UTF-8 Markdown import is atomic and does not fetch external images', async ({page}) => {
+  const requests: string[]=[]
+  await page.route('https://example.org/**',route=>{requests.push(route.request().url());return route.abort()})
+  await page.goto('/')
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+  const file = page.locator('input[type=file]')
+  await file.setInputFiles({name:'bad.md', mimeType:'text/markdown', buffer:Buffer.from([0xff,0x80])})
+  await expect(page.getByText(/无法读取文件，请选择 UTF-8/)).toBeVisible()
+  await expect(page.locator('button.recent')).toHaveCount(0)
+  await file.setInputFiles({name:'积分.md', mimeType:'text/markdown', buffer:Buffer.from('\uFEFF# 数学\r\n$x$\r\n![例图](https://example.org/x.png)')})
+  await expect(page.getByLabel('即时编辑正文')).toContainText('数学')
+  await expect(page.locator('.page-slot')).toHaveCount(0)
+  await expect(page.locator('img.equation')).toHaveCount(1)
+  await expect(page.getByLabel('即时编辑正文')).toContainText('https://example.org/x.png')
+  expect(requests).toEqual([])
+})
+
+test('Markdown opens only explicit external links and preserves them on the fixed PDF', async ({page}) => {
+  await page.goto('/')
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+  await page.locator('input[type=file]').setInputFiles({name:'链接.md', mimeType:'text/markdown', buffer:Buffer.from('[讲义](https://example.org/notes) [不允许](javascript:alert)')})
+  await page.locator('.md .link').first().click()
+  await expect(page.getByRole('button',{name:'打开链接'})).toBeVisible()
+  await page.evaluate(()=>{ window.open = url => {document.body.dataset.open=String(url);return null} })
+  await page.getByRole('button',{name:'打开链接'}).click()
+  await expect(page.locator('body')).toHaveAttribute('data-open','https://example.org/notes')
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
+  await expect(page.locator('.fixed-page a')).toHaveCount(0)
+  await page.getByTitle('阅读与链接',{exact:true}).click()
+  await expect(page.locator('.fixed-page a').first()).toHaveAttribute('href','https://example.org/notes')
+  await expect(page.locator('.fixed-page a:not([href="https://example.org/notes"])')).toHaveCount(0)
+})
+
+test('missing image repair rejects different bytes and retains the original block',async({page})=>{
+  await blank(page)
+  await page.getByText('＋ 页后批注').click()
+  const original={name:'sample.png',mimeType:'image/png',buffer:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64')}
+  await page.getByLabel('图片原件',{exact:true}).setInputFiles(original)
+  await expect(page.locator('figure img')).toBeVisible()
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page')).toBeVisible()
+  await page.evaluate(async()=>{
+    const db=await new Promise<IDBDatabase>(resolve=>{const r=indexedDB.open('nainote:local');r.onsuccess=()=>resolve(r.result)})
+    const tx=db.transaction('assets','readwrite'), cursor=tx.objectStore('assets').openCursor()
+    cursor.onsuccess=()=>{const c=cursor.result;if(!c)return;if(String(c.key).length===64)c.delete();c.continue()}
+    await new Promise<void>(resolve=>{tx.oncomplete=()=>resolve()});db.close()
+  })
+  await page.getByText('编辑 Markdown',{exact:true}).click()
+  const picker=page.getByLabel('补回图片原件')
+  await picker.setInputFiles(resolve('src-tauri/icons/icon.png'))
+  await expect(page.getByText(/所选图片与原件不一致/)).toBeVisible()
+  await picker.setInputFiles(original)
+  await expect(page.locator('figure img')).toBeVisible()
+  await expect(page.locator('figure')).toHaveCount(1)
+})
+
+test('a one-page Markdown PDF cannot change the page count of the open courseware', async ({page}) => {
+  await page.goto('/')
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+  await page.locator('input[type=file]').setInputFiles(resolve('../docs/assets/pdf_reference.pdf'))
+  await page.getByText('＋ 页后批注').first().click()
+  await page.getByLabel('即时编辑正文').fill('第一个小节')
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
+  await page.getByTitle('页面管理',{exact:true}).click()
+  await page.getByText('第 3 页',{exact:true}).click()
+  await page.getByTitle('关闭页面管理').click()
+  await page.setViewportSize({width:1700,height:900})
+  for (let i=0;i<6;i++) await page.getByTitle('放大',{exact:true}).click()
+  await page.getByTitle('阅读与链接').click()
+  await expect(page.getByLabel('跳转到原件页')).toBeVisible()
+  await expect(page.locator('.page-slot').last().locator('.detail-layer canvas').first()).toBeVisible()
+  await expect(page.getByText(/渲染失败|预览失败/)).toHaveCount(0)
+})
+
+test('chapter toolbar scrolls away with the start of a long draft', async ({ page }) => {
+  await blank(page)
+  await page.getByText('＋ 页后批注').click()
+  await page.getByLabel('即时编辑正文').fill('正文\n'.repeat(160))
+  const bar = page.locator('.md-bar')
+  for (const mode of ['源码', '即时编辑']) {
+    await bar.scrollIntoViewIfNeeded()
+    await bar.getByRole('button', { name: mode, exact: true }).click()
+    await page.locator('.reader').evaluate(el => {
+      el.scrollTop += el.querySelector('.md-bar')!.getBoundingClientRect().top - el.getBoundingClientRect().top + 300
+    })
+    await expect.poll(() => bar.evaluate(el => el.getBoundingClientRect().bottom - el.closest('.reader')!.getBoundingClientRect().top)).toBeLessThanOrEqual(0)
+  }
+})
+
+test('link actions open beside a link far below the toolbar', async ({ page }) => {
+  await page.goto('/')
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+  await page.locator('input[type=file]').setInputFiles({name:'长文.md',mimeType:'text/markdown',buffer:Buffer.from('正文\n'.repeat(100)+'[讲义](https://example.org)')})
+  await page.locator('.md .link').click()
+  await expect(page.getByRole('button',{name:'打开链接'})).toBeInViewport()
+  await expect(page.locator('.md-bar')).not.toBeInViewport()
+})
+
+async function appendBlank(page: import('@playwright/test').Page) {
+  await page.getByTitle('添加页面').click()
+  await page.getByRole('button',{name:'纯手写页'}).click()
+}
+test('insert whole Markdown pages and handwriting between adjacent drafts', async ({page}) => {
+  await blank(page)
+  for (const text of ['甲','乙']) {
+    await page.getByTitle('添加页面').click()
+    await page.getByRole('button',{name:'Markdown 页面'}).click()
+    await page.getByLabel('即时编辑正文').fill(text)
+  }
+  await page.getByTitle('添加页面').click()
+  await page.getByLabel('插入位置').selectOption({index:2})
+  await page.getByRole('button',{name:'纯手写页'}).click()
+  await expect(page.locator('[data-chapter] summary')).toHaveCount(0)
+  await expect(page.locator('[data-chapter] .mode-row')).toHaveCount(2)
+  await expect(page.locator('.page-slot')).toHaveCount(2)
+  expect(await page.locator('.page-slot,[data-chapter]').evaluateAll(nodes=>nodes.map(n=>n.tagName))).toEqual(['DIV','SECTION','DIV','SECTION'])
+})
+
+test('handwriting, standalone Markdown and annotation paper share both edges at every zoom', async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 900 })
+  await blank(page)
+  await page.getByText('＋ 页后批注').click()
+  await page.getByLabel('即时编辑正文').fill('注释')
+  await page.getByTitle('添加页面').click()
+  await page.getByRole('button', { name: 'Markdown 页面' }).click()
+  await page.getByLabel('即时编辑正文').fill('正文')
+  await page.getByText('完成编辑').click()
+  const sheets = page.locator('.reading-slot .sheet')
+  await expect(sheets).toHaveCount(3)
+  const checkEdges = async () => {
+    const edges = await sheets.evaluateAll(nodes => nodes.map(node => {
+      const { left, right } = node.getBoundingClientRect()
+      return [left, right]
+    }))
+    expect(edges.slice(1)).toEqual([edges[0], edges[0]])
+    return edges[0][1] - edges[0][0]
+  }
+  const width = await checkEdges()
+  await page.getByTitle('放大', { exact: true }).click()
+  expect(await checkEdges()).toBeGreaterThan(width)
+  await page.getByTitle('页面管理', { exact: true }).click()
+  await checkEdges()
+  await page.setViewportSize({ width: 760, height: 820 })
+  await checkEdges()
+})
+
+test('moving an annotation past a standalone page does not duplicate its insertion action', async ({page}) => {
+  await blank(page)
+  await page.getByText('＋ 页后批注').click()
+  await page.getByLabel('即时编辑正文').fill('注释')
+  await page.getByTitle('添加页面').click()
+  await page.getByRole('button',{name:'Markdown 页面'}).click()
+  await page.getByLabel('即时编辑正文').fill('正文')
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page')).toHaveCount(2)
+  await page.getByTitle('页面管理',{exact:true}).click()
+  await page.getByTitle('整章下移').first().click()
+  await expect(page.locator('summary').last()).toContainText('页间批注')
+  await expect(page.getByText('＋ 页后批注')).toHaveCount(1)
+})
+
+test('indented Kotlin fences, inline code and thematic rules stay structured after reopening',async({page})=>{
+  await page.goto('/')
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+  const source='- 列表\n    中文`foo()`与`` x ` y ``\n    ````kotlin\n    val a = "***"\n    ````\n***\n\n---\n标题\n---'
+  await page.locator('input[type=file]').setInputFiles({name:'列表.md', mimeType:'text/markdown',buffer:Buffer.from(source)})
+  async function check() {
+    await expect(page.locator('.md .fenced')).toHaveText('    val a = "***"')
+    await expect(page.locator('.md .code')).toHaveCount(2)
+    await expect(page.locator('.md-rule')).toHaveCount(2)
+    await expect(page.locator('.md .heading')).toHaveText('标题')
+    await expect(page.getByLabel('代码语言')).toHaveValue('kotlin')
+  }
+  await check()
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
+  await page.reload()
+  await page.locator('button.recent').first().click()
+  await page.getByText('编辑 Markdown',{exact:true}).click()
+  await check()
+  await page.getByText('源码',{exact:true}).click()
+  expect(await page.locator('.cm-line').allTextContents()).toEqual(source.split('\n'))
+})
+
+test('offline fixed Markdown embeds emoji glyphs in prose and code', async ({page,context}) => {
+  await page.goto('/')
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+  await page.evaluate(() => navigator.serviceWorker.ready.then(() => true))
+  await context.setOffline(true)
+  const sample='✅ ❌ ⚠️ ① → ★ 👍🏽 🧑🏽‍🔧 🇨🇳 1️⃣'
+  await page.locator('input[type=file]').setInputFiles({name:'符号.md',mimeType:'text/markdown',buffer:Buffer.from(`- 中文 ${sample}\n\n`+'`✅`\n```kotlin\nval key = 1️⃣\n// '+sample+'\n```')})
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
+  const embedded = await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>(resolve => {
+      const request = indexedDB.open('nainote:local')
+      request.onsuccess = () => resolve(request.result)
+    })
+    const files = await new Promise<File[]>(resolve => {
+      const request = db.transaction('assets').objectStore('assets').getAll()
+      request.onsuccess = () => resolve(request.result)
+    })
+    db.close()
+    return new TextDecoder().decode(await files[0].arrayBuffer()).includes('NotoEmoji')
+  })
+  expect(embedded).toBe(true)
+  await page.reload()
+  await page.locator('button.recent').first().click()
+  await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
+})
+
+test('Markdown table cells keep source, links, formatting and edits across PDF publication', async ({page})=>{
+  await page.goto('/')
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+  const source=['# 资料索引','','| 用途 | 文件 | 阅读提示 |','|:---|:---:|---:|',
+    '| Android | [开发计划](./android/plan.md) | 从**本地**起步 |',
+    '| 🚀 | `x|y` | a\\|b<br>下一行 |','| 公式 | $x^2$ | [资料][site] |','',
+    'H~2~O X^2^ <u>下划线</u> [^fn]','[^fn]: 正文','[site]: https://example.org'].join('\n')
+  await page.locator('input[type=file]').setInputFiles({name:'资料.md',mimeType:'text/markdown',buffer:Buffer.from(source)})
+  const rows=page.locator('.table-row')
+  await expect(rows).toHaveCount(4)
+  await expect(rows.first().locator(':scope>span')).toHaveText(['用途','文件','阅读提示'])
+  await expect(rows.nth(1).locator('.relative')).toHaveAttribute('title','./android/plan.md')
+  await expect(rows.nth(1).locator('.bold')).toHaveText('本地')
+  await expect(rows.nth(2).locator('.code')).toHaveText('x|y')
+  await expect(rows.nth(2).locator('br')).toHaveCount(1)
+  await expect(rows.nth(3).locator('img')).toHaveAttribute('alt','x^2')
+  await expect(rows.nth(3).locator('.link')).toHaveAttribute('title','https://example.org')
+  await expect(page.locator('.md .sub')).toHaveText('2')
+  await expect(page.locator('.md .sup')).toHaveText(['2','fn','fn'])
+  await expect(page.locator('.md .underline')).toHaveText('下划线')
+  await rows.nth(1).locator(':scope>span').last().click()
+  await expect(page.locator('.table-source')).toContainText('从**本地**')
+  await page.keyboard.insertText('先')
+  await expect(rows.nth(1)).toContainText('先从本地')
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
+  await page.reload()
+  await page.locator('button.recent').first().click()
+  await page.getByText('编辑 Markdown',{exact:true}).click()
+  await expect(rows.nth(1)).toContainText('先从本地')
+  await page.getByText('源码',{exact:true}).click()
+  expect(await page.locator('.cm-line').allTextContents()).toEqual(source.replace('从**','先从**').split('\n'))
+})
+
+test('Markdown table wraps a long cell across fixed sheets',async ({page})=>{
+  await page.goto('/')
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+  const source='编号 | 内容\n---|---\n1 | '+ '多行内容'.repeat(300)+'结束\n2 | 最后一行'
+  await page.locator('input[type=file]').setInputFiles({name:'跨页.md',mimeType:'text/markdown',buffer:Buffer.from(source)})
+  await expect(page.locator('.table-row')).toHaveCount(3)
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page')).toHaveCount(2)
+})
+
+test('nested table markup hides adjacent delimiters and keeps email and compact URLs actionable', async ({page})=>{
+  await page.goto('/')
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+  const source='格式|地址\n---|---\n|<u>~a~</u>|<user@example.org>|\n|<u>[文档](./a.md)</u>|https://example.org|'
+  await page.locator('input[type=file]').setInputFiles({name:'嵌套.md',mimeType:'text/markdown',buffer:Buffer.from(source)})
+  const rows=page.locator('.table-row')
+  await expect(rows).toHaveCount(3)
+  expect(await rows.nth(1).locator(':scope>span').allTextContents()).toEqual(['a','user@example.org'])
+  expect(await rows.nth(2).locator(':scope>span').allTextContents()).toEqual(['文档','https://example.org'])
+  await expect(rows.nth(1).locator('.link')).toHaveAttribute('title','mailto:user@example.org')
+  await expect(rows.nth(2).locator('.link')).toHaveAttribute('title','https://example.org')
+})
+
+async function openDraft(page: Page, text: string) {
+  await page.goto('/')
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+  await page.locator('input[type=file]').setInputFiles({name:'正文.md',mimeType:'text/markdown',buffer:Buffer.from(text)})
+  const editor=page.getByLabel('即时编辑正文')
+  await editor.focus()
+  await page.keyboard.press('Control+End')
+  return editor
+}
+
+test('standalone header stays reachable, sheet jumps and insertion ranges use reading pages',async({page,context})=>{
+  await openDraft(page,'# 标题\n'+'正文\n'.repeat(66))
+  await expect(page.locator('.pager')).not.toContainText('0 / 0')
+  await expect(page.locator('summary')).toHaveCount(0)
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page')).toHaveCount(3)
+  await page.getByTitle('页面管理',{exact:true}).click()
+  const panel=page.locator('.page-panel')
+  await panel.getByText('第 2 页',{exact:true}).click()
+  await expect(page.locator('.pager')).toContainText('2 / 3')
+  await panel.getByText('标题',{exact:true}).click()
+  await page.getByTitle('关闭页面管理').click()
+  await expect.poll(()=>page.getByText('编辑 Markdown',{exact:true}).evaluate(el=>el.getBoundingClientRect().top>=el.closest('.reader')!.getBoundingClientRect().top)).toBeTruthy()
+  await page.getByTitle('添加页面').click()
+  await expect(page.getByLabel('插入位置').locator('option').last()).toContainText('第 1–3 页')
+  const other=await context.newPage()
+  await other.goto('/')
+  await other.locator('.recent').first().click()
+  await expect(other.getByTitle('阅读与链接')).toHaveClass(/on/)
+  await expect(other.getByRole('radiogroup',{name:'笔刷色位'})).toHaveCount(0)
+  await other.close()
+})
+
+test('deleting the active draft flushes text without publishing a PDF and restores in place',async({page})=>{
+  await openDraft(page,'初稿')
+  await page.keyboard.insertText('修改')
+  await page.getByTitle('页面管理',{exact:true}).click()
+  await page.getByTitle('删除 Markdown 页面',{exact:true}).click()
+  await expect(page.locator('.panel-item.deleted')).toContainText('初稿修改')
+  await expect(page.getByText('＋ 篇首批注')).toHaveCount(0)
+  expect(await page.evaluate(async()=>{
+    const db=await new Promise<IDBDatabase>(resolve=>{const req=indexedDB.open('nainote:local');req.onsuccess=()=>resolve(req.result)})
+    const count=await new Promise<number>(resolve=>{const req=db.transaction('assets').objectStore('assets').count();req.onsuccess=()=>resolve(req.result)})
+    db.close();return count
+  })).toBe(0)
+  await page.getByTitle('恢复 Markdown 页面').click()
+  await expect(page.locator('.fixed-page')).toHaveCount(1)
+  await page.getByText('编辑 Markdown',{exact:true}).click()
+  await expect(page.getByLabel('即时编辑正文')).toHaveText('初稿修改')
+})
+
+test('failed draft save blocks deletion until the original edit is retried',async({page})=>{
+  const area=await openDraft(page,'原稿')
+  await page.getByTitle('页面管理',{exact:true}).click()
+  await abortNextWrite(page)
+  await page.keyboard.insertText('修改')
+  await page.getByTitle('删除 Markdown 页面',{exact:true}).evaluate((b:HTMLButtonElement)=>b.click())
+  await expect(area).toHaveText('原稿修改')
+  await expect(page.locator('.panel-item.deleted')).toHaveCount(0)
+  await page.getByText('重试保存原稿').click()
+  await page.getByTitle('删除 Markdown 页面',{exact:true}).click()
+  await expect(page.locator('.panel-item.deleted')).toContainText('原稿修改')
+})
+
+test('mixed trash follows document order and previews deleted chapter ink',async({page})=>{
+  await blank(page)
+  await page.getByText('＋ 页后批注').click()
+  await page.getByLabel('即时编辑正文').fill('章节乙')
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page')).toHaveCount(1)
+  const sheet=page.locator('.fixed-page')
+  await sheet.scrollIntoViewIfNeeded()
+  await sheet.getByLabel('手写画布').click()
+  await expect(sheet.getByLabel('已保存笔迹')).toBeVisible()
+  await page.getByTitle('页面管理',{exact:true}).click()
+  await page.getByTitle('删除整章').click()
+  await page.getByTitle('删除此页').click()
+  await expect(page.locator('.panel-item.deleted')).toHaveText([/空白页/,/章节乙/])
+  const cover=page.locator('.panel-item.deleted').last().locator('.thumb-ink')
+  await expect.poll(()=>cover.evaluate((c:HTMLCanvasElement)=>
+    c.getContext('2d')!.getImageData(0,0,c.width,c.height).data.some((v,i)=>i%4===3 && v>0)
+  )).toBeTruthy()
+  await page.getByTitle('恢复批注').click()
+  await expect(page.locator('.panel-item.deleted')).toHaveCount(1)
+  await expect(page.locator('.fixed-page')).toHaveCount(1)
+})
+
+for (const [label,initial,keys,expected] of [
+  ['ordered','  9. 题目',['Enter','x','Enter','y'],'  9. 题目\n  10. x\n  11. y'],
+  ['task','- [x] 完成',['Enter','x'],'- [x] 完成\n- [ ] x'],
+  ['empty','- A',['Enter','Enter','x'],'- A\nx'],
+  ['outdent','  - A',['ArrowLeft','Backspace'],'- A'],
+  ['rapid outdent','    - A',['ArrowLeft','Backspace','Backspace','Backspace'],'A'],
+  ['split','- Ab',['ArrowLeft','Enter'],'- A\n- b'],
+  ['unlist','- A',['ArrowLeft','Backspace'],'A'],
+  ['heading','# A',['ArrowLeft','Backspace'],'A'],
+  ['quote','> A',['ArrowLeft','Backspace'],'A'],
+  ['soft break','- A',['Shift+Enter','x'],'- A\nx'],
+  ['code','```\n- A\n```',['End','Enter','x'],'```\n- A\nx\n```'],
+] as const) test(`instant paragraph actions ${label}`,async({page})=>{
+  await openDraft(page,initial)
+  if(label==='code') await page.locator('.fenced').click()
+  for(const key of keys)await page.keyboard.press(key)
+  await page.getByText('源码',{exact:true}).click()
+  expect(await page.locator('.cm-line').allTextContents()).toEqual(expected.split('\n'))
+})
+
+test('IME beforeinput continues one item and non-save errors can be dismissed',async({page})=>{
+  const area=await openDraft(page,'- A')
+  await area.evaluate(el=>el.dispatchEvent(new InputEvent('beforeinput',{bubbles:true,cancelable:true,inputType:'insertParagraph'})))
+  await page.keyboard.insertText('中文')
+  await page.getByText('源码',{exact:true}).click()
+  expect(await page.locator('.cm-line').allTextContents()).toEqual(['- A','- 中文'])
+  await page.getByRole('button',{name:'插入',exact:true}).click()
+  await page.getByText('链接',{exact:true}).click()
+  await page.getByPlaceholder('https://、mailto: 或内部目标').fill('bad')
+  await page.getByText('确定',{exact:true}).click()
+  await expect(page.getByText('重试保存原稿')).toHaveCount(0)
+  await page.getByText('关闭提示').click()
+  await expect(page.locator('.md [role=alert]')).toHaveCount(0)
+})
+
+test('backspace before text selects the preceding embedded object without removing it', async ({ page }) => {
+  const area = await openDraft(page, 'A')
+  await page.getByRole('button', { name: '插入', exact: true }).click()
+  await page.getByRole('button', { name: '手写块', exact: true }).click()
+  await page.getByText('上移', { exact: true }).click()
+  await expect(page.getByText('上移', { exact: true })).toBeDisabled()
+  await area.focus()
+  await page.keyboard.press('Control+End')
+  await page.keyboard.press('ArrowLeft') // trailing empty paragraph
+  await page.keyboard.press('ArrowLeft')
+  await page.keyboard.press('Backspace')
+  await expect(area.locator('.selected-object + .embedded')).toHaveCSS('outline-style', 'solid')
+  await page.keyboard.press('Backspace')
+  await expect(page.getByLabel('批注手写块')).toHaveCount(1)
+  await expect(area).toContainText('A')
+})
+
+test('IME backspace demotes a list, pasted lines remain literal',async({page})=>{
+  const area=await openDraft(page,'- A')
+  await page.keyboard.press('ArrowLeft')
+  await area.evaluate(el=>el.dispatchEvent(new InputEvent('beforeinput',{bubbles:true,cancelable:true,inputType:'deleteContentBackward'})))
+  await page.keyboard.press('Control+End')
+  await area.evaluate(el=>{
+    const clipboardData=new DataTransfer()
+    clipboardData.setData('text/plain','\n- B\nC')
+    el.dispatchEvent(new ClipboardEvent('paste',{bubbles:true,cancelable:true,clipboardData}))
+  })
+  await page.getByText('源码',{exact:true}).click()
+  expect(await page.locator('.cm-line').allTextContents()).toEqual(['A','- B','C'])
 })

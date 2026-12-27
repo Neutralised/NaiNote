@@ -112,6 +112,34 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
         }
     }
 
+    suspend fun createMarkdown(name: String) = access { db ->
+        NoteSession.fromMarkdown("").use { save(db, it, name, 0, null) }
+    }
+
+    suspend fun importMarkdown(uri: Uri): LibraryEntry = access { db ->
+        val display = displayName(uri) ?: uri.lastPathSegment.orEmpty()
+        require(display.endsWith(".md", ignoreCase = true)) { "请选择 .md 文件" }
+        val name = display.dropLast(3).trim().takeIf(::validNoteTitle) ?: "导入的 Markdown"
+        val limit = 1024 * 1024
+        val bytes = requireNotNull(resolver.openInputStream(uri)).use { stream ->
+            val out = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            while (true) {
+                val n = stream.read(buffer)
+                if (n < 0) break
+                require(out.size() + n <= limit) { "Markdown 文件超过 1 MiB，请拆分后导入" }
+                out.write(buffer, 0, n)
+            }
+            out.toByteArray()
+        }
+        val text = try {
+            bytes.decodeToString(throwOnInvalidSequence = true).removePrefix("\uFEFF")
+        } catch (_: java.nio.charset.CharacterCodingException) {
+            throw IllegalArgumentException("请选择 UTF-8 编码的 Markdown 文件")
+        }
+        NoteSession.fromMarkdown(text).use { save(db, it, name, 0, null) }
+    }
+
     private fun save(db: NoteDatabase, core: NoteSession, name: String, pages: Int, asset: PdfAsset?): LibraryEntry {
         val id = core.writerState().docId
         val stats = NoteStats(id, System.currentTimeMillis(), pages, asset != null)
@@ -122,12 +150,13 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
         }
     }
 
-    suspend fun importPdf(uri: Uri): LibraryEntry = access { db ->
-        val display = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+    private fun displayName(uri: Uri) = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
             val column = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             if (column >= 0 && it.moveToFirst()) it.getString(column) else null
         }
-        val name = display?.substringBeforeLast('.')?.trim()?.takeIf(::validNoteTitle) ?: "导入的 PDF"
+
+    suspend fun importPdf(uri: Uri): LibraryEntry = access { db ->
+        val name = displayName(uri)?.substringBeforeLast('.')?.trim()?.takeIf(::validNoteTitle) ?: "导入的 PDF"
         stagePdf(uri) { temp, hash ->
             val target = File(app.filesDir, "$hash.pdf")
             NoteSession().use { core ->

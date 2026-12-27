@@ -17,7 +17,8 @@ fn note_fixed_fields(doc: &LoroDoc, id: &ContainerID) -> &'static [&'static str]
     match path.as_deref() {
         Some([(_, Index::Key(root))]) if root.as_str() == "meta" => &["docId"],
         Some([(_, Index::Key(root)), (_, Index::Seq(_))]) if root.as_str() == "units" => &[
-            "unitId", "kind", "hiddenBy", "height", "source", "ink", "flow", "blocks", "layers",
+            "unitId", "kind", "role", "hiddenBy", "height", "source", "ink", "flow", "blocks",
+            "layers",
         ],
         Some([.., (_, Index::Key(key)), (_, Index::Seq(_))]) if key.as_str() == "layers" => {
             &["unitId", "index", "ink"]

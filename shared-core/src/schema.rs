@@ -234,11 +234,11 @@ pub(crate) fn reveal(doc: &LoroDoc, masks: LoroMap) -> Result<()> {
     Ok(())
 }
 
-pub fn append_page(doc: &LoroDoc, kind: PageKind) -> Result<Uuid> {
+pub fn insert_page(doc: &LoroDoc, kind: PageKind, pos: usize) -> Result<Uuid> {
     let unit_id = Uuid::now_v7();
     let page = doc
         .get_movable_list("units")
-        .push_container(LoroMap::new())?;
+        .insert_container(pos, LoroMap::new())?;
     page.insert("unitId", unit_id.to_string())?;
     page.insert("extraRotation", 0)?;
     page.insert_container("ink", LoroMovableList::new())?;
@@ -493,7 +493,12 @@ impl Reader {
             }
             "markdownSection" => {
                 let layout = crate::layout::publication(page)?;
-                let expected = SECTION_FIELDS.len() + usize::from(layout.is_some());
+                let standalone = page.get("role").is_some();
+                if standalone && string(&fields["role"])? != "page" {
+                    return Err(Error::Invalid("Markdown role"));
+                }
+                let expected =
+                    SECTION_FIELDS.len() + usize::from(layout.is_some()) + usize::from(standalone);
                 if fields.as_map().is_none_or(|m| {
                     m.len() != expected || SECTION_FIELDS.iter().any(|k| !m.contains_key(*k))
                 }) {
@@ -641,6 +646,13 @@ impl Reader {
                         return Err(Error::Invalid("inline bool attribute"));
                     }
                 }
+                "mdSyntax"
+                    if string(val).is_ok_and(|s| {
+                        (2..=32).contains(&s.len()) && s.bytes().all(|c| c == b'`')
+                    }) =>
+                {
+                    ()
+                }
                 "mdSyntax" => choice(
                     val,
                     &["escape", "paren", "adjacentDollar", "adjacentParen"],
@@ -693,7 +705,14 @@ impl Reader {
             "codeBlock" => {
                 exact_fields(
                     &fields,
-                    &["kind", "hiddenBy", "language", "code"],
+                    if let Some(fence) = fields.as_map().and_then(|m| m.get("fence")) {
+                        if !crate::markdown::source::valid_fence(string(fence)?) {
+                            return Err(Error::Invalid("code fence"));
+                        }
+                        &["kind", "hiddenBy", "language", "code", "fence"]
+                    } else {
+                        &["kind", "hiddenBy", "language", "code"]
+                    },
                     "codeBlock fields",
                 )?;
                 string(&fields["language"])?;

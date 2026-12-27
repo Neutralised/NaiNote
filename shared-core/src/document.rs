@@ -159,27 +159,31 @@ impl NoteDoc {
     }
 
     pub fn add_page(&mut self, kind: PageKind) -> Result<Uuid> {
+        self.insert_page(kind, None)
+    }
+
+    /// Insert immediately after a visible top-level unit, or append when absent.
+    pub fn insert_page(&mut self, kind: PageKind, after: Option<Uuid>) -> Result<Uuid> {
         let asset = match &kind {
             PageKind::Pdf(source) => Some(AssetHash::parse(source.hash())?),
             PageKind::Canvas(_) => None,
         };
-        let id = self.edit(false, |doc| schema::append_page(doc, kind))?;
+        let id = self.edit(false, |doc| {
+            schema::insert_page(doc, kind, crate::markdown::page_position(doc, after)?)
+        })?;
         if let Some(hash) = asset {
             self.replica.require_asset(hash);
         }
         Ok(id)
     }
 
-    /// Move to a zero-based position in the visible page sequence.
-    pub fn move_page(&mut self, unit_id: Uuid, to: usize) -> Result<()> {
+    /// Move one top-level page or whole chapter to a visible unit index.
+    pub fn move_unit(&mut self, unit_id: Uuid, to: usize) -> Result<()> {
         let units = self.replica.raw_doc().get_movable_list("units");
         let mut visible = Vec::new();
         let mut from = None;
         for (index, page) in schema::maps(&units).enumerate() {
             let page = page?;
-            if schema::string(&page.get_value()["kind"])? == "markdownSection" {
-                continue;
-            }
             let hidden = !schema::child_map(&page, "hiddenBy")?.is_empty();
             if schema::id(&page, "unitId")? == unit_id {
                 if hidden {

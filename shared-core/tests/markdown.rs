@@ -3,6 +3,46 @@ fn apply(n: &mut NoteDoc, e: shared_core::markdown::Edit) -> Result<()> {
     n.edit_markdown(&WireVersion::from_vv(&n.version())?, e)
 }
 #[test]
+fn mixed_order_moves_whole_chapters_and_skips_hidden_units() -> Result<()> {
+    let mut doc = NoteDoc::new()?;
+    let p = doc.add_page(PageKind::default())?;
+    for title in ["A", "B"] {
+        apply(
+            &mut doc,
+            Insert {
+                after: Some(p),
+                text: title.into(),
+            },
+        )?;
+    }
+    let q = doc.add_page(PageKind::default())?;
+    let units = doc.reading_order()?;
+    let (a, b) = (units[1].id, units[2].id);
+    assert_eq!(units[1].sheets, Some(vec![]));
+    assert_eq!(units[0].sheets, None);
+    let visible = |doc: &NoteDoc| -> Result<Vec<_>> {
+        Ok(doc
+            .reading_order()?
+            .into_iter()
+            .filter(|u| !u.deleted)
+            .map(|u| u.id)
+            .collect())
+    };
+    doc.move_unit(b, 1)?;
+    assert_eq!(visible(&doc)?, [p, b, a, q]);
+    apply(&mut doc, Delete { id: b })?;
+    doc.move_unit(q, 1)?;
+    assert_eq!(visible(&doc)?, [p, q, a]);
+    assert!(doc.move_unit(b, 0).is_err());
+    assert!(doc.undo()?);
+    assert_eq!(visible(&doc)?, [p, a, q]);
+    assert!(doc.undo()?);
+    assert_eq!(visible(&doc)?, [p, b, a, q]);
+    assert!(doc.redo()?);
+    assert_eq!(visible(&doc)?, [p, a, q]);
+    Ok(())
+}
+#[test]
 fn chapter_history_order_and_roundtrip() -> Result<()> {
     let mut n = NoteDoc::new()?;
     let a = n.add_page(PageKind::default())?;
@@ -29,14 +69,21 @@ fn chapter_history_order_and_roundtrip() -> Result<()> {
             checked: true,
         },
     )?;
-    n.move_page(b, 0)?;
+    n.move_unit(b, 0)?;
     assert_eq!(n.view()?.pages[0].unit_id, b);
-    apply(&mut n, Move { id, after: Some(a) })?;
+    n.move_unit(id, 2)?;
     assert_eq!(n.replica().markdown()?[0].after, Some(a));
     assert!(n.set_rotation(id, shared_core::Rotation::Deg90).is_err());
     apply(&mut n, Delete { id })?;
     assert!(n.replica().markdown()?[0].deleted);
+    assert!(matches!(
+        apply(&mut n, Delete { id }),
+        Err(Error::HiddenPage(_))
+    ));
     apply(&mut n, Restore { id })?;
+    let restored = n.version();
+    apply(&mut n, Restore { id })?;
+    assert_eq!(restored, n.version());
     let snapshot = n.snapshot()?;
     let chapters = NoteReplica::from_snapshot(&snapshot)?.markdown()?;
     assert_eq!(
@@ -444,7 +491,13 @@ fn offline_chapter_layers_converge_and_survive_reflow() -> Result<()> {
     b.merge(&update)?;
     let pages = a.chapter_pages(id, true)?;
     assert_eq!(pages, b.chapter_pages(id, true)?);
+    assert_eq!(a.reading_order()?, b.reading_order()?);
+    assert_eq!(a.reading_order()?[1].sheets.as_ref().unwrap().len(), 2);
     assert_eq!(pages[0].visible_strokes().count(), 2);
+    assert!(a.deleted_cover(id).is_err());
+    let mut hidden = NoteDoc::from_snapshot(&a.snapshot()?)?;
+    apply(&mut hidden, Delete { id })?;
+    assert_eq!(hidden.deleted_cover(id)?, pages[0]);
     let ids: Vec<_> = pages[0].strokes.iter().map(|s| s.object_id).collect();
     a.erase_strokes(pages[0].unit_id, &ids)?;
     assert_eq!(a.page_view(pages[0].unit_id)?.visible_strokes().count(), 0);
@@ -985,5 +1038,314 @@ fn display_math_survives_autosave_before_typing() -> Result<()> {
         assert_eq!(blocks[0].id, section.blocks[0].id);
         assert_eq!(blocks[0].text, "\n\\sum_i i\n");
     }
+    Ok(())
+}
+
+#[test]
+fn markdown_note_starts_without_a_canvas_and_recovers() -> Result<()> {
+    let mut n = NoteDoc::from_markdown("# Title\r\n$$x$$\n![image](file.png)".into())?;
+    assert!(!n.can_undo());
+    assert!(n.page_layout()?.pages.is_empty());
+    let section = n.replica().markdown()?.remove(0);
+    assert_eq!(section.blocks[1].kind, "mathBlock");
+    assert_eq!(section.blocks[2].text, "![image](file.png)");
+    n.add_page(PageKind::default())?;
+    let restored = NoteDoc::from_snapshot(&n.snapshot()?)?;
+    assert_eq!(restored.reading_order()?[0].id, section.id);
+    assert_eq!(restored.replica().markdown()?, [section]);
+    Ok(())
+}
+
+#[test]
+fn independent_page_order_identity_and_offline_insertions() -> Result<()> {
+    let mut a = NoteDoc::from_markdown("甲".into())?;
+    let first = a.replica().markdown()?[0].id;
+    let last = a.insert_markdown_page(None)?.id;
+    let middle = a.insert_page(PageKind::default(), Some(first))?;
+    let ids = |doc: &NoteDoc| -> Result<Vec<_>> {
+        Ok(doc
+            .reading_order()?
+            .into_iter()
+            .filter(|u| !u.deleted)
+            .map(|u| u.id)
+            .collect())
+    };
+    assert_eq!(ids(&a)?, [first, middle, last]);
+    assert!(a.undo()?);
+    assert_eq!(ids(&a)?, [first, last]);
+    assert!(a.redo()?);
+    let m = a.insert_markdown_page(Some(first))?.id;
+    assert_eq!(ids(&a)?, [first, m, middle, last]);
+    assert!(a.undo()?);
+    assert_eq!(ids(&a)?, [first, middle, last]);
+    assert!(a.redo()?);
+    apply(
+        &mut a,
+        Insert {
+            after: Some(middle),
+            text: "批注".into(),
+        },
+    )?;
+    let annotation = ids(&a)?[3];
+    a.move_unit(annotation, 0)?;
+    apply(&mut a, Delete { id: m })?;
+    assert!(a.insert_markdown_page(Some(m)).is_err());
+    apply(&mut a, Restore { id: m })?;
+    let mut b = NoteDoc::from_snapshot(&a.snapshot()?)?;
+    let v = a.version();
+    a.insert_markdown_page(Some(first))?;
+    b.insert_page(PageKind::default(), Some(first))?;
+    let delta = a.updates_since(&v)?;
+    a.merge(&b.updates_since(&v)?)?;
+    b.merge(&delta)?;
+    assert_eq!(ids(&a)?, ids(&b)?);
+    let sections = NoteReplica::from_snapshot(&a.snapshot()?)?.markdown()?;
+    assert_eq!(sections, b.replica().markdown()?);
+    assert_eq!(sections.len(), 5);
+    assert!(
+        sections
+            .iter()
+            .all(|s| s.standalone == (s.id != annotation))
+    );
+    Ok(())
+}
+
+#[test]
+fn indented_code_and_rules_survive_import_source_edits_and_reopen() -> Result<()> {
+    use shared_core::markdown::SourcePoint;
+    let sample = "- 列表\n    中文`a.b()`和`` x ` y ``与\\`\n    ````kotlin\n    val x = \"***\"\n    ```\n    ````\n***\n\n---\n标题\n---\n**强调**\n- - -";
+    let mut n = NoteDoc::from_markdown(sample.into())?;
+    let check = |n: &NoteDoc| -> Result<()> {
+        let b = &n.replica().markdown()?[0].blocks;
+        assert_eq!(
+            b.iter()
+                .map(|b| b.markdown_source().unwrap())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            sample
+        );
+        assert_eq!(
+            b[1].spans
+                .iter()
+                .filter(|s| s.attrs["code"] == true)
+                .count(),
+            2
+        );
+        assert_eq!(b[2].kind, "codeBlock");
+        assert_eq!(b[2].style["language"], "kotlin");
+        assert_eq!(b[2].text, "    val x = \"***\"\n    ```");
+        for i in [3, 5, 9] {
+            assert_eq!(b[i].style["type"], "rule");
+        }
+        assert_eq!(b[6].style["level"], 2);
+        assert_eq!(b[7].style["type"], "setext");
+        assert_eq!(b[8].spans[0].attrs["bold"], true);
+        Ok(())
+    };
+    check(&n)?;
+    check(&NoteDoc::from_snapshot(&n.snapshot()?)?)?;
+    n = NoteDoc::from_markdown(String::new())?;
+    let id = n.replica().markdown()?[0].id;
+    let pos = |block, offset| SourcePoint { block, offset };
+    apply(
+        &mut n,
+        Replace {
+            id,
+            from: pos(0, 0),
+            to: pos(0, 0),
+            text: sample.into(),
+        },
+    )?;
+    check(&n)?;
+    let patch = n
+        .edit_markdown_with_patch(
+            &WireVersion::from_vv(&n.version())?,
+            Replace {
+                id,
+                from: pos(7, 0),
+                to: pos(7, 3),
+                text: "***".into(),
+            },
+        )?
+        .unwrap();
+    assert_eq!(patch.start, 6);
+    assert_eq!(patch.blocks[0].style["type"], "paragraph");
+    Ok(())
+}
+
+#[test]
+fn flag_only_and_keycap_blocks_request_the_emoji_font() -> Result<()> {
+    let doc = NoteDoc::from_markdown("🇨🇳\n1️⃣\n123 # * ① → ★".into())?;
+    let sections = doc.replica().markdown()?;
+    let blocks = &sections[0].blocks;
+    assert!(blocks[0].emoji && blocks[1].emoji);
+    assert!(!blocks[2].emoji);
+    Ok(())
+}
+
+#[test]
+fn table_projection_preserves_source_and_updates_the_whole_affected_range() -> Result<()> {
+    use shared_core::markdown::SourcePoint;
+    let sample = "用途 | 文件 | 阅读提示\n:--|:-:|--:\n🚀 | [开发](./a.md) | `x|y`\n|a\\|b||$x|y$|\n正文\nA|B\n---|---|---\n```\nA|B\n---|---\n```";
+    let mut n = NoteDoc::from_markdown(sample.into())?;
+    let check = |doc: &NoteDoc| -> Result<()> {
+        let sections = doc.replica().markdown()?;
+        let b = &sections[0].blocks;
+        assert_eq!(
+            b.iter()
+                .map(|b| b.markdown_source().unwrap())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            sample
+        );
+        assert_eq!(
+            b[0].style["align"],
+            serde_json::json!(["left", "center", "right"])
+        );
+        assert_eq!(b[2].style["cells"][0], serde_json::json!([0, 2]));
+        assert_eq!(b[2].style["marks"][1][3], "./a.md");
+        assert_eq!(
+            b[3].style["cells"],
+            serde_json::json!([[1, 4], [5, 5], [6, 9]])
+        );
+        assert_eq!(b[4].style["type"], "paragraph");
+        assert_eq!(b[5].style["type"], "paragraph");
+        assert_eq!(b[7].kind, "codeBlock");
+        Ok(())
+    };
+    check(&n)?;
+    check(&NoteDoc::from_snapshot(&n.snapshot()?)?)?;
+    let id = n.replica().markdown()?[0].id;
+    let from = SourcePoint {
+        block: 1,
+        offset: 0,
+    };
+    let patch = n
+        .edit_markdown_with_patch(
+            &WireVersion::from_vv(&n.version())?,
+            Replace {
+                id,
+                from,
+                to: from,
+                text: "x".into(),
+            },
+        )?
+        .unwrap();
+    assert_eq!(
+        (patch.start, patch.delete_count, patch.blocks.len()),
+        (0, 4, 4)
+    );
+    assert!(patch.blocks.iter().all(|b| b.style["type"] == "paragraph"));
+    Ok(())
+}
+
+#[test]
+fn derived_inline_styles_are_lossless_and_respect_literal_ranges() -> Result<()> {
+    let sample = "H~2~O X^2^ <u>中文</u><br>下一行\n[文档][id] 和 [^fn]\n[id]: https://example.org\n[^fn]: 注释\n<https://example.org>\n`<u>literal</u>` 和 $x^2^$ 和 \\~a\\~\n> [!TIP]\n[拒绝](javascript:alert)";
+    let n = NoteDoc::from_markdown(sample.into())?;
+    let sections = n.replica().markdown()?;
+    let b = &sections[0].blocks;
+    assert_eq!(
+        b.iter()
+            .map(|b| b.markdown_source().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        sample
+    );
+    for (i, key) in [
+        (0, "sub"),
+        (0, "sup"),
+        (0, "underline"),
+        (0, "lineBreak"),
+        (1, "link"),
+        (1, "sup"),
+        (3, "sup"),
+        (4, "link"),
+        (6, "bold"),
+    ] {
+        assert!(
+            b[i].style["marks"]
+                .as_array()
+                .is_some_and(|m| m.iter().any(|s| s[2] == key)),
+            "{} {key}",
+            b[i].style
+        );
+    }
+    for i in [5, 7] {
+        assert!(b[i].style["marks"].is_null());
+    }
+    Ok(())
+}
+
+#[test]
+fn tilde_fences_do_not_close_on_backticks_or_parse_tables() -> Result<()> {
+    let sample = "~~~rust\n```\nA|B\n---|---\n~~~\n链接 https://example.org。";
+    let n = NoteDoc::from_markdown(sample.into())?;
+    let restored = NoteDoc::from_snapshot(&n.snapshot()?)?;
+    let sections = restored.replica().markdown()?;
+    let b = &sections[0].blocks;
+    assert_eq!(b.len(), 2);
+    assert_eq!(b[0].kind, "codeBlock");
+    assert_eq!(
+        b[0].markdown_source().unwrap(),
+        sample.split_once("\n链接").unwrap().0
+    );
+    assert_eq!(b[1].style["marks"][0][3], "https://example.org");
+    Ok(())
+}
+
+#[test]
+fn email_and_compact_table_auto_links_are_distinct_from_relative_files() -> Result<()> {
+    let n = NoteDoc::from_markdown(
+        "a|b\n---|---\n|<user@example.org>|https://example.org|\n|https://|`https://example.org`|"
+            .into(),
+    )?;
+    let sections = n.replica().markdown()?;
+    let b = &sections[0].blocks;
+    assert_eq!(b[2].style["marks"][1][3], "mailto:user@example.org");
+    assert_eq!(b[2].style["marks"][3][3], "https://example.org");
+    assert!(b[3].style["marks"].is_null());
+    Ok(())
+}
+
+#[test]
+fn list_prefixes_survive_source_edits_undo_and_snapshot() -> Result<()> {
+    use shared_core::markdown::SourcePoint;
+    let source = "  9. 题目\n    - [x] 完成\n  - 一级\n正文";
+    let mut n = NoteDoc::from_markdown(source.into())?;
+    let section = n.replica().markdown()?.remove(0);
+    let id = section.id;
+    let b = &section.blocks;
+    assert_eq!(b[0].continuation.as_deref(), Some("  10. "));
+    assert_eq!(b[1].continuation.as_deref(), Some("    - [ ] "));
+    assert_eq!(b[2].continuation.as_deref(), Some("  - "));
+    assert_eq!(b[3].continuation, None);
+    let point = SourcePoint {
+        block: 0,
+        offset: 7,
+    };
+    apply(
+        &mut n,
+        Replace {
+            id,
+            from: point,
+            to: point,
+            text: "\n  10. 下题".into(),
+        },
+    )?;
+    let reopened = NoteDoc::from_snapshot(&n.snapshot()?)?;
+    let model = reopened.replica().markdown()?.remove(0);
+    assert_eq!(model.blocks[1].style["depth"], 1);
+    assert_eq!(model.blocks[1].style["start"], 10);
+    assert!(n.undo()?);
+    assert_eq!(n.replica().markdown()?[0].blocks, *b);
+    assert!(n.redo()?);
+    apply(&mut n, Join { id, block: 2 })?;
+    assert_eq!(
+        n.replica().markdown()?[0].blocks[2]
+            .markdown_source()
+            .unwrap(),
+        "  - [x] 完成"
+    );
     Ok(())
 }

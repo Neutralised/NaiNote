@@ -1,3 +1,4 @@
+import emojiUrl from '@expo-google-fonts/noto-emoji/400Regular/NotoEmoji_400Regular.ttf?url'
 import monoUrl from '@expo-google-fonts/roboto-mono/400Regular/RobotoMono_400Regular.ttf?url'
 import fontUrl from '@expo-google-fonts/noto-sans-sc/400Regular/NotoSansSC_400Regular.ttf?url'
 import type { Paragraph, Client } from './types'
@@ -13,9 +14,10 @@ export async function layoutChapter(
     if (!response.ok) throw Error('离线字体不可用')
     return response.arrayBuffer()
   }
-  const [font, mono] = await Promise.all([
+  const [font, mono, emoji] = await Promise.all([
     loadFont(fontUrl),
     blocks.some((b) => b.kind === 'codeBlock') ? loadFont(monoUrl) : undefined,
+    blocks.some(b => b.emoji) ? loadFont(emojiUrl) : undefined,
   ])
   if (signal.aborted) throw signal.reason
   const worker = new Worker(new URL('./layout.worker.ts', import.meta.url), {
@@ -38,7 +40,7 @@ export async function layoutChapter(
             reject(Error('图片原件不可用，请恢复后再试'))
           }
         }
-        worker.postMessage({ blocks: toRaw(blocks), font, mono }, mono ? [font, mono] : [font])
+        worker.postMessage({ blocks: toRaw(blocks), font, mono, emoji }, [font,mono,emoji].filter((b): b is ArrayBuffer => !!b))
       },
     )
   } finally {

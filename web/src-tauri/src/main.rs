@@ -40,7 +40,13 @@ fn import_image(host: Host<'_>, request: Request<'_>) -> Result<String, String> 
     };
     host.lock()
         .unwrap()
-        .import_image(data)
+        .import_image(
+            data,
+            request
+                .headers()
+                .get("x-nainote-asset")
+                .map(|value| value.to_str().unwrap_or_default()),
+        )
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
@@ -85,6 +91,71 @@ fn asset(host: Host<'_>, verify: bool, check_only: bool) -> Result<Response, Str
         .map(|bytes| Response::new(if check_only { Vec::new() } else { bytes }))
         .map_err(|e| e.to_string())
 }
+#[test]
+fn rejects_non_web_and_non_mail_targets_before_launch() {
+    for invalid in [
+        "file:///note",
+        "javascript:void(0)",
+        "https://user:pass@example.org",
+        "mailto:a@b.test%0D%0Abcc:foo",
+    ] {
+        assert!(open_external(invalid.into()).is_err());
+    }
+}
+
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    let parsed = tauri::Url::parse(&url).map_err(|_| "链接无效")?;
+    let allowed = match parsed.scheme() {
+        "http" | "https" => {
+            parsed.has_host() && parsed.username().is_empty() && parsed.password().is_none()
+        }
+        "mailto" => !parsed.path().is_empty(),
+        _ => false,
+    };
+    if !allowed
+        || url.contains(char::is_control)
+        || url.to_ascii_lowercase().contains("%0a")
+        || url.to_ascii_lowercase().contains("%0d")
+    {
+        return Err("链接无效".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let wide: Vec<_> = parsed.as_str().encode_utf16().chain([0]).collect();
+        // SAFETY: the validated URL is NUL-terminated and remains alive for the call.
+        let result = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                windows_sys::core::w!("open"),
+                wide.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (result as isize) <= 32 {
+            return Err("无法打开链接".into());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let command = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new(command)
+                .arg(parsed.as_str())
+                .status();
+        });
+    }
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -95,6 +166,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             notes,
+            open_external,
             store_layout,
             layout_asset,
             import_image,

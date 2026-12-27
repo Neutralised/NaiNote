@@ -24,6 +24,7 @@ import kotlinx.coroutines.isActive
 
 internal class OpenNote(val entry: LibraryEntry, file: File?, val reader: ReaderSession,
                         val pdfHash: String?) {
+    var editOnOpen = false
     var file by mutableStateOf(file)
     var pdfRevision by mutableIntStateOf(0)
     var pdfIssue by mutableStateOf<String?>(null)
@@ -77,11 +78,11 @@ class LibraryModel @JvmOverloads constructor(
         }
     }
 
-    private fun change(block: suspend () -> LibraryEntry?): Job? = operation {
+    private fun change(markdown: Boolean = false, block: suspend () -> LibraryEntry?): Job? = operation {
         val created = block()
         if (created != null) {
             entries = listOf(created) + entries.filterNot { it.docId == created.docId }
-            startEditor(created)
+            startEditor(created, markdown)
         } else {
             entries = library.list()
         }
@@ -118,6 +119,12 @@ class LibraryModel @JvmOverloads constructor(
     fun refresh() { change { null } }
     fun create(name: String, pages: Int) { change { library.create(name, pages) } }
 
+    fun createMarkdown(name: String) { change(markdown = true) { library.createMarkdown(name) } }
+    fun importMarkdown(uri: Uri) { viewModelScope.launch {
+        initialRefresh?.join()
+        change(markdown = true) { library.importMarkdown(uri) }
+    } }
+
     fun importPdf(uri: Uri) {
         if (!viewModelScope.isActive) return
         viewModelScope.launch {
@@ -131,7 +138,7 @@ class LibraryModel @JvmOverloads constructor(
 
     fun open(entry: LibraryEntry) { operation { startEditor(entry) } }
 
-    private fun startEditor(entry: LibraryEntry) {
+    private fun startEditor(entry: LibraryEntry, markdown: Boolean = false) {
         val reader = ReaderSession()
         current = reader
         // Appending already accepted edits must survive the ViewModel being cleared.
@@ -149,7 +156,7 @@ class LibraryModel @JvmOverloads constructor(
                         else note.allPages.all { it.source.hash == handle.pdfHash }
                     ) { "笔记页面与目录不符" }
                     if (!viewModelScope.isActive) return@run
-                    editor = OpenNote(handle.entry.copy(pages = note.sheets.size), handle.file, reader, handle.pdfHash)
+                    editor = OpenNote(handle.entry.copy(pages = note.sheets.size), handle.file, reader, handle.pdfHash).also { it.editOnOpen = markdown }
                     busy = false
                 }
             } catch (e: Exception) {

@@ -1,7 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, nextTick } from 'vue'
 import Menu from './markdown/Menu.vue'
-import { Ellipsis, Trash2, X, RotateCcw } from 'lucide-vue-next'
+import { Ellipsis, Trash2 } from 'lucide-vue-next'
 import Editor from './markdown/Editor.vue'
 import ChapterMode from './ChapterMode.vue'
 import Paper from './Paper.vue'
@@ -19,9 +18,12 @@ const props = defineProps<{
   pen: boolean
   width: number
   color: number
-  items: Chapter[]
+  chapter?: Chapter
+  insert: boolean
+  create: (anchor: string | null) => void
   view: View
-  index: number
+  numbers: Map<string, number>
+  anchor: string | null | undefined
   frozen: boolean
   busy: boolean
   error: string
@@ -29,30 +31,11 @@ const props = defineProps<{
   save: (e: Edit) => Promise<boolean>
 }>()
 const emit = defineEmits<{ drawing: [boolean] }>()
-const trash = ref<HTMLDialogElement>()
-const browsing = ref(false)
-const deleted = computed(() => (props.index === -1 ? props.items.filter((s) => s.deleted) : []))
-function browse() {
-  browsing.value = true
-  trash.value?.showModal()
-}
-async function restore(id: string) {
-  if (await send({ op: 'restore', id })) trash.value?.close()
-}
 async function send(edit: Intent, version?: number[]) {
   if (!version && !(await props.session.flush())) return false
   version ??= props.view.entry.version
   if (edit.op === 'undo' || edit.op === 'redo') return props.save({ type: edit.op })
   return props.save({ type: 'markdown', edit, version })
-}
-async function create() {
-  const known = new Set(props.view.sections.map((s) => s.id))
-  await props.session.change(async () => {
-    if (!(await send({ op: 'insert', text: '', after: props.view.pages[props.index]?.id ?? null })))
-      return
-    await nextTick()
-    return props.view.sections.find((s) => !known.has(s.id))?.id
-  })
 }
 async function fold(event: MouseEvent, id: string) {
   const details = (event.currentTarget as HTMLElement).closest('details')!
@@ -61,174 +44,93 @@ async function fold(event: MouseEvent, id: string) {
 }
 </script>
 <template>
-  <div class="chapters">
-    <template v-for="s in items" :key="s.id">
-      <details v-if="!s.deleted" open>
-        <summary @click.prevent="fold($event, s.id)">
-          {{ index < 0 ? '篇首批注' : `第 ${index + 1} 页批注` }}
-          <span class="fold"></span>
-        </summary>
-        <ChapterMode
-          :session="session"
-          :writable="writable"
-          :chapter="s"
+  <div class="chapters" :class="{ editing: chapter && session.state.active === chapter.id }">
+    <component v-if="chapter" :is="chapter.standalone ? 'section' : 'details'"
+      :open="chapter.standalone ? undefined : true" :data-chapter="chapter.id">
+      <summary v-if="!chapter.standalone" @click.prevent="fold($event, chapter.id)">
+        {{ anchor === undefined ? '页间批注' : !anchor ? '篇首批注' : `第 ${numbers.get(anchor)} 页批注` }}
+        <span class="fold"></span>
+      </summary>
+      <ChapterMode
+        :session="session"
+        :writable="writable"
+        :chapter="chapter"
+        :numbers="numbers"
+        :client="client"
+        :frozen="frozen"
+        :save="save"
+        :busy="busy"
+        @handwrite="onHandwrite"
+      >
+        <template #paper="{ sheet, pdf }"
+          ><Paper v-bind="paperProps" :page="sheet" :pdf="pdf" :pens="pens.get(sheet.id)"
+        /></template>
+        <template #actions>
+          <Menu :label="chapter.standalone ? '页面选项' : '批注选项'" right>
+            <template #label><Ellipsis /></template>
+            <button
+              class="danger"
+              :disabled="busy || session.locked"
+              @click="session.remove(chapter.id)"
+            >
+              <Trash2 />{{ chapter.standalone ? '删除 Markdown 页面' : '删除批注' }}
+            </button>
+          </Menu>
+        </template>
+        <Editor
+          :key="chapter.id"
+          :ref="(el) => session.attach(chapter!.id, el as InstanceType<typeof Editor> | null)"
           :client="client"
-          :frozen="frozen"
-          :save="save"
+          :writable="writable"
+          :undo="view.undo"
+          :redo="view.redo"
+          :blocks="chapter.blocks"
+          :version="view.entry.version"
+          :error="error"
+          :retry="retry"
           :busy="busy"
-          @handwrite="onHandwrite"
-        >
-          <template #paper="{ sheet, pdf }"
-            ><Paper v-bind="paperProps" :page="sheet" :pdf="pdf" :pens="pens.get(sheet.id)"
-          /></template>
-          <template #actions>
-            <Menu label="批注选项" right>
-              <template #label><Ellipsis /></template>
-              <label
-                >移至<select
-                  aria-label="移动批注"
-                  :value="s.after ?? ''"
-                  :disabled="busy || session.locked"
-                  @change="
-                    send({
-                      op: 'move',
-                      id: s.id,
-                      after: ($event.target as HTMLSelectElement).value || null,
-                    })
-                  "
-                >
-                  <option value="">篇首</option>
-                  <option v-for="(p, i) in view.pages" :key="p.id" :value="p.id">
-                    第 {{ i + 1 }} 页后
-                  </option>
-                </select></label
-              >
-              <button
-                class="danger"
-                :disabled="busy || session.locked"
-                @click="send({ op: 'delete', id: s.id })"
-              >
-                <Trash2 />删除批注
-              </button>
-            </Menu>
-          </template>
-          <Editor
-            :key="s.id"
-            :ref="(el) => session.attach(s.id, el as InstanceType<typeof Editor> | null)"
-            :client="client"
-            :writable="writable"
-            :undo="view.undo"
-            :redo="view.redo"
-            :blocks="s.blocks"
-            :version="view.entry.version"
-            :error="error"
-            :retry="retry"
-            :busy="busy"
-            :pen="pen"
-            :width="width"
-            :color="color"
-            :send="(action, version) => send({ ...action, id: s.id }, version)"
-            @dirty="session.state.dirty = $event"
-            @drawing="emit('drawing', $event)"
-          />
-        </ChapterMode></details
-    ></template>
-    <div class="chapter-actions">
-      <button class="insert" :disabled="busy || session.locked" @click="create">
-        ＋ {{ index < 0 ? '篇首批注' : '页后批注' }}
-      </button>
-      <button v-if="deleted.length" class="insert" @click="browse">
-        <Trash2 :size="15" />批注回收站（{{ deleted.length }}）
+          :pen="pen"
+          :width="width"
+          :color="color"
+          :send="(action, version) => send({ ...action, id: chapter!.id }, version)"
+          @dirty="session.state.dirty = $event"
+          @drawing="emit('drawing', $event)"
+        />
+      </ChapterMode>
+    </component>
+    <div v-if="insert" class="chapter-actions">
+      <button class="insert" :disabled="busy || session.locked" @click="create(anchor ?? null)">
+        ＋ {{ !anchor ? '篇首批注' : '页后批注' }}
       </button>
     </div>
-    <dialog v-if="index === -1" ref="trash" @close="browsing = false" aria-label="批注回收站">
-      <div class="trash-head">
-        <strong>批注回收站</strong
-        ><button aria-label="关闭回收站" @click="trash?.close()"><X /></button>
-      </div>
-      <div v-if="browsing" class="trash-list">
-        <div v-for="r in deleted" :key="r.id" class="trash-row">
-          <div>
-            <strong>{{
-              r.blocks.find((b) => b.text.trim())?.text.slice(0, 48) || '空白批注'
-            }}</strong><small
-              >{{
-                r.after ? `第 ${view.pages.findIndex((p) => p.id === r.after) + 1} 页后` : '篇首'
-              }}
-              · {{ r.blocks.length }} 个段落</small
-            >
-          </div>
-          <button :disabled="busy || session.locked" @click="restore(r.id)">
-            <RotateCcw />恢复
-          </button>
-        </div>
-      </div>
-      <p v-if="error" role="alert">{{ error }}</p>
-    </dialog>
   </div>
 </template>
 <style scoped>
 .chapters {
-  max-width: 910px;
   width: 100%;
   margin: auto;
   color: #263b37;
 }
-.chapter-actions,
-.trash-head,
-.trash-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+.chapters.editing {
+  max-width: 910px;
 }
 .chapter-actions {
+  display: flex;
   justify-content: center;
-  flex-wrap: wrap;
-}
-dialog {
-  width: min(470px, 94vw);
-  padding: 18px 22px;
-}
-.trash-list {
-  max-height: 55dvh;
-  overflow: auto;
-  margin-top: 10px;
-}
-.trash-row {
-  padding: 12px 0;
-  border-top: 1px solid var(--line);
-}
-.trash-row div {
-  min-width: 0;
-}
-.trash-row strong,
-.trash-row small {
-  display: block;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.trash-row small {
-  color: var(--muted);
-  margin-top: 4px;
-}
-.trash-row button {
-  color: var(--green);
-  background: var(--soft);
 }
 .insert {
   color: var(--green);
   font-size: 13px;
 }
-details {
+[data-chapter] {
   background: white;
   border-radius: 14px;
-  padding: 10px clamp(10px, 2vw, 26px) 16px;
+  --chapter-gutter: clamp(10px, 2vw, 26px);
+  padding: 10px var(--chapter-gutter) 16px;
   position: relative;
   container-type: inline-size;
   margin-bottom: 8px;
-  border: 1px solid var(--line);
+  box-shadow: inset 0 0 0 1px var(--line);
 }
 summary .fold::after {
   content: ' · 展开';

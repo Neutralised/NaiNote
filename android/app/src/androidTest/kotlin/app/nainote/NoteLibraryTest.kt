@@ -27,6 +27,31 @@ class NoteLibraryTest {
     @get:Rule val storage = PreviewStorage()
     private fun library() = NoteLibrary(storage.context, storage.name)
 
+    @Test fun markdownImportHasNoCanvasAndRejectsBrokenUtf8() = runBlocking {
+        val file = File.createTempFile("lecture", ".md", storage.context.cacheDir)
+        try {
+            val library = library()
+            val uri = Uri.fromFile(file)
+            file.writeBytes(byteArrayOf(-1))
+            assertThrows(IllegalArgumentException::class.java) { runBlocking { library.importMarkdown(uri) } }
+            assertTrue(library.list().isEmpty())
+            file.writeText("\uFEFF# 数学\r\n正文")
+            val entry = library.importMarkdown(uri)
+            assertEquals(0, entry.pages)
+            val reader = ReaderSession()
+            val handle = library.open(entry.docId) { reader.closing }
+            try {
+                reader.run(handle.local) { note ->
+                    reader.close()
+                    val section = note.visible.single() as app.nainote.feature.reader.MarkdownSection
+                    assertTrue(section.standalone)
+                    assertEquals("数学", section.content!!.getJSONObject(0).getString("text"))
+                }
+            } finally { handle.release() }
+        } finally { file.delete() }
+        Unit
+    }
+
     @Test fun readingAnExistingNoteDoesNotRequireAStatsWrite() = runBlocking {
         val library = library()
         val entry = library.create("两页", 2)

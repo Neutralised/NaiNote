@@ -25,6 +25,43 @@ use shared_core::{
     WireVersion, WorkspaceReplica, version_eq,
 };
 
+async fn wait_for_second_checkpoint(
+    app: &common::TestApp,
+    user_id: shared_core::Uuid,
+    doc_id: shared_core::Uuid,
+) -> shared_core::Uuid {
+    let note_meta = app
+        .state
+        .store
+        .get_replica_meta(user_id, ReplicaTarget::Note(doc_id))
+        .await
+        .unwrap()
+        .unwrap();
+    let rep_id = note_meta.replica_id;
+    wait_until(Duration::from_secs(5), || {
+        let pool = app.state.store.pool().clone();
+        async move {
+            let ckpt: Option<(i64,)> =
+                sqlx::query_as("SELECT position FROM checkpoints WHERE replica_id = $1")
+                    .bind(rep_id)
+                    .fetch_optional(&pool)
+                    .await
+                    .unwrap();
+            let (compacted_count,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM updates WHERE replica_id = $1 AND position <= 2",
+            )
+            .bind(rep_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            ckpt == Some((2,)) && compacted_count == 0
+        }
+    })
+    .await;
+
+    rep_id
+}
+
 #[tokio::test]
 async fn multi_device_sync_legacy_snapshot_shape_edits_and_verified_checkpoint_cold_recovery() {
     let config = ServerConfig {
@@ -173,34 +210,7 @@ async fn multi_device_sync_legacy_snapshot_shape_edits_and_verified_checkpoint_c
         .await;
 
         // Deterministically wait until checkpoint at `position = 2` is persisted and updates <= 2 are compacted!
-        let note_meta = app
-            .state
-            .store
-            .get_replica_meta(user_id, ReplicaTarget::Note(doc_id))
-            .await
-            .unwrap()
-            .unwrap();
-        let rep_id = note_meta.replica_id;
-        wait_until(Duration::from_secs(5), || {
-            let pool = app.state.store.pool().clone();
-            async move {
-                let ckpt: Option<(i64,)> =
-                    sqlx::query_as("SELECT position FROM checkpoints WHERE replica_id = $1")
-                        .bind(rep_id)
-                        .fetch_optional(&pool)
-                        .await
-                        .unwrap();
-                let (compacted_count,): (i64,) = sqlx::query_as(
-                    "SELECT COUNT(*) FROM updates WHERE replica_id = $1 AND position <= 2",
-                )
-                .bind(rep_id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-                ckpt == Some((2,)) && compacted_count == 0
-            }
-        })
-        .await;
+        wait_for_second_checkpoint(&app, user_id, doc_id).await;
 
         // Push 3 (`position = 3`, stays as a tail update AFTER `checkpoint.position = 2` so cold
         // recovery MUST execute the incremental `recover_trusted(checkpoint @ 2, tail @ [3])` path!).
@@ -414,5 +424,164 @@ async fn push_enforces_413_update_too_large_with_and_without_known_content_lengt
             );
         },
     )
+    .await;
+}
+
+#[tokio::test]
+async fn mixed_note_preserves_layout_ink_and_hidden_refs_across_checkpoint_and_restore() {
+    use shared_core::{MediaType, markdown::Edit};
+    let config = ServerConfig {
+        checkpoint_interval_updates: 2,
+        ..default_test_config()
+    };
+    run_test_with_config(config, |app| async move {
+        let user = app
+            .create_user("mixed@example.com", "mixed-pass", 64 * 1024 * 1024)
+            .await;
+        let (_, token, _) = app.login_native("mixed@example.com", "mixed-pass").await;
+        let get = async |path: &str| {
+            app.client
+                .get(format!("{}{path}", app.base_url))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+        };
+        let mut note = NoteDoc::from_markdown(
+            "标题 | 公式\n---|---\n例题 | $n+1$\n\n~~~cpp\nint x;\n~~~\n\n🌍".into(),
+        )
+        .unwrap();
+        let doc_id = note.id();
+        let mut workspace =
+            WorkspaceReplica::from_snapshot(&get("/workspace/snapshot").await).unwrap();
+        let before = workspace.version();
+        workspace.create_note(None, doc_id, "混合笔记").unwrap();
+        app.push_bytes(
+            &token,
+            "/workspace/push",
+            &workspace.updates_since(&before).unwrap(),
+        )
+        .await;
+
+        let section = note.replica().markdown().unwrap().remove(0);
+        let id = section.id;
+        let page = note.add_page(PageKind::default()).unwrap();
+        let edit = |note: &mut NoteDoc, op| {
+            note.edit_markdown(&WireVersion::from_vv(&note.version()).unwrap(), op)
+                .unwrap()
+        };
+        edit(
+            &mut note,
+            Edit::Insert {
+                after: Some(page),
+                text: "页后批注".into(),
+            },
+        );
+        let pdf = common::build_many_pages_pdf(1);
+        let (hash, _) = app
+            .upload_complete_asset(&token, MediaType::Pdf, &pdf)
+            .await;
+        edit(
+            &mut note,
+            Edit::Publish {
+                id,
+                source_hash: section.source_hash,
+                hash,
+                count: 1,
+            },
+        );
+        let layer = note.chapter_pages(id, false).unwrap()[0].unit_id;
+        note.add_stroke(
+            layer,
+            Points::new(&[InkPoint {
+                u: 0.2,
+                v: 0.3,
+                pressure: 0.5,
+            }])
+            .unwrap(),
+            Pen::default(),
+        )
+        .unwrap();
+        let push = format!("/docs/{doc_id}/push");
+        let first = app
+            .push_bytes(
+                &token,
+                &push,
+                &note.updates_since(&VersionVector::new()).unwrap(),
+            )
+            .await;
+        let mut peer =
+            NoteDoc::from_snapshot(&get(&format!("/docs/{doc_id}/snapshot")).await).unwrap();
+        edit(&mut note, Edit::Delete { id });
+        let deleted = app
+            .push_bytes(&token, &push, &note.updates_since(&first.to_vv()).unwrap())
+            .await;
+        let replica = wait_for_second_checkpoint(&app, user, doc_id).await;
+        let pull = format!("/docs/{doc_id}/pull");
+        peer.merge(&app.pull_bytes(&token, &pull, &first).await.unwrap())
+            .unwrap();
+        assert!(!peer.replica().assets()[&hash].required);
+        assert_eq!(peer.deleted_cover(id).unwrap().visible_strokes().count(), 1);
+
+        // Expire upload protection without waiting for the wall clock.
+        sqlx::query("UPDATE assets SET protected_until = 'epoch' WHERE user_id = $1")
+            .bind(user)
+            .execute(app.state.store.pool())
+            .await
+            .unwrap();
+        let unused = async || {
+            serde_json::from_slice::<JsonValue>(&get("/assets/unused").await).unwrap()["assets"]
+                .clone()
+        };
+        let hidden = unused().await;
+        assert_eq!(hidden.as_array().unwrap().len(), 1, "{hidden}");
+        assert_eq!(hidden[0]["hash"], hash.to_string());
+        assert_eq!(
+            hidden[0]["hiddenRefs"],
+            serde_json::json!([{"docId":doc_id,"unitId":id}])
+        );
+
+        // Force the next read to rebuild from the deleted chapter plus its restore delta.
+        edit(&mut note, Edit::Restore { id });
+        app.push_bytes(
+            &token,
+            &push,
+            &note.updates_since(&deleted.to_vv()).unwrap(),
+        )
+        .await;
+        app.state.cache.remove(user, replica);
+        peer.merge(&app.pull_bytes(&token, &pull, &deleted).await.unwrap())
+            .unwrap();
+        assert_eq!(peer.reading_order().unwrap(), note.reading_order().unwrap());
+        assert_eq!(
+            peer.replica().markdown().unwrap(),
+            note.replica().markdown().unwrap()
+        );
+        assert_eq!(
+            peer.chapter_pages(id, false).unwrap(),
+            note.chapter_pages(id, false).unwrap()
+        );
+        assert!(peer.replica().assets()[&hash].required);
+        assert_eq!(unused().await, serde_json::json!([]));
+        let asset: JsonValue =
+            serde_json::from_slice(&get(&format!("/assets/{hash}")).await).unwrap();
+        let downloaded = app
+            .client
+            .get(asset["url"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(shared_core::AssetHash::digest(&downloaded), hash);
+    })
     .await;
 }

@@ -274,6 +274,11 @@ impl NoteSession {
     }
 
     #[uniffi::constructor]
+    pub fn from_markdown(text: String) -> Result<Arc<Self>> {
+        Ok(Self::wrap(NoteDoc::from_markdown(text)?))
+    }
+
+    #[uniffi::constructor]
     pub fn from_snapshot(snapshot: Vec<u8>) -> Result<Arc<Self>> {
         Ok(Self::wrap(NoteDoc::from_snapshot(&snapshot)?))
     }
@@ -317,6 +322,10 @@ impl NoteSession {
             .keys()
             .map(|key| key.to_hex())
             .collect())
+    }
+    pub fn reading_order(&self) -> Result<String> {
+        serde_json::to_string(&self.doc()?.reading_order()?)
+            .map_err(|_| Error::Invalid("reading order").into())
     }
     pub fn markdown(&self) -> Result<String> {
         serde_json::to_string(&self.doc()?.replica().markdown()?)
@@ -379,6 +388,21 @@ impl NoteSession {
             .map(Sheet::from)
             .collect())
     }
+    pub fn insert_markdown_page(&self, after: Option<String>) -> Result<String> {
+        let section = self
+            .doc()?
+            .insert_markdown_page(after.as_deref().map(id).transpose()?)?;
+        serde_json::to_string(&section).map_err(|_| Error::Invalid("Markdown projection").into())
+    }
+    pub fn insert_blank_page(&self, after: Option<String>) -> Result<String> {
+        Ok(self
+            .doc()?
+            .insert_page(
+                PageKind::Canvas(Canvas::A4),
+                after.as_deref().map(id).transpose()?,
+            )?
+            .to_string())
+    }
     pub fn add_blank_page(&self) -> Result<String> {
         Ok(self
             .doc()?
@@ -390,8 +414,8 @@ impl NoteSession {
         Ok(self.doc()?.add_page(paper.try_into()?)?.to_string())
     }
 
-    pub fn move_page(&self, page: String, position: u32) -> Result<()> {
-        Ok(self.doc()?.move_page(id(&page)?, position as usize)?)
+    pub fn move_unit(&self, page: String, position: u32) -> Result<()> {
+        Ok(self.doc()?.move_unit(id(&page)?, position as usize)?)
     }
 
     pub fn set_rotation(&self, page: String, degrees: i32) -> Result<()> {

@@ -9,7 +9,7 @@ export function needsLayout(s: Chapter) {
   return s.layout?.sourceHash !== s.sourceHash
 }
 const warning =
-  '此批注已有手写笔迹。修改 Markdown 后将重新排版，保留原页码和笔迹坐标，文字和笔迹可能错位。继续吗？'
+  '此 Markdown 已有手写笔迹。修改 Markdown 后将重新排版，保留原页码和笔迹坐标，文字和笔迹可能错位。继续吗？'
 
 // One owner per open note, independent of the page that hosts the chapter.
 export function useChapters(
@@ -22,6 +22,7 @@ export function useChapters(
 ) {
   const state = reactive({
     active: '',
+    refreshed: new Map<string, number>(),
     working: '',
     switching: false,
     dirty: false,
@@ -50,6 +51,7 @@ export function useChapters(
     () => {
       state.active = ''
       state.issues.clear()
+      state.refreshed.clear()
     },
   )
   watch(
@@ -97,6 +99,7 @@ export function useChapters(
         }))
       )
         throw Error('排版未保存，请重试')
+      if (hash === s.layout?.hash) state.refreshed.set(id, (state.refreshed.get(id) ?? 0) + 1)
       if (result.warnings) state.issues.set(id, `${result.warnings} 处公式无法排版，已显示源码`)
       return true
     } catch (error) {
@@ -122,6 +125,21 @@ export function useChapters(
     if (!automatic && hasInk(s) && !confirm(warning)) return
     task = publish(s, automatic)
     return task
+  }
+  // Deleting the active chapter needs a durable draft, but no new PDF. Keep
+  // the editor mounted until the committed view confirms it is gone.
+  async function remove(id: string) {
+    if (!writable.value || locked.value) return
+    state.switching = true
+    try {
+      if (state.active === id) {
+        if (!(await flush()) || !(await idle())) return
+      } else if (!(await finish())) return
+      if (!find(id)) return
+      await save({ type: 'markdown', version: view.value!.entry.version, edit: { op: 'delete', id } })
+    } finally {
+      state.switching = false
+    }
   }
   async function finish() {
     if (task) await task
@@ -161,6 +179,6 @@ export function useChapters(
       if (target && state.active) editor?.focus()
     }
   }
-  return reactive({ state, locked, change, generate, attach, flush })
+  return reactive({ state, locked, change, generate, attach, flush, remove })
 }
 export type ChaptersSession = ReturnType<typeof useChapters>

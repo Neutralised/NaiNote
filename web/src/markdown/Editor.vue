@@ -20,11 +20,13 @@ import {
   CodeXml,
   TextCursorInput,
 } from 'lucide-vue-next'
+import { externalLink, openExternal } from '../links'
 import Embedded from '../Embedded.vue'
-import { atomic, project, locate, visibleOffset, splice, type Selection } from './document'
+import { atomic, project, pendingPrefix, locate, visibleOffset, splice, type Selection } from './document'
 import { instant, source, type Surface } from './surface'
 const props = defineProps<{
-  pickImage?: () => Promise<import('../types').ImageSource | undefined>
+  launch?: (url: string) => void
+  pickImage?: (expected?: string) => Promise<import('../types').ImageSource | undefined>
   blocks: Paragraph[]
   version: number[]
   writable: boolean
@@ -43,6 +45,7 @@ const emit = defineEmits<{ drawing: [boolean]; dirty: [boolean] }>()
 const host = ref<HTMLElement>(),
   mode = ref(false),
   issue = ref(''),
+  saveIssue = ref(''),
   dirty = ref(false),
   saving = ref(false)
 const doc = computed(() => project(props.blocks))
@@ -125,11 +128,12 @@ async function persist() {
     if (failed !== undefined && !props.retry && doc.value.text === failed) {
       base = props.version
       failed = undefined
-      issue.value = ''
+      saveIssue.value = ''
       if (editor.read() === doc.value.text) editor.refresh(doc.value)
     }
     const value = editor.read()
     if (value === doc.value.text && failed === undefined) {
+      saveIssue.value = ''
       changed(false)
       break
     }
@@ -145,14 +149,14 @@ async function persist() {
         submitted = doc.value.text.slice(0, start) + action.text + doc.value.text.slice(tail)
         if (!(await props.send(action, base ?? props.version))) {
           if (props.retry) failed = submitted
-          issue.value = props.error || '尚未保存，请重试'
+          saveIssue.value = props.error || '尚未保存，请重试'
           return false
         }
       }
       await nextTick()
 
       failed = undefined
-      issue.value = ''
+      saveIssue.value = ''
       base = props.version
       if (disposed) return true
       if (composing) return false
@@ -174,7 +178,7 @@ async function persist() {
         } else editor.refresh(doc.value)
       }
     } catch (e) {
-      issue.value = String(e)
+      saveIssue.value = String(e)
       return false
     } finally {
       saving.value = false
@@ -198,6 +202,7 @@ async function switchMode(next: boolean) {
   if (mode.value === next || !(await flush()) || !editor) return
   const sel = editor.selection(),
     pos = editor.caretTop()
+  selectedLink.value = ''
   mode.value = next
   mount(sel, true)
   await nextTick()
@@ -228,11 +233,34 @@ async function paragraph(prefix: string) {
   const { head } = editor.selection(),
     text = editor.read(),
     start = text.slice(0, head).lastIndexOf('\n') + 1
-  const n = text.slice(start).match(/^(?:#{1,6} |[>*] |\d+\. |- (?:\[[x ]\] )?)/)?.[0].length ?? 0
+  const n = pendingPrefix(text.slice(start).split('\n', 1)[0]).length
   const pos = Math.max(start + prefix.length, head + prefix.length - n)
   editor.insert(start, start + n, prefix, { anchor: pos, head: pos })
   editor.focus()
   void flush()
+}
+const selectedLink = ref('')
+const linkPosition = ref({})
+function selectLink(event: MouseEvent) {
+  const link = (event.target as HTMLElement).closest<HTMLElement>('.link[title]')
+  selectedLink.value = externalLink(link?.title) ?? ''
+  if (!selectedLink.value || !link) return
+  const root = link.closest<HTMLElement>('.md')!
+  const bounds = root.getBoundingClientRect()
+  const line = Array.from(link.getClientRects()).find(rect => event.clientY >= rect.top && event.clientY <= rect.bottom) ?? link.getBoundingClientRect()
+  const above = event.clientY > window.innerHeight / 2
+  const y = ((above ? line.top : line.bottom) - bounds.top) * root.offsetHeight / bounds.height
+  linkPosition.value = { top: `${y}px`, transform: above ? 'translateY(-100%)' : 'none' }
+}
+async function launchLink() {
+  const url = selectedLink.value
+  selectedLink.value = ''
+  try {
+    if (props.launch) props.launch(url)
+    else await openExternal(url)
+  } catch {
+    issue.value = '无法打开链接，请检查系统默认应用'
+  }
 }
 const field = ref<HTMLInputElement>(),
   draft = ref(''),
@@ -250,6 +278,7 @@ function confirmField() {
       issue.value = '请输入有效的链接地址'
       return
     }
+    issue.value = ''
     wrap('[', `](${url})`, '链接文字')
   } else if (target.value !== undefined)
     void act({ op: 'write', block: target.value, text: draft.value })
@@ -391,6 +420,10 @@ defineExpose({ flush, focus: () => editor?.focus() })
         <TextCursorInput v-if="mode" /><CodeXml v-else />{{ mode ? '即时编辑' : '源码' }}
       </button>
     </div>
+    <div v-if="selectedLink" class="selected-link" :style="linkPosition">
+      <span>{{ selectedLink }}</span><button @click="launchLink">打开链接</button>
+      <button @click="selectedLink = ''">关闭</button>
+    </div>
     <form
       v-if="target !== undefined"
       @submit.prevent="confirmField"
@@ -411,12 +444,17 @@ defineExpose({ flush, focus: () => editor?.focus() })
       @paste.capture="flush"
       class="editing-area"
       ref="host"
+      @click.capture="selectLink"
+      @keydown="selectedLink = ''"
       @click.self="editor?.focus()"
       @focusout="flush"
     />
-    <div role="alert" v-if="issue">{{ issue }} <button @click="flush">重试保存批注</button></div>
+    <div role="alert" v-if="saveIssue">{{ saveIssue }} <button @click="flush">重试保存原稿</button></div>
+    <div role="alert" v-if="issue">{{ issue }} <button @click="issue = ''">关闭提示</button></div>
     <Teleport v-for="{ i, b, el } in embeds" :key="b.id!" :to="el">
       <Embedded
+        :pick-image="pickImage"
+        :writable="writable"
         :index="i"
         :count="blocks.length"
         :client="client"
@@ -433,7 +471,29 @@ defineExpose({ flush, focus: () => editor?.focus() })
   </section>
 </template>
 <style>
+.md .selected-link {
+  position: absolute;
+  inset-inline: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: #edf6f3;
+  font-size: 14px;
+}
+.md .selected-link span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  max-height: 5em;
+  overflow: auto;
+}
+.md .selected-link button {
+  color: #00685c;
+}
 .md {
+  position: relative;
   font:
     16px/1.75 system-ui,
     sans-serif;
@@ -450,8 +510,7 @@ defineExpose({ flush, focus: () => editor?.focus() })
   padding: 3px 0;
   color: #455854;
   font-size: 13px;
-  position: sticky;
-  top: 0;
+  position: relative;
   background: white;
   z-index: 3;
 }
@@ -507,6 +566,11 @@ defineExpose({ flush, focus: () => editor?.focus() })
   src: url('@expo-google-fonts/roboto-mono/400Regular/RobotoMono_400Regular.ttf') format('truetype');
 }
 @font-face {
+  font-family: NaiNoteEmoji;
+  src: url('@expo-google-fonts/noto-emoji/400Regular/NotoEmoji_400Regular.ttf') format('truetype');
+  font-display: swap;
+}
+@font-face {
   font-family: NaiNoteBody;
   src: url('@expo-google-fonts/noto-sans-sc/400Regular/NotoSansSC_400Regular.ttf')
     format('truetype');
@@ -542,7 +606,7 @@ defineExpose({ flush, focus: () => editor?.focus() })
   pointer-events: none;
 }
 .md .ProseMirror {
-  font-family: NaiNoteBody, sans-serif;
+  font-family: NaiNoteBody, NaiNoteEmoji, sans-serif;
   position: relative;
   white-space: pre-wrap;
   outline: none;
@@ -713,6 +777,40 @@ defineExpose({ flush, focus: () => editor?.focus() })
     transition: none;
   }
 }
+.md .table-row {
+  display: grid;
+  border: 1px solid #c9d5d3;
+  border-bottom: 0;
+  background: white;
+  line-height: 1.55;
+  cursor: text;
+}
+.md .table-row > span {
+  padding: 6px 9px;
+  box-shadow: inset -1px -1px #dce4e2;
+  overflow-wrap: anywhere;
+  min-height: 1.55em;
+}
+.md .table-row > span:hover { background: #edf7f5; }
+.md .table-head { font-weight: 700; background: #eff5f4; }
+.md .table-source {
+  display: block;
+  padding: 6px 10px;
+  background: #f2f7f6;
+  box-shadow: inset 3px 0 #61a698;
+  font: 14px/1.65 NaiNoteMono, NaiNoteBody, NaiNoteEmoji, monospace;
+}
+.md .relative { color: #31685f; text-decoration: underline dotted; }
+.md .underline { text-decoration: underline; }
+.md .sub, .md .sup { font-size: 75%; line-height: 0; }
+.md .sub { vertical-align: sub; }
+.md .sup { vertical-align: super; }
+.md .md-rule {
+  display: inline-block;
+  width: 100%;
+  color: transparent;
+  background: linear-gradient(#bac5c3, #bac5c3) center / 100% 1px no-repeat;
+}
 .md .heading,
 .md .bold {
   font-weight: 700;
@@ -736,7 +834,7 @@ defineExpose({ flush, focus: () => editor?.focus() })
 }
 .md .code {
   background: #edf3f1;
-  font-family: monospace;
+  font-family: NaiNoteMono, NaiNoteBody, NaiNoteEmoji, monospace;
 }
 .md .fence {
   display: none;
@@ -752,6 +850,7 @@ defineExpose({ flush, focus: () => editor?.focus() })
   font:
     var(--code-size)/var(--code-leading) NaiNoteMono,
     NaiNoteBody,
+    NaiNoteEmoji,
     monospace;
   tab-size: var(--code-tabs);
   white-space: pre-wrap;
@@ -766,6 +865,7 @@ defineExpose({ flush, focus: () => editor?.focus() })
   font:
     var(--code-labelSize)/1.5 NaiNoteMono,
     NaiNoteBody,
+    NaiNoteEmoji,
     monospace;
   text-align: center;
   color: var(--code-label);
@@ -800,6 +900,9 @@ defineExpose({ flush, focus: () => editor?.focus() })
 }
 .md [role='alert'] {
   color: #a34922;
+}
+.md .selected-object + .embedded {
+  outline: 2px solid Highlight;
 }
 .md .embedded {
   display: block;

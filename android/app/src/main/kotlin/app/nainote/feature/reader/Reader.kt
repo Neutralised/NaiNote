@@ -30,8 +30,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.unit.IntSize
-import kotlinx.coroutines.FlowPreview
-import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -52,7 +51,7 @@ internal fun Reader(
     listState: LazyListState = rememberLazyListState(),
     busy: Boolean = false,
     onRotate: ((WritingPage) -> Unit)? = null,
-    onAddBlank: (() -> Unit)? = null,
+    onAddPage: (() -> Unit)? = null,
     onOpenPages: (() -> Unit)? = null,
     onPdfChanged: (OpenPdf?) -> Unit = {},
     pdfRevision: Int = 0,
@@ -64,7 +63,7 @@ internal fun Reader(
             onPdfChanged(null)
             onDispose {}
         }
-        Pages(null, note, modifier, listState, busy, onRotate, onAddBlank, onOpenPages, overlay)
+        Pages(null, note, modifier, listState, busy, onRotate, onAddPage, onOpenPages, overlay)
         return
     }
     key(file, pdfRevision) {
@@ -93,15 +92,15 @@ internal fun Reader(
         when {
             error != null -> Column(modifier) {
                 Text(error!!)
-                Pages(null, note, Modifier.fillMaxSize(), listState, busy, onRotate, onAddBlank, onOpenPages, overlay)
+                Pages(null, note, Modifier.fillMaxSize(), listState, busy, onRotate, onAddPage, onOpenPages, overlay)
             }
             document == null -> CircularProgressIndicator()
-            else -> Pages(document, note, modifier, listState, busy, onRotate, onAddBlank, onOpenPages, overlay, reads)
+            else -> Pages(document, note, modifier, listState, busy, onRotate, onAddPage, onOpenPages, overlay, reads)
         }
     }
 }
 
-private class PdfReads(scope: CoroutineScope, file: File, hash: String?) {
+internal class PdfReads(scope: CoroutineScope, file: File, hash: String?) {
     // Share one diagnostic scan across failed pages, outside PDFium's lock.
     private val diagnosis by lazy {
         scope.async(Dispatchers.IO) {
@@ -136,7 +135,7 @@ private fun Pages(
     state: LazyListState,
     busy: Boolean,
     onRotate: ((WritingPage) -> Unit)?,
-    onAddBlank: (() -> Unit)?,
+    onAddPage: (() -> Unit)?,
     onOpenPages: (() -> Unit)?,
     overlay: @Composable (WritingPage, Int, PageZoom) -> Unit,
     reads: PdfReads? = null
@@ -149,12 +148,12 @@ private fun Pages(
             ) {
                 Text("当前没有可见页面", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (onAddBlank != null) {
-                        Button(onClick = onAddBlank, enabled = !busy) { Text("追加空白页") }
+                    if (onAddPage != null) {
+                        Button(onClick = onAddPage, enabled = !busy) { Text("添加页面") }
                     }
-                    if (onOpenPages != null && note.deleted.isNotEmpty()) {
+                    if (onOpenPages != null && note.units.isNotEmpty()) {
                         OutlinedButton(onClick = onOpenPages) {
-                            Text("查看已删除页面（${note.deleted.size}）")
+                            Text("查看已删除页面（${note.units.size}）")
                         }
                     }
                 }
@@ -169,10 +168,17 @@ private fun Pages(
             for (sheet in section.sheets) put(sheet.unitId, section)
         } }
     }
-    val ordinals = remember(visible) {
-        var count = 0
+    val reading = chapters?.display(note, reading = true) ?: note.visible
+    val numbers = remember(reading) {
+        reading.filterIsInstance<WritingPage>().mapIndexed { i, p -> p.unitId to i + 1 }.toMap()
+    }
+    val ordinals = remember(visible, numbers) {
+        var ordinary = 0
         IntArray(visible.size) { i ->
-            if (visible[i] is WritingPage && visible[i].unitId !in owners) ++count else count
+            val unit = visible[i]
+            if (unit is MarkdownSection && unit.standalone) ordinary = -1
+            if (unit is WritingPage && unit.unitId !in owners) ordinary = numbers.getValue(unit.unitId)
+            numbers[unit.unitId] ?: ordinary
         }
     }
     // Adjacent visible pages share one PDFium handle and one digest check.
@@ -186,63 +192,67 @@ private fun Pages(
                 section.sheets.count { it is Page })
         }
     }
-    LazyColumn(
-        modifier, state = state, horizontalAlignment = Alignment.CenterHorizontally,
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        itemsIndexed(
-            visible,
-            key = { _, unit -> unit.unitId },
-            contentType = { _, unit ->
-                when (unit) {
-                    is MarkdownSection -> "markdown"
-                    is BlankPage -> "blank"
-                    is Page -> "pdf"
+    BoxWithConstraints(modifier.imePadding()) {
+        // A lazy item is otherwise measured with unlimited height, even above the IME.
+        val editorHeight = (maxHeight - 24.dp).coerceAtLeast(150.dp)
+        LazyColumn(
+            Modifier.fillMaxSize(), state = state, horizontalAlignment = Alignment.CenterHorizontally,
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            itemsIndexed(
+                visible,
+                key = { _, unit -> unit.unitId },
+                contentType = { _, unit ->
+                    when (unit) {
+                        is MarkdownSection -> "markdown"
+                        is BlankPage -> "blank"
+                        is Page -> "pdf"
+                    }
+                },
+            ) { idx, unit ->
+                if (unit is MarkdownSection) {
+                    if (unit.content == null) NoteCard(ordinals[idx], unit)
+                    else ChapterCard(ordinals[idx], unit, busy, editorHeight)
+                    return@itemsIndexed
                 }
-            },
-        ) { idx, unit ->
-            if (unit is MarkdownSection) {
-                if (unit.content == null) NoteCard(ordinals[idx], unit)
-                else ChapterCard(ordinals[idx], unit, note, busy)
-                return@itemsIndexed
-            }
-            val page = unit as WritingPage
-            val owner = owners[page.unitId]
-            if (owner != null) {
-                ChapterPaper(page, owner, backgrounds[owner.unitId], busy, overlay)
-                return@itemsIndexed
-            }
-            val ordinal = ordinals[idx]
-            Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
-                val zoom = rememberSaveable(page.unitId, saver = PageZoom.Saver) { PageZoom() }
-                Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
-                    val rotLabel = if (page.space.degrees != 0) " · ${page.space.degrees}°" else ""
-                    Text("第 ${ordinal} 页   /   ${note.sheets.size}$rotLabel", Modifier.padding(vertical = 6.dp),
-                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.weight(1f))
-                    LocalChapters.current?.let { controller ->
-                        TextButton(enabled = !busy, onClick = { controller.open(page.unitId) }) { Text("页后批注") }
-                    }
-                    ZoomReset(zoom)
-                    if (onRotate != null) {
-                        Text(
-                            "旋转",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (!busy) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primary.copy(alpha = 0.38f),
-                            modifier = Modifier
-                                .clickable(enabled = !busy) { onRotate(page) }
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                        )
-                    }
+                val page = unit as WritingPage
+                val owner = owners[page.unitId]
+                if (owner != null) {
+                    ChapterPaper(page, owner, ordinals[idx], backgrounds[owner.unitId], busy, overlay)
+                    return@itemsIndexed
                 }
-                if (page is BlankPage || pdf == null) {
-                    PaperSurface(page, zoom, ordinal, overlay)
-                } else if (page is Page) PageImage(pdf, requireNotNull(reads), page, zoom, ordinal, overlay) { target ->
-                    val index = visible.indexOfFirst {
-                        it is Page && it.source.hash == page.source.hash && it.source.pageIndex == target
+                val ordinal = ordinals[idx]
+                Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
+                    val zoom = rememberSaveable(page.unitId, saver = PageZoom.Saver) { PageZoom() }
+                    Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
+                        val rotLabel = if (page.space.degrees != 0) " · ${page.space.degrees}°" else ""
+                        Text("第 ${ordinal} 页   /   ${numbers.size}$rotLabel", Modifier.padding(vertical = 6.dp),
+                            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.weight(1f))
+                        LocalChapters.current?.let { controller ->
+                            TextButton(enabled = !busy, onClick = { controller.open(page.unitId) }) { Text("页后批注") }
+                        }
+                        ZoomReset(zoom)
+                        if (onRotate != null) {
+                            Text(
+                                "旋转",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (!busy) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primary.copy(alpha = 0.38f),
+                                modifier = Modifier
+                                    .clickable(enabled = !busy) { onRotate(page) }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                            )
+                        }
                     }
-                    if (index >= 0) state.requestScrollToItem(index)
+                    if (page is BlankPage || pdf == null) {
+                        PaperSurface(page, zoom, ordinal, overlay)
+                    } else if (page is Page) PageImage(pdf, requireNotNull(reads), page, zoom, ordinal, overlay) { target ->
+                        val index = visible.indexOfFirst {
+                            it is Page && it.source.hash == page.source.hash && it.source.pageIndex == target
+                        }
+                        if (index >= 0) state.requestScrollToItem(index)
+                    }
                 }
             }
         }
@@ -250,7 +260,7 @@ private fun Pages(
 }
 
 @Composable
-private fun chapterBackground(file: File, hash: String, count: Int): ChapterBackground {
+internal fun chapterBackground(file: File, hash: String, count: Int): ChapterBackground {
     val scope = rememberCoroutineScope()
     val reads = remember { PdfReads(scope, file, hash) }
     var pdf by remember { mutableStateOf<OpenPdf?>(null) }
@@ -268,12 +278,11 @@ private fun chapterBackground(file: File, hash: String, count: Int): ChapterBack
     return ChapterBackground(reads, pdf, missing)
 }
 
-private class ChapterBackground(val reads: PdfReads, val pdf: OpenPdf?, val missing: Boolean)
+internal class ChapterBackground(val reads: PdfReads, val pdf: OpenPdf?, val missing: Boolean)
 
 @Composable
-private fun ChapterPaper(page: WritingPage, section: MarkdownSection, background: ChapterBackground?, busy: Boolean,
+private fun ChapterPaper(page: WritingPage, section: MarkdownSection, ordinal: Int, background: ChapterBackground?, busy: Boolean,
                          overlay: @Composable (WritingPage, Int, PageZoom) -> Unit) {
-    val ordinal = section.sheets.indexOfFirst { it.unitId == page.unitId } + 1
     val zoom = rememberSaveable(page.unitId, saver = PageZoom.Saver) { PageZoom() }
     Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -335,7 +344,18 @@ private fun ZoomReset(zoom: PageZoom) {
 
 private data class Detail(val window: PdfWindow, val image: ImageBitmap)
 
-@OptIn(FlowPreview::class)
+internal fun openExternal(context: android.content.Context, uri: android.net.Uri) {
+    try {
+        val intent = if (uri.scheme == "mailto") Intent(Intent.ACTION_SENDTO, uri)
+            else Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
+        context.startActivity(intent)
+    } catch (_: ActivityNotFoundException) {
+        Toast.makeText(context, "没有可打开此链接的应用", Toast.LENGTH_SHORT).show()
+    } catch (_: SecurityException) {
+        Toast.makeText(context, "系统拒绝打开此链接", Toast.LENGTH_SHORT).show()
+    }
+}
+
 @Composable
 private fun PageImage(pdf: OpenPdf, reads: PdfReads, page: Page, zoom: PageZoom, ordinal: Int,
                       overlay: @Composable (WritingPage, Int, PageZoom) -> Unit,
@@ -345,8 +365,14 @@ private fun PageImage(pdf: OpenPdf, reads: PdfReads, page: Page, zoom: PageZoom,
     val onNavigate by rememberUpdatedState(navigate)
     var size by remember { mutableStateOf(IntSize.Zero) }
     var error by remember { mutableStateOf<String?>(null) }
-    val image by produceState<RenderedPage?>(null, size.width) {
-        if (size.width > 0) reads.run({ error = it }) { value = pdf.renderPage(page, size.width) }
+    val image by produceState<RenderedPage?>(null, pdf, page) {
+        try {
+            snapshotFlow { size.width }.collectLatest { width ->
+                if (width > 0) reads.run({ error = it }) { value = pdf.renderPage(page, width) }
+            }
+        } finally {
+            pdf.releasePage(page.source.pageIndex)
+        }
     }
     val base = image
     if (error != null) {
@@ -361,11 +387,7 @@ private fun PageImage(pdf: OpenPdf, reads: PdfReads, page: Page, zoom: PageZoom,
                     reads.run({ Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }) {
                         when (val link = pdf.linkAt(page, x, y)) {
                             is PdfLink.Destination -> onNavigate(link.index)
-                            is PdfLink.Web -> try {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, link.uri).addCategory(Intent.CATEGORY_BROWSABLE))
-                            } catch (_: ActivityNotFoundException) {
-                                Toast.makeText(context, "没有可打开此链接的浏览器", Toast.LENGTH_SHORT).show()
-                            }
+                            is PdfLink.Web -> openExternal(context, link.uri)
                             null -> Unit
                         }
                     }
@@ -376,9 +398,11 @@ private fun PageImage(pdf: OpenPdf, reads: PdfReads, page: Page, zoom: PageZoom,
                 val bitmap = remember(base) { base.bitmap.asImageBitmap() }
                 val detail by produceState<Detail?>(null, size, zoom) {
                     if (size.width <= 0 || size.height <= 0) return@produceState
-                    snapshotFlow { zoom.window() }.debounce { if (it.scale > 1f) 120L else 0L }.collectLatest { window ->
+                    snapshotFlow { zoom.window() }.collectLatest { window ->
                         if (window.scale <= 1f) value = null
                         else reads.run({ Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }) {
+                            // Cancel queued work on the next gesture update, before waiting for idle.
+                            delay(48)
                             val crop = pdf.renderWindow(page, size.width, size.height, window)
                             if (window == zoom.window()) value = Detail(window, crop.asImageBitmap())
                         }

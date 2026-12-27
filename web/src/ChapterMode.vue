@@ -6,6 +6,7 @@ import type { Chapter, Client, Edit } from './types'
 const props = defineProps<{
   session: ChaptersSession
   writable: boolean
+  numbers: Map<string, number>
   chapter: Chapter
   client: Client
   frozen: boolean
@@ -26,10 +27,10 @@ const stale = computed(() => needsLayout(props.chapter))
 const visible = computed(() => near.value && expanded.value && !editing.value)
 let observer: IntersectionObserver
 function toggle() {
-  expanded.value = !!row.value?.closest('details')?.open
+  expanded.value = props.chapter.standalone || !!row.value?.closest('details')?.open
 }
 onMounted(() => {
-  const card = row.value!.closest('details')!
+  const card = row.value!.closest('[data-chapter]')!
   card.addEventListener('toggle', toggle)
   observer = new IntersectionObserver(
     ([entry]) => {
@@ -42,7 +43,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   observer?.disconnect()
-  row.value?.closest('details')?.removeEventListener('toggle', toggle)
+  row.value?.closest('[data-chapter]')?.removeEventListener('toggle', toggle)
 })
 watch(
   () =>
@@ -71,17 +72,21 @@ watch(
       opened: Pdf | undefined
     cleanup(() => {
       live = false
-      void opened?.destroy()
+      void opened?.loadingTask.destroy()
     })
     try {
       const bytes = await props.client.layoutAsset(key)
       if (!live) return
       opened = await loadPdf(bytes)
-      if (!live) return void opened.destroy()
+      if (!live) return void opened.loadingTask.destroy()
       if (opened.numPages !== props.chapter.layout?.count) throw Error('页数不符')
       pdf.value = opened
     } catch {
-      if (live) missing.value = true
+      if (live) {
+        void opened?.loadingTask.destroy()
+        opened = undefined
+        missing.value = true
+      }
     }
   },
 )
@@ -97,11 +102,11 @@ async function switchMode() {
 }
 </script>
 <template>
-  <div class="mode-row" ref="row">
+  <div class="mode-row" :class="{ standalone: chapter.standalone }" ref="row">
     <button class="switch" :disabled="frozen || session.locked" @click="switchMode">
       {{
         pending
-          ? '正在保存批注修改…'
+          ? '正在保存 Markdown 修改…'
           : editing
             ? writable
               ? '完成编辑'
@@ -130,9 +135,16 @@ async function switchMode() {
         重新排版
       </button>
     </p>
-    <template v-for="(sheet, i) in chapter.sheets" :key="sheet.id">
-      <div v-if="sheet.pdf !== null || sheet.ink.some((s) => s.paths.length)" class="fixed-page">
-        <small>{{ sheet.pdf === null ? '重排后保留的笔迹' : '手写页' }} · {{ i + 1 }}</small>
+    <template v-for="sheet in chapter.sheets" :key="sheet.id">
+      <div
+        v-if="sheet.pdf !== null || sheet.ink.some((s) => s.paths.length)"
+        class="fixed-page reading-slot"
+        :data-sheet="sheet.id"
+      >
+        <small
+          >{{ sheet.pdf === null ? '重排后保留的笔迹' : '手写页' }} ·
+          {{ numbers.get(sheet.id) }}</small
+        >
         <button
           v-if="sheet.pdf === null"
           :disabled="busy || pending"
@@ -153,12 +165,16 @@ async function switchMode() {
   gap: 8px;
   align-items: center;
   position: absolute;
-  right: clamp(10px, 2vw, 26px);
+  right: var(--chapter-gutter);
   top: 10px;
   color: #526862;
   font-size: 13px;
   height: 38px;
   z-index: 5;
+}
+.mode-row.standalone {
+  position: relative;
+  inset: auto;
 }
 .switch {
   margin-right: auto;
@@ -174,9 +190,15 @@ async function switchMode() {
   }
 }
 .fixed-page {
-  padding: 8px;
+  /* Keep the chapter controls inset, but align the paper with ordinary pages. */
+  margin-inline: calc(-1 * var(--chapter-gutter));
+  padding-block: 8px;
   background: #edf3f1;
   margin-top: 8px;
+}
+small,
+.fixed-page > button {
+  margin-inline: 8px;
 }
 small {
   display: block;

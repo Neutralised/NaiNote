@@ -205,13 +205,16 @@ enum Change {
         added: Sheet,
     },
     Full {
-        sections: Vec<Chapter>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sections: Option<Vec<Chapter>>,
         pages: Vec<Sheet>,
         deleted: Vec<DeletedSheet>,
     },
 }
 #[derive(Serialize)]
 struct View<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    order: Option<Vec<shared_core::layout::ReadingUnit>>,
     entry: &'a Entry,
     #[serde(flatten)]
     change: Change,
@@ -424,7 +427,7 @@ impl Session {
             action @ (Action::Undo | Action::Redo) => {
                 let strokes = self.doc.stroke_history(matches!(action, Action::Redo))?;
                 if strokes.is_empty() && self.doc.version() != before {
-                    self.page_change()?
+                    self.page_change(true)?
                 } else {
                     Change::Ink {
                         changed: strokes
@@ -441,19 +444,19 @@ impl Session {
             Action::Rotate { page, rotation } => {
                 self.doc
                     .set_rotation(parse_id(&page)?, Rotation::try_from(rotation)?)?;
-                self.page_change()?
+                self.page_change(false)?
             }
             Action::Move { page, to } => {
-                self.doc.move_page(parse_id(&page)?, to)?;
-                self.page_change()?
+                self.doc.move_unit(parse_id(&page)?, to)?;
+                self.page_change(false)?
             }
             Action::DeletePage { page } => {
                 self.doc.delete_page(parse_id(&page)?)?;
-                self.page_change()?
+                self.page_change(false)?
             }
             Action::RestorePage { page } => {
                 self.doc.restore_page(parse_id(&page)?)?;
-                self.page_change()?
+                self.page_change(false)?
             }
             Action::Pen {
                 page,
@@ -565,12 +568,12 @@ impl Session {
             .map(|p| DeletedSheet::new(p, p.visible_strokes().count()))
             .collect();
         self.serialize(Change::Full {
-            sections: self.chapters()?,
+            sections: Some(self.chapters()?),
             pages,
             deleted,
         })
     }
-    fn page_change(&mut self) -> Result<Change> {
+    fn page_change(&mut self, history: bool) -> Result<Change> {
         let note = self.doc.page_layout()?;
         let mut pages = Vec::new();
         let mut deleted = Vec::new();
@@ -597,13 +600,19 @@ impl Session {
         }
         self.entry.pages = pages.len();
         Ok(Change::Full {
-            sections: self.chapters()?,
+            sections: history.then(|| self.chapters()).transpose()?,
             pages,
             deleted,
         })
     }
     fn serialize(&self, change: Change) -> Result<String> {
         Ok(serde_json::to_string(&View {
+            order: matches!(
+                change,
+                Change::Full { .. } | Change::Markdown { .. } | Change::Add { .. }
+            )
+            .then(|| self.doc.reading_order())
+            .transpose()?,
             entry: &self.entry,
             change,
             undo: self.doc.can_undo(),

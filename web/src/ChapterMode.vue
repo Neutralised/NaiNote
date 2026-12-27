@@ -6,6 +6,7 @@ import type { Chapter, Client, Edit } from './types'
 const props = defineProps<{
   session: ChaptersSession
   writable: boolean
+  numbers: Map<string, number>
   chapter: Chapter
   client: Client
   frozen: boolean
@@ -130,9 +131,16 @@ async function switchMode() {
         重新排版
       </button>
     </p>
-    <template v-for="(sheet, i) in chapter.sheets" :key="sheet.id">
-      <div v-if="sheet.pdf !== null || sheet.ink.some((s) => s.paths.length)" class="fixed-page">
-        <small>{{ sheet.pdf === null ? '重排后保留的笔迹' : '手写页' }} · {{ i + 1 }}</small>
+    <template v-for="sheet in chapter.sheets" :key="sheet.id">
+      <div
+        v-if="sheet.pdf !== null || sheet.ink.some((s) => s.paths.length)"
+        class="fixed-page reading-slot"
+        :data-sheet="sheet.id"
+      >
+        <small
+          >{{ sheet.pdf === null ? '重排后保留的笔迹' : '手写页' }} ·
+          {{ numbers.get(sheet.id) }}</small
+        >
         <button
           v-if="sheet.pdf === null"
           :disabled="busy || pending"

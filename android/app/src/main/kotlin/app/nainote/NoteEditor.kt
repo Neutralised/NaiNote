@@ -20,7 +20,6 @@ import app.nainote.feature.ink.InkToolbar
 import app.nainote.feature.ink.InkTools
 import app.nainote.feature.ink.PenRouter
 import app.nainote.feature.ink.rememberInkPalette
-import app.nainote.feature.reader.NoteView
 import app.nainote.data.pdf.OpenPdf
 import app.nainote.feature.reader.PageManagerPanel
 import app.nainote.feature.reader.Chapters
@@ -29,7 +28,6 @@ import app.nainote.feature.reader.LocalBlockBrush
 import app.nainote.feature.reader.BlockBrush
 import app.nainote.feature.reader.Reader
 import app.nainote.feature.reader.WritingPage
-import kotlinx.coroutines.launch
 import java.io.File
 
 @Composable
@@ -41,7 +39,6 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
     val palette = rememberInkPalette()
     val currentDoc = reader.document
     val listState = rememberLazyListState()
-    val scope = rememberCoroutineScope()
     val thumbCache = remember(reader, pdfRevision) { LruCache<String, Bitmap>(24) }
     var openPdf by remember(reader, pdfRevision) { mutableStateOf<OpenPdf?>(null) }
     var showPages by rememberSaveable { mutableStateOf(false) }
@@ -55,22 +52,19 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
         if (index >= 0) listState.scrollToItem(index)
         if (chapters.focus == id) chapters.focus = null
     }
-    val scrollToSheet: (NoteView, Int) -> Unit = { doc, sheetIndex ->
-        val sheet = doc.sheets.getOrNull(sheetIndex)
-        val itemIndex = if (sheet != null) chapters.display(doc).indexOfFirst { it.unitId == sheet.unitId } else -1
-        if (itemIndex >= 0) scope.launch { listState.scrollToItem(itemIndex) }
-    }
     val pageError: (String) -> Unit = { report("页面操作失败 · $it") }
     val addBlank: () -> Unit = {
-        reader.editPage(PageOp.AddBlank, onError = pageError) { updated ->
-            scrollToSheet(updated, updated.sheets.lastIndex)
-            report("已追加第 ${updated.sheets.size} 页")
-        }
+        chapters.finish { reader.editPage(PageOp.AddBlank, onError = pageError) { updated ->
+            chapters.jump(updated, updated.sheets.last().unitId)
+            report("已追加第 ${chapters.display(updated, true).count { it is WritingPage }} 页")
+        } }
     }
     val rotatePage: (WritingPage) -> Unit = { page ->
         val next = (page.space.degrees + 90) % 360
-        reader.editPage(PageOp.Rotate(page.unitId, next), onError = pageError) {
-            report("已旋转至 ${next}°")
+        chapters.finish {
+            reader.editPage(PageOp.Rotate(page.unitId, next), onError = pageError) {
+                report("已旋转至 ${next}°")
+            }
         }
     }
 
@@ -79,7 +73,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
         palette = palette,
         session = session,
         onHistory = { id, action ->
-            val index = currentDoc?.sheets?.indexOfFirst { it.unitId == id } ?: -1
+            val index = currentDoc?.let { chapters.display(it, true).filterIsInstance<WritingPage>() }?.indexOfFirst { it.unitId == id } ?: -1
             report(if (index >= 0) "第 ${index + 1} 页 · $action" else action)
         },
         select = select,
@@ -137,24 +131,29 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
                     pdf = openPdf,
                     ink = session,
                     cache = thumbCache,
-                    busy = busy,
-                    onJump = { idx -> scrollToSheet(currentDoc, idx) },
+                    busy = busy || chapters.locked,
+                    chapters = chapters,
+                    onJump = { id -> chapters.jump(currentDoc, id) },
                     onAddBlank = addBlank,
                     onRotate = rotatePage,
                     onMove = { page, to ->
-                        reader.editPage(PageOp.Move(page.unitId, to), onError = pageError) { updated ->
-                            scrollToSheet(updated, to)
-                            report("已移动至第 ${to + 1} 页")
+                        chapters.finish { reader.editPage(PageOp.Move(page.unitId, to), onError = pageError) { updated ->
+                            chapters.jump(updated, page.unitId)
+                            report("已移动") }
                         }
                     },
                     onDelete = { page ->
-                        reader.editPage(PageOp.Delete(page.unitId), onError = pageError) {
-                            report("已移入已删除页面")
+                        chapters.finish {
+                            reader.editPage(PageOp.Delete(page.unitId), onError = pageError) {
+                                report("已移入已删除页面")
+                            }
                         }
                     },
                     onRestore = { page ->
-                        reader.editPage(PageOp.Restore(page.unitId), onError = pageError) {
-                            report("已恢复页面")
+                        chapters.finish {
+                            reader.editPage(PageOp.Restore(page.unitId), onError = pageError) {
+                                report("已恢复页面")
+                            }
                         }
                     },
                     onClose = { showPages = false },

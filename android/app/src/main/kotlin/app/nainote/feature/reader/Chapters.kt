@@ -2,11 +2,8 @@ package app.nainote.feature.reader
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import kotlinx.coroutines.delay
-import androidx.compose.foundation.lazy.items
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -97,10 +94,18 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
         }
         editor?.takeIf { it.id == id }?.flush(flushed) ?: flushed(true)
     }
-    fun display(note: NoteView) = buildList {
+    fun jump(note: NoteView, id: String) {
+        val owner = note.visible.filterIsInstance<MarkdownSection>().find { s ->
+            s.unitId == id || s.sheets.any { it.unitId == id }
+        }
+        if (owner != null) collapsed.remove(owner.unitId)
+        focus = if (owner != null && !fixed(owner)) owner.unitId else id
+    }
+    fun display(note: NoteView, reading: Boolean = false) = buildList {
+
         for (unit in note.visible) {
             add(unit)
-            if (unit is MarkdownSection && expanded(unit) && fixed(unit)) {
+            if (unit is MarkdownSection && (reading || (expanded(unit) && fixed(unit)))) {
                 for (page in unit.sheets) {
                     if (page is BlankPage) {
                         val ink = reader.ink.page(page.unitId)
@@ -174,37 +179,6 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
                 dismissButton = { TextButton(onClick = { confirm = null }) { Text("取消") } })
         }
         TextButton(enabled = !locked, onClick = { open(null) }) { Text("篇首批注") }
-        val deleted = remember(note) { note.units.filterIsInstance<MarkdownSection>().filter { it.hiddenBy.isNotEmpty() } }
-        if (deleted.isNotEmpty()) {
-            var browsing by remember { mutableStateOf(false) }
-            TextButton(onClick = { browsing = true }) { Text("批注回收站（${deleted.size}）") }
-            if (browsing) AlertDialog(
-                onDismissRequest = { browsing = false },
-                title = { Text("批注回收站") },
-                text = {
-                    LazyColumn(Modifier.heightIn(max = 420.dp)) {
-                        items(deleted, key = { it.unitId }) { s ->
-                            val blocks = s.content
-                            val title = (0 until (blocks?.length() ?: 0)).firstNotNullOfOrNull { i ->
-                                blocks?.optJSONObject(i)?.optString("text")?.takeIf { it.isNotBlank() }
-                            } ?: "空白批注"
-                            val number = note.units.takeWhile { it.unitId != s.unitId }.count { it is WritingPage && it.hiddenBy.isEmpty() }
-                            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(title.take(48), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text((if (number == 0) "篇首" else "第 $number 页后") + " · ${blocks?.length() ?: 0} 个段落", style = MaterialTheme.typography.bodySmall)
-                                }
-                                TextButton(enabled = !locked, onClick = {
-                                    browsing = false
-                                    send(JSONObject().put("op", "restore").put("id", s.unitId))
-                                }) { Text("恢复") }
-                            }
-                        }
-                    }
-                },
-                confirmButton = { TextButton(onClick = { browsing = false }) { Text("关闭") } },
-            )
-        }
         job?.let { task ->
             val section = task.section
             val output = result
@@ -240,7 +214,7 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
 }
 
 @Composable
-internal fun ChapterCard(number: Int, section: MarkdownSection, note: NoteView, busy: Boolean) {
+internal fun ChapterCard(number: Int, section: MarkdownSection, busy: Boolean) {
     val actions = LocalChapters.current ?: return
     val locked = busy || actions.locked
     val focus = LocalFocusManager.current
@@ -262,17 +236,7 @@ internal fun ChapterCard(number: Int, section: MarkdownSection, note: NoteView, 
                     leaveEditor()
                     if (fixed) actions.edit(section) else actions.finish {}
                 }, enabled = !locked) { Text(if (fixed) "编辑 Markdown" else "完成编辑") }
-                var moving by remember { mutableStateOf(false) }
-                Box {
-                    TextButton(enabled = !locked, onClick = { leaveEditor(); moving = true }) { Text("移动") }
-                    DropdownMenu(moving, { moving = false }) {
-                        for (i in 0..note.sheets.size) DropdownMenuItem({ Text(if (i == 0) "篇首" else "第 $i 页后") }, {
-                            moving = false
-                            actions.send(edit("move").put("after", note.sheets.getOrNull(i - 1)?.unitId))
-                        })
-                    }
-                }
-                TextButton(enabled = !locked, onClick = { leaveEditor(); actions.send(edit("delete")) }) { Text("删除批注") }
+                TextButton(enabled = !locked, onClick = { leaveEditor(); actions.finish { actions.send(edit("delete")) } }) { Text("删除批注") }
             }
             if (fixed && expanded && actions.needsLayout(section)) {
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {

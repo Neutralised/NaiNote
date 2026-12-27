@@ -25,7 +25,7 @@ class CoreBindingsTest {
         val (snapshot, objectId) = NoteSession().use { note ->
             val blank = note.addPage(paper)
             val page = note.addPage(pdf)
-            note.movePage(page, 0u)
+            note.moveUnit(page, 0u)
             note.setRotation(page, 270)
             val deletion = note.deletePage(blank)
             assertEquals(listOf(deletion), note.view().pages.last().hiddenBy)
@@ -52,7 +52,7 @@ class CoreBindingsTest {
             val a = note.addPage(paper)
             val b = note.addBlankPage()
             note.appendStroke(a, line)
-            note.movePage(b, 0u)
+            note.moveUnit(b, 0u)
             note.setRotation(a, 90)
             val mask = note.deletePage(a)
             val layout = note.pageLayout()

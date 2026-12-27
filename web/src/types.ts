@@ -68,7 +68,8 @@ type Paper = {
 }
 export type Sheet = Paper & { ink: Ink[] }
 export type DeletedSheet = Paper & { strokes: number }
-export type View = {
+type Order = { order: { id: string; deleted: boolean; sheets: string[] | null }[] }
+export type View = Order & {
   sections: Chapter[]
   entry: Header
   pages: Sheet[]
@@ -76,19 +77,24 @@ export type View = {
   undo: boolean
   redo: boolean
 }
-export type EditResult = Pick<View, 'entry' | 'undo' | 'redo'> & (
-  | { pages: (Paper & { ink?: Ink[] })[]; deleted: DeletedSheet[]; sections: Chapter[] }
-  | { page: string; appended: Ink }
-  | { changed: InkDelta[] }
-  | { added: Sheet }
-  | {
-      patch: Pick<Chapter, 'id' | 'sourceHash' | 'removed' | 'blocks'> & {
-        start: number
-        deleteCount: number
+export type EditResult = Pick<View, 'entry' | 'undo' | 'redo'> &
+  (
+    | (Order & {
+        pages: (Paper & { ink?: Ink[] })[]
+        deleted: DeletedSheet[]
+        sections?: Chapter[]
+      })
+    | { page: string; appended: Ink }
+    | { changed: InkDelta[] }
+    | (Order & { added: Sheet })
+    | {
+        patch: Pick<Chapter, 'id' | 'sourceHash' | 'removed' | 'blocks'> & {
+          start: number
+          deleteCount: number
+        }
       }
-    }
-  | { sections: Chapter[] }
-)
+    | (Order & { sections: Chapter[] })
+  )
 export type Source = { bounds: number[]; unit: number; rotation: number }
 export type Seed = { title: string; pages: Source[]; blankPages?: number }
 export type Edit =

@@ -101,7 +101,7 @@ internal fun Reader(
     }
 }
 
-private class PdfReads(scope: CoroutineScope, file: File, hash: String?) {
+internal class PdfReads(scope: CoroutineScope, file: File, hash: String?) {
     // Share one diagnostic scan across failed pages, outside PDFium's lock.
     private val diagnosis by lazy {
         scope.async(Dispatchers.IO) {
@@ -152,9 +152,9 @@ private fun Pages(
                     if (onAddBlank != null) {
                         Button(onClick = onAddBlank, enabled = !busy) { Text("追加空白页") }
                     }
-                    if (onOpenPages != null && note.deleted.isNotEmpty()) {
+                    if (onOpenPages != null && note.units.isNotEmpty()) {
                         OutlinedButton(onClick = onOpenPages) {
-                            Text("查看已删除页面（${note.deleted.size}）")
+                            Text("查看已删除页面（${note.units.size}）")
                         }
                     }
                 }
@@ -169,10 +169,16 @@ private fun Pages(
             for (sheet in section.sheets) put(sheet.unitId, section)
         } }
     }
-    val ordinals = remember(visible) {
-        var count = 0
+    val reading = chapters?.display(note, reading = true) ?: note.visible
+    val numbers = remember(reading) {
+        reading.filterIsInstance<WritingPage>().mapIndexed { i, p -> p.unitId to i + 1 }.toMap()
+    }
+    val ordinals = remember(visible, numbers) {
+        var ordinary = 0
         IntArray(visible.size) { i ->
-            if (visible[i] is WritingPage && visible[i].unitId !in owners) ++count else count
+            val unit = visible[i]
+            if (unit is WritingPage && unit.unitId !in owners) ordinary++
+            numbers[unit.unitId] ?: ordinary
         }
     }
     // Adjacent visible pages share one PDFium handle and one digest check.
@@ -204,13 +210,13 @@ private fun Pages(
         ) { idx, unit ->
             if (unit is MarkdownSection) {
                 if (unit.content == null) NoteCard(ordinals[idx], unit)
-                else ChapterCard(ordinals[idx], unit, note, busy)
+                else ChapterCard(ordinals[idx], unit, busy)
                 return@itemsIndexed
             }
             val page = unit as WritingPage
             val owner = owners[page.unitId]
             if (owner != null) {
-                ChapterPaper(page, owner, backgrounds[owner.unitId], busy, overlay)
+                ChapterPaper(page, owner, ordinals[idx], backgrounds[owner.unitId], busy, overlay)
                 return@itemsIndexed
             }
             val ordinal = ordinals[idx]
@@ -218,7 +224,7 @@ private fun Pages(
                 val zoom = rememberSaveable(page.unitId, saver = PageZoom.Saver) { PageZoom() }
                 Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
                     val rotLabel = if (page.space.degrees != 0) " · ${page.space.degrees}°" else ""
-                    Text("第 ${ordinal} 页   /   ${note.sheets.size}$rotLabel", Modifier.padding(vertical = 6.dp),
+                    Text("第 ${ordinal} 页   /   ${numbers.size}$rotLabel", Modifier.padding(vertical = 6.dp),
                         style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.weight(1f))
                     LocalChapters.current?.let { controller ->
@@ -250,7 +256,7 @@ private fun Pages(
 }
 
 @Composable
-private fun chapterBackground(file: File, hash: String, count: Int): ChapterBackground {
+internal fun chapterBackground(file: File, hash: String, count: Int): ChapterBackground {
     val scope = rememberCoroutineScope()
     val reads = remember { PdfReads(scope, file, hash) }
     var pdf by remember { mutableStateOf<OpenPdf?>(null) }
@@ -268,12 +274,11 @@ private fun chapterBackground(file: File, hash: String, count: Int): ChapterBack
     return ChapterBackground(reads, pdf, missing)
 }
 
-private class ChapterBackground(val reads: PdfReads, val pdf: OpenPdf?, val missing: Boolean)
+internal class ChapterBackground(val reads: PdfReads, val pdf: OpenPdf?, val missing: Boolean)
 
 @Composable
-private fun ChapterPaper(page: WritingPage, section: MarkdownSection, background: ChapterBackground?, busy: Boolean,
+private fun ChapterPaper(page: WritingPage, section: MarkdownSection, ordinal: Int, background: ChapterBackground?, busy: Boolean,
                          overlay: @Composable (WritingPage, Int, PageZoom) -> Unit) {
-    val ordinal = section.sheets.indexOfFirst { it.unitId == page.unitId } + 1
     val zoom = rememberSaveable(page.unitId, saver = PageZoom.Saver) { PageZoom() }
     Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {

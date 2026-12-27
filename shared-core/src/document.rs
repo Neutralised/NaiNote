@@ -170,16 +170,13 @@ impl NoteDoc {
         Ok(id)
     }
 
-    /// Move to a zero-based position in the visible page sequence.
-    pub fn move_page(&mut self, unit_id: Uuid, to: usize) -> Result<()> {
+    /// Move one top-level page or whole chapter to a visible unit index.
+    pub fn move_unit(&mut self, unit_id: Uuid, to: usize) -> Result<()> {
         let units = self.replica.raw_doc().get_movable_list("units");
         let mut visible = Vec::new();
         let mut from = None;
         for (index, page) in schema::maps(&units).enumerate() {
             let page = page?;
-            if schema::string(&page.get_value()["kind"])? == "markdownSection" {
-                continue;
-            }
             let hidden = !schema::child_map(&page, "hiddenBy")?.is_empty();
             if schema::id(&page, "unitId")? == unit_id {
                 if hidden {

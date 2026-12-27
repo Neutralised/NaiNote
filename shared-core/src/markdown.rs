@@ -111,10 +111,6 @@ pub enum Edit {
     Restore {
         id: Uuid,
     },
-    Move {
-        id: Uuid,
-        after: Option<Uuid>,
-    },
     Write {
         id: Uuid,
         block: usize,
@@ -810,20 +806,6 @@ impl NoteDoc {
                         for k in masks.keys() {
                             masks.delete(&k)?;
                         }
-                    }
-                    Ok(())
-                });
-            }
-            Move { id, after } => {
-                if !section(&self.unit(*id)?)?.is_empty() {
-                    return Err(Error::HiddenPage(*id));
-                }
-                return self.edit(false, |doc| {
-                    let from = anchor(doc, Some(*id))? - 1;
-                    let to = insertion(doc, *after)?;
-                    let target = to - usize::from(to > from);
-                    if from != target {
-                        doc.get_movable_list("units").mov(from, target)?;
                     }
                     Ok(())
                 });

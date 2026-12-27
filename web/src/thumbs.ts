@@ -4,9 +4,10 @@ const MAX_CACHE = 24
 const cache = new Map<string, HTMLCanvasElement>()
 
 type Job = {
+  docId: string
   gen: number
   key: string
-  pdf: Pdf
+  pdf: Pdf | (() => Promise<Pdf>)
   pageIndex: number
   width: number
   rotation: number
@@ -51,6 +52,7 @@ export function clearThumbCache() {
 async function pump() {
   if (running) return
   running = true
+  let opened: { id: string; pdf: Pdf } | undefined
   try {
     while (queue.length) {
       const job = queue.shift()!
@@ -66,7 +68,16 @@ async function pump() {
       }
       const offscreen = document.createElement('canvas')
       try {
-        await renderPage(job.pdf, job.pageIndex, job.width, offscreen, job.signal, job.rotation)
+        let pdf = job.pdf
+        if (typeof pdf === 'function') {
+          if (opened?.id !== job.docId) {
+            await opened?.pdf.destroy()
+            opened = undefined
+            opened = { id: job.docId, pdf: await pdf() }
+          }
+          pdf = opened.pdf
+        }
+        await renderPage(pdf, job.pageIndex, job.width, offscreen, job.signal, job.rotation)
         if (job.signal.aborted || job.gen !== generation) {
           offscreen.width = 0
           offscreen.height = 0
@@ -83,12 +94,13 @@ async function pump() {
     }
   } finally {
     running = false
+    await opened?.pdf.destroy()
   }
 }
 
 export function requestPdfThumb(
   docId: string,
-  pdf: Pdf,
+  pdf: Job['pdf'],
   pageIndex: number,
   width: number,
   rotation: number,
@@ -106,7 +118,7 @@ export function requestPdfThumb(
       reject(new DOMException('Aborted', 'AbortError'))
       return
     }
-    const job: Job = { gen, key, pdf, pageIndex, width, rotation, signal, resolve, reject }
+    const job: Job = { docId, gen, key, pdf, pageIndex, width, rotation, signal, resolve, reject }
     signal.addEventListener(
       'abort',
       () => {

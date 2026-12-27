@@ -107,7 +107,7 @@ fn moving_by_visible_position_preserves_ink_and_hidden_pages() -> Result<()> {
     let last = a.add_page(PageKind::default())?;
     a.delete_page(hidden)?;
     let mut b = NoteDoc::from_snapshot(&a.snapshot()?)?;
-    a.move_page(first, 1)?;
+    a.move_unit(first, 1)?;
     b.add_stroke(first, dot(0.1), Pen::default())?;
     sync(&mut a, &mut b)?;
     let view = a.view()?;
@@ -117,7 +117,7 @@ fn moving_by_visible_position_preserves_ink_and_hidden_pages() -> Result<()> {
     );
     assert_eq!(view.pages.len(), 3);
     assert_eq!(view.pages[2].strokes[0].points, dot(0.1));
-    b.move_page(first, 0)?;
+    b.move_unit(first, 0)?;
     b.restore_page(hidden)?;
     sync(&mut a, &mut b)?;
     assert_eq!(a.view()?.visible_pages().count(), 3);
@@ -131,8 +131,8 @@ fn concurrent_moves_of_the_same_page_keep_one_copy() -> Result<()> {
     let middle = a.add_page(PageKind::default())?;
     a.add_page(PageKind::default())?;
     let mut b = NoteDoc::from_snapshot(&a.snapshot()?)?;
-    a.move_page(middle, 0)?;
-    b.move_page(middle, 2)?;
+    a.move_unit(middle, 0)?;
+    b.move_unit(middle, 2)?;
     sync(&mut a, &mut b)?;
     let view = a.view()?;
     assert_eq!(view.pages.len(), 3);

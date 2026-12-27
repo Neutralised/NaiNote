@@ -9,6 +9,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import java.io.File
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -48,15 +50,33 @@ internal fun PageManagerPanel(
     ink: InkSession,
     cache: LruCache<String, Bitmap>,
     busy: Boolean,
-    onJump: (Int) -> Unit,
+    chapters: Chapters,
+    onJump: (String) -> Unit,
     onAddBlank: () -> Unit,
     onRotate: (WritingPage) -> Unit,
-    onMove: (WritingPage, Int) -> Unit,
+    onMove: (NoteUnit, Int) -> Unit,
     onDelete: (WritingPage) -> Unit,
     onRestore: (WritingPage) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val rows = chapters.display(note, reading = true).filterNot { it is MarkdownSection && it.content == null }
+    val positions = remember(note) { note.visible.filterNot { it is MarkdownSection && it.content == null }
+        .mapIndexed { i, unit -> unit.unitId to i }.toMap() }
+    val numbers = remember(rows) { rows.filterIsInstance<WritingPage>().mapIndexed { i, p -> p.unitId to i+1 }.toMap() }
+    val owners = remember(note) { buildMap {
+        for (s in note.visible.filterIsInstance<MarkdownSection>()) for (p in s.sheets) put(p.unitId,s)
+    } }
+    val list = rememberLazyListState()
+    val visibleSections by remember(list, owners) {
+        derivedStateOf { list.layoutInfo.visibleItemsInfo.mapNotNull { owners[it.key as? String] }.distinct() }
+    }
+    val backgrounds = visibleSections.associate { s ->
+        val hash = (s.sheets.first() as Page).source.hash
+        s.unitId to key(s.unitId, hash, chapters.refreshed[s.unitId]) {
+            chapterBackground(File(chapters.directory, "$hash.pdf"), hash, s.sheets.count { it is Page }).pdf
+        }
+    }
     val primary = MaterialTheme.colorScheme.primary
     val errorColor = MaterialTheme.colorScheme.error
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
@@ -70,7 +90,7 @@ internal fun PageManagerPanel(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
-                "页面管理（${note.sheets.size}）",
+                "页面管理（${numbers.size}）",
                 Modifier.weight(1f),
                 style = MaterialTheme.typography.titleSmall,
                 maxLines = 1,
@@ -81,20 +101,28 @@ internal fun PageManagerPanel(
         }
         HorizontalDivider()
         LazyColumn(
+            state = list,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             itemsIndexed(
-                note.sheets,
+                rows,
                 key = { _, p -> p.unitId },
-                contentType = { _, _ -> "sheet" },
-            ) { index, page ->
+                contentType = { _, p -> if (p is MarkdownSection) "chapter" else "sheet" },
+            ) { _, unit ->
+                val index = positions[unit.unitId]
+                if (unit is MarkdownSection) {
+                    ChapterRow(unit, requireNotNull(index), positions.size, busy, chapters, onMove, onJump)
+                    return@itemsIndexed
+                }
+                val page = unit as WritingPage
+                val owner = owners[page.unitId]
                 val inkPage = ink.page(page.unitId)
                 val rev = inkPage.revision
                 val strokes = inkPage.objects
                 val visibleStrokes = remember(rev) { strokes.count { it.visible.isNotEmpty() } }
-                val label = when (page) {
+                val label = if (owner != null) (if (page is Page) "手写页" else "保留笔迹") else when (page) {
                     is Page -> "PDF P.${page.source.pageIndex + 1}"
                     is BlankPage -> "空白页"
                 }
@@ -106,7 +134,7 @@ internal fun PageManagerPanel(
                         .clip(CardShape)
                         .background(Color.White)
                         .border(1.dp, CardBorderColor, CardShape)
-                        .clickable { onJump(index) }
+                        .clickable { onJump(page.unitId) }
                         .padding(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -115,10 +143,10 @@ internal fun PageManagerPanel(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        PageThumb(pdf, page, strokes, rev, cache)
+                        PageThumb(if (owner == null) pdf else backgrounds[owner.unitId], page, strokes, rev, cache)
                         Column(Modifier.weight(1f)) {
                             Text(
-                                "第 ${index + 1} 页",
+                                "第 ${numbers[page.unitId]} 页",
                                 style = MaterialTheme.typography.titleSmall,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -132,14 +160,24 @@ internal fun PageManagerPanel(
                             )
                         }
                     }
-                    Row(
+                    if (index != null) Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         PanelAction("上移", primary, !busy && index > 0) { onMove(page, index - 1) }
-                        PanelAction("下移", primary, !busy && index < note.sheets.lastIndex) { onMove(page, index + 1) }
+                        PanelAction("下移", primary, !busy && index < positions.size - 1) { onMove(page, index + 1) }
                         PanelAction("旋转", primary, !busy) { onRotate(page) }
                         PanelAction("删除", errorColor, !busy) { onDelete(page) }
+                    }
+                }
+            }
+            val removed = note.units.filterIsInstance<MarkdownSection>().filter { it.hiddenBy.isNotEmpty() }
+            if (removed.isNotEmpty()) {
+                item { Text("已删除批注（${removed.size}）") }
+                itemsIndexed(removed, key = { _, s -> s.unitId }) { _, s ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(s.title(), Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        PanelAction("恢复", primary, !busy) { chapters.action(s, "restore") }
                     }
                 }
             }
@@ -198,6 +236,33 @@ internal fun PageManagerPanel(
     }
 }
 
+private fun MarkdownSection.title(): String {
+    val blocks = content ?: return "空白批注"
+    return (0 until blocks.length()).firstNotNullOfOrNull { i ->
+        blocks.optJSONObject(i)?.optString("text")?.takeIf { it.isNotBlank() }?.take(48)
+    } ?: "空白批注"
+}
+
+private fun Chapters.action(section: MarkdownSection, op: String) = finish {
+    send(org.json.JSONObject().put("op", op).put("id", section.unitId))
+}
+
+@Composable
+private fun ChapterRow(s: MarkdownSection, index: Int, count: Int, busy: Boolean, chapters: Chapters,
+                       onMove: (NoteUnit, Int) -> Unit, onJump: (String) -> Unit) {
+    val primary = MaterialTheme.colorScheme.primary
+    Column(Modifier.fillMaxWidth().clip(CardShape).background(MaterialTheme.colorScheme.surfaceVariant)
+        .clickable { onJump(s.unitId) }.padding(8.dp)) {
+        Text(s.title(), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(if (s.sheets.isEmpty()) "Markdown · 尚未排版" else "Markdown", style = MaterialTheme.typography.bodySmall)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            PanelAction("整章上移", primary, !busy && index > 0) { onMove(s, index - 1) }
+            PanelAction("整章下移", primary, !busy && index + 1 < count) { onMove(s, index + 1) }
+            PanelAction("删除", MaterialTheme.colorScheme.error, !busy) { chapters.action(s, "delete") }
+        }
+    }
+}
+
 @Composable
 private fun PanelAction(label: String, color: Color, enabled: Boolean, onClick: () -> Unit) {
     Text(
@@ -226,7 +291,7 @@ private fun PageThumb(
     val bitmap by produceState<Bitmap?>(null, pdf, page) {
         value = null
         if (pdf == null || page !is Page) return@produceState
-        val key = "${page.source.pageIndex}:${page.extraRotation}:$width"
+        val key = "${page.source.hash}:${page.source.pageIndex}:${page.extraRotation}:$width"
         val cached = cache.get(key)
         if (cached != null) {
             value = cached

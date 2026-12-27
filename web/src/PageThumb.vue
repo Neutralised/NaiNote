@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { Client, DeletedSheet, Ink } from './types'
 import { buildStroke, draw, pageSpace, type CachedStroke } from './ink'
-import type { Pdf } from './pdf'
+import { loadPdf, type Pdf } from './pdf'
 import { requestPdfThumb } from './thumbs'
 
 const props = defineProps<{
@@ -14,6 +14,7 @@ const props = defineProps<{
   deleted?: DeletedSheet
   loadDeleted?: Client['deletedInk']
   pdf?: Pdf
+  loadLayout?: Client['layoutAsset']
   rootEl?: HTMLElement
 }>()
 
@@ -108,18 +109,26 @@ watch(
     pdfFailed.value = false
     if (!isNear || pageIndex === null || !canvas) return
     canvas.width = 0
-    if (!pdf) return
+    if (!pdf && !props.loadLayout) return
     const [width] = thumbPixels()
     const ctrl = new AbortController()
     const timer = window.setTimeout(async () => {
       try {
-        const src = await requestPdfThumb(docId, pdf, pageIndex, width, rotation, ctrl.signal)
+        const src = await requestPdfThumb(
+          docId,
+          pdf ?? (async () => loadPdf(await props.loadLayout!(docId))),
+          pageIndex,
+          width,
+          rotation,
+          ctrl.signal,
+        )
         if (ctrl.signal.aborted) return
         canvas.width = src.width
         canvas.height = src.height
         canvas.getContext('2d')!.drawImage(src, 0, 0)
       } catch (error) {
-        if (ctrl.signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) return
+        if (ctrl.signal.aborted || (error instanceof DOMException && error.name === 'AbortError'))
+          return
         pdfFailed.value = true
       }
     }, 60)
@@ -134,13 +143,11 @@ watch(
 <template>
   <div ref="box" class="thumb-box" :style="thumbStyle">
     <template v-if="near">
-      <canvas v-if="pdfIndex !== null && pdf" ref="backCanvas" />
-      <canvas
-        v-if="ink?.length || deleted?.strokes"
-        ref="inkCanvas"
-        class="thumb-ink"
-      />
+      <canvas v-if="pdfIndex !== null && (pdf || loadLayout)" ref="backCanvas" />
+      <canvas v-if="ink?.length || deleted?.strokes" ref="inkCanvas" class="thumb-ink" />
     </template>
   </div>
-  <small v-if="pdfFailed || inkFailed" role="status">{{ pdfFailed ? 'PDF' : '笔迹' }}预览失败</small>
+  <small v-if="pdfFailed || inkFailed" role="status"
+    >{{ pdfFailed ? 'PDF' : '笔迹' }}预览失败</small
+  >
 </template>

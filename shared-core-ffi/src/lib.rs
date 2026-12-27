@@ -318,6 +318,10 @@ impl NoteSession {
             .map(|key| key.to_hex())
             .collect())
     }
+    pub fn reading_order(&self) -> Result<String> {
+        serde_json::to_string(&self.doc()?.reading_order()?)
+            .map_err(|_| Error::Invalid("reading order").into())
+    }
     pub fn markdown(&self) -> Result<String> {
         serde_json::to_string(&self.doc()?.replica().markdown()?)
             .map_err(|_| Error::Invalid("section projection").into())
@@ -390,8 +394,8 @@ impl NoteSession {
         Ok(self.doc()?.add_page(paper.try_into()?)?.to_string())
     }
 
-    pub fn move_page(&self, page: String, position: u32) -> Result<()> {
-        Ok(self.doc()?.move_page(id(&page)?, position as usize)?)
+    pub fn move_unit(&self, page: String, position: u32) -> Result<()> {
+        Ok(self.doc()?.move_unit(id(&page)?, position as usize)?)
     }
 
     pub fn set_rotation(&self, page: String, degrees: i32) -> Result<()> {

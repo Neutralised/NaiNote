@@ -3,6 +3,46 @@ fn apply(n: &mut NoteDoc, e: shared_core::markdown::Edit) -> Result<()> {
     n.edit_markdown(&WireVersion::from_vv(&n.version())?, e)
 }
 #[test]
+fn mixed_order_moves_whole_chapters_and_skips_hidden_units() -> Result<()> {
+    let mut doc = NoteDoc::new()?;
+    let p = doc.add_page(PageKind::default())?;
+    for title in ["A", "B"] {
+        apply(
+            &mut doc,
+            Insert {
+                after: Some(p),
+                text: title.into(),
+            },
+        )?;
+    }
+    let q = doc.add_page(PageKind::default())?;
+    let units = doc.reading_order()?;
+    let (a, b) = (units[1].id, units[2].id);
+    assert_eq!(units[1].sheets, Some(vec![]));
+    assert_eq!(units[0].sheets, None);
+    let visible = |doc: &NoteDoc| -> Result<Vec<_>> {
+        Ok(doc
+            .reading_order()?
+            .into_iter()
+            .filter(|u| !u.deleted)
+            .map(|u| u.id)
+            .collect())
+    };
+    doc.move_unit(b, 1)?;
+    assert_eq!(visible(&doc)?, [p, b, a, q]);
+    apply(&mut doc, Delete { id: b })?;
+    doc.move_unit(q, 1)?;
+    assert_eq!(visible(&doc)?, [p, q, a]);
+    assert!(doc.move_unit(b, 0).is_err());
+    assert!(doc.undo()?);
+    assert_eq!(visible(&doc)?, [p, a, q]);
+    assert!(doc.undo()?);
+    assert_eq!(visible(&doc)?, [p, b, a, q]);
+    assert!(doc.redo()?);
+    assert_eq!(visible(&doc)?, [p, a, q]);
+    Ok(())
+}
+#[test]
 fn chapter_history_order_and_roundtrip() -> Result<()> {
     let mut n = NoteDoc::new()?;
     let a = n.add_page(PageKind::default())?;
@@ -29,9 +69,9 @@ fn chapter_history_order_and_roundtrip() -> Result<()> {
             checked: true,
         },
     )?;
-    n.move_page(b, 0)?;
+    n.move_unit(b, 0)?;
     assert_eq!(n.view()?.pages[0].unit_id, b);
-    apply(&mut n, Move { id, after: Some(a) })?;
+    n.move_unit(id, 2)?;
     assert_eq!(n.replica().markdown()?[0].after, Some(a));
     assert!(n.set_rotation(id, shared_core::Rotation::Deg90).is_err());
     apply(&mut n, Delete { id })?;
@@ -444,6 +484,8 @@ fn offline_chapter_layers_converge_and_survive_reflow() -> Result<()> {
     b.merge(&update)?;
     let pages = a.chapter_pages(id, true)?;
     assert_eq!(pages, b.chapter_pages(id, true)?);
+    assert_eq!(a.reading_order()?, b.reading_order()?);
+    assert_eq!(a.reading_order()?[1].sheets.as_ref().unwrap().len(), 2);
     assert_eq!(pages[0].visible_strokes().count(), 2);
     let ids: Vec<_> = pages[0].strokes.iter().map(|s| s.object_id).collect();
     a.erase_strokes(pages[0].unit_id, &ids)?;

@@ -31,7 +31,7 @@ import {
   ArrowDown,
 } from 'lucide-vue-next'
 import { connect } from '@host'
-import type { Client, Edit, EditResult, Entry, Ink, View } from './types'
+import type { Client, Edit, EditResult, Entry, Ink, View, Chapter } from './types'
 import { useEditor } from './useEditor'
 import { loadPdf, inspect, type Pdf } from './pdf'
 import { argbToCss } from './ink'
@@ -50,14 +50,32 @@ const entries = ref<Entry[]>([]),
 const pdfIssue = ref('')
 let client: Client
 const {
-  busy, retry, writing, writable, status, error, disabled, canStart, frozen, pensByPage,
-  autosaving, run, waitForWork, saveAgain, pen, beginErase,
-} = useEditor(() => client, applyEdit, async () => {
-  await show(await client.retry())
-  entries.value = await readEntries()
-})
+  busy,
+  retry,
+  writing,
+  writable,
+  status,
+  error,
+  disabled,
+  canStart,
+  frozen,
+  pensByPage,
+  autosaving,
+  run,
+  waitForWork,
+  saveAgain,
+  pen,
+  beginErase,
+} = useEditor(
+  () => client,
+  applyEdit,
+  async () => {
+    await show(await client.retry())
+    entries.value = await readEntries()
+  },
+)
 // Showing or clearing an inline error moves the paper and cancels pointer capture.
-const alertMessage = computed<string>((shown) => writing.value ? shown ?? '' : error.value)
+const alertMessage = computed<string>((shown) => (writing.value ? (shown ?? '') : error.value))
 const sidebar = ref(innerWidth > 850),
   pagePanel = ref(false),
   query = ref(''),
@@ -88,7 +106,7 @@ let focusFraction: number | undefined
 const focusLine = 0.35
 function syncPage() {
   const container = reader.value
-  const slots = pageWrap.value?.getElementsByClassName('page-slot')
+  const slots = pageWrap.value?.getElementsByClassName('reading-slot')
   if (!container || !slots?.length) return
   // Keep the requested page on short sheets, unless the user has scrolled further.
   if (container.scrollTop === anchorTop) return
@@ -107,7 +125,9 @@ function syncPage() {
   const usePrev = prev && focusY < (prev.bottom + sheet.top) / 2
   const active = usePrev ? prev : sheet
   focusFraction = Math.max(0, Math.min(1, (focusY - active.top) / active.height))
-  page.value = usePrev ? lo - 1 : lo
+  const id = (slots[usePrev ? lo - 1 : lo] as HTMLElement).dataset.sheet!
+  const number = numbers.value.get(id)
+  if (number) page.value = number - 1
 }
 function onReaderWheel(e: WheelEvent) {
   if (!e.ctrlKey && !e.metaKey) return
@@ -122,7 +142,8 @@ function inkLabel(ink: Ink[]) {
 }
 function rotateCurrent() {
   syncPage()
-  const p = current.value?.pages[page.value]
+  const p = reading.value[page.value]
+  if (p?.chapter) return
   if (!p) return
   edit({ type: 'rotate', page: p.id, rotation: (p.rotation + 90) % 360 })
 }
@@ -135,7 +156,8 @@ const selected = computed(() => entries.value.find((n) => n.id === current.value
 const live = computed(() => entries.value.filter((n) => !n.trashed))
 const filtered = computed(() =>
   entries.value.filter(
-    (n) => n.trashed === trash.value && n.title.toLowerCase().includes(query.value.trim().toLowerCase()),
+    (n) =>
+      n.trashed === trash.value && n.title.toLowerCase().includes(query.value.trim().toLowerCase()),
   ),
 )
 const tools = [
@@ -165,7 +187,7 @@ async function diagnosePdf() {
   }
 }
 async function show(view: View) {
-  const selectedId = current.value?.pages[page.value]?.id
+  const selectedId = reading.value[page.value]?.id
   const changed = current.value?.entry.id !== view.entry.id
   current.value = view
   writable.value = client.writable
@@ -185,9 +207,9 @@ async function show(view: View) {
     if (view.entry.asset) await readOriginal(view.entry.asset)
     if (innerWidth <= 850) sidebar.value = false
   } else {
-    const index = view.pages.findIndex((p) => p.id === selectedId)
+    const index = reading.value.findIndex((p) => p.id === selectedId)
     if (index >= 0) go(index, focusFraction)
-    else if (view.pages.length) go(Math.min(page.value, view.pages.length - 1))
+    else if (reading.value.length) go(Math.min(page.value, reading.value.length - 1))
     else page.value = 0
   }
   status.value = writable.value ? '已保存到本机' : '只读 · 其他标签页正在编辑'
@@ -379,12 +401,17 @@ async function toggleTrash(n: Entry) {
 }
 function alignPage() {
   const pane = reader.value
-  const sheet = pageWrap.value?.getElementsByClassName('page-slot')[page.value]?.getBoundingClientRect()
+  const target = reading.value[page.value]
+  const sheet = (
+    pageWrap.value?.querySelector(`[data-sheet="${target?.id}"]`) ??
+    pageWrap.value?.querySelector(`[data-chapter="${target?.chapter?.id}"]`)
+  )?.getBoundingClientRect()
   if (!pane || !sheet) return
   const rect = pane.getBoundingClientRect()
-  const offset = focusFraction === undefined
-    ? -pane.clientTop - parseFloat(getComputedStyle(pane).paddingTop)
-    : sheet.height * focusFraction - rect.height * focusLine
+  const offset =
+    focusFraction === undefined
+      ? -pane.clientTop - parseFloat(getComputedStyle(pane).paddingTop)
+      : sheet.height * focusFraction - rect.height * focusLine
   pane.scrollTop += sheet.top - rect.top + offset
   anchorTop = pane.scrollTop
 }
@@ -395,7 +422,9 @@ watch([zoom, sidebar, pagePanel], () => {
   void nextTick(alignPage)
 })
 function go(n: number, fraction?: number) {
-  if (writing.value || !current.value || n < 0 || n >= current.value.pages.length) return
+  if (writing.value || !current.value || n < 0 || n >= reading.value.length) return
+  const owner = reading.value[n].chapter
+  if (owner && fraction === undefined) expand(owner.id)
   page.value = n
   focusFraction = fraction
   void nextTick(alignPage)
@@ -408,7 +437,7 @@ async function applyEdit(result: EditResult) {
       const old = previous.get(p.id)!
       return old.rotation === p.rotation ? old : { ...old, rotation: p.rotation }
     })
-    await show({ ...result, pages })
+    await show({ ...result, sections: result.sections ?? current.value!.sections, pages })
   } else {
     const { entry, undo, redo } = result
     const id =
@@ -447,6 +476,7 @@ async function applyEdit(result: EditResult) {
     }
     current.value = {
       ...current.value!,
+      order: 'order' in result ? result.order : current.value!.order,
       pages: parent ? current.value!.pages : pages,
       sections: parent
         ? sections.map((s) => (s === parent ? { ...s, sheets: pages } : s))
@@ -471,10 +501,14 @@ async function retryChapter() {
 }
 async function saveChapter(action: Edit) {
   let ok = false
-  if (writable.value) await run(async () => {
-    await applyEdit(await client.edit(action))
-    ok = true
-  }, action.type === 'markdown' && action.edit.op === 'replace')
+  if (writable.value)
+    await run(
+      async () => {
+        await applyEdit(await client.edit(action))
+        ok = true
+      },
+      action.type === 'markdown' && action.edit.op === 'replace',
+    )
   return ok
 }
 const paperProps = computed(() => ({
@@ -491,12 +525,16 @@ const paperProps = computed(() => ({
   onPen: pen,
 }))
 const chapters = useChapters(current, () => client, frozen, retry, writable, saveChapter)
-const navigationLocked = computed(() => chapters.state.switching || (frozen.value && !autosaving.value))
+const navigationLocked = computed(
+  () => chapters.state.switching || (frozen.value && !autosaving.value),
+)
 async function leaveNote() {
   if (await chapters.change()) await run(home)
 }
 const chapterProps = computed(() => ({
-  session: chapters, writable: writable.value,
+  numbers: numbers.value,
+  session: chapters,
+  writable: writable.value,
   paperProps: paperProps.value,
   frozen: navigationLocked.value,
   pens: pensByPage.value,
@@ -513,22 +551,77 @@ const chapterProps = computed(() => ({
   busy: navigationLocked.value || !writable.value,
   error: error.value,
 }))
+const units = computed(() => {
+  const view = current.value
+  if (!view) return []
+  const pages = new Map(view.pages.map((p) => [p.id, p]))
+  const sections = new Map(view.sections.map((s) => [s.id, s]))
+  return view.order
+    .filter((u) => !u.deleted)
+    .map((u) => {
+      const chapter = sections.get(u.id)
+      const sheets = chapter
+        ? chapter.sheets.filter((p) => p.pdf !== null || p.ink.some((s) => s.paths.length))
+        : [pages.get(u.id)!]
+      return { id: u.id, chapter, sheets }
+    })
+})
+const reading = computed(() =>
+  units.value.flatMap((u) =>
+    u.sheets.map(({ id, pdf, rotation }) => ({ id, pdf, rotation, chapter: u.chapter })),
+  ),
+)
+const numbers = computed(() => new Map(reading.value.map((p, i) => [p.id, i + 1])))
+const removed = computed(() => current.value?.sections.filter((s) => s.deleted) ?? [])
+watch(
+  () => reading.value.length,
+  (length) => {
+    page.value = Math.max(0, Math.min(page.value, length - 1))
+  },
+)
 const byPage = computed(() => {
-  const map = new Map<string|null, View['sections']>()
-  for (const s of current.value?.sections ?? []) {
-    const key=s.deleted ? null : s.after
-    if (!map.has(key)) map.set(key,[])
-    map.get(key)!.push(s)
+  const map = new Map<string | null, Chapter[]>()
+  let key: string | null = null
+  for (const u of units.value) {
+    if (!u.chapter) {
+      key = u.id
+      continue
+    }
+    if (!map.has(key)) map.set(key, [])
+    map.get(key)!.push(u.chapter)
   }
   return map
 })
+function expand(id: string) {
+  const card = pageWrap.value?.querySelector<HTMLDetailsElement>(`[data-chapter="${id}"]`)
+  if (card && !card.open) {
+    card.open = true
+    card.dispatchEvent(new Event('toggle'))
+  }
+  return card
+}
+function jump(id: string) {
+  const index = reading.value.findIndex((p) => p.id === id || p.chapter?.id === id)
+  if (index >= 0) go(index)
+  else expand(id)?.scrollIntoView({ block: 'start' })
+}
+async function chapterAction(id: string, op: 'delete' | 'restore') {
+  if (await chapters.change())
+    await saveChapter({ type: 'markdown', version: current.value!.entry.version, edit: { op, id } })
+}
 async function edit(action: Edit) {
-  if (chapters.state.switching || !(await chapters.flush())) return
+  if (
+    chapters.state.switching ||
+    !(await (action.type === 'undo' || action.type === 'redo'
+      ? chapters.flush()
+      : chapters.change()))
+  )
+    return
   if (!writable.value) return
   void run(async () => {
     await applyEdit(await client.edit(action))
-    if (action.type === 'add') go(current.value!.pages.length - 1)
-    else if (action.type === 'move') go(action.to)
+    if (action.type === 'add') go(reading.value.length - 1)
+    else if (action.type === 'move') jump(action.page)
   })
 }
 async function home() {
@@ -549,11 +642,14 @@ function key(e: KeyboardEvent) {
   }
   if (
     (e.target instanceof HTMLElement && e.target.isContentEditable) ||
-    e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement ||
+    e.target instanceof HTMLInputElement ||
+    e.target instanceof HTMLTextAreaElement ||
+    e.target instanceof HTMLSelectElement ||
     document.querySelector('dialog[open]') ||
     frozen.value ||
     !current.value
-  ) return
+  )
+    return
   if ((e.ctrlKey || e.metaKey) && ['z', 'y'].includes(e.key.toLowerCase())) {
     e.preventDefault()
     edit({ type: e.shiftKey || e.key === 'y' ? 'redo' : 'undo' })
@@ -575,7 +671,11 @@ onMounted(async () => {
   try {
     client = await connect({
       refresh,
-      canYield: () => !chapters.state.dirty && !chapters.locked && !frozen.value && !document.querySelector('dialog[open]'),
+      canYield: () =>
+        !chapters.state.dirty &&
+        !chapters.locked &&
+        !frozen.value &&
+        !document.querySelector('dialog[open]'),
       readOnly: () => {
         writable.value = false
         status.value = '当前标签页只读'
@@ -609,7 +709,12 @@ onUnmounted(() => {
           <Plus />
           新建笔记
         </button>
-        <button class="square" @click="file?.click()" :disabled="navigationLocked || !ready" title="导入 PDF">
+        <button
+          class="square"
+          @click="file?.click()"
+          :disabled="navigationLocked || !ready"
+          title="导入 PDF"
+        >
           <FileUp />
         </button>
       </div>
@@ -653,7 +758,9 @@ onUnmounted(() => {
     </aside>
     <main>
       <header>
-        <button :disabled="writing" title="切换侧栏" @click="sidebar = !sidebar"><PanelLeft /></button>
+        <button :disabled="writing" title="切换侧栏" @click="sidebar = !sidebar">
+          <PanelLeft />
+        </button>
         <strong>{{ selected?.title || '笔记库' }}</strong>
         <template v-if="selected">
           <button title="重命名" :disabled="frozen" @click="rename"><Pencil /></button>
@@ -831,7 +938,7 @@ onUnmounted(() => {
             <button title="追加空白页" @click="edit({ type: 'add' })"><FilePlus2 /></button>
             <button
               title="顺时针旋转当前页"
-              :disabled="!current.pages.length"
+              :disabled="!reading[page] || !!reading[page].chapter"
               @click="rotateCurrent"
             >
               <RotateCw />
@@ -847,11 +954,7 @@ onUnmounted(() => {
             <span>页面</span>
           </button>
         </div>
-        <div
-          v-if="editingSlot !== null"
-          class="picker-backdrop"
-          @pointerdown="editingSlot = null"
-        >
+        <div v-if="editingSlot !== null" class="picker-backdrop" @pointerdown="editingSlot = null">
           <div class="picker-anchor" :style="pickerPos">
             <ColorPicker
               :initial="palette[editingSlot]"
@@ -861,108 +964,194 @@ onUnmounted(() => {
           </div>
         </div>
         <div class="workspace-body">
-          <div class="reader" :class="{ writing }" ref="reader" @scroll="syncPage" @wheel="onReaderWheel">
-            <div v-if="!current.pages.length" class="empty-pages">
+          <div
+            class="reader"
+            :class="{ writing }"
+            ref="reader"
+            @scroll="syncPage"
+            @wheel="onReaderWheel"
+          >
+            <div v-if="!units.length" class="empty-pages">
               <p>当前没有可见页面</p>
               <div>
-                <button class="primary" :disabled="frozen || !writable" @click="edit({ type: 'add' })">
+                <button
+                  class="primary"
+                  :disabled="frozen || !writable"
+                  @click="edit({ type: 'add' })"
+                >
                   <FilePlus2 />
                   追加空白页
                 </button>
-                <button
-                  v-if="current.deleted.length"
-                  @click="pagePanel = true"
-                >
+                <button v-if="current.deleted.length || removed.length" @click="pagePanel = true">
                   <RotateCcw />
-                  查看已删除页面（{{ current.deleted.length }}）
+                  查看已删除页面（{{ current.deleted.length + removed.length }}）
                 </button>
               </div>
             </div>
             <div ref="pageWrap" :style="{ width: zoom + '%' }" class="page-wrap">
-              <Chapters v-bind="chapterProps" @drawing="writing = $event" :items="byPage.get(null) ?? []" :index="-1" />
-              <template v-for="(p,i) in current.pages" :key="p.id">
-                <div class="page-slot">
+              <Chapters
+                v-bind="chapterProps"
+                @drawing="writing = $event"
+                :items="byPage.get(null) ?? []"
+                :index="-1"
+              />
+              <template v-for="(p, i) in current.pages" :key="p.id">
+                <div class="page-slot reading-slot" :data-sheet="p.id">
                   <Paper
                     :page="p"
                     :pdf="pdf"
                     v-bind="paperProps"
                     :pens="pensByPage.get(p.id)"
                     @pdf-error="diagnosePdf()"
-                    @jump="(idx) => go(current!.pages.findIndex((s) => s.pdf === idx))"
+                    @jump="(idx) => go(reading.findIndex((s) => !s.chapter && s.pdf === idx))"
                   />
                 </div>
-                <Chapters v-bind="chapterProps" @drawing="writing = $event" :items="byPage.get(p.id) ?? []" :index="i" />
+                <Chapters
+                  v-bind="chapterProps"
+                  @drawing="writing = $event"
+                  :items="byPage.get(p.id) ?? []"
+                  :index="i"
+                />
               </template>
             </div>
           </div>
           <section v-if="pagePanel" class="page-panel" aria-label="页面管理">
             <div class="panel-head">
-              <strong>页面管理（{{ current.pages.length }}）</strong>
+              <strong>页面管理（{{ reading.length }}）</strong>
               <button title="关闭页面管理" @click="pagePanel = false"><X /></button>
             </div>
             <div class="panel-list" ref="panelList">
-              <div
-                v-for="(p, i) in current.pages"
-                :key="p.id"
-                class="panel-item"
-                :class="{ current: i === page }"
-              >
-                <button class="panel-jump" @click="go(i)">
-                  <PageThumb
-                    :doc-id="current.entry.id"
-                    :height="p.height"
-                    :rotation="p.rotation"
-                    :pdf-index="p.pdf"
-                    :ink="p.ink"
-                    :pdf="pdf"
-                    :root-el="panelList"
-                  />
-                  <div class="panel-meta">
-                    <span>第 {{ i + 1 }} 页</span>
-                    <small>
-                      {{ p.pdf !== null ? `PDF P.${p.pdf + 1}` : '空白页' }}
-                      {{ p.rotation ? `· ${p.rotation}°` : '' }}
-                      {{ inkLabel(p.ink) }}
-                    </small>
+              <template v-for="(unit, i) in units" :key="unit.id">
+                <div v-if="unit.chapter" class="panel-item">
+                  <button class="panel-jump" @click="jump(unit.id)">
+                    <FileText />
+                    <div class="panel-meta">
+                      <span>{{
+                        unit.chapter.blocks.find((b) => b.text.trim())?.text.slice(0, 48) ||
+                        '空白批注'
+                      }}</span>
+                      <small
+                        >Markdown ·
+                        {{ unit.sheets.length ? `${unit.sheets.length} 页` : '尚未排版' }}</small
+                      >
+                    </div>
+                  </button>
+                  <div class="panel-ops">
+                    <button
+                      title="整章上移"
+                      :disabled="frozen || !writable || !i"
+                      @click="movePage(unit.id, i - 1)"
+                    >
+                      <ArrowUp />
+                    </button>
+                    <button
+                      title="整章下移"
+                      :disabled="frozen || !writable || i === units.length - 1"
+                      @click="movePage(unit.id, i + 1)"
+                    >
+                      <ArrowDown />
+                    </button>
+                    <button
+                      title="删除整章"
+                      :disabled="frozen || !writable"
+                      @click="chapterAction(unit.id, 'delete')"
+                    >
+                      <Trash2 />
+                    </button>
                   </div>
-                </button>
-                <div class="panel-ops">
-                  <button
-                    title="上移一页"
-                    :disabled="frozen || !writable || i === 0"
-                    @click="movePage(p.id, i - 1)"
-                  >
-                    <ArrowUp />
-                  </button>
-                  <button
-                    title="下移一页"
-                    :disabled="frozen || !writable || i === current.pages.length - 1"
-                    @click="movePage(p.id, i + 1)"
-                  >
-                    <ArrowDown />
-                  </button>
-                  <button
-                    title="顺时针旋转 90°"
-                    :disabled="frozen || !writable"
-                    @click="edit({ type: 'rotate', page: p.id, rotation: (p.rotation + 90) % 360 })"
-                  >
-                    <RotateCw />
-                  </button>
-                  <button
-                    title="删除此页"
-                    :disabled="frozen || !writable"
-                    @click="edit({ type: 'deletePage', page: p.id })"
-                  >
-                    <Trash2 />
-                  </button>
                 </div>
+                <div
+                  v-for="p in unit.sheets"
+                  :key="p.id"
+                  class="panel-item"
+                  :class="{ current: reading[page]?.id === p.id }"
+                  :style="unit.chapter ? { marginLeft: '14px' } : {}"
+                >
+                  <button class="panel-jump" @click="jump(p.id)">
+                    <PageThumb
+                      :doc-id="
+                        unit.chapter?.layout?.hash ?? current.entry.asset ?? current.entry.id
+                      "
+                      :height="p.height"
+                      :rotation="p.rotation"
+                      :pdf-index="p.pdf"
+                      :ink="p.ink"
+                      :pdf="unit.chapter ? undefined : pdf"
+                      :load-layout="unit.chapter ? client.layoutAsset : undefined"
+                      :root-el="panelList"
+                    />
+                    <div class="panel-meta">
+                      <span>第 {{ numbers.get(p.id) }} 页</span>
+                      <small
+                        >{{
+                          unit.chapter
+                            ? p.pdf === null
+                              ? '保留笔迹'
+                              : '手写页'
+                            : p.pdf !== null
+                              ? `PDF P.${p.pdf + 1}`
+                              : '空白页'
+                        }}
+                        {{ p.rotation ? `· ${p.rotation}°` : '' }} {{ inkLabel(p.ink) }}</small
+                      >
+                    </div>
+                  </button>
+                  <div v-if="!unit.chapter" class="panel-ops">
+                    <button
+                      title="上移一页"
+                      :disabled="frozen || !writable || !i"
+                      @click="movePage(p.id, i - 1)"
+                    >
+                      <ArrowUp />
+                    </button>
+                    <button
+                      title="下移一页"
+                      :disabled="frozen || !writable || i === units.length - 1"
+                      @click="movePage(p.id, i + 1)"
+                    >
+                      <ArrowDown />
+                    </button>
+                    <button
+                      title="顺时针旋转 90°"
+                      :disabled="frozen || !writable"
+                      @click="
+                        edit({ type: 'rotate', page: p.id, rotation: (p.rotation + 90) % 360 })
+                      "
+                    >
+                      <RotateCw />
+                    </button>
+                    <button
+                      title="删除此页"
+                      :disabled="frozen || !writable"
+                      @click="edit({ type: 'deletePage', page: p.id })"
+                    >
+                      <Trash2 />
+                    </button>
+                  </div>
+                </div>
+              </template>
+              <div v-if="removed.length" class="panel-divider">
+                已删除批注（{{ removed.length }}）
+              </div>
+              <div v-for="s in removed" :key="s.id" class="panel-item deleted">
+                <span>{{
+                  s.blocks.find((b) => b.text.trim())?.text.slice(0, 48) || '空白批注'
+                }}</span>
+                <button
+                  class="restore-btn"
+                  title="恢复批注"
+                  :disabled="frozen || !writable"
+                  @click="chapterAction(s.id, 'restore')"
+                >
+                  <RotateCcw />恢复
+                </button>
               </div>
               <template v-if="current.deleted.length">
                 <div class="panel-divider">已删除页面（{{ current.deleted.length }}）</div>
                 <div v-for="d in current.deleted" :key="d.id" class="panel-item deleted">
                   <div class="panel-jump">
                     <PageThumb
-                      :doc-id="current.entry.id"
+                      :doc-id="current.entry.asset ?? current.entry.id"
                       :height="d.height"
                       :rotation="d.rotation"
                       :pdf-index="d.pdf"
@@ -973,9 +1162,7 @@ onUnmounted(() => {
                     />
                     <div class="panel-meta">
                       <span>{{ d.pdf !== null ? `PDF 原件第 ${d.pdf + 1} 页` : '空白页' }}</span>
-                      <small>
-                        {{ d.rotation ? `${d.rotation}° · ` : '' }}{{ d.strokes }} 笔
-                      </small>
+                      <small> {{ d.rotation ? `${d.rotation}° · ` : '' }}{{ d.strokes }} 笔 </small>
                     </div>
                   </div>
                   <button
@@ -993,13 +1180,13 @@ onUnmounted(() => {
           </section>
         </div>
         <fieldset class="pager" :disabled="frozen">
-          <button title="上一页" :disabled="!page || !current.pages.length" @click="go(page - 1)">
+          <button title="上一页" :disabled="!page || !reading.length" @click="go(page - 1)">
             <ChevronLeft />
           </button>
-          {{ current.pages.length ? `${page + 1} / ${current.pages.length}` : '0 / 0' }}
+          {{ reading.length ? `${page + 1} / ${reading.length}` : '0 / 0' }}
           <button
             title="下一页"
-            :disabled="!current.pages.length || page >= current.pages.length - 1"
+            :disabled="!reading.length || page >= reading.length - 1"
             @click="go(page + 1)"
           >
             <ChevronRight />

@@ -10,8 +10,9 @@ async function blank(page: Page, title = '线性代数', pages = 1) {
   await expect(page.getByText('已保存到本机')).toBeVisible()
 }
 async function restoreDeleted(page: Page) {
-  await page.getByRole('button',{name:/批注回收站/}).click()
-  await page.getByRole('dialog',{name:'批注回收站'}).getByRole('button',{name:'恢复',exact:true}).first().click()
+  await page.getByTitle('页面管理', {exact:true}).click()
+  await page.getByTitle('恢复批注').first().click()
+  await page.getByTitle('关闭页面管理').click()
 }
 async function stroke(page: Page, vertical = false) {
   const box = (await page.getByLabel('手写画布').boundingBox())!
@@ -1260,4 +1261,27 @@ test('unpublished chapters recover on visibility and layout failure keeps the dr
   await expect(page.locator('.fixed-page')).toHaveCount(1)
   await page.getByText('编辑 Markdown',{exact:true}).click()
   await expect(area).toHaveText('断开后恢复')
+})
+
+test('mixed page manager moves whole chapters and expands a folded sheet without renumbering', async ({page}) => {
+  await blank(page)
+  await page.getByText('＋ 页后批注').click()
+  await page.getByLabel('即时编辑正文').fill('向量空间')
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page')).toHaveCount(1)
+  await page.getByTitle('页面管理',{exact:true}).click()
+  const panel = page.getByRole('region',{name:'页面管理'})
+  await expect(panel.locator('.panel-item')).toHaveCount(3)
+  await panel.getByTitle('整章上移').click()
+  await expect(panel.locator('.panel-item').first()).toContainText('向量空间')
+  await page.locator('.chapters summary').click()
+  await expect(page.locator('.fixed-page')).toHaveCount(0)
+  await expect(page.locator('.pager')).toContainText('/ 2')
+  await panel.getByText('第 1 页',{exact:true}).click()
+  await expect(page.locator('.fixed-page')).toBeInViewport()
+  await panel.getByTitle('删除整章').click()
+  await expect(page.locator('.pager')).toContainText('/ 1')
+  await panel.getByTitle('恢复批注').click()
+  await expect(page.locator('.pager')).toContainText('/ 2')
+  await expect(panel.locator('.panel-item').first()).toContainText('向量空间')
 })

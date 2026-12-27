@@ -1383,3 +1383,18 @@ test('a one-page Markdown PDF cannot change the page count of the open coursewar
   await expect(page.locator('.page-slot').last().locator('.detail-layer canvas').first()).toBeVisible()
   await expect(page.getByText(/渲染失败|预览失败/)).toHaveCount(0)
 })
+
+test('chapter toolbar scrolls away with the start of a long draft', async ({ page }) => {
+  await blank(page)
+  await page.getByText('＋ 页后批注').click()
+  await page.getByLabel('即时编辑正文').fill('正文\n'.repeat(160))
+  const bar = page.locator('.md-bar')
+  for (const mode of ['源码', '即时编辑']) {
+    await bar.scrollIntoViewIfNeeded()
+    await bar.getByRole('button', { name: mode, exact: true }).click()
+    await page.locator('.reader').evaluate(el => {
+      el.scrollTop += el.querySelector('.md-bar')!.getBoundingClientRect().top - el.getBoundingClientRect().top + 300
+    })
+    await expect.poll(() => bar.evaluate(el => el.getBoundingClientRect().bottom - el.closest('.reader')!.getBoundingClientRect().top)).toBeLessThanOrEqual(0)
+  }
+})

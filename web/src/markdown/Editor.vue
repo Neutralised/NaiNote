@@ -460,9 +460,6 @@ defineExpose({ flush, focus: () => editor?.focus() })
 </template>
 <style>
 .md .selected-link {
-  position: sticky;
-  top: 44px;
-  z-index: 2;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -497,8 +494,7 @@ defineExpose({ flush, focus: () => editor?.focus() })
   padding: 3px 0;
   color: #455854;
   font-size: 13px;
-  position: sticky;
-  top: 0;
+  position: relative;
   background: white;
   z-index: 3;
 }

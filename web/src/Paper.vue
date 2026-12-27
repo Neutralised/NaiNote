@@ -321,6 +321,7 @@ function cancelDetail() {
 
 function hideDetail() {
   cancelDetail()
+  if (detailPdf.value) detailPdf.value.width = detailPdf.value.height = 0
   detailActive.value = false
   detailStyle.value = null
   lastDetailCrop = null
@@ -349,19 +350,20 @@ async function renderDetail() {
   lastDetailCrop = crop
   detailStyle.value = crop.style
   detailActive.value = true
+  const { pdf, page: { pdf: index, rotation } } = props
   const abort = new AbortController()
   detailAbort = abort
 
   // Wait for v-if detail canvases to mount if newly activated.
   await nextTick()
-  if (abort.signal.aborted) return
+  if (abort.signal.aborted || props.pdf !== pdf || props.page.pdf !== index || props.page.rotation !== rotation) return
 
   paintDetailInk(crop)
-  if (props.page.pdf !== null && props.pdf && detailPdf.value) {
+  if (index !== null && pdf && detailPdf.value) {
     try {
       await renderCrop(
-        props.pdf,
-        props.page.pdf,
+        pdf,
+        index,
         crop.fullW,
         crop.cropX,
         crop.cropY,
@@ -369,13 +371,12 @@ async function renderDetail() {
         crop.cropH,
         detailPdf.value,
         abort.signal,
-        props.page.rotation,
+        rotation,
       )
     } catch (e) {
       if (abort.signal.aborted) return
       hideDetail()
       warning.value = '高清底图渲染失败 · ' + e
-      emit('pdfError')
     }
   }
 }
@@ -400,11 +401,12 @@ watch(
     () => props.page.id,
     () => props.page.rotation,
     () => props.pdf,
+    () => props.page.pdf,
   ],
-  ([w, isNear, inkNow], [, , prevInk, , prevId, prevRot, prevPdf]) => {
+  ([w, isNear, inkNow], [, , prevInk, , prevId, prevRot, prevPdf, prevIndex]) => {
     if (!isNear || !needsHighResDetail(w)) {
       hideDetail()
-    } else if (props.page.id !== prevId || props.page.rotation !== prevRot || props.pdf !== prevPdf) {
+    } else if (props.page.id !== prevId || props.page.rotation !== prevRot || props.pdf !== prevPdf || props.page.pdf !== prevIndex) {
       hideDetail()
       scheduleDetail(120)
     } else if (inkNow && !prevInk && (props.page.pdf === null || !props.pdf)) {

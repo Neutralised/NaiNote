@@ -205,7 +205,7 @@ async function show(view: View) {
     tool.value = view.entry.asset ? 'read' : 'pen'
     const old = pdf.value
     pdf.value = undefined
-    await old?.destroy()
+    await old?.loadingTask.destroy()
     pdfIssue.value = ''
     if (view.entry.asset) await readOriginal(view.entry.asset)
     if (innerWidth <= 850) sidebar.value = false
@@ -229,7 +229,7 @@ async function readOriginal(key: string, verify = false, replacement?: File) {
       pdf.value = await loadPdf(bytes)
       if (old) {
         clearThumbCache()
-        await old.destroy()
+        await old.loadingTask.destroy()
       }
     }
     pdfIssue.value = ''
@@ -240,7 +240,7 @@ async function readOriginal(key: string, verify = false, replacement?: File) {
     console.warn('PDF 原件不可用', e)
     pdfIssue.value = bytes ? '无法解析 PDF。' : '本机原件缺失、无法读取或校验失败。'
     if (bytes) await diagnosePdf()
-    await old?.destroy()
+    await old?.loadingTask.destroy()
   }
 }
 function recoverPdf(id: string, file?: File) {
@@ -648,7 +648,7 @@ async function home() {
   await client.close()
   writable.value = false
   current.value = undefined
-  void pdf.value?.destroy()
+  void pdf.value?.loadingTask.destroy()
   pdf.value = undefined
   pdfIssue.value = ''
   status.value = '仅本机'

@@ -72,13 +72,13 @@ watch(
       opened: Pdf | undefined
     cleanup(() => {
       live = false
-      void opened?.destroy()
+      void opened?.loadingTask.destroy()
     })
     try {
       const bytes = await props.client.layoutAsset(key)
       if (!live) return
       opened = await loadPdf(bytes)
-      if (!live) return void opened.destroy()
+      if (!live) return void opened.loadingTask.destroy()
       if (opened.numPages !== props.chapter.layout?.count) throw Error('页数不符')
       pdf.value = opened
     } catch {

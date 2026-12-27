@@ -71,7 +71,7 @@ async function pump() {
         let pdf = job.pdf
         if (typeof pdf === 'function') {
           if (opened?.id !== job.docId) {
-            await opened?.pdf.destroy()
+            await opened?.pdf.loadingTask.destroy()
             opened = undefined
             opened = { id: job.docId, pdf: await pdf() }
           }
@@ -94,7 +94,7 @@ async function pump() {
     }
   } finally {
     running = false
-    await opened?.pdf.destroy()
+    await opened?.pdf.loadingTask.destroy()
   }
 }
 

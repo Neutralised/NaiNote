@@ -303,14 +303,14 @@ export function instant(o: Options): Surface {
       (at < text.length && text[at] !== '\n')
     )
       return false
-    if (
-      decorations.find(from - 2, from, (s) => s.code || s.display).length ||
-      text
-        .slice(0, at)
-        .split('\n')
-        .filter((line) => /^\s*```/.test(line)).length % 2
-    )
-      return false
+    if (decorations.find(from - 2, from, (s) => s.code || s.display).length) return false
+    // An unfinished fence has no decoration yet. Shorter runs inside it are literal code.
+    let fence = 0
+    for (const [, ticks, info] of text.slice(0, at).matchAll(/^[ \t]*(`{3,})([^`\n]*)$/gm)) {
+      if (!fence) fence = ticks.length
+      else if (ticks.length >= fence && !info.trim()) fence = 0
+    }
+    if (fence) return false
     const tr = v.state.tr.insertText('\n\n' + (open === '$$' ? '$$' : '\\]'), from, to)
     tr.setSelection(TextSelection.create(tr.doc, from + 1))
     v.dispatch(tr.scrollIntoView())

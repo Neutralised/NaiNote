@@ -860,7 +860,7 @@ impl NoteDoc {
                     value=loro_value!({"type":"listItem","listKind":name,"depth":depth,"start":start});
                 }
                 let same_quote = kind=="quote" && p.block.style["quoteDepth"].as_u64().unwrap_or(0)>0;
-                if !same_quote && p.block.style != value.to_json_value() {
+                if !same_quote && p.block.style != value.to_json_value() && m.get_value()["style"] != value {
                     m.insert("style", value)?;
                 }
                 if kind == "task" && checked != p.block.checked {

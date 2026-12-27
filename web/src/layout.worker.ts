@@ -267,7 +267,12 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer
     heading = !!style.level
     size = style.level ? (30 - 2 * style.level) * 0.75 : 12
     indent = Math.min(150, (style.depth ?? 0) * 16 + (style.quoteDepth ? 16 : 0))
-    if (kind === 'mathBlock') equation(block.text, true)
+    if (style.type === 'setext') continue
+    if (style.type === 'rule') {
+      reserve(20)
+      doc.lineWidth(0.75).moveTo(margin,y+10).lineTo(margin+width,y+10).stroke('#bac5c3')
+      y += 20
+    } else if (kind === 'mathBlock') equation(block.text, true)
     else if (kind === 'codeBlock') codeBlock(block.text, style.language ?? '')
     else if (kind === 'textBlock') {
       if (style.listKind)

@@ -1105,3 +1105,66 @@ fn independent_page_order_identity_and_offline_insertions() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn indented_code_and_rules_survive_import_source_edits_and_reopen() -> Result<()> {
+    use shared_core::markdown::SourcePoint;
+    let sample = "- 列表\n    中文`a.b()`和`` x ` y ``与\\`\n    ````kotlin\n    val x = \"***\"\n    ```\n    ````\n***\n\n---\n标题\n---\n**强调**\n- - -";
+    let mut n = NoteDoc::from_markdown(sample.into())?;
+    let check = |n: &NoteDoc| -> Result<()> {
+        let b = &n.replica().markdown()?[0].blocks;
+        assert_eq!(
+            b.iter()
+                .map(|b| b.markdown_source().unwrap())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            sample
+        );
+        assert_eq!(
+            b[1].spans
+                .iter()
+                .filter(|s| s.attrs["code"] == true)
+                .count(),
+            2
+        );
+        assert_eq!(b[2].kind, "codeBlock");
+        assert_eq!(b[2].style["language"], "kotlin");
+        assert_eq!(b[2].text, "    val x = \"***\"\n    ```");
+        for i in [3, 5, 9] {
+            assert_eq!(b[i].style["type"], "rule");
+        }
+        assert_eq!(b[6].style["level"], 2);
+        assert_eq!(b[7].style["type"], "setext");
+        assert_eq!(b[8].spans[0].attrs["bold"], true);
+        Ok(())
+    };
+    check(&n)?;
+    check(&NoteDoc::from_snapshot(&n.snapshot()?)?)?;
+    n = NoteDoc::from_markdown(String::new())?;
+    let id = n.replica().markdown()?[0].id;
+    let pos = |block, offset| SourcePoint { block, offset };
+    apply(
+        &mut n,
+        Replace {
+            id,
+            from: pos(0, 0),
+            to: pos(0, 0),
+            text: sample.into(),
+        },
+    )?;
+    check(&n)?;
+    let patch = n
+        .edit_markdown_with_patch(
+            &WireVersion::from_vv(&n.version())?,
+            Replace {
+                id,
+                from: pos(7, 0),
+                to: pos(7, 3),
+                text: "***".into(),
+            },
+        )?
+        .unwrap();
+    assert_eq!(patch.start, 6);
+    assert_eq!(patch.blocks[0].style["type"], "paragraph");
+    Ok(())
+}

@@ -167,7 +167,7 @@ blocks    A → 标题，二级
 | `kind` | 内容 |
 | --- | --- |
 | `textBlock` | `style` 取标题 `{type: heading, level: 1…6}`、段落 `{type: paragraph, quoteDepth}` 或列表项 `{type: listItem, listKind, depth, start}`。`listKind` 支持无序、有序和任务列表。独立的 `checked` 仅在任务列表中显示 |
-| `codeBlock` | `language` 和独立的纯文本 `code: Text`，回车插入换行 |
+| `codeBlock` | `language` 和独立的纯文本 `code: Text`，非标准围栏可带 `fence`，回车插入换行 |
 | `mathBlock` | `latex: Text` 存公式源码，渲染出错时显示源码供修改 |
 | `imageBlock` | 固定的 `source = {hash, width, height}` 绑定原图和像素尺寸。`widthRatio` 为正文列宽的 0.1 至 1 倍，`alt: Text` 保存图注。换图时隐藏旧块并插入新块 |
 | `inkBlock` | `height` 为列宽的 0.15 至 4 倍，默认 0.5。另有 `template` 和 `ink` |
@@ -175,6 +175,8 @@ blocks    A → 标题，二级
 标题、段落、列表切换只改 `style`。用户修改任务勾选状态和另一端改写该项文字可以同时生效。行内标记包括粗体、斜体、删除线、高亮色、链接、代码和公式。格式重叠时，代码优先于公式，两者各自覆盖范围内按源码解释，其余格式可以组合。一般排版样式在末尾继续输入时延展，链接、代码和公式在两端都不延展。链接允许 HTTP、HTTPS、邮件和内部目标 `#unit:ID`、`#block:ID`。
 
 ### 源码往返
+
+缩进或加长的反引号围栏用 `fence` 保存开头的缩进与反引号、一个 LF 和结束围栏，结束反引号数不少于开头（至少三个）。代码正文保留缩进。行内代码的 2–32 个反引号可由 `mdSyntax` 原样记录，更长的按内容还原安全长度。分隔线和 Setext 标题下划线仍存为段落原文，核心根据上下文投影出 `rule`、`setext` 和标题样式，两端直接消费投影。含 Kotlin 代码的章节在 `code-layout:1` 行之后追加 `kotlin:1` 和一个 LF。
 
 源码由块与行内样式按需还原。`flow` 中行内公式的文字及 `mathBlock.latex` 均保留定界符内的空格和换行。默认行内定界符为 `$…$`，独立公式为 `$$…$$`。`\(…\)` 在公式文字上附加 `mdSyntax=paren`，`\[…\]` 在独立公式记录上附加 `delimiter=brackets`。转义的 ASCII 标点在对应字符上附加 `mdSyntax=escape`。紧邻的同类公式交替使用 `adjacentDollar` 或 `adjacentParen` 区分边界，避免相邻同样式区间合并。`mdSyntax` 两端不随输入扩展。语法信息只指导源码还原，不改变排版样式，也不参与排版摘要。正文、代码和公式均只存一份。
 

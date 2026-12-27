@@ -646,6 +646,13 @@ impl Reader {
                         return Err(Error::Invalid("inline bool attribute"));
                     }
                 }
+                "mdSyntax"
+                    if string(val).is_ok_and(|s| {
+                        (2..=32).contains(&s.len()) && s.bytes().all(|c| c == b'`')
+                    }) =>
+                {
+                    ()
+                }
                 "mdSyntax" => choice(
                     val,
                     &["escape", "paren", "adjacentDollar", "adjacentParen"],
@@ -698,7 +705,14 @@ impl Reader {
             "codeBlock" => {
                 exact_fields(
                     &fields,
-                    &["kind", "hiddenBy", "language", "code"],
+                    if let Some(fence) = fields.as_map().and_then(|m| m.get("fence")) {
+                        if !crate::markdown::source::valid_fence(string(fence)?) {
+                            return Err(Error::Invalid("code fence"));
+                        }
+                        &["kind", "hiddenBy", "language", "code", "fence"]
+                    } else {
+                        &["kind", "hiddenBy", "language", "code"]
+                    },
                     "codeBlock fields",
                 )?;
                 string(&fields["language"])?;

@@ -768,6 +768,12 @@ defineExpose({ flush, focus: () => editor?.focus() })
     transition: none;
   }
 }
+.md .md-rule {
+  display: inline-block;
+  width: 100%;
+  color: transparent;
+  background: linear-gradient(#bac5c3, #bac5c3) center / 100% 1px no-repeat;
+}
 .md .heading,
 .md .bold {
   font-weight: 700;

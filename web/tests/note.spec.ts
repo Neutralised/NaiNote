@@ -1441,3 +1441,26 @@ test('moving an annotation past a standalone page does not duplicate its inserti
   await expect(page.locator('summary').last()).toContainText('页间批注')
   await expect(page.getByText('＋ 页后批注')).toHaveCount(1)
 })
+
+test('indented Kotlin fences, inline code and thematic rules stay structured after reopening',async({page})=>{
+  await page.goto('/')
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+  const source='- 列表\n    中文`foo()`与`` x ` y ``\n    ````kotlin\n    val a = "***"\n    ````\n***\n\n---\n标题\n---'
+  await page.locator('input[type=file]').setInputFiles({name:'列表.md', mimeType:'text/markdown',buffer:Buffer.from(source)})
+  async function check() {
+    await expect(page.locator('.md .fenced')).toHaveText('    val a = "***"')
+    await expect(page.locator('.md .code')).toHaveCount(2)
+    await expect(page.locator('.md-rule')).toHaveCount(2)
+    await expect(page.locator('.md .heading')).toHaveText('标题')
+    await expect(page.getByLabel('代码语言')).toHaveValue('kotlin')
+  }
+  await check()
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
+  await page.reload()
+  await page.locator('button.recent').first().click()
+  await page.getByText('编辑 Markdown',{exact:true}).click()
+  await check()
+  await page.getByText('源码',{exact:true}).click()
+  expect(await page.locator('.cm-line').allTextContents()).toEqual(source.split('\n'))
+})

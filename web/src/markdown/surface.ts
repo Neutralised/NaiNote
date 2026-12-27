@@ -308,7 +308,7 @@ export function instant(o: Options): Surface {
       text
         .slice(0, at)
         .split('\n')
-        .filter((line) => line.startsWith('```')).length % 2
+        .filter((line) => /^\s*```/.test(line)).length % 2
     )
       return false
     const tr = v.state.tr.insertText('\n\n' + (open === '$$' ? '$$' : '\\]'), from, to)
@@ -682,6 +682,10 @@ export function instant(o: Options): Surface {
       for (const [a, z] of p.syntax) inline(a, z, 'syntax')
       if (b.kind === 'mathBlock') {
         equation(start + 2, end - 2, b.text, true)
+        return
+      }
+      if (b.style.type === 'rule' || b.style.type === 'setext') {
+        inline(start, end, b.style.type === 'rule' ? 'md-rule' : 'syntax')
         return
       }
       if (b.style.level) inline(start, end, 'heading', `font-size:${30 - b.style.level * 2}px`)

@@ -1,3 +1,5 @@
+import { StreamLanguage } from '@codemirror/language'
+import { kotlin } from '@codemirror/legacy-modes/mode/clike'
 import { parser as cpp } from '@lezer/cpp'
 import { parser as javascript } from '@lezer/javascript'
 import { parser as python } from '@lezer/python'
@@ -10,7 +12,11 @@ const tokens = tagHighlighter([
   { tag: [tags.comment, tags.meta], class: 'comment' },
 ])
 const typescript = javascript.configure({ dialect: 'ts' })
-const languages = new Map([
+const kt = StreamLanguage.define(kotlin).parser
+const languages = new Map<string, Pick<typeof kt, 'parse'>>([
+  ['kt', kt],
+  ['kts', kt],
+  ['kotlin', kt],
   ['c', cpp],
   ['cpp', cpp],
   ['c++', cpp],

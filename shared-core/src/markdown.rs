@@ -251,6 +251,14 @@ fn style(name: &str) -> Result<LoroValue> {
     })
 }
 fn prefix(line: &str) -> (&str, &str, bool) {
+    if line.starts_with(['-', '*'])
+        && line
+            .bytes()
+            .all(|b| b == line.as_bytes()[0] || b.is_ascii_whitespace())
+        && line.bytes().filter(|c| *c == line.as_bytes()[0]).count() >= 3
+    {
+        return ("paragraph", line, false);
+    }
     for (token, kind) in [
         ("###### ", "h6"),
         ("##### ", "h5"),
@@ -283,7 +291,7 @@ fn record(blocks: &LoroMap, id: Uuid) -> Result<LoroMap> {
         _ => Err(Error::Invalid("block record")),
     }
 }
-mod source;
+pub(crate) mod source;
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub struct SourcePoint {
     pub block: usize,
@@ -420,6 +428,12 @@ fn project(unit: &LoroMap, mut removed: Option<&mut Vec<Removed>>) -> Result<Vec
                 } else {
                     match b.kind.as_str() {
                         "codeBlock" => {
+                            b.syntax = fields
+                                .as_map()
+                                .and_then(|m| m.get("fence"))
+                                .map(schema::string)
+                                .transpose()?
+                                .map(str::to_owned);
                             b.text = schema::child_text(&m, "code")?.to_string();
                             b.style = json!({"language":schema::string(&fields["language"])?});
                         }
@@ -510,6 +524,38 @@ fn project(unit: &LoroMap, mut removed: Option<&mut Vec<Removed>>) -> Result<Vec
     for p in &mut output {
         p.block.delimiters = p.block.delimiters();
     }
+    // Derive presentation after source delimiters. A rule remains editable source text.
+    for i in 0..output.len() {
+        let (before, rest) = output.split_at_mut(i);
+        let b = &mut rest[0].block;
+        if b.kind != "textBlock"
+            || b.style["type"] != "paragraph"
+            || b.style["quoteDepth"] != 0
+            || !b.spans.is_empty()
+        {
+            continue;
+        }
+        let line = b.text.trim_matches([' ', '\t']);
+        let Some(marker @ (b'-' | b'*' | b'_' | b'=')) = line.bytes().next() else {
+            continue;
+        };
+        if !line.bytes().all(|c| c == marker || c == b' ' || c == b'\t') {
+            continue;
+        }
+        if matches!(marker, b'-' | b'=')
+            && line.bytes().all(|c| c == marker)
+            && let Some(prev) = before.last_mut().map(|p| &mut p.block)
+            && prev.kind == "textBlock"
+            && prev.style["type"] == "paragraph"
+            && prev.style["quoteDepth"] == 0
+            && !prev.text.trim().is_empty()
+        {
+            prev.style = json!({"type":"heading","level":if marker==b'=' {1} else {2}});
+            b.style = json!({"type":"setext"});
+        } else if marker != b'=' && line.bytes().filter(|c| *c == marker).count() >= 3 {
+            b.style = json!({"type":"rule"});
+        }
+    }
     Ok(output)
 }
 // Hash the typesetter's inputs, not editor identities or display-only previews.
@@ -520,6 +566,20 @@ fn fingerprint(blocks: &[Block]) -> Result<crate::AssetHash> {
     // Existing ink stays on the published PDF until the user confirms a reflow.
     if blocks.iter().any(|block| block.kind == "codeBlock") {
         hash.update(b"code-layout:1\n");
+        if blocks.iter().any(|b| {
+            b.kind == "codeBlock"
+                && matches!(
+                    b.style["language"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "kt" | "kotlin" | "kts"
+                )
+        }) {
+            hash.update(b"kotlin:1\n");
+        }
     }
     if blocks.iter().any(|b| {
         b.spans.iter().any(|s| {

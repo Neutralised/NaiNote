@@ -37,9 +37,14 @@ pub(super) fn parse(input: &str) -> Inline {
         tokens.push(Token { body, key, value });
     };
     let yes = LoroValue::Bool(true);
-    let mut code = Parser::new(input)
+    // This is already a paragraph. Leading list indentation must not start a second block parse.
+    let content = input.trim_start_matches([' ', '\t']);
+    let indent = input.len() - content.len();
+    let mut code = Parser::new(content)
         .into_offset_iter()
-        .filter_map(|(e, r)| matches!(e, Event::Code(_)).then_some(r))
+        .filter_map(|(e, r)| {
+            matches!(e, Event::Code(_)).then_some(r.start + indent..r.end + indent)
+        })
         .peekable();
     let mut previous_math = None;
     let mut i = 0;
@@ -49,6 +54,15 @@ pub(super) fn parse(input: &str) -> Inline {
             let n = input[r.clone()].bytes().take_while(|b| *b == b'`').count();
             i = r.end;
             masked[r.clone()].fill(b'x');
+            if n > 1 && n <= 32 {
+                mark(
+                    r.clone(),
+                    n,
+                    n,
+                    "mdSyntax",
+                    input[r.start..r.start + n].into(),
+                );
+            }
             mark(r, n, n, "code", yes.clone());
             continue;
         }
@@ -132,7 +146,10 @@ pub(super) fn parse(input: &str) -> Inline {
         }
     }
     let masked = std::str::from_utf8(&masked).expect("masked complete characters");
-    for (event, r) in Parser::new_ext(masked, Options::ENABLE_STRIKETHROUGH).into_offset_iter() {
+    for (event, r) in
+        Parser::new_ext(&masked[indent..], Options::ENABLE_STRIKETHROUGH).into_offset_iter()
+    {
+        let r = r.start + indent..r.end + indent;
         match event {
             Event::Start(Tag::Strong) => mark(r, 2, 2, "bold", yes.clone()),
             Event::Start(Tag::Emphasis) => mark(r, 1, 1, "italic", yes.clone()),
@@ -289,7 +306,7 @@ impl Inline {
 pub(super) enum Line<'a> {
     Text(&'a str),
     Math(&'a str, bool),
-    Code(&'a str, &'a str),
+    Code(&'a str, &'a str, Option<String>),
 }
 impl Line<'_> {
     pub fn insert(&self, flow: &LoroText, blocks: &LoroMap, pos: usize) -> Result<LoroMap> {
@@ -312,22 +329,46 @@ impl Line<'_> {
                 }
                 Ok(mask)
             }
-            Self::Code(language, text) => Ok(embed_marker(
-                flow,
-                blocks,
-                pos,
-                EmbedContent::CodeBlock {
-                    language: language.into(),
-                    text: text.into(),
-                },
-            )?
-            .0),
+            Self::Code(language, text, ref syntax) => {
+                let (mask, m) = embed_marker(
+                    flow,
+                    blocks,
+                    pos,
+                    EmbedContent::CodeBlock {
+                        language: language.into(),
+                        text: text.into(),
+                    },
+                )?;
+                if let Some(s) = syntax {
+                    m.insert("fence", s.as_str())?;
+                }
+                Ok(mask)
+            }
         }
     }
 }
 
+fn opening(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let ticks = trimmed.bytes().take_while(|b| *b == b'`').count();
+    (ticks >= 3 && !trimmed[ticks..].contains('`'))
+        .then(|| line.split_at(line.len() - trimmed.len() + ticks))
+}
+pub(crate) fn valid_fence(s: &str) -> bool {
+    let Some((a, b)) = s.split_once('\n') else {
+        return false;
+    };
+    let Some((_, "")) = opening(a) else {
+        return false;
+    };
+    let end = b.trim_matches([' ', '\t']);
+    end.len() >= a.trim_start().len() && end.bytes().all(|c| c == b'`')
+}
+
 pub(super) fn lines(mut text: &str) -> Vec<Line<'_>> {
     let mut result = vec![];
+    // A failed search already establishes the longest possible closer in the remaining suffix.
+    let mut max_closer = usize::MAX;
     loop {
         let (line, next) = text
             .split_once('\n')
@@ -348,17 +389,32 @@ pub(super) fn lines(mut text: &str) -> Vec<Line<'_>> {
                 block = Line::Math(body, open == r"\[");
             }
         } else if let Some(code) = next
-            && line.starts_with("```")
+            && let Some((open, language)) = opening(line)
+            && open.trim_start().len() <= max_closer
         {
-            let n = line.bytes().take_while(|b| *b == b'`').count();
-            if let Some((body, tail)) = code.match_indices(&line[..n]).find_map(|(at, _)| {
-                let tail = &code[at + n..];
-                ((at == 0 || code[..at].ends_with('\n'))
-                    && (tail.is_empty() || tail.starts_with('\n')))
-                .then_some((&code[..at], tail))
-            }) {
-                block = Line::Code(&line[n..], body.strip_suffix('\n').unwrap_or(body));
-                used = text.len() - tail.len();
+            let needed = open.trim_start().len();
+            let mut longest = 0;
+            let mut offset = 0;
+            for closing in code.split('\n') {
+                let ticks = closing.trim_matches([' ', '\t']);
+                if ticks.bytes().all(|c| c == b'`') {
+                    longest = longest.max(ticks.len());
+                }
+                if longest >= needed {
+                    let syntax =
+                        (open != "```" || closing != "```").then(|| format!("{open}\n{closing}"));
+                    block = Line::Code(
+                        language,
+                        code[..offset].strip_suffix('\n').unwrap_or(&code[..offset]),
+                        syntax,
+                    );
+                    used = line.len() + 1 + offset + closing.len();
+                    break;
+                }
+                offset += closing.len() + 1;
+            }
+            if longest < needed {
+                max_closer = longest;
             }
         }
         result.push(block);
@@ -392,6 +448,18 @@ impl Block {
                 return tokens;
             }
             "codeBlock" => {
+                if let Some((open, close)) = self.syntax.as_deref().and_then(|s| s.split_once('\n'))
+                {
+                    push(
+                        0,
+                        &format!(
+                            "{open}{}\n",
+                            self.style["language"].as_str().unwrap_or_default()
+                        ),
+                    );
+                    push(self.text.encode_utf16().count(), &format!("\n{close}"));
+                    return tokens;
+                }
                 let fence = "`".repeat(
                     3.max(
                         self.text
@@ -437,6 +505,9 @@ impl Block {
             let paren = matches!(span.syntax.as_deref(), Some("paren" | "adjacentParen"));
             let mut fence = 1;
             if a["code"] == true {
+                if let Some(ticks) = span.syntax.as_deref().filter(|s| s.starts_with('`')) {
+                    fence = ticks.len();
+                }
                 let mut run = 0;
                 while cursor < span.end {
                     let Some(c) = chars.next() else { break };
@@ -606,7 +677,7 @@ impl NoteDoc {
         // Only pull preceding text into this transaction if it forms a complete block.
         if input
             .lines()
-            .any(|s| s.ends_with("$$") || s.ends_with(r"\]") || s.starts_with("```"))
+            .any(|s| s.ends_with("$$") || s.ends_with(r"\]") || opening(s).is_some())
         {
             for i in (0..from.block).rev() {
                 let b = &projected[i].block;
@@ -614,7 +685,7 @@ impl NoteDoc {
                     break;
                 }
                 let open = b.markdown_source().unwrap();
-                if !["$$", r"\[", "```"].iter().any(|d| open.starts_with(d)) {
+                if !["$$", r"\["].iter().any(|d| open.starts_with(d)) && opening(&open).is_none() {
                     continue;
                 }
                 let mut candidate = open;
@@ -660,8 +731,11 @@ impl NoteDoc {
                         }
                         Some((schema::child_text(&m, "latex")?, body))
                     }
-                    (Line::Code(lang, body), "codeBlock") => {
+                    (Line::Code(lang, body, syntax), "codeBlock") => {
                         let m = record(&blocks, first.id.unwrap())?;
+                        if syntax!=&first.syntax {
+                            if let Some(s)=syntax {m.insert("fence",s.as_str())?;} else {m.delete("fence")?;}
+                        }
                         if first.style["language"] != *lang {
                             m.insert("language", *lang)?;
                         }
@@ -828,12 +902,22 @@ impl NoteDoc {
             .map(|p| p.block)
             .collect::<Vec<_>>();
         let source_hash = fingerprint(&blocks)?;
-        let end = blocks.len() - trailing;
+        // Setext underlines change the preceding heading, and editing a blank line can turn the next rule into an underline.
+        let mut start = from.block;
+        let mut end = blocks.len() - trailing;
+        if start > 0 && projected[start - 1].block.style != blocks[start - 1].style {
+            start -= 1;
+        }
+        if trailing > 0 && projected[to.block + 1].block.style != blocks[end].style {
+            end += 1;
+        }
+
         Ok(Patch {
             id,
-            start: from.block,
-            delete_count: old.len() - usize::from(boundary),
-            blocks: blocks.drain(from.block..end).collect(),
+            start,
+            delete_count: old.len() - usize::from(boundary) + from.block - start + end
+                - (blocks.len() - trailing),
+            blocks: blocks.drain(start..end).collect(),
             removed,
             source_hash,
         })

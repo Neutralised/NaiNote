@@ -1,10 +1,11 @@
 import { test, expect, type Page } from '@playwright/test'
 import { resolve } from 'node:path'
-async function blank(page: Page, title = '线性代数') {
+async function blank(page: Page, title = '线性代数', pages = 1) {
   page.on('pageerror', (e) => console.error(e))
   await page.goto('/')
   await page.getByText('新建空白笔记').click()
   await page.getByPlaceholder('未命名笔记').fill(title)
+  if (pages > 1) await page.getByLabel('空白页数').fill(String(pages))
   await page.getByText('创建', { exact: true }).click()
   await expect(page.getByText('已保存到本机')).toBeVisible()
 }
@@ -504,10 +505,7 @@ test('pointer cancellation consumes deferred directory updates', async ({page, c
 })
 
 test('zoom, panel resizing and rotation keep the selected sheet in view', async ({ page }) => {
-  await page.goto('/')
-  await page.getByText('新建空白笔记').click()
-  await page.getByLabel('空白页数').fill('5')
-  await page.getByText('创建', { exact: true }).click()
+  await blank(page, '阅读定位', 5)
   await page.getByTitle('下一页').click()
   await page.getByTitle('下一页').click()
   const third = page.locator('.sheet').nth(2)
@@ -516,24 +514,41 @@ test('zoom, panel resizing and rotation keep the selected sheet in view', async 
   await expect(page.getByTitle('恢复比例')).toHaveText('125%')
   await expect(third).toBeInViewport()
   await page.getByTitle('页面管理').click()
-  await page.locator('.panel-jump').nth(2).click()
+  await expect(third).toBeInViewport()
   await page.getByTitle('关闭页面管理').click()
   await expect(third).toBeInViewport()
   await page.getByTitle('顺时针旋转当前页').click()
   await expect.poll(() => third.evaluate((el) => el.clientWidth > el.clientHeight)).toBe(true)
   await expect(third).toBeInViewport()
   await expect(page.locator('.pager')).toContainText('3 / 5')
+  for (const i of [1, 3]) {
+    const box = (await page.locator('.sheet').nth(i).boundingBox())!
+    expect(box.height).toBeGreaterThan(box.width)
+  }
+})
+
+test('zoom and rotation use the page scrolled into view in the same frame', async ({ page }) => {
+  await blank(page, '阅读定位', 3)
+  const reader = page.locator('.reader')
+  await reader.evaluate((el) => {
+    el.scrollTop = el.scrollHeight
+    el.dispatchEvent(new WheelEvent('wheel', { ctrlKey: true, deltaY: -100 }))
+  })
+  await expect(page.getByTitle('恢复比例')).toHaveText('125%')
+  await expect(page.locator('.pager')).toContainText('3 / 3')
+  await expect(page.locator('.sheet').last()).toBeInViewport()
+  await reader.evaluate((el) => {
+    el.scrollTop = 0
+    document.querySelector<HTMLButtonElement>('[title="顺时针旋转当前页"]')!.click()
+  })
+  await expect.poll(() => page.locator('.sheet').first().evaluate((el) => el.clientWidth > el.clientHeight)).toBe(true)
+  await expect(page.locator('.pager')).toContainText('1 / 3')
 })
 
 test('page management rotates ink accurately, reorders, soft-deletes, and restores pages', async ({
   page,
 }) => {
-  page.on('pageerror', (e) => console.error(e))
-  await page.goto('/')
-  await page.getByText('新建空白笔记').click()
-  await page.getByPlaceholder('未命名笔记').fill('页管理测试')
-  await page.getByLabel('空白页数').fill('2')
-  await page.getByText('创建', { exact: true }).click()
+  await blank(page, '页管理测试', 2)
   await expect(page.locator('.pager')).toContainText('1 / 2')
 
   // This off-centre stroke should move from (25%, 20%) to (80%, 25%) clockwise.

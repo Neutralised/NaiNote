@@ -78,37 +78,32 @@ const dialog = ref<HTMLDialogElement>(),
 const validBlankPages = computed(
   () => Number.isInteger(blankPages.value) && blankPages.value >= 1 && blankPages.value <= 100,
 )
-let scrollRaf = 0
-let navigationTop: number | undefined
+let anchorTop = 0
 // Explicit jumps align the top. After a scroll, keep the reading point within the sheet.
 let focusFraction: number | undefined
 const focusLine = 0.35
-function onReaderScroll() {
-  if (scrollRaf) return
-  scrollRaf = requestAnimationFrame(() => {
-    scrollRaf = 0
-    const container = reader.value
-    const slots = pageWrap.value?.children
-    if (!container || !slots?.length) return
-    // Keep the requested page on short sheets, unless the user has scrolled further.
-    if (container.scrollTop === navigationTop) return
-    navigationTop = undefined
-    const rect = container.getBoundingClientRect()
-    const focusY = rect.top + rect.height * focusLine
-    // Slots are ordered vertically. Compare adjacent edges in the gap between pages.
-    let lo = 0, hi = slots.length - 1
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1
-      if (slots[mid].getBoundingClientRect().bottom < focusY) lo = mid + 1
-      else hi = mid
-    }
-    const sheet = slots[lo].getBoundingClientRect()
-    const prev = slots[lo - 1]?.getBoundingClientRect()
-    const usePrev = prev && focusY < (prev.bottom + sheet.top) / 2
-    const active = usePrev ? prev : sheet
-    focusFraction = Math.max(0, Math.min(1, (focusY - active.top) / active.height))
-    page.value = usePrev ? lo - 1 : lo
-  })
+function syncPage() {
+  const container = reader.value
+  const slots = pageWrap.value?.children
+  if (!container || !slots?.length) return
+  // Keep the requested page on short sheets, unless the user has scrolled further.
+  if (container.scrollTop === anchorTop) return
+  anchorTop = container.scrollTop
+  const rect = container.getBoundingClientRect()
+  const focusY = rect.top + rect.height * focusLine
+  // Slots are ordered vertically. Compare adjacent edges in the gap between pages.
+  let lo = 0, hi = slots.length - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (slots[mid].getBoundingClientRect().bottom < focusY) lo = mid + 1
+    else hi = mid
+  }
+  const sheet = slots[lo].getBoundingClientRect()
+  const prev = slots[lo - 1]?.getBoundingClientRect()
+  const usePrev = prev && focusY < (prev.bottom + sheet.top) / 2
+  const active = usePrev ? prev : sheet
+  focusFraction = Math.max(0, Math.min(1, (focusY - active.top) / active.height))
+  page.value = usePrev ? lo - 1 : lo
 }
 function onReaderWheel(e: WheelEvent) {
   if (!e.ctrlKey && !e.metaKey) return
@@ -122,6 +117,7 @@ function inkLabel(ink: Ink[]) {
   return visible ? `· ${visible} 笔` : ''
 }
 function rotateCurrent() {
+  syncPage()
   const p = current.value?.pages[page.value]
   if (!p) return
   edit({ type: 'rotate', page: p.id, rotation: (p.rotation + 90) % 360 })
@@ -176,6 +172,9 @@ async function show(view: View) {
   if (changed) {
     clearThumbCache()
     page.value = 0
+    focusFraction = undefined
+    anchorTop = 0
+    reader.value?.scrollTo(0, 0)
     zoom.value = 100
     pagePanel.value = false
     tool.value = view.entry.asset ? 'read' : 'pen'
@@ -194,9 +193,6 @@ async function show(view: View) {
       }
     }
     if (innerWidth <= 850) sidebar.value = false
-    focusFraction = undefined
-    navigationTop = undefined
-    reader.value?.scrollTo(0, 0)
   } else {
     const index = view.pages.findIndex((p) => p.id === selectedId)
     if (index >= 0) go(index, focusFraction)
@@ -358,10 +354,14 @@ function alignPage() {
     ? -pane.clientTop - parseFloat(getComputedStyle(pane).paddingTop)
     : sheet.height * focusFraction - rect.height * focusLine
   pane.scrollTop += sheet.top - rect.top + offset
-  navigationTop = pane.scrollTop
+  anchorTop = pane.scrollTop
 }
-// Resizing changes every sheet's height even if scrollTop stays the same.
-watch([zoom, sidebar, pagePanel], alignPage, { flush: 'post' })
+// The scroll position may already have changed before the browser dispatches scroll.
+// Read the anchor with the old geometry, then align it after the resize.
+watch([zoom, sidebar, pagePanel], () => {
+  syncPage()
+  void nextTick(alignPage)
+})
 function go(n: number, fraction?: number) {
   if (writing.value || !current.value || n < 0 || n >= current.value.pages.length) return
   page.value = n
@@ -462,7 +462,6 @@ onMounted(async () => {
   }
 })
 onUnmounted(() => {
-  if (scrollRaf) cancelAnimationFrame(scrollRaf)
   window.removeEventListener('resize', alignPage)
   window.removeEventListener('keydown', key)
   window.removeEventListener('beforeunload', leave)
@@ -727,7 +726,7 @@ onUnmounted(() => {
           </div>
         </div>
         <div class="workspace-body">
-          <div class="reader" :class="{ writing }" ref="reader" @scroll="onReaderScroll" @wheel="onReaderWheel">
+          <div class="reader" :class="{ writing }" ref="reader" @scroll="syncPage" @wheel="onReaderWheel">
             <div v-if="!current.pages.length" class="empty-pages">
               <p>当前没有可见页面</p>
               <div>

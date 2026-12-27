@@ -1426,3 +1426,18 @@ test('insert whole Markdown pages and handwriting between adjacent drafts', asyn
   await expect(page.locator('.page-slot')).toHaveCount(2)
   expect(await page.locator('.page-slot,details[data-chapter]').evaluateAll(nodes=>nodes.map(n=>n.tagName))).toEqual(['DIV','DETAILS','DIV','DETAILS'])
 })
+
+test('moving an annotation past a standalone page does not duplicate its insertion action', async ({page}) => {
+  await blank(page)
+  await page.getByText('＋ 页后批注').click()
+  await page.getByLabel('即时编辑正文').fill('注释')
+  await page.getByTitle('添加页面').click()
+  await page.getByRole('button',{name:'Markdown 页面'}).click()
+  await page.getByLabel('即时编辑正文').fill('正文')
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page')).toHaveCount(2)
+  await page.getByTitle('页面管理',{exact:true}).click()
+  await page.getByTitle('整章下移').first().click()
+  await expect(page.locator('summary').last()).toContainText('页间批注')
+  await expect(page.getByText('＋ 页后批注')).toHaveCount(1)
+})

@@ -23,7 +23,7 @@ const props = defineProps<{
   create: (anchor: string | null) => void
   view: View
   numbers: Map<string, number>
-  anchor: string | null
+  anchor: string | null | undefined
   frozen: boolean
   busy: boolean
   error: string
@@ -47,7 +47,7 @@ async function fold(event: MouseEvent, id: string) {
   <div class="chapters">
     <details v-if="chapter" open :data-chapter="chapter.id">
       <summary @click.prevent="fold($event, chapter.id)">
-        {{ chapter.standalone ? 'Markdown 页面' : !anchor ? '篇首批注' : `第 ${numbers.get(anchor)} 页批注` }}
+        {{ chapter.standalone ? 'Markdown 页面' : anchor === undefined ? '页间批注' : !anchor ? '篇首批注' : `第 ${numbers.get(anchor)} 页批注` }}
         <span class="fold"></span>
       </summary>
       <ChapterMode
@@ -98,7 +98,7 @@ async function fold(event: MouseEvent, id: string) {
       </ChapterMode>
     </details>
     <div v-if="insert" class="chapter-actions">
-      <button class="insert" :disabled="busy || session.locked" @click="create(anchor)">
+      <button class="insert" :disabled="busy || session.locked" @click="create(anchor ?? null)">
         ＋ {{ !anchor ? '篇首批注' : '页后批注' }}
       </button>
     </div>

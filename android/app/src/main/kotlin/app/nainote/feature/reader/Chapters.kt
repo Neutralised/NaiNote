@@ -237,7 +237,7 @@ internal fun ChapterCard(number: Int, section: MarkdownSection, busy: Boolean) {
     Surface(Modifier.widthIn(max = 760.dp).fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
         Column(Modifier.padding(12.dp)) {
             Row(Modifier.horizontalScroll(rememberScrollState())) {
-                TextButton(enabled = !locked, onClick = { leaveEditor(); actions.toggle(section) }) { Text((if (expanded) "▾ " else "▸ ") + (if (section.standalone) "Markdown 页面" else if (number == 0) "篇首批注" else "第 $number 页批注") + if (expanded) " · 收起" else " · 展开") }
+                TextButton(enabled = !locked, onClick = { leaveEditor(); actions.toggle(section) }) { Text((if (expanded) "▾ " else "▸ ") + (if (section.standalone) "Markdown 页面" else if (number < 0) "页间批注" else if (number == 0) "篇首批注" else "第 $number 页批注") + if (expanded) " · 收起" else " · 展开") }
                 FilledTonalButton(onClick = {
                     leaveEditor()
                     if (fixed) actions.edit(section) else actions.finish {}

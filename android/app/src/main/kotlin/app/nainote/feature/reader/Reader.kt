@@ -177,6 +177,7 @@ private fun Pages(
         var ordinary = 0
         IntArray(visible.size) { i ->
             val unit = visible[i]
+            if (unit is MarkdownSection && unit.standalone) ordinary = -1
             if (unit is WritingPage && unit.unitId !in owners) ordinary = numbers.getValue(unit.unitId)
             numbers[unit.unitId] ?: ordinary
         }

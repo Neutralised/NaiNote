@@ -242,11 +242,11 @@ internal fun PageManagerPanel(
     }
 }
 
-internal fun MarkdownSection.title(): String {
-    val blocks = content ?: return if (standalone) "空白 Markdown 页面" else "空白批注"
+internal fun MarkdownSection.title(fallback: String = if (standalone) "空白 Markdown 页面" else "空白批注"): String {
+    val blocks = content ?: return fallback
     return (0 until blocks.length()).firstNotNullOfOrNull { i ->
         blocks.optJSONObject(i)?.optString("text")?.takeIf { it.isNotBlank() }?.take(48)
-    } ?: if (standalone) "空白 Markdown 页面" else "空白批注"
+    } ?: fallback
 }
 
 private fun Chapters.action(section: MarkdownSection, op: String) = finish {

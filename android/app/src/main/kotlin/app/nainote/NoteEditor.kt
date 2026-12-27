@@ -71,7 +71,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
                     item { TextButton(onClick = { after = null }) { Text(if (after == null) "✓ 文末" else "文末") } }
                     itemsIndexed(units, key = { _, unit -> unit.unitId }) { i, unit ->
                         val label = if (unit is MarkdownSection) {
-                            "${i+1}. " + (if (unit.standalone) "Markdown 页面" else "批注") + " ${unit.title().take(16)} · 整章之后"
+                            "${i+1}. " + (if (unit.standalone) "Markdown 页面" else "批注") + " ${unit.title("").take(16)} · 整章之后"
                         } else "第 ${numbers[unit.unitId]} 页之后"
                         TextButton(onClick = { after = unit.unitId }) { Text((if (after == unit.unitId) "✓ " else "") + label) }
                     }

@@ -571,8 +571,8 @@ async function addPage(markdown: boolean) {
   addDialog.value?.close()
   const after = insertAfter.value
   if (!markdown) return edit({type:'add', after})
-  await chapters.change(async () => {
-    let id: string | undefined
+  let id: string | undefined
+  const changed = await chapters.change(async () => {
     if (writable.value) await run(async () => {
       const result = await client.edit({type:'addMarkdown', after})
       await applyEdit(result)
@@ -580,6 +580,7 @@ async function addPage(markdown: boolean) {
     })
     return id
   })
+  if (changed && id) jump(id)
 }
 async function createChapter(after: string | null) {
   await chapters.change(async () => {
@@ -620,7 +621,7 @@ const units = computed(() => {
   const view = current.value
   if (!view) return []
   const pages = new Map(view.pages.map((p) => [p.id, p]))
-  let anchor: string | null = null
+  let anchor: string | null | undefined = null
   const sections = new Map(view.sections.map((s) => [s.id, s]))
   return view.order
     .filter((u) => !u.deleted)
@@ -629,7 +630,8 @@ const units = computed(() => {
       const sheets = chapter
         ? chapter.sheets.filter((p) => p.pdf !== null || p.ink.some((s) => s.paths.length))
         : [pages.get(u.id)!]
-      if (!chapter) anchor = u.id
+      if (chapter?.standalone) anchor = undefined
+      else if (!chapter) anchor = u.id
       return { id: u.id, chapter, sheets, anchor }
     })
 })
@@ -1057,7 +1059,7 @@ onUnmounted(() => {
                   @drawing="writing = $event"
                   :chapter="unit.chapter"
                   :anchor="unit.anchor"
-                  :insert="!unit.chapter?.standalone && (!units[i + 1]?.chapter || !!units[i+1].chapter?.standalone)"
+                  :insert="unit.anchor !== undefined && (!units[i + 1]?.chapter || !!units[i+1].chapter?.standalone)"
                 />
               </template>
             </div>

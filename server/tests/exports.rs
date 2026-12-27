@@ -463,6 +463,14 @@ async fn hide_after_enqueue(app: &TestApp) -> PinnedPage {
     let job = accepted(submit(app, &token, id, &body).await).await;
     note.delete_page(page).unwrap();
     let hidden_version = push_note(app, &token, &note).await;
+    // Only the export pin should prevent release, even when the database clock
+    // used for upload protection is ahead of the application's cleanup clock.
+    sqlx::query("UPDATE assets SET protected_until = 'epoch' WHERE user_id = $1 AND hash = $2")
+        .bind(user)
+        .bind(hash.as_bytes().as_slice())
+        .execute(app.state.store.pool())
+        .await
+        .unwrap();
     PinnedPage {
         user,
         token,
@@ -509,6 +517,7 @@ async fn pinned_assets_block_standalone_deletion_but_allow_account_cascade() {
 #[tokio::test]
 async fn an_export_blocks_release_until_purge_cancels_it_and_deletes_its_output() {
     let mut config = common::default_test_config();
+    // Purge starts a new protection period when it removes the last reference.
     config.asset_protection_secs = 0;
     common::run_test_with_config(config, |app| async move {
         let PinnedPage {
@@ -630,7 +639,6 @@ async fn an_export_blocks_release_until_purge_cancels_it_and_deletes_its_output(
 async fn timed_out_exports_release_originals_and_keep_their_replay_result() {
     let mut config = common::default_test_config();
     config.export_ttl_secs = 0;
-    config.asset_protection_secs = 0;
     common::run_test_with_config(config, |app| async move {
         let PinnedPage {
             user,

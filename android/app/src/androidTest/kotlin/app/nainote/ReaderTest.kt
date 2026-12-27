@@ -40,6 +40,30 @@ class ReaderTest {
         ui.onNodeWithText("末页批注").performScrollTo().assertIsDisplayed()
     }
 
+    @Test fun pageManagerRestoresTheMovedPageWithItsRotation() {
+        fun awaitNode(matcher: SemanticsMatcher) {
+            ui.waitUntil(10_000) { ui.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty() }
+        }
+        awaitNode(hasText("页面"))
+        ui.onNodeWithText("页面").performScrollTo().performClick()
+        val original = hasText("PDF P.1")
+        val rotated = hasText("PDF P.1 · 90°")
+        val moved = rotated and hasText("第 2 页")
+        ui.onNode(hasText("旋转") and hasAnyAncestor(original)).performClick()
+        awaitNode(rotated)
+        ui.onNode(hasText("下移") and hasAnyAncestor(rotated)).performClick()
+        awaitNode(moved)
+        ui.onNode(hasText("删除") and hasAnyAncestor(moved)).performClick()
+        awaitNode(hasText("页面管理（3）"))
+        val panel = ui.onNode(hasScrollToIndexAction() and hasAnyDescendant(hasText("上移")))
+        panel.performScrollToNode(hasText("恢复"))
+        ui.onNodeWithText("PDF 原件第 1 页").assertIsDisplayed()
+        ui.onNodeWithText("恢复").performClick()
+        awaitNode(hasText("页面管理（4）"))
+        panel.performScrollToNode(moved)
+        ui.onNode(moved).assertIsDisplayed()
+    }
+
     @Test fun opensAndClosesLongNote() {
         scrollTo("第 1 页批注")
         ui.onNodeWithText("第 1 页批注").performClick()

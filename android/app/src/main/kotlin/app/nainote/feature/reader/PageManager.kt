@@ -262,34 +262,35 @@ private fun PageThumb(
         }
     }
 
-    if (failed) {
-        Text("预览失败", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
-        return
-    }
-    Box(
-        Modifier
-            .size(wDp.dp, (wDp / ratio).dp)
-            .clip(ThumbShape)
-            .background(Color.White)
-            .border(1.dp, ThumbBorderColor, ThumbShape),
-    ) {
-        val img = bitmap
-        if (img != null) {
-            Image(
-                img.asImageBitmap(),
-                contentDescription = null,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.FillBounds,
-            )
+    Column(Modifier.width(54.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(
+            Modifier
+                .size(wDp.dp, (wDp / ratio).dp)
+                .clip(ThumbShape)
+                .background(Color.White)
+                .border(1.dp, ThumbBorderColor, ThumbShape),
+        ) {
+            val img = bitmap
+            if (img != null) {
+                Image(
+                    img.asImageBitmap(),
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.FillBounds,
+                )
+            }
+            val inkImg = inkBitmap
+            if (inkImg != null) {
+                Image(
+                    inkImg.asImageBitmap(),
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.FillBounds,
+                )
+            }
         }
-        val inkImg = inkBitmap
-        if (inkImg != null) {
-            Image(
-                inkImg.asImageBitmap(),
-                contentDescription = null,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.FillBounds,
-            )
+        if (failed) {
+            Text("底图失败", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
         }
     }
 }

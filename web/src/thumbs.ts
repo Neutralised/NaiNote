@@ -59,7 +59,7 @@ async function pump() {
         continue
       }
       const hit = cache.get(job.key)
-      if (hit && hit.width > 0 && hit.height > 0) {
+      if (hit) {
         putCache(job.key, hit)
         job.resolve(hit)
         continue
@@ -96,7 +96,7 @@ export function requestPdfThumb(
 ): Promise<HTMLCanvasElement> {
   const key = `${docId}:${pageIndex}:${rotation}:${width}`
   const hit = cache.get(key)
-  if (hit && hit.width > 0 && hit.height > 0) {
+  if (hit) {
     putCache(key, hit)
     return Promise.resolve(hit)
   }

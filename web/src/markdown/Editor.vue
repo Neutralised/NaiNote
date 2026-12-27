@@ -562,6 +562,11 @@ defineExpose({ flush, focus: () => editor?.focus() })
   src: url('@expo-google-fonts/roboto-mono/400Regular/RobotoMono_400Regular.ttf') format('truetype');
 }
 @font-face {
+  font-family: NaiNoteEmoji;
+  src: url('@expo-google-fonts/noto-emoji/400Regular/NotoEmoji_400Regular.ttf') format('truetype');
+  font-display: swap;
+}
+@font-face {
   font-family: NaiNoteBody;
   src: url('@expo-google-fonts/noto-sans-sc/400Regular/NotoSansSC_400Regular.ttf')
     format('truetype');
@@ -597,7 +602,7 @@ defineExpose({ flush, focus: () => editor?.focus() })
   pointer-events: none;
 }
 .md .ProseMirror {
-  font-family: NaiNoteBody, sans-serif;
+  font-family: NaiNoteBody, NaiNoteEmoji, sans-serif;
   position: relative;
   white-space: pre-wrap;
   outline: none;
@@ -797,7 +802,7 @@ defineExpose({ flush, focus: () => editor?.focus() })
 }
 .md .code {
   background: #edf3f1;
-  font-family: monospace;
+  font-family: NaiNoteMono, NaiNoteBody, NaiNoteEmoji, monospace;
 }
 .md .fence {
   display: none;
@@ -813,6 +818,7 @@ defineExpose({ flush, focus: () => editor?.focus() })
   font:
     var(--code-size)/var(--code-leading) NaiNoteMono,
     NaiNoteBody,
+    NaiNoteEmoji,
     monospace;
   tab-size: var(--code-tabs);
   white-space: pre-wrap;
@@ -827,6 +833,7 @@ defineExpose({ flush, focus: () => editor?.focus() })
   font:
     var(--code-labelSize)/1.5 NaiNoteMono,
     NaiNoteBody,
+    NaiNoteEmoji,
     monospace;
   text-align: center;
   color: var(--code-label);

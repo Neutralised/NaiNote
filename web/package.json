@@ -26,6 +26,7 @@
     "@codemirror/legacy-modes": "^6.5.5",
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.44.5",
+    "@expo-google-fonts/noto-emoji": "^0.4.8",
     "@expo-google-fonts/noto-sans-sc": "0.4.4",
     "@expo-google-fonts/roboto-mono": "^0.4.2",
     "@lezer/cpp": "^1.1.6",

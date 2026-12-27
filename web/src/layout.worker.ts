@@ -19,10 +19,35 @@ type Box = {
 }
 
 // All dimensions are PDF points. Buffer at most one page of code or a single line of prose.
-async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer) {
+async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer, emoji?: ArrayBuffer) {
   const doc = new PDFDocument({ size: [595, 842], margin: 0, font: '' })
   doc.registerFont('body', new Uint8Array(font)).font('body')
   if (mono) doc.registerFont('mono', new Uint8Array(mono))
+  if (emoji) doc.registerFont('emoji', new Uint8Array(emoji))
+  const segmenter = emoji && new Intl.Segmenter(undefined, {granularity:'grapheme'})
+  let mixed = false
+  function fontFor(cluster:string, code=false) {
+    if (mixed && (/^(?![\x00-\x7f])\p{Emoji}/u.test(cluster) || cluster.includes('\u20e3'))) return 'emoji'
+    return code && cluster.charCodeAt(0)<128 ? 'mono' : 'body'
+  }
+  function* clusters(value:string) {
+    if (!mixed || !segmenter) { yield* value; return }
+    for (const item of segmenter.segment(value)) yield item.segment
+  }
+  function* words(value:string) {
+    if (!mixed) {
+      for (const [token] of value.matchAll(/\n|\w{1,128}|[^\n\w]/gu)) yield token
+      return
+    }
+    let word=''
+    for (const char of clusters(value)) {
+      if (/^\w$/.test(char) && word.length<128) { word+=char; continue }
+      if (word) yield word
+      word=''
+      yield char
+    }
+    if (word) yield word
+  }
   const chunks: Uint8Array<ArrayBuffer>[] = []
   doc.on('data', (chunk) => chunks.push(chunk))
   let count = 1
@@ -59,13 +84,14 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer
     used += box.width
   }
   function text(value: string, attrs: Attributes = {}) {
-    doc.fontSize(size)
+    doc.font('body').fontSize(size)
     const link = externalLink(attrs.link)
+    let face = 'body'
     let run = '',
       length = 0
     function commit() {
       if (!run) return
-      const token = run,
+      const token = run, font = face,
         advance = length
       place({
         width: advance,
@@ -78,6 +104,8 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer
               .rect(x, baseline - size, advance, size * 1.3)
               .fill(attrs.code ? '#eef3f3' : '#fff0ab')
           doc
+            .font(font)
+            .fontSize(size)
             .fillColor(color)
             .strokeColor(color)
             .lineWidth(0.36)
@@ -97,8 +125,11 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer
       length = 0
     }
     function append(token: string) {
-      const advance = doc.widthOfString(token)
-      if (advance > width - indent && token.length > 1) {
+      const next = fontFor(token)
+      if (face !== next) commit()
+      face = next
+      const advance = (mixed ? doc.font(face) : doc).widthOfString(token)
+      if (advance > width - indent && /^\w{2,}$/.test(token)) {
         for (const c of token) append(c)
         return
       }
@@ -109,7 +140,7 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer
       run += token
       length += advance
     }
-    for (const [token] of value.matchAll(/\n|\w{1,128}|[^\n\w]/gu)) {
+    for (const token of words(value)) {
       if (token === '\n') {
         commit()
         if (!line.length) y += size * 1.72
@@ -189,7 +220,7 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer
       x = 0
     }
     function append(part: string, color: string) {
-      for (const char of part) {
+      for (const char of clusters(part)) {
         if (char === '\n') {
           newline()
           continue
@@ -199,8 +230,8 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer
           x = (Math.floor(x / (code.tabs * cell) + 1e-6) + 1) * code.tabs * cell
           continue
         }
-        const font = char.charCodeAt(0) < 128 ? 'mono' : 'body'
-        const advance = font === 'mono' ? cell : doc.font('body').widthOfString(char)
+        const font = fontFor(char, true)
+        const advance = font === 'mono' ? cell : doc.font(font).widthOfString(char)
         if (x + advance > limit) newline()
         const row = rows[rows.length - 1]
         const prev = row.at(-1)
@@ -263,6 +294,7 @@ async function layout(blocks: Paragraph[], font: ArrayBuffer, mono?: ArrayBuffer
   }
   let heading = false
   for (const block of blocks) {
+    mixed = !!block.emoji
     const { style, kind } = block
     heading = !!style.level
     size = style.level ? (30 - 2 * style.level) * 0.75 : 12
@@ -357,7 +389,7 @@ async function picture(b: Paragraph) {
 }
 self.onmessage = async ({ data }) => {
   try {
-    const result = await layout(data.blocks, data.font, data.mono)
+    const result = await layout(data.blocks, data.font, data.mono, data.emoji)
     self.postMessage(result, { transfer: [result.pdf] })
   } catch (error) {
     self.postMessage({ error: String(error) })

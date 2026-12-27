@@ -26,6 +26,9 @@ importers:
       '@codemirror/view':
         specifier: ^6.44.5
         version: 6.44.5
+      '@expo-google-fonts/noto-emoji':
+        specifier: ^0.4.8
+        version: 0.4.8
       '@expo-google-fonts/noto-sans-sc':
         specifier: 0.4.4
         version: 0.4.4
@@ -310,6 +313,9 @@ packages:
     engines: {node: '>=18'}
     cpu: [x64]
     os: [win32]
+
+  '@expo-google-fonts/noto-emoji@0.4.8':
+    resolution: {integrity: sha512-zuq8xBS8nfdgqHXIwfdotQNObA22aMLdPJbFmzJt1AUjbBE4hP/K3az/GftD3e2/JTzRnX30C5lmpuNkVewRlA==}
 
   '@expo-google-fonts/noto-sans-sc@0.4.4':
     resolution: {integrity: sha512-LF4+p6xdtgUArufW0K+l9/FeDiXrW8FcEkEbOPIUC5ZnPupeFVA6yY9qCZ0sBrdAeLdlusDhv0R7q2x3onXo3w==}
@@ -1211,6 +1217,8 @@ snapshots:
 
   '@esbuild/win32-x64@0.28.2':
     optional: true
+
+  '@expo-google-fonts/noto-emoji@0.4.8': {}
 
   '@expo-google-fonts/noto-sans-sc@0.4.4': {}
 

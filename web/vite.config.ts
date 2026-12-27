@@ -15,6 +15,11 @@ export default defineConfig(({ mode }) => ({
           fileName: 'RobotoMono-OFL.txt',
           source: readFileSync('node_modules/@expo-google-fonts/roboto-mono/LICENSE_FONT'),
         })
+        this.emitFile({
+          type: 'asset',
+          fileName: 'NotoEmoji-OFL.txt',
+          source: readFileSync('node_modules/@expo-google-fonts/noto-emoji/LICENSE_FONT'),
+        })
         if (mode === 'android') {
           this.emitFile({
             type: 'asset',

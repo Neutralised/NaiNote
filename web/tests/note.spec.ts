@@ -1464,3 +1464,30 @@ test('indented Kotlin fences, inline code and thematic rules stay structured aft
   await page.getByText('源码',{exact:true}).click()
   expect(await page.locator('.cm-line').allTextContents()).toEqual(source.split('\n'))
 })
+
+test('offline fixed Markdown embeds emoji glyphs in prose and code', async ({page,context}) => {
+  await page.goto('/')
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+  await page.evaluate(() => navigator.serviceWorker.ready.then(() => true))
+  await context.setOffline(true)
+  const sample='✅ ❌ ⚠️ ① → ★ 👍🏽 🧑🏽‍🔧 🇨🇳 1️⃣'
+  await page.locator('input[type=file]').setInputFiles({name:'符号.md',mimeType:'text/markdown',buffer:Buffer.from(`- 中文 ${sample}\n\n`+'`✅`\n```kotlin\n// '+sample+'\n```')})
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
+  const embedded = await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>(resolve => {
+      const request = indexedDB.open('nainote:local')
+      request.onsuccess = () => resolve(request.result)
+    })
+    const files = await new Promise<File[]>(resolve => {
+      const request = db.transaction('assets').objectStore('assets').getAll()
+      request.onsuccess = () => resolve(request.result)
+    })
+    db.close()
+    return new TextDecoder().decode(await files[0].arrayBuffer()).includes('NotoEmoji')
+  })
+  expect(embedded).toBe(true)
+  await page.reload()
+  await page.locator('button.recent').first().click()
+  await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
+})

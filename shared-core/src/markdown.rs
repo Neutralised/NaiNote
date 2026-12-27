@@ -4,6 +4,7 @@ use crate::{Error, NoteDoc, NoteReplica, Result, Uuid, WireVersion, schema};
 use loro::{Container, LoroMap, LoroText, LoroValue, ToJson, ValueOrContainer, loro_value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use unicode_properties::UnicodeEmoji;
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -28,6 +29,8 @@ pub struct Block {
     /// Implicit paragraphs have no permanent ID until styled.
     pub id: Option<Uuid>,
     pub kind: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub emoji: bool,
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub syntax: Option<String>,
@@ -332,6 +335,7 @@ impl Projected {
             block: Block {
                 id,
                 kind: "textBlock".into(),
+                emoji: false,
                 text: String::new(),
                 syntax: None,
                 style: json!({"type":"paragraph","quoteDepth":0}),
@@ -522,6 +526,11 @@ fn project(unit: &LoroMap, mut removed: Option<&mut Vec<Removed>>) -> Result<Vec
         output.push(Projected::new(None, pos));
     }
     for p in &mut output {
+        p.block.emoji = p
+            .block
+            .text
+            .chars()
+            .any(|c| c == '\u{20e3}' || (!c.is_ascii() && c.is_emoji_char()));
         p.block.delimiters = p.block.delimiters();
     }
     // Derive presentation after source delimiters. A rule remains editable source text.
@@ -589,6 +598,9 @@ fn fingerprint(blocks: &[Block]) -> Result<crate::AssetHash> {
         })
     }) {
         hash.update(b"link-layout:1\n");
+    }
+    if blocks.iter().any(|b| b.emoji) {
+        hash.update(b"emoji-layout:1\n");
     }
     for block in blocks {
         let spans = block

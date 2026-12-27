@@ -11,6 +11,7 @@ export type Chapter = {
   blocks: Paragraph[]
 }
 export type Paragraph = {
+  emoji?: boolean
   id: string | null
   text: string
   kind: string

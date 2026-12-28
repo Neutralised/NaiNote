@@ -31,6 +31,8 @@ import {
   ArrowDown,
 } from 'lucide-vue-next'
 import { connect } from '@host'
+import type { Account } from './account'
+import AccountMenu from './AccountMenu.vue'
 import type { Chapter, Client, DeletedSheet, Edit, EditResult, Entry, Ink, View } from './types'
 import { useEditor } from './useEditor'
 import { loadPdf, inspect, type Pdf } from './pdf'
@@ -43,6 +45,7 @@ import { useChapters } from './useChapters'
 import Chapters from './Chapters.vue'
 import Paper from './Paper.vue'
 import PdfOriginal from './PdfOriginal.vue'
+const { account } = defineProps<{ account: Account }>()
 const desktop = import.meta.env.MODE === 'desktop'
 const entries = ref<Entry[]>([]),
   current = shallowRef<View>(),
@@ -72,6 +75,7 @@ const {
   async () => {
     await show(await client.retry())
     entries.value = await readEntries()
+    ready.value = true
   },
 )
 // Showing or clearing an inline error moves the paper and cancels pointer capture.
@@ -575,8 +579,9 @@ const paperProps = computed(() => ({
   onPen: pen,
 }))
 const chapters = useChapters(current, () => client, frozen, retry, writable, saveChapter)
+const accountMenuOpen = ref(false)
 const navigationLocked = computed(
-  () => chapters.state.switching || (frozen.value && !autosaving.value),
+  () => accountMenuOpen.value || chapters.state.switching || (frozen.value && !autosaving.value),
 )
 async function leaveNote() {
   if (await chapters.change()) await run(home)
@@ -769,7 +774,7 @@ onMounted(async () => {
   window.addEventListener('keydown', key)
   window.addEventListener('beforeunload', leave)
   try {
-    client = await connect({
+    client = await connect(account, {
       refresh,
       restored,
       canYield: () =>
@@ -782,9 +787,16 @@ onMounted(async () => {
         status.value = '当前标签页只读'
       },
     })
-    entries.value = await readEntries()
-    ready.value = true
-    status.value = '仅本机'
+    if (account.workspace.recover) {
+      // The Windows host retained a failed write across a WebView reload.
+      busy.value = false
+      retry.value = true
+      await saveAgain()
+    } else {
+      entries.value = await readEntries()
+      ready.value = true
+      status.value = '仅本机'
+    }
   } catch (e) {
     error.value = String(e)
     status.value = '本地存储不可用'
@@ -793,6 +805,8 @@ onMounted(async () => {
   }
 })
 onUnmounted(() => {
+  clearThumbCache()
+  void pdf.value?.loadingTask.destroy()
   window.removeEventListener('resize', alignPage)
   window.removeEventListener('keydown', key)
   window.removeEventListener('beforeunload', leave)
@@ -852,11 +866,12 @@ onUnmounted(() => {
         <Trash2 />
         {{ trash ? '返回笔记列表' : '回收站' }}
       </button>
-      <footer>
-        <HardDrive />
-        本地工作区
-        <span>{{ desktop ? 'Windows' : 'Web' }}</span>
-      </footer>
+      <AccountMenu
+        :account="account"
+        :disabled="navigationLocked || chapters.locked"
+        :prepare="() => chapters.change()"
+        @visible="accountMenuOpen = $event"
+      />
     </aside>
     <main>
       <header>
@@ -902,7 +917,7 @@ onUnmounted(() => {
             <div>
               <div class="eyebrow">
                 <BookOpen />
-                本地笔记库
+                {{ account.profile?.email ?? '本地笔记库' }}
               </div>
               <h1>{{ live.length ? '继续上次的笔记' : '从一页空白开始' }}</h1>
               <p>

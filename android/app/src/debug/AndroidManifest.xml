@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <application>
+    <application android:networkSecurityConfig="@xml/debug_network">
         <activity android:name=".ReaderPreviewActivity" android:exported="false">
             <intent-filter>
                 <action android:name="app.nainote.SAMPLES" />

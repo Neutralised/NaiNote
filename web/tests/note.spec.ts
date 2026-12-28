@@ -671,6 +671,7 @@ test('retry from the Markdown editor persists the same edit once', async ({ page
   await page.keyboard.insertText('只提交一次')
   await page.getByText('重试保存原稿').click()
   await expect(page.getByText('只提交一次', { exact: true })).toBeVisible()
+  await expect(page.getByText('已保存到本机', { exact: true })).toBeVisible()
   await page.reload()
   await page.locator('button.recent').first().click()
   await page.getByText('编辑 Markdown',{exact:true}).click()
@@ -918,14 +919,21 @@ test('top bar retry resumes autosave and writer transfer makes the old chapter r
   await expect(other.getByLabel('即时编辑正文')).toHaveAttribute('contenteditable','true')
 })
 
+async function moveBlockToStart(page: Page) {
+  const up = page.getByText('上移', { exact: true })
+  await up.click()
+  // Both buttons are disabled during a write, regardless of the block position.
+  await expect(page.getByText('移除块', { exact: true })).toBeEnabled()
+  await expect(up).toBeDisabled()
+}
+
 test('typing before leading ink and immediately deleting the chapter keeps the draft',async({page})=>{
   await blank(page)
   await page.getByText('＋ 篇首批注').click()
   const area=page.getByLabel('即时编辑正文')
   await page.getByRole('button',{name:'插入',exact:true}).click()
   await page.getByRole('button',{name:'手写块',exact:true}).click()
-  await page.getByText('上移',{exact:true}).click()
-  await expect(page.getByText('上移',{exact:true})).toBeDisabled()
+  await moveBlockToStart(page)
   await area.focus()
   await page.keyboard.press('Control+Home')
   await page.keyboard.insertText('新标题')
@@ -1677,7 +1685,7 @@ test('IME beforeinput continues one item and non-save errors can be dismissed',a
   await area.evaluate(el=>el.dispatchEvent(new InputEvent('beforeinput',{bubbles:true,cancelable:true,inputType:'insertParagraph'})))
   await page.keyboard.insertText('中文')
   await page.getByText('源码',{exact:true}).click()
-  expect(await page.locator('.cm-line').allTextContents()).toEqual(['- A','- 中文'])
+  await expect.poll(() => page.locator('.cm-line').allTextContents()).toEqual(['- A','- 中文'])
   await page.getByRole('button',{name:'插入',exact:true}).click()
   await page.getByText('链接',{exact:true}).click()
   await page.getByPlaceholder('https://、mailto: 或内部目标').fill('mailto:a"b@example.org')
@@ -1691,8 +1699,7 @@ test('backspace before text selects the preceding embedded object without removi
   const area = await openDraft(page, 'A')
   await page.getByRole('button', { name: '插入', exact: true }).click()
   await page.getByRole('button', { name: '手写块', exact: true }).click()
-  await page.getByText('上移', { exact: true }).click()
-  await expect(page.getByText('上移', { exact: true })).toBeDisabled()
+  await moveBlockToStart(page)
   await area.focus()
   await page.keyboard.press('Control+End')
   await page.keyboard.press('ArrowLeft') // trailing empty paragraph
@@ -1726,8 +1733,7 @@ test('caption follows an image after a move and closes when the image is removed
   })
   await page.getByText('编辑内容').click()
   await page.getByLabel('图片说明').fill('图一')
-  await page.getByText('上移', { exact: true }).click()
-  await expect(page.getByText('上移', { exact: true })).toBeDisabled()
+  await moveBlockToStart(page)
   await page.getByText('确定', { exact: true }).click()
   await expect(area.locator('figcaption')).toHaveText('图一')
   await page.reload()

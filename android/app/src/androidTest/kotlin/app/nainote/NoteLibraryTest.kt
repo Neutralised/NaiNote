@@ -1,16 +1,10 @@
 package app.nainote
 
-import android.app.Application
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
-import androidx.lifecycle.ViewModelStore
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
 import android.net.Uri
 import app.nainote.core.CoreException
 import app.nainote.data.core.ReaderSession
-import app.nainote.data.local.NoteDatabase
-import app.nainote.data.local.NoteLibrary
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
@@ -25,7 +19,7 @@ import org.junit.Test
 
 class NoteLibraryTest {
     @get:Rule val storage = PreviewStorage()
-    private fun library() = NoteLibrary(storage.context, storage.name)
+    private fun library() = storage.library()
 
     @Test fun markdownImportHasNoCanvasAndRejectsBrokenUtf8() = runBlocking {
         val file = File.createTempFile("lecture", ".md", storage.context.cacheDir)
@@ -58,7 +52,7 @@ class NoteLibraryTest {
         val reader = ReaderSession()
         val handle = library.open(entry.docId) { reader.closing }
         try {
-            val db = NoteDatabase.shared(storage.context, storage.name).openHelper.writableDatabase
+            val db = storage.database().openHelper.writableDatabase
             db.execSQL("CREATE TRIGGER fail BEFORE UPDATE ON note_stats BEGIN SELECT RAISE(ABORT, 'read only'); END")
             reader.run(handle.local) { note ->
                 reader.close()
@@ -114,7 +108,7 @@ class NoteLibraryTest {
             bytes[bytes.lastIndex - 1] = 'B'.code.toByte()
             original.writeBytes(bytes)
             withContext(Dispatchers.Main) {
-                val model = LibraryModel(storage.context.applicationContext as Application, library())
+                val model = LibraryModel(library())
                 suspend fun idle() = withTimeout(10000) { while (model.busy) delay(10) }
                 idle()
                 model.open(entry)
@@ -209,9 +203,8 @@ class NoteLibraryTest {
     @Test fun activeWriterIsExclusiveAndClosingWriterCanHandOffImmediately() = runBlocking {
         val entry = library().create("handoff")
         withContext(Dispatchers.Main) {
-            val app = storage.context.applicationContext as Application
-            val first = LibraryModel(app, library())
-            val second = LibraryModel(app, library())
+            val first = LibraryModel(library())
+            val second = LibraryModel(library())
             suspend fun idle() = withTimeout(10000) { while (first.busy || second.busy) delay(10) }
             idle()
             first.open(entry)
@@ -235,20 +228,15 @@ class NoteLibraryTest {
         }
     }
 
-    @Test fun clearingViewModelDuringOpenHandsOffImmediatelyToNextWriter() = runBlocking {
+    @Test fun shuttingDownDuringOpenHandsOffImmediatelyToNextWriter() = runBlocking {
         val entry = library().create("early-close")
         withContext(Dispatchers.Main) {
-            val app = storage.context.applicationContext as Application
-            val store = ViewModelStore()
-            val first = ViewModelProvider(store, object : ViewModelProvider.Factory {
-                @Suppress("UNCHECKED_CAST")
-                override fun <T : ViewModel> create(modelClass: Class<T>): T = LibraryModel(app, library()) as T
-            })[LibraryModel::class.java]
-            val second = LibraryModel(app, library())
+            val first = LibraryModel(library())
+            val second = LibraryModel(library())
             withTimeout(10000) { while (first.busy || second.busy) delay(10) }
             try {
                 first.open(entry)
-                store.clear()
+                first.shutdown()
                 second.open(entry)
                 withTimeout(10000) { while (second.busy) delay(10) }
                 assertNull(second.error)
@@ -265,7 +253,7 @@ class NoteLibraryTest {
         try {
             storage.context.assets.open("reader.pdf").use { input -> file.outputStream().use { input.copyTo(it) } }
             withContext(Dispatchers.Main) {
-                val model = LibraryModel(storage.context.applicationContext as Application, library())
+                val model = LibraryModel(library())
                 assertTrue(model.busy)
                 model.importPdf(Uri.fromFile(file))
                 withTimeout(10000) { while (model.busy || model.editor == null) delay(10) }

@@ -18,6 +18,9 @@ android {
     ndkVersion = "30.0.16248370"
     defaultConfig {
         applicationId = "app.nainote"
+        val origin = providers.environmentVariable("NAINOTE_API_ORIGIN").orElse("http://127.0.0.1:3000").get()
+        require(URI(origin).let { it.host != null && (it.scheme == "https" || it.host == "127.0.0.1") })
+        buildConfigField("String", "API_ORIGIN", "\"${origin.trimEnd('/')}\"")
         ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
         minSdk = 26
         targetSdk = 37
@@ -25,7 +28,7 @@ android {
         versionName = "0.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

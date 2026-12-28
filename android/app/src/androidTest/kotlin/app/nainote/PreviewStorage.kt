@@ -1,6 +1,7 @@
 package app.nainote
 
 import app.nainote.data.local.NoteDatabase
+import app.nainote.data.local.NoteLibrary
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.withLock
@@ -13,6 +14,10 @@ class PreviewStorage : ExternalResource() {
     val name = "test-${System.nanoTime()}.db"
     val context = InstrumentationRegistry.getInstrumentation().targetContext
 
+    private val resources = mutableListOf<AutoCloseable>()
+    fun library() = NoteLibrary(context, name).also { resources.add(it) }
+    internal fun database() = NoteDatabase.acquire(context, name).also { resources.add(it) }.db
+
     override fun before() { PreviewInk.databaseName = name }
 
     override fun after() {
@@ -22,7 +27,7 @@ class PreviewStorage : ExternalResource() {
                 for (lock in PreviewInk.locks.values) lock.withLock { /* wait for the last commit */ }
             }
         }
-        NoteDatabase.release(context, name)
+        resources.forEach { it.close() }
         context.deleteDatabase(name)
     }
 }

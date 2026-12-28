@@ -83,10 +83,17 @@ Android 通过原生绑定（FFI）调用 Rust 时，可以在进程内传递 Lo
 
 | 请求 | 输入与结果 |
 | --- | --- |
+| `POST /auth/register` | 提交与登录相同的字段。成功返回 `201`，已建立会话，响应体和凭据交付方式与登录相同 |
 | `POST /auth/login` | 提交 `email, password, deviceName, credentialDelivery`。返回 `userId, accessToken, expiresAt`，按下表交付长期凭据 |
 | `POST /auth/refresh` | 凭有效的长期会话取得 `userId, accessToken, expiresAt`，其中 `expiresAt` 是新访问令牌的截止时间 |
 | `POST /auth/logout` | 凭长期凭据撤销当前会话及其全部访问令牌，关闭关联推送连接。浏览器同时清除会话 Cookie |
 | `GET /users/me/quota` | 返回 `quotaBytes, usedBytes, reservedBytes` |
+
+**注册。** `email`、`password`、`deviceName`、`credentialDelivery` 都是必填字符串。邮箱去掉两端空白后沿用现有账号的精确匹配规则，区分大小写。注册邮箱最多 254 个 UTF-8 字节，不能含空白或控制字符，须有一个 `@`，前面有名称，后面至少有两个非空域名段。邮箱可以包含 Unicode 字符，如 `用户@example.org`。客户端将邮箱格式交由服务端判定。设备名去掉两端空白后不能为空。注册密码为 8 至 128 个 Unicode 标量值，不能全为空白，按输入原文计算摘要。新密码限制只用于注册，已有账号仍可用原密码登录。JSON 语法或字段无效返回 `400 INVALID_DATA`。注册请求体超过 16 KiB 时返回 `413`，缺少或使用不支持的 `Content-Type` 时返回 `415`。
+
+服务端在同一事务创建账号、空的云端工作区和首条更新，默认配额为 2 GiB（2,147,483,648 字节），客户端不能指定配额。邮箱冲突返回 `409 EMAIL_TAKEN`，并发注册也只有一个请求可以建号。冲突不会改动密码、工作区或当前 Cookie。建号提交后按登录流程签发会话。若注册确认丢失，可以直接用原邮箱和密码登录。
+
+**登录与注册响应。** 客户端先按本机时间检查 `expiresAt`。如果收到的访问令牌已经过期，保留当前工作区和原生端已存的凭据，提示用户检查系统时间。浏览器可能已应用 `Set-Cookie`，此时仍通知其他标签页核对账号。用户校准时间后可直接登录。离线打开已缓存的工作区无需有效的访问令牌。
 
 `credentialDelivery` 是必填的交付方式，缺失或取值未知时返回 `400 INVALID_DATA`。服务端把选定方式绑定到会话。续期和退出使用该会话对应的凭据，混用会话 Cookie 和 `refreshToken` 时拒绝请求。客户端声明的交付方式和 `User-Agent` 都不能证明请求来自哪种设备。
 
@@ -95,9 +102,9 @@ Android 通过原生绑定（FFI）调用 Rust 时，可以在进程内传递 Lo
 | `"cookie"` | 通过 `Set-Cookie` 写入 `HttpOnly` 会话 Cookie，JSON 中省略 `refreshToken` | 浏览器自动携带会话 Cookie |
 | `"token"` | JSON 另含 `refreshToken`，省略 `Set-Cookie` | 原生进程在 JSON 请求体中提交 `refreshToken` |
 
-**浏览器。** `cookie` 模式的登录、续期和退出都要求 `Origin` 与配置的应用来源完全匹配，包含协议、主机和端口。缺失、`null` 或不匹配时返回 `403`。会话 Cookie 仅限当前主机和 `Path=/api/v1/auth`。`Secure` 要求 HTTPS，`HttpOnly` 限制页面脚本读取，`SameSite=Strict` 将发送范围限定在同站请求。
+**浏览器。** `cookie` 模式的注册、登录、续期和退出都要求 `Origin` 与配置的应用来源完全匹配，包含协议、主机和端口。缺失、`null` 或不匹配时返回 `403`。会话 Cookie 仅限当前主机和 `Path=/api/v1/auth`。`Secure` 要求 HTTPS，`HttpOnly` 限制页面脚本读取，`SameSite=Strict` 将发送范围限定在同站请求。
 
-每个标签页只在内存中保存自己的短期访问令牌。刷新页面、新开标签页或令牌到期时调用 `/auth/refresh`。同一会话可以并行续期，其他标签页的有效令牌继续可用。退出页通过 `BroadcastChannel` 通知其他页清空令牌。
+每个标签页只在内存中保存自己的短期访问令牌。刷新页面、新开标签页或令牌到期时调用 `/auth/refresh`。同一会话可以并行续期，其他标签页的有效令牌继续可用。登录页通知其他页重新核对 Cookie 所属账号，退出页通过 `BroadcastChannel` 通知同一账号的页面清空令牌。通知不携带令牌。浏览器的 `POST /auth/logout` 另带 `expectedUserId`。该可选字段指明发起退出操作的工作区，服务端在锁住会话后检查归属。若 Cookie 已经属于另一个账号，返回 `401` 并保留其会话和 Cookie。
 
 **桌面和 Android。** Windows 由 Tauri 的 Rust 进程发起认证请求，Android 由原生网络层发起。两者使用 `token` 模式，将长期凭据保存在系统凭据存储中，WebView 仅取得登录状态等界面所需信息。续期返回新的短期令牌，长期凭据沿用至会话过期或撤销。退出后清除本机凭据。
 
@@ -105,7 +112,7 @@ Android 通过原生绑定（FFI）调用 Rust 时，可以在进程内传递 Lo
 
 **业务请求。** 客户端用 `Authorization: Bearer <accessToken>` 访问 NaiNote API。服务端核对短期令牌及所属会话，从会话取得账号，所有副本、资源和任务查询均限定在该账号内。口令使用 Argon2id 保存摘要，高熵随机凭据只保存摘要。访问日志省略凭据、预签名地址和文档内容。
 
-网络中断时继续本地编辑。联网后若短期令牌过期，先续期，核对返回的 `userId` 与本地副本归属一致，再重试原请求。长期会话过期或撤销时暂停同步并提示登录。[客户端恢复](./client_storage_format.md#本地写入与故障恢复)
+**续期身份核对。** 默认访问令牌有效期为 15 分钟，长期会话有效期为 30 天。打开已缓存账号、短期令牌临近到期或断网后重连时，由会话层统一续期。先检查发起请求的账号实例仍然有效，再将响应的 `userId` 与该实例绑定的工作区逐一核对。只有身份一致且新令牌有效才可恢复同步、重试业务请求。若标签页 A 收到账号 B 的续期结果，丢弃该令牌，暂停 A 的网络任务并提示重新登录，保留 A 的编辑，不切换工作区，也不注销 B。长期会话过期或撤销时收到 `401`，同样保留本地数据并提示重新登录。网络中断、超时、限流或服务端暂不可用时允许自动重试。若凭据存储不可用、请求被拒绝（如 `403`）或响应格式错误，停止自动续期并提示用户处理。[客户端恢复](./client_storage_format.md#本地写入与故障恢复)
 
 ### 副本
 

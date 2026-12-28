@@ -44,12 +44,30 @@ internal class OpenedNote(
 private const val WORKSPACE = "workspace"
 
 /** One local catalog. The title belongs to the directory, never to the Loro body. */
-class NoteLibrary(context: Context, private val database: String = "preview.db") {
+class NoteLibrary private constructor(
+    context: Context, private val database: String, private val files: File
+) : AutoCloseable {
+    constructor(context: Context, database: String = "preview.db") : this(context, database, context.filesDir)
+    internal constructor(context: Context, user: java.util.UUID?) : this(context,
+        if (user == null) "preview.db" else "account-$user.db",
+        if (user == null) context.filesDir else File(context.filesDir, "accounts/$user"))
+
     private val app = context.applicationContext
     private val resolver = app.contentResolver
 
+    private val handle = lazy { NoteDatabase.acquire(app, database, files) }
+    private var closed = false
+    override fun close() = synchronized(handle) {
+        closed = true
+        if (handle.isInitialized()) handle.value.close()
+    }
+
     private suspend fun <T> access(block: suspend (NoteDatabase) -> T): T = withContext(Dispatchers.IO) {
-        block(NoteDatabase.shared(app, database))
+        val db = synchronized(handle) {
+            check(!closed) { "工作区已关闭" }
+            handle.value.db
+        }
+        block(db)
     }
 
     // Load, edit and checkpoint under the same database transaction. A failed write
@@ -158,7 +176,7 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
     suspend fun importPdf(uri: Uri): LibraryEntry = access { db ->
         val name = displayName(uri)?.substringBeforeLast('.')?.trim()?.takeIf(::validNoteTitle) ?: "导入的 PDF"
         stagePdf(uri) { temp, hash ->
-            val target = File(app.filesDir, "$hash.pdf")
+            val target = File(files, "$hash.pdf")
             NoteSession().use { core ->
                 val count = temp.withPdf { pdf ->
                     require(pdf.count > 0) { "PDF 没有可阅读的页面" }
@@ -192,7 +210,7 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
     }
 
     private suspend fun <T> stagePdf(uri: Uri, publish: suspend (File, String) -> T): T {
-        val temp = File.createTempFile("import-", ".tmp", app.filesDir)
+        val temp = File.createTempFile("import-", ".tmp", files)
         try {
             val input = resolver.openInputStream(uri) ?: throw IOException("无法打开文件")
             val hash = input.use {
@@ -210,7 +228,7 @@ class NoteLibrary(context: Context, private val database: String = "preview.db")
 
     private fun PdfAsset.path(): File {
         check(hash.matches(Regex("[0-9a-f]{64}"))) { "PDF 原件记录无效" }
-        return File(app.filesDir, "$hash.pdf")
+        return File(files, "$hash.pdf")
     }
 
     private fun PdfAsset.available(): File? = path().takeIf { it.isFile && it.length() == length }

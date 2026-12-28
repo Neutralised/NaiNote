@@ -119,7 +119,7 @@ enum Command {
         #[arg(long)]
         password: String,
 
-        #[arg(long, default_value_t = 2 * 1024 * 1024 * 1024)]
+        #[arg(long, default_value_t = server::DEFAULT_QUOTA_BYTES)]
         quota_bytes: i64,
     },
 }

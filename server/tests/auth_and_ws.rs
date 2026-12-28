@@ -269,3 +269,153 @@ async fn parallel_refresh_preserves_inflight_tokens_logout_closes_ws_and_mainten
     })
     .await;
 }
+
+#[tokio::test]
+async fn registration_initializes_one_workspace_and_signs_in_in_the_requested_mode() {
+    run_test(check_registration).await;
+}
+
+async fn check_registration(app: std::sync::Arc<TestApp>) {
+    let endpoint = format!("{}/auth/register", app.base_url);
+    for (content_type, payload, status) in [
+        (
+            "text/plain",
+            "{}".into(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        (
+            "application/json",
+            " ".repeat(16385),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        ("application/json", "{".into(), StatusCode::BAD_REQUEST),
+        ("application/json", "{}".into(), StatusCode::BAD_REQUEST),
+    ] {
+        let response = app
+            .client
+            .post(&endpoint)
+            .header("Content-Type", content_type)
+            .body(payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        if status == StatusCode::BAD_REQUEST {
+            assert_eq!(
+                response.json::<JsonValue>().await.unwrap()["code"],
+                "INVALID_DATA"
+            );
+        }
+    }
+    let register = |email: &str, password: &str, delivery: &str| {
+        let body = json!({
+            "email": email,
+            "password": password,
+            "deviceName": "test",
+            "credentialDelivery": delivery,
+            "quotaBytes": 123
+        });
+        app.client.post(&endpoint).json(&body)
+    };
+    let email = "用户@example.org";
+    let password = "valid password";
+    for (address, secret) in [
+        ("bad", password),
+        (email, "short"),
+        (email, "        "),
+        (email, &"字".repeat(129)),
+    ] {
+        let response = register(address, secret, "token").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    for request in [
+        register(email, password, "cookie"),
+        register(email, password, "token").header("Origin", &app.state.config.web_origin),
+    ] {
+        assert_eq!(
+            request.send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let native = register(email, password, "token").send().await.unwrap();
+    assert_eq!(native.status(), StatusCode::CREATED);
+    assert!(!native.headers().contains_key("set-cookie"));
+    let body = native.json::<JsonValue>().await.unwrap();
+    assert!(body["refreshToken"].is_string());
+    let access = body["accessToken"].as_str().unwrap();
+    let quota = app
+        .client
+        .get(format!("{}/users/me/quota", app.base_url))
+        .bearer_auth(access)
+        .send()
+        .await
+        .unwrap()
+        .json::<JsonValue>()
+        .await
+        .unwrap();
+    assert_eq!(quota["quotaBytes"], 2_147_483_648_i64);
+    let snapshot = |token: &str| {
+        app.client
+            .get(format!("{}/workspace/snapshot", app.base_url))
+            .bearer_auth(token)
+            .send()
+    };
+    let mut workspace =
+        WorkspaceReplica::from_snapshot(&snapshot(access).await.unwrap().bytes().await.unwrap())
+            .unwrap();
+    let before = workspace.version();
+    workspace.create_folder(None, "keep me").unwrap();
+    app.push_bytes(
+        access,
+        "/workspace/push",
+        &workspace.updates_since(&before).unwrap(),
+    )
+    .await;
+    let conflict = register(&format!(" {email} "), "a new password", "token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        conflict.json::<JsonValue>().await.unwrap()["code"],
+        "EMAIL_TAKEN"
+    );
+    let (id, next, _) = app.login_native(email, password).await;
+    assert_eq!(body["userId"], id.to_string());
+    let restored =
+        WorkspaceReplica::from_snapshot(&snapshot(&next).await.unwrap().bytes().await.unwrap())
+            .unwrap();
+    assert_eq!(workspace.version(), restored.version());
+    let browser = register("web@example.com", password, "cookie")
+        .header("Origin", &app.state.config.web_origin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(browser.status(), StatusCode::CREATED);
+    let cookie = browser.headers()["set-cookie"].to_str().unwrap().to_owned();
+    assert!(cookie.contains("HttpOnly"));
+    let browser = browser.json::<JsonValue>().await.unwrap();
+    assert!(browser.get("refreshToken").is_none());
+    let post = |action: &str| {
+        app.client
+            .post(format!("{}/auth/{action}", app.base_url))
+            .header("Origin", &app.state.config.web_origin)
+            .header("Cookie", cookie.split(';').next().unwrap())
+    };
+    // A stale tab cannot log out the new owner of the shared cookie.
+    let stale = post("logout")
+        .json(&json!({"expectedUserId":id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+    assert!(!stale.headers().contains_key("set-cookie"));
+    let refreshed = post("refresh")
+        .send()
+        .await
+        .unwrap()
+        .json::<JsonValue>()
+        .await
+        .unwrap();
+    assert_eq!(refreshed["userId"], browser["userId"]);
+}

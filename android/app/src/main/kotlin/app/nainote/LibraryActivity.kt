@@ -37,7 +37,7 @@ import java.text.DateFormat
 import java.util.Date
 
 class LibraryActivity : ComponentActivity() {
-    private val model by viewModels<LibraryModel>()
+    private val accounts by viewModels<AccountModel>()
     private val router = PenRouter()
     override fun dispatchTouchEvent(event: MotionEvent) = router.dispatch(event) { super.dispatchTouchEvent(it) }
 
@@ -46,17 +46,24 @@ class LibraryActivity : ComponentActivity() {
         enableEdgeToEdge()
         val samples = Intent("app.nainote.SAMPLES").setPackage(packageName)
             .takeIf { applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0 }
-        setContent { LibraryScreen(model, router, samples?.let { { startActivity(it) } }) }
+        setContent {
+            val workspace = accounts.active
+            key(workspace) {
+                LibraryScreen(workspace.library, router, samples?.let { { startActivity(it) } }) {
+                    AccountMenu(accounts)
+                }
+            }
+        }
     }
 }
 
 @Composable
-fun LibraryScreen(model: LibraryModel, router: PenRouter, samples: (() -> Unit)? = null) {
+fun LibraryScreen(model: LibraryModel, router: PenRouter, samples: (() -> Unit)? = null, account: @Composable () -> Unit = {}) {
     MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFF00685C), surface = Color.White)) {
         Surface(color = Color(0xFFF0F4F3)) {
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 val note = model.editor
-                if (note == null) Library(model, samples)
+                if (note == null) Library(model, samples, account)
                 else key(note.entry.docId) {
                     val failed = note.reader.saveError != null
                     var confirm by rememberSaveable { mutableStateOf(false) }
@@ -137,7 +144,7 @@ private fun PdfOriginal(note: OpenNote, model: LibraryModel) {
 }
 
 @Composable
-private fun Library(model: LibraryModel, samples: (() -> Unit)?) {
+private fun Library(model: LibraryModel, samples: (() -> Unit)?, account: @Composable () -> Unit) {
     val picker = rememberLauncherForActivityResult(OpenDocument()) { uri -> uri?.let(model::importPdf) }
     val markdownPicker = rememberLauncherForActivityResult(OpenDocument()) { uri -> uri?.let(model::importMarkdown) }
     var choosing by remember { mutableStateOf(false) }
@@ -153,6 +160,7 @@ private fun Library(model: LibraryModel, samples: (() -> Unit)?) {
                 Text(if (trash) "返回笔记库" else "回收站")
             }
         }
+        account()
         if (!trash) Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button({ dialog = "" }, Modifier.weight(1f), enabled = !model.busy) { Text("新建笔记") }
             Box(Modifier.weight(1f)) {

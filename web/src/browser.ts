@@ -3,6 +3,7 @@ import { MAX_PDF_BYTES } from './pdf'
 import init, { inspect_image, Session, directory, change_directory } from '../pkg/note_client'
 import {
   catalog,
+  validUserId,
   type Client,
   type EraseBatch,
   type Header,
@@ -11,6 +12,84 @@ import {
   type View,
   type EditResult,
 } from './types'
+import type { Account, Choice, Grant, Renewal, Workspace } from './account'
+
+async function auth(action: string, body: object, signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(15000)
+  const request = new Request(`/api/v1/auth/${action}`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    redirect: 'error',
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  })
+  try {
+    const response = await fetch(request)
+    return { status: response.status, ok: response.ok, text: await response.text() }
+  } catch (e) {
+    if (signal?.aborted) throw e
+    if (e instanceof TypeError || timeout.aborted) return undefined
+    throw e
+  }
+}
+function grant(text: string): Grant {
+  let data
+  try {
+    data = JSON.parse(text)
+  } catch {
+    throw Error('账号服务返回的会话无效')
+  }
+  const { userId, expiresAt, accessToken } = data ?? {}
+  if (
+    typeof userId !== 'string' ||
+    !validUserId(userId) ||
+    !Number.isSafeInteger(expiresAt) ||
+    typeof accessToken !== 'string' ||
+    !accessToken.trim()
+  )
+    throw Error('账号服务返回的会话无效')
+  return { userId, expiresAt, accessToken }
+}
+export async function renew(_instance: string, signal: AbortSignal): Promise<Renewal> {
+  const response = await auth('refresh', {}, signal)
+  if (!response || response.status >= 500 || [408, 429].includes(response.status))
+    return { status: 'offline' }
+  if (response.status === 401) return { status: 'expired' }
+  if (!response.ok) throw Error('账号服务拒绝了请求')
+  return { status: 'granted', grant: grant(response.text) }
+}
+export async function enter(choice: Choice, previous?: Workspace): Promise<Workspace> {
+  const instance = crypto.randomUUID()
+  if (choice.action === 'open') return { instance, profile: choice.profile }
+  // Serialize cookie-changing operations across tabs. A refresh never sets a cookie.
+  return navigator.locks.request('nainote:auth', async () => {
+    if (choice.action === 'logout') {
+      const response = await auth('logout', { expectedUserId: previous!.profile!.userId })
+      const confirmed = response?.ok || response?.status === 401
+      return { instance, warning: confirmed ? undefined : '已在本机退出，未能撤销服务器会话' }
+    }
+    const { action, email, password } = choice
+    const response = await auth(action, {
+      email,
+      password,
+      credentialDelivery: 'cookie',
+      deviceName: 'Web',
+    })
+    if (!response) throw Error('无法连接账号服务，请检查网络后重试')
+    if (response.status === 400) throw Error('请检查邮箱和密码格式')
+    if (response.status === 401) throw Error('邮箱或密码错误')
+    if (response.status === 408) throw Error('请求超时，请稍后重试')
+    if (response.status === 409) throw Error('该邮箱已注册，请直接登录')
+    if (response.status === 429) throw Error('请求过于频繁，请稍后重试')
+    if (response.status >= 500) throw Error('账号服务暂不可用，请稍后重试')
+    if (!response.ok) throw Error('账号服务拒绝了请求，请检查配置或稍后重试')
+    const result = grant(response.text)
+    return { instance, profile: { userId: result.userId, email }, grant: result }
+  })
+}
+
 const COMPACT_EDITS = 128
 const COMPACT_BYTES = 2 * 1024 * 1024
 
@@ -27,10 +106,13 @@ async function hash(data: ArrayBuffer) {
   const digest = await crypto.subtle.digest('SHA-256', data)
   return Array.from(new Uint8Array(digest), (v) => v.toString(16).padStart(2, '0')).join('')
 }
-export async function connect(events: Events): Promise<Client> {
+export async function connect(account: Account, events: Events): Promise<Client> {
   if (!navigator.locks || !crypto.subtle) throw Error('请通过 HTTPS 或 localhost 使用本地笔记')
+  const { signal } = account.lifetime
   await init()
-  const db = await openDB<Local>('nainote:local', 1, {
+  signal.throwIfAborted()
+  const name = account.profile ? `nainote:user:${account.profile.userId}` : 'nainote:local'
+  const db = await openDB<Local>(name, 1, {
     upgrade(d) {
       d.createObjectStore('workspace')
       d.createObjectStore('notes')
@@ -38,7 +120,11 @@ export async function connect(events: Events): Promise<Client> {
       d.createObjectStore('assets')
     },
   })
-  const channel = new BroadcastChannel('nainote:local')
+  if (signal.aborted) {
+    db.close()
+    signal.throwIfAborted()
+  }
+  const channel = new BroadcastChannel(name)
   let active: Session | undefined,
     id = '',
     release: (() => void) | undefined,
@@ -53,8 +139,9 @@ export async function connect(events: Events): Promise<Client> {
   async function lock(key: string) {
     const acquired = Promise.withResolvers<void>()
     void navigator.locks
-      .request('nainote:local:' + key, { ifAvailable: true }, async (token) => {
+      .request(name + ':' + key, { ifAvailable: true }, async (token) => {
         const hold = Promise.withResolvers<void>()
+        if (signal.aborted) return acquired.reject(signal.reason)
         if (token) release = hold.resolve
         acquired.resolve()
         if (token) await hold.promise
@@ -69,13 +156,25 @@ export async function connect(events: Events): Promise<Client> {
     } else if (data.type === 'restored') events.restored(data.hash)
     else if (data.type === 'changed' && (!release || id !== data.id)) events.refresh()
   }
-  function close() {
-    if (unsaved) throw Error('请先重试保存')
+  function releaseSession() {
     unlock()
     active?.free()
     active = undefined
     id = ''
   }
+  function close() {
+    if (unsaved) throw Error('请先重试保存')
+    releaseSession()
+  }
+  signal.addEventListener(
+    'abort',
+    () => {
+      channel.close()
+      db.close()
+      releaseSession()
+    },
+    { once: true },
+  )
   // Read the writer and the entire log in one consistent IndexedDB transaction.
   async function read(key: string) {
     const tx = db.transaction(['notes', 'records'])
@@ -90,6 +189,7 @@ export async function connect(events: Events): Promise<Client> {
     for (const row of records)
       if (row.bytes.length !== row.length || (await hash(row.bytes.buffer)) !== row.sha)
         throw Error('笔记校验失败，已保留本机数据')
+    signal.throwIfAborted()
     const next = Session.open(
       JSON.stringify(entry),
       records.map((r) => r.bytes),
@@ -103,7 +203,8 @@ export async function connect(events: Events): Promise<Client> {
       const keep = new Set(next.referenced_assets())
       const cleanup = db.transaction('assets', 'readwrite')
       const keys = await cleanup.store.getAllKeys(IDBKeyRange.bound(prefix, prefix + '~'))
-      for (const name of keys) if (!keep.has(name.slice(prefix.length))) await cleanup.store.delete(name)
+      for (const name of keys)
+        if (!keep.has(name.slice(prefix.length))) await cleanup.store.delete(name)
       await cleanup.done
     }
     logBytes = records.reduce((sum, r, pos) => (pos === 0 ? 0 : sum + r.length), 0)
@@ -130,7 +231,8 @@ export async function connect(events: Events): Promise<Client> {
         let data: Uint8Array | undefined
         if (entry.position === 0) {
           const row = await tx.objectStore('workspace').get('local')
-          if (!row?.data.length && (await tx.objectStore('notes').count())) throw Error('工作区快照缺失')
+          if (!row?.data.length && (await tx.objectStore('notes').count()))
+            throw Error('工作区快照缺失')
           data = change_directory(
             row?.data ?? new Uint8Array(),
             JSON.stringify({ type: 'add', id, title: newTitle }),
@@ -141,11 +243,13 @@ export async function connect(events: Events): Promise<Client> {
           tx.objectStore('notes').put({ ...entry, pending: true }, id),
           tx.done,
         ]
-        if (pending && entry.asset) operations.push(tx.objectStore('assets').put(pending, entry.asset))
+        if (pending && entry.asset)
+          operations.push(tx.objectStore('assets').put(pending, entry.asset))
         if (data) operations.push(tx.objectStore('workspace').put({ data, pending: true }, 'local'))
         await Promise.all(operations)
       }
-      if (entry.position === 0) await navigator.locks.request('nainote:local:workspace', write)
+      if (entry.position === 0)
+        await navigator.locks.request(name + ':workspace', { signal }, write)
       else await write()
       logBytes = entry.position === 0 ? 0 : logBytes + bytes.length
       pending = undefined
@@ -157,8 +261,12 @@ export async function connect(events: Events): Promise<Client> {
           const compacted = { ...entry, position: 0 }
           const tx = db.transaction(['notes', 'records'], 'readwrite', { durability: 'strict' })
           await Promise.all([
-            tx.objectStore('records').delete(IDBKeyRange.bound([id, 0], [id, Number.MAX_SAFE_INTEGER])),
-            tx.objectStore('records').add({ bytes: snap, length: snap.length, sha: snapSha }, [id, 0]),
+            tx
+              .objectStore('records')
+              .delete(IDBKeyRange.bound([id, 0], [id, Number.MAX_SAFE_INTEGER])),
+            tx
+              .objectStore('records')
+              .add({ bytes: snap, length: snap.length, sha: snapSha }, [id, 0]),
             tx.objectStore('notes').put({ ...compacted, pending: true }, id),
             tx.done,
           ])
@@ -196,7 +304,7 @@ export async function connect(events: Events): Promise<Client> {
       return catalog(headers, JSON.parse(directory(row?.data ?? new Uint8Array())))
     },
     async change(action) {
-      await navigator.locks.request('nainote:local:workspace', async () => {
+      await navigator.locks.request(name + ':workspace', { signal }, async () => {
         const tx = db.transaction('workspace', 'readwrite', { durability: 'strict' })
         const row = await tx.store.get('local')
         if (!row?.data.length) throw Error('工作区快照缺失')
@@ -207,6 +315,7 @@ export async function connect(events: Events): Promise<Client> {
     },
     async create(seed, file) {
       const asset = file && (await hash(await file.arrayBuffer()))
+      signal.throwIfAborted()
       const next = Session.new_note(JSON.stringify(seed), Date.now(), asset)
       close()
       active = next

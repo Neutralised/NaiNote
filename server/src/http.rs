@@ -42,11 +42,13 @@ const CONTENT_DIGEST_HEADER: &str = "content-digest";
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     let body_ceiling = (MAX_PDF_BYTES as usize).max(state.config.max_replica_push_bytes);
-    let api = Router::new()
-        // Sessions & Quota
+    let sessions = Router::new()
+        .route("/auth/register", post(register_handler))
         .route("/auth/login", post(login_handler))
         .route("/auth/refresh", post(refresh_handler))
         .route("/auth/logout", post(logout_handler))
+        .layer(DefaultBodyLimit::max(16 * 1024));
+    let api = Router::new()
         .route("/users/me/quota", get(quota_handler))
         // Workspace replica
         .route("/workspace/version", get(workspace_version_handler))
@@ -78,7 +80,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(DefaultBodyLimit::max(body_ceiling));
 
     Router::new()
-        .nest("/api/v1", api)
+        .nest("/api/v1", api.merge(sessions))
         .route("/ws/v1", get(ws_handler))
         .with_state(state)
 }
@@ -202,14 +204,15 @@ struct AuthTokenResponse {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RefreshOrLogoutBody {
+    expected_user_id: Option<Uuid>,
     refresh_token: Option<String>,
 }
 
-async fn login_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(req): Json<LoginRequest>,
-) -> ApiResult<Response> {
+fn login_fields(
+    state: &AppState,
+    headers: &HeaderMap,
+    req: &LoginRequest,
+) -> ApiResult<CredentialDelivery> {
     let delivery_raw = req
         .credential_delivery
         .as_deref()
@@ -218,27 +221,81 @@ async fn login_handler(
         .ok_or_else(|| ApiError::InvalidData("unknown credentialDelivery".into()))?;
 
     match delivery {
-        CredentialDelivery::Cookie => {
-            verify_cookie_mode_origin(&headers, &state.config.web_origin)?
-        }
-        CredentialDelivery::Token => verify_token_mode_headers(&headers)?,
+        CredentialDelivery::Cookie => verify_cookie_mode_origin(headers, &state.config.web_origin)?,
+        CredentialDelivery::Token => verify_token_mode_headers(headers)?,
     }
 
-    let email = req.email.trim().to_owned();
-    let device = req.device_name.trim().to_owned();
-    if email.is_empty() || req.password.is_empty() || device.is_empty() {
+    if req.email.trim().is_empty() || req.password.is_empty() || req.device_name.trim().is_empty() {
         return Err(ApiError::InvalidData(
             "email, password, and deviceName are required".into(),
         ));
     }
+    Ok(delivery)
+}
 
-    let Some(user) = state.store.find_user_by_email(&email).await? else {
+async fn register_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Json<LoginRequest>, JsonRejection>,
+) -> ApiResult<Response> {
+    let req = match body {
+        Ok(Json(req)) => req,
+        Err(JsonRejection::JsonSyntaxError(_) | JsonRejection::JsonDataError(_)) => {
+            return Err(ApiError::InvalidData("invalid registration request".into()));
+        }
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
+    let delivery = login_fields(&state, &headers, &req)?;
+    let email = req.email.trim();
+    if email.len() > 254
+        || email.contains(|c: char| c.is_whitespace() || c.is_control())
+        || !email.split_once('@').is_some_and(|(name, host)| {
+            !name.is_empty()
+                && !host.contains('@')
+                && host.contains('.')
+                && host.split('.').all(|part| !part.is_empty())
+        })
+    {
+        return Err(ApiError::InvalidData("invalid email".into()));
+    }
+    if !(8..=128).contains(&req.password.chars().count()) || req.password.trim().is_empty() {
+        return Err(ApiError::InvalidData(
+            "password must contain 8 to 128 characters and cannot be blank".into(),
+        ));
+    }
+    let user_id = crate::provision_user(
+        &state.store,
+        email,
+        &req.password,
+        crate::DEFAULT_QUOTA_BYTES,
+    )
+    .await?;
+    let mut response = start_session(&state, user_id, req.device_name.trim(), delivery).await?;
+    *response.status_mut() = StatusCode::CREATED;
+    Ok(response)
+}
+
+async fn login_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<LoginRequest>,
+) -> ApiResult<Response> {
+    let delivery = login_fields(&state, &headers, &req)?;
+    let Some(user) = state.store.find_user_by_email(req.email.trim()).await? else {
         return Err(ApiError::Unauthorized("invalid email or password"));
     };
     if !verify_password(req.password, user.password_hash).await? {
         return Err(ApiError::Unauthorized("invalid email or password"));
     }
+    start_session(&state, user.user_id, req.device_name.trim(), delivery).await
+}
 
+async fn start_session(
+    state: &AppState,
+    user_id: Uuid,
+    device: &str,
+    delivery: CredentialDelivery,
+) -> ApiResult<Response> {
     let now = Utc::now();
     let session_expires = now + Duration::seconds(state.config.session_ttl_secs);
     let access_expires = now + Duration::seconds(state.config.access_token_ttl_secs);
@@ -248,8 +305,8 @@ async fn login_handler(
     state
         .store
         .create_session(CreateSessionParams {
-            user_id: user.user_id,
-            device_name: &device,
+            user_id,
+            device_name: device,
             delivery,
             credential_hash: &session_hash,
             session_expires_at: session_expires,
@@ -258,35 +315,26 @@ async fn login_handler(
         })
         .await?;
 
-    match delivery {
-        CredentialDelivery::Cookie => {
-            let cookie = build_session_set_cookie(
-                &session_secret,
-                state.config.session_ttl_secs,
-                state.config.cookie_secure,
-            );
-            let mut resp = Json(AuthTokenResponse {
-                user_id: user.user_id,
-                access_token,
-                expires_at: access_expires.timestamp_millis(),
-                refresh_token: None,
-            })
-            .into_response();
-            resp.headers_mut().insert(
-                SET_COOKIE,
-                HeaderValue::from_str(&cookie)
-                    .map_err(|_| ApiError::Internal("invalid Set-Cookie header".into()))?,
-            );
-            Ok(resp)
-        }
-        CredentialDelivery::Token => Ok(Json(AuthTokenResponse {
-            user_id: user.user_id,
-            access_token,
-            expires_at: access_expires.timestamp_millis(),
-            refresh_token: Some(session_secret),
-        })
-        .into_response()),
+    let mut response = Json(AuthTokenResponse {
+        user_id,
+        access_token,
+        expires_at: access_expires.timestamp_millis(),
+        refresh_token: (delivery == CredentialDelivery::Token).then(|| session_secret.clone()),
+    })
+    .into_response();
+    if delivery == CredentialDelivery::Cookie {
+        let cookie = build_session_set_cookie(
+            &session_secret,
+            state.config.session_ttl_secs,
+            state.config.cookie_secure,
+        );
+        response.headers_mut().insert(
+            SET_COOKIE,
+            HeaderValue::from_str(&cookie)
+                .map_err(|_| ApiError::Internal("invalid Set-Cookie header".into()))?,
+        );
     }
+    Ok(response)
 }
 
 fn parse_optional_refresh_body(bytes: &[u8]) -> ApiResult<RefreshOrLogoutBody> {
@@ -366,7 +414,7 @@ async fn logout_handler(
 
     if let Some((_, session_id)) = state
         .store
-        .revoke_session(&cred_hash, delivery, Utc::now())
+        .revoke_session(&cred_hash, delivery, parsed.expected_user_id, Utc::now())
         .await?
     {
         state.events.revoke_session(session_id);

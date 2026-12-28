@@ -353,7 +353,7 @@ pub(crate) struct ExportAttempt {
 pub(crate) enum ExportResult {
     Published { size: i64, hash: AssetHash },
     Failed(&'static str),
-    Retry(&'static str),
+    Retry,
 }
 
 impl PgStore {
@@ -364,43 +364,37 @@ impl PgStore {
         recheck: i64,
         max_attempts: i32,
     ) -> ApiResult<Option<ExportAttempt>> {
-        let mut tx = self.pool.begin().await?;
-        let lease = Uuid::now_v7();
-        let row = sqlx::query(
-            "WITH candidate AS (
-                SELECT id FROM exports WHERE format=$1 AND status IN ('queued','running')
-                AND retry_at <= statement_timestamp() AND deadline > statement_timestamp()
-                AND (lease_until IS NULL OR lease_until <= statement_timestamp())
-                ORDER BY retry_at,id LIMIT 1 FOR UPDATE SKIP LOCKED)
-            UPDATE exports e SET
-              status=CASE WHEN attempts >= $4 THEN 'failed' ELSE 'running' END,
-              error_code=CASE WHEN attempts >= $4 THEN 'ATTEMPTS_EXHAUSTED' END,
-              title=CASE WHEN attempts < $4 THEN title END,
-              snapshot=CASE WHEN attempts < $4 THEN snapshot END,
-              version=CASE WHEN attempts < $4 THEN version END,
-              lease_id=CASE WHEN attempts < $4 THEN $2::uuid END,
-              lease_until=CASE WHEN attempts < $4 THEN LEAST(deadline,clock_timestamp()+make_interval(secs=>$3)) END,
-              object_key=CASE WHEN attempts < $4 THEN 'exports/'||user_id||'/'||e.id||'/'||$2::uuid END,
-              attempts=LEAST(attempts+1,$4)
-            FROM candidate c WHERE e.id=c.id
-            RETURNING e.id,e.user_id,e.object_key,OLD.object_key AS abandoned,
-                      e.title,e.version,e.snapshot,e.attempts,e.status",
-        )
-        .bind(format)
-        .bind(lease)
-        .bind(secs as f64)
-        .bind(max_attempts)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(row) = row else { return Ok(None) };
-        let id = row.try_get("id")?;
-        let user = row.try_get("user_id")?;
-        let abandoned = row.try_get::<Option<String>, _>("abandoned")?;
-        if row.try_get::<&str, _>("status")? == "failed" {
-            release_export_resources_tx(&mut tx, user, vec![(id, abandoned)], recheck).await?;
-            tx.commit().await?;
-            return Ok(None);
-        }
+        let (mut tx, id, user, abandoned) = loop {
+            let mut tx = self.pool.begin().await?;
+            let candidate = sqlx::query_as::<_, (Uuid, Uuid, Option<String>, i32)>(
+                "SELECT id,user_id,object_key,attempts FROM exports
+             WHERE format=$1 AND status IN ('queued','running')
+               AND retry_at <= statement_timestamp() AND deadline > statement_timestamp()
+               AND (lease_until IS NULL OR lease_until <= statement_timestamp())
+             ORDER BY retry_at,id LIMIT 1 FOR UPDATE SKIP LOCKED",
+            )
+            .bind(format)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((id, user, abandoned, attempts)) = candidate else {
+                return Ok(None);
+            };
+            if attempts >= max_attempts {
+                sqlx::query(
+                    "UPDATE exports SET status='failed',error_code='ATTEMPTS_EXHAUSTED',
+                     title=NULL,snapshot=NULL,version=NULL,lease_id=NULL,lease_until=NULL,object_key=NULL
+                     WHERE id=$1",
+                )
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+                release_export_resources_tx(&mut tx, user, vec![(id, abandoned)], recheck).await?;
+                tx.commit().await?;
+                continue;
+            }
+            break (tx, id, user, abandoned);
+        };
+
         if let Some(key) = abandoned {
             enqueue_deletion_tx(
                 &mut tx,
@@ -413,6 +407,19 @@ impl PgStore {
             )
             .await?;
         }
+        let lease = Uuid::now_v7();
+        let key = format!("exports/{user}/{id}/{lease}");
+        let row = sqlx::query(
+            "UPDATE exports SET status='running', lease_id=$2, object_key=$3, attempts=attempts+1,
+             lease_until=LEAST(deadline, clock_timestamp()+make_interval(secs=>$4))
+             WHERE id=$1 RETURNING title,version,snapshot,attempts",
+        )
+        .bind(id)
+        .bind(lease)
+        .bind(&key)
+        .bind(secs as f64)
+        .fetch_one(&mut *tx)
+        .await?;
         let pins = sqlx::query_as::<_, (Vec<u8>, String)>(
             "SELECT hash,object_key FROM export_asset_pins WHERE export_id=$1",
         )
@@ -426,7 +433,7 @@ impl PgStore {
             id,
             user,
             lease,
-            key: row.try_get("object_key")?,
+            key,
             title: row.try_get("title")?,
             version: parse_wire_version(row.try_get("version")?)?,
             snapshot: row.try_get("snapshot")?,
@@ -439,11 +446,11 @@ impl PgStore {
 
     pub(crate) async fn renew_export(&self, task: &ExportAttempt, secs: i64) -> ApiResult<bool> {
         let result = sqlx::query(
-            "WITH locked AS (SELECT id FROM exports
+            "WITH locked AS (SELECT id, LEAST(lease_until,deadline) AS valid_until FROM exports
              WHERE id=$1 AND lease_id=$2 AND status='running' FOR UPDATE)
             UPDATE exports e
             SET lease_until=LEAST(deadline,clock_timestamp()+make_interval(secs=>$3))
-            FROM locked WHERE e.id=locked.id AND LEAST(lease_until,deadline)>clock_timestamp()",
+            FROM locked WHERE e.id=locked.id AND locked.valid_until>clock_timestamp()",
         )
         .bind(task.id)
         .bind(task.lease)
@@ -473,6 +480,21 @@ impl PgStore {
         .await?;
         let now = database_time(&mut tx).await?;
         if limit.is_none_or(|until| until <= now) {
+            // A slow PUT or multipart completion may outlive even the final
+            // deletion recheck. Each lease writes a distinct, never reused key.
+            if matches!(result, ExportResult::Published { .. }) {
+                enqueue_deletion_tx(
+                    &mut tx,
+                    task.user,
+                    &task.key,
+                    DeletionKind::DeleteObject,
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+                tx.commit().await?;
+            }
             return Ok(());
         }
         let mut discard = None;
@@ -481,7 +503,7 @@ impl PgStore {
                 sqlx::query(
                     "UPDATE exports SET status='completed', title=NULL, version=NULL,
                      snapshot=NULL, lease_id=NULL, lease_until=NULL,
-                     size_bytes=$2, sha256=$3, expires_at=$4, last_error=NULL WHERE id=$1",
+                     size_bytes=$2, sha256=$3, expires_at=$4 WHERE id=$1",
                 )
                 .bind(task.id)
                 .bind(size)
@@ -502,14 +524,12 @@ impl PgStore {
                 .await?;
                 discard = Some(task.key.clone());
             }
-            ExportResult::Retry(code) => {
+            ExportResult::Retry => {
                 sqlx::query(
                     "UPDATE exports SET status='queued',lease_id=NULL,lease_until=NULL,
-                    object_key=NULL,
-                    last_error=$2,retry_at=$3 WHERE id=$1",
+                    object_key=NULL,retry_at=$2 WHERE id=$1",
                 )
                 .bind(task.id)
-                .bind(code)
                 .bind(now + Duration::seconds(1 << task.attempts.min(6)))
                 .execute(&mut *tx)
                 .await?;

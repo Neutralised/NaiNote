@@ -116,13 +116,13 @@ pub async fn run_export_once(state: &AppState, renderer: &impl Exporter) -> ApiR
     let title = std::mem::take(&mut task.title);
     let pins = std::mem::take(&mut task.pins);
     let version = task.version.to_vv();
-    let execute = async {
+    let render = async {
         let note = run_cpu(state.cpu_permits.clone(), move || {
             NoteReplica::recover_trusted(&snapshot, &version, [], None)
                 .map_err(|e| RenderError::Render(e.to_string()))
         })
         .await?;
-        let file = renderer
+        renderer
             .render(FrozenNote {
                 cpu_permits: state.cpu_permits.clone(),
                 title,
@@ -131,8 +131,7 @@ pub async fn run_export_once(state: &AppState, renderer: &impl Exporter) -> ApiR
                 pins,
                 objects: state.objects.clone(),
             })
-            .await?;
-        upload(state, &task, format, file, secs).await
+            .await
     };
     let heartbeat = async {
         let lease = Duration::from_secs(secs as u64);
@@ -153,9 +152,14 @@ pub async fn run_export_once(state: &AppState, renderer: &impl Exporter) -> ApiR
             }
         }
     };
-    let outcome = tokio::select! {
-        result = execute => result,
-        () = heartbeat => return Ok(true),
+    tokio::pin!(heartbeat);
+    let rendered = tokio::select! {
+        result = render => result,
+        () = &mut heartbeat => return Ok(true),
+    };
+    let outcome = match rendered {
+        Err(error) => Err(error),
+        Ok(file) => upload(state, &task, format, file, secs, heartbeat).await,
     };
     let result = match outcome {
         Ok(None) => return Ok(true),
@@ -166,7 +170,7 @@ pub async fn run_export_once(state: &AppState, renderer: &impl Exporter) -> ApiR
                 RenderError::Storage(ObjectStoreError::Transient(_))
                     if task.attempts < MAX_TASK_ATTEMPTS =>
                 {
-                    ExportResult::Retry("STORAGE_ERROR")
+                    ExportResult::Retry
                 }
                 RenderError::Storage(_) => ExportResult::Failed("STORAGE_ERROR"),
                 RenderError::InvalidOriginal => ExportResult::Failed("INVALID_ORIGINAL"),
@@ -188,21 +192,40 @@ async fn upload(
     format: ExportFormat,
     mut file: File,
     secs: i64,
+    mut heartbeat: impl Future<Output = ()> + Unpin,
 ) -> Result<Option<ExportResult>, RenderError> {
     let size = file.metadata()?.len();
     if size == 0 || size > 10_000 * shared_core::DEFAULT_PART_SIZE {
         return Err(RenderError::Render("invalid export length".into()));
     }
     file.rewind()?;
-    let mut hash = Sha256::new();
-    let mut parts = Vec::new();
-    let mut multipart = None;
     let key = &task.key;
     let objects = &state.objects;
-    let transfer = async {
+    let part_size = shared_core::DEFAULT_PART_SIZE;
+    let mut multipart = None;
+    if size > part_size {
+        if !state.store.renew_export(task, secs).await? {
+            return Ok(None);
+        }
+        // Even on lease loss we need the returned ID to abort the upload.
+        let create = objects.create_multipart_upload(key, format.media_type());
+        tokio::pin!(create);
+        tokio::select! {
+            id = &mut create => multipart = Some(id?),
+            () = &mut heartbeat => {
+                let id = create.await?;
+                objects.abort_multipart_upload(key, &id).await?;
+                return Ok(None);
+            }
+        }
+    }
+    let prepare = async {
+        let mut hash = Sha256::new();
+        let mut parts = Vec::new();
         let mut remaining = size;
+        let mut single = None;
         while remaining > 0 {
-            let count = remaining.min(shared_core::DEFAULT_PART_SIZE);
+            let count = remaining.min(part_size);
             let (next, digest, data) = run_cpu(state.cpu_permits.clone(), move || {
                 let mut data = vec![0; count as usize];
                 file.read_exact(&mut data)?;
@@ -213,32 +236,43 @@ async fn upload(
             file = next;
             hash = digest;
             remaining -= count;
-            if multipart.is_none() {
-                if !state.store.renew_export(task, secs).await? {
-                    return Ok(None);
-                }
-                if remaining == 0 {
-                    objects.put_object(key, data, format.media_type()).await?;
-                    break;
-                }
-                multipart = Some(
-                    objects
-                        .create_multipart_upload(key, format.media_type())
-                        .await?,
-                );
+            if let Some(id) = &multipart {
+                let number = parts.len() as u32 + 1;
+                let etag = objects.upload_part(key, id, number, data).await?;
+                parts.push((number, etag));
+            } else {
+                single = Some(data);
             }
-            let number = parts.len() as u32 + 1;
-            let etag = objects
-                .upload_part(key, multipart.as_deref().unwrap(), number, data)
-                .await?;
-            parts.push((number, etag));
         }
-        if let Some(id) = &multipart {
-            if !state.store.renew_export(task, secs).await? {
-                return Ok(None);
+        if !state.store.renew_export(task, secs).await? {
+            return Ok(None);
+        }
+        Ok::<_, RenderError>(Some((hash, parts, single)))
+    };
+    let transfer = async {
+        let prepared = tokio::select! {
+            result = prepare => result?,
+            () = &mut heartbeat => return Ok(None),
+        };
+        let Some((hash, parts, single)) = prepared else {
+            return Ok(None);
+        };
+        // An issued final write may become visible even after the last cleanup
+        // recheck. Await that same request and let finish_export fence it.
+        let write = async {
+            if let Some(data) = single {
+                objects.put_object(key, data, format.media_type()).await
+            } else {
+                objects
+                    .complete_multipart_upload(key, multipart.as_deref().unwrap(), &parts)
+                    .await
             }
-            objects.complete_multipart_upload(key, id, &parts).await?;
-        }
+        };
+        tokio::pin!(write);
+        tokio::select! {
+            result = &mut write => result?,
+            () = &mut heartbeat => write.await?,
+        };
         Ok(Some(ExportResult::Published {
             size: size as i64,
             hash: AssetHash::from_bytes(hash.finalize().into()),

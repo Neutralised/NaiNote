@@ -128,6 +128,9 @@ export async function layout(
     const em = script ? size * 0.75 : size
     doc.font('body').fontSize(em)
     const link = externalLink(attrs.link)
+    const destination =
+      link ?? (typeof attrs.link === 'string' && attrs.link.startsWith('#') ? attrs.link : undefined)
+    const linked = !!(destination || attrs.relative)
     let face = 'body'
     let run = '',
       length = 0
@@ -142,13 +145,9 @@ export async function layout(
         below: size * 0.3,
         paint(x, baseline) {
           if (script) baseline += attrs.sup ? -size * 0.38 : size * 0.2
-          if (
-            options.size &&
-            typeof attrs.link === 'string' &&
-            (link || attrs.link.startsWith('#'))
-          )
-            links.push([count - 1, link ?? attrs.link, x, baseline - em, advance, em * 1.3])
-          const color = attrs.link || attrs.relative ? '#007060' : '#26312f'
+          if (options.size && destination)
+            links.push([count - 1, destination, x, baseline - em, advance, em * 1.3])
+          const color = linked ? '#007060' : '#26312f'
           if (attrs.highlight || attrs.code)
             doc
               .rect(x, baseline - size, advance, size * 1.3)
@@ -166,7 +165,7 @@ export async function layout(
               fill: true,
               stroke: !!attrs.bold || heading,
               link: options.size ? undefined : link,
-              underline: !!(attrs.link || attrs.relative || attrs.underline),
+              underline: linked || !!attrs.underline,
               strike: !!attrs.strikethrough,
             })
         },

@@ -367,16 +367,14 @@ fn link(a: &Src, ids: &HashMap<Id, u32>, pdf: &Pdf) -> Option<Link> {
         match action.get::<Key>(b"S")?.as_str() {
             "URI" => {
                 let s = action.get::<hayro_syntax::object::String>(b"URI")?;
-                let url = url::Url::parse(std::str::from_utf8(s.as_bytes()).ok()?).ok()?;
-                if !matches!(url.scheme(), "http" | "https")
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                {
+                let url =
+                    super::projection::external_link(std::str::from_utf8(s.as_bytes()).ok()?)?;
+                if url.starts_with("mailto:") {
                     return None;
                 }
                 return Some(Link {
                     rect,
-                    target: Target::Url(url.into()),
+                    target: Target::Url(url),
                 });
             }
             "GoTo" => action.get::<Object>(b"D")?,

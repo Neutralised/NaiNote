@@ -18,7 +18,7 @@ pub struct Positions {
 #[derive(Serialize)]
 struct Request<'a> {
     blocks: Vec<Paragraph<'a>>,
-    images: HashMap<&'a str, [u32; 2]>,
+    images: HashMap<AssetHash, [u32; 2]>,
     size: Point,
     reflow: bool,
 }
@@ -33,17 +33,21 @@ struct Paragraph<'a> {
 }
 pub fn request(
     blocks: &[Block],
-    pictures: &HashMap<String, picture::Picture>,
+    pictures: &HashMap<AssetHash, picture::Picture>,
     size: Point,
     reflow: bool,
 ) -> Result<Vec<u8>> {
     let mut images = HashMap::new();
     for b in blocks {
         // Ink geometry is rendered by Rust. Avoid duplicating it in the child heap.
-        if let Some(hash) = b.style["source"]["hash"].as_str() {
+        if b.kind == "imageBlock" {
+            let hash = projection::hash(b)?;
             images.insert(
                 hash,
-                pictures.get(hash).ok_or(RenderError::InvalidOriginal)?.size,
+                pictures
+                    .get(&hash)
+                    .ok_or(RenderError::InvalidOriginal)?
+                    .size,
             );
         }
     }

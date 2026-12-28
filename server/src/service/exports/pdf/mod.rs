@@ -7,6 +7,7 @@ mod picture;
 mod sheet;
 mod source;
 
+use super::projection::{self, Projection};
 use super::{Exporter, FrozenNote, RenderError};
 use crate::store::ExportFormat;
 use file::Output;
@@ -19,7 +20,7 @@ use shared_core::{
 };
 use sheet::{Matrix, Sheet};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     sync::Arc,
 };
@@ -52,60 +53,39 @@ struct Book {
     originals: HashMap<String, HashMap<u32, source::Form>>,
     first: HashMap<String, HashMap<u32, (Ref, Matrix, Point)>>,
     reserved: HashMap<Uuid, Ref>,
-    pictures: HashMap<String, picture::Picture>,
+    pictures: HashMap<AssetHash, picture::Picture>,
     targets: HashMap<String, Option<Ref>>,
 }
-struct Inputs {
-    pdfs: BTreeMap<String, BTreeMap<u32, [f64; 4]>>,
-    images: BTreeSet<String>,
-}
+type Inputs = BTreeMap<String, BTreeMap<u32, [f64; 4]>>;
 impl Book {
-    fn new(view: &ExportView, mut out: Output) -> (Self, Inputs) {
+    fn new(view: &ExportView, targets: HashSet<String>, mut out: Output) -> (Self, Inputs) {
         let mut width = None;
-        let mut inputs = Inputs {
-            pdfs: BTreeMap::new(),
-            images: BTreeSet::new(),
-        };
-        let mut targets = HashMap::new();
+        let mut inputs = Inputs::new();
+        let targets = targets.into_iter().map(|key| (key, None)).collect();
         let mut reserved = HashMap::new();
         let mut first = HashMap::<_, HashMap<_, _>>::new();
         for unit in &view.units {
-            match unit {
-                ExportUnit::Page(p, _) => {
-                    targets.insert(format!("#unit:{}", p.unit_id), None);
-                    let PageKind::Pdf(src) = &p.kind else {
-                        continue;
-                    };
-                    let frame = Frame::pdf(p, 0.);
-                    width.get_or_insert(frame.size()[0]);
-                    let hash = src.hash().to_owned();
-                    let i = src.page_index;
-                    inputs
-                        .pdfs
-                        .entry(hash.clone())
-                        .or_default()
-                        .insert(i, src.view_box());
-                    let id = out.alloc();
-                    reserved.insert(p.unit_id, id);
-                    first.entry(hash).or_default().entry(i).or_insert_with(|| {
-                        (
-                            id,
-                            Matrix::from(|p| frame.source_point(src, p)),
-                            frame.size(),
-                        )
-                    });
-                }
-                ExportUnit::Markdown { section, .. } => {
-                    targets.insert(format!("#unit:{}", section.id), None);
-                    for b in &section.blocks {
-                        if let Some(id) = b.id {
-                            targets.insert(format!("#block:{id}"), None);
-                        }
-                        if let Some(s) = b.style["source"]["hash"].as_str() {
-                            inputs.images.insert(s.to_string());
-                        }
-                    }
-                }
+            if let ExportUnit::Page(p, _) = unit {
+                let PageKind::Pdf(src) = &p.kind else {
+                    continue;
+                };
+                let frame = Frame::pdf(p, 0.);
+                width.get_or_insert(frame.size()[0]);
+                let hash = src.hash().to_owned();
+                let i = src.page_index;
+                inputs
+                    .entry(hash.clone())
+                    .or_default()
+                    .insert(i, src.view_box());
+                let id = out.alloc();
+                reserved.insert(p.unit_id, id);
+                first.entry(hash).or_default().entry(i).or_insert_with(|| {
+                    (
+                        id,
+                        Matrix::from(|p| frame.source_point(src, p)),
+                        frame.size(),
+                    )
+                });
             }
         }
         let w = width.unwrap_or(210. * 72. / 25.4);
@@ -212,11 +192,8 @@ impl Book {
             while let Some((_, target, x, y, width, height)) = links.next_if(|p| p.0 == i) {
                 let dest = if let Some(slot) = self.targets.get_mut(&target) {
                     sheet::Destination::Forward(*slot.get_or_insert_with(|| self.out.alloc()))
-                } else if target.starts_with("https://")
-                    || target.starts_with("http://")
-                    || target.starts_with("mailto:")
-                {
-                    sheet::Destination::Uri(target)
+                } else if let Some(url) = projection::external_link(&target) {
+                    sheet::Destination::Uri(url)
                 } else {
                     continue;
                 };
@@ -233,11 +210,9 @@ impl Book {
                     let t = Matrix::from(|[u, v]| m.map([x + u * bw, h - y - v * bh / height]));
                     drawing::draw_block(b, |cmd| sheet.paint(cmd, t));
                 } else {
-                    let hash = b.style["source"]["hash"]
-                        .as_str()
-                        .ok_or(RenderError::InvalidOriginal)?;
+                    let hash = projection::hash(b)?;
                     sheet.place(
-                        self.pictures[hash].id,
+                        self.pictures[&hash].id,
                         Matrix::from(|[u, v]| m.map([x + u * bw, h - y - bh + v * bh])),
                     );
                 }
@@ -304,14 +279,18 @@ impl Exporter for PdfExport {
     async fn render(&self, input: FrozenNote) -> Result<File> {
         let guard = Arc::new(());
         let alive = Arc::downgrade(&guard);
-        let (input, view, mut book, inputs) = input
+        let (input, view, images, mut book, inputs) = input
             .render_blocking(move |input| {
-                let view = input.note.export_view().map_err(fail)?;
-                let (book, inputs) = Book::new(&view, Output::new(alive)?);
-                Ok((input, view, book, inputs))
+                let Projection {
+                    view,
+                    images,
+                    targets,
+                } = input.project()?;
+                let (book, inputs) = Book::new(&view, targets, Output::new(alive)?);
+                Ok((input, view, images, book, inputs))
             })
             .await?;
-        for (hash, indices) in inputs.pdfs {
+        for (hash, indices) in inputs {
             let data = input
                 .original(AssetHash::parse(&hash).map_err(fail)?)
                 .await?;
@@ -324,10 +303,8 @@ impl Exporter for PdfExport {
                 })
                 .await?;
         }
-        for hash in inputs.images {
-            let bytes = input
-                .original(AssetHash::parse(&hash).map_err(fail)?)
-                .await?;
+        for hash in images {
+            let bytes = input.original(hash).await?;
             book = input
                 .compute(move || {
                     book.pictures

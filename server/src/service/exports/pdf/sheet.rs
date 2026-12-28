@@ -127,10 +127,11 @@ impl Sheet {
                 let [w, h] = step.map(|v| v as f32);
                 let [r, g, b] = rgb(color);
                 let mut tile = Content::new();
-                tile.set_line_width(0.001).set_stroke_rgb(r, g, b);
+                tile.set_line_width(drawing::RULE_WIDTH as f32)
+                    .set_stroke_rgb(r, g, b);
                 if pattern == Pattern::Dotted {
                     tile.set_line_cap(pdf_writer::types::LineCapStyle::RoundCap)
-                        .set_line_width(0.003)
+                        .set_line_width((drawing::DOT_RADIUS * 2.) as f32)
                         .move_to(w / 2., h / 2.)
                         .line_to(w / 2., h / 2.)
                         .stroke();
@@ -167,7 +168,7 @@ impl Sheet {
             } => {
                 self.color(color);
                 self.content
-                    .set_line_width(0.001)
+                    .set_line_width(drawing::RULE_WIDTH as f32)
                     .move_to(x as f32, y as f32)
                     .line_to(u as f32, v as f32)
                     .stroke();

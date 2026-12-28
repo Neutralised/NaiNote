@@ -42,7 +42,7 @@ fn start(out: &mut impl Write, frame: Frame, png: Option<&[u8]>) -> io::Result<(
     let [a, b, c, d] = [a - x, b - y, c - x, d - y];
     write!(
         out,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 {w} {h}" overflow="hidden">"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{w}" height="{h}" viewBox="0 0 {w} {h}" overflow="hidden">"#
     )?;
     if let Some(bytes) = png {
         write!(

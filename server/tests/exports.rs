@@ -1491,6 +1491,7 @@ async fn markdown_zip_preserves_rich_text_assets_and_visible_order() {
                 "A\n# 课后总结\n10. **概率**\n  - [x] 推导\n> 引用\n",
                 "[首页](#unit:{}) [删除](#unit:{}) [官网](https://example.org)\n",
                 "😀==重点== $x+1$ ``a`b``\n|a|b|\n|---|---|\n|1|2|\n",
+                "|$|x|$|`a|b`|\n|\\||**加粗**|\n",
                 "~~~~cpp\n```\n~~~~\n\\[a^2+b^2\\]\n<script>bad</script>"
             ),
             page, hidden
@@ -1568,6 +1569,8 @@ async fn markdown_zip_preserves_rich_text_assets_and_visible_order() {
             "> 引用",
             "😀==重点== $x+1$ ``a`b``",
             "|a|b|\n|---|---|\n|1|2|",
+            r"|`\|x\|`|`a\|b`|",
+            r"|\||**加粗**|",
             "````cpp\n```\n````",
             "$$\na^2+b^2\n$$",
             "&lt;script&gt;",
@@ -1606,7 +1609,8 @@ async fn markdown_zip_preserves_rich_text_assets_and_visible_order() {
             .unwrap()
             .read_to_string(&mut ink)
             .unwrap();
-        assert!(ink.contains("#335577") && ink.contains("viewBox=\"0 0 1000 500\""));
+        assert!(ink.contains("#335577"));
+        assert!(ink.contains(r#"width="1000" height="500" viewBox="0 0 1000 500""#));
     })
     .await;
 }

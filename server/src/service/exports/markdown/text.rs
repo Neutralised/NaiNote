@@ -206,7 +206,9 @@ fn inline(b: &Block, links: &Links, table: bool) -> String {
         if has("lineBreak") {
             out.push_str("<br>");
         } else if has("code")
-            || has("math") && (text.contains('$') || text.contains('\n') || out.ends_with('$'))
+            // A GFM table splits bare pipes before parsing math. Escaping one
+            // inside LaTeX would change its meaning, so preserve the source as code.
+            || has("math") && (text.contains(['$', '\n']) || out.ends_with('$') || table && text.contains('|'))
         {
             if table {
                 literal(&mut out, &text.replace('|', "\\|"));

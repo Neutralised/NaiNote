@@ -167,3 +167,145 @@ test('concurrent offline renames converge without downloading the body', async (
   await expect(nav(b, title)).toContainText('正文未下载')
   await b.close()
 })
+
+test('a rejected download renews once and a revoked session leaves cached notes editable', async ({
+  browser,
+  page: a,
+}) => {
+  const email = `${randomUUID()}@example.org`
+  await login(a, email, true)
+  const initial = a.waitForResponse('**/docs/*/push')
+  await blank(a, '续期下载')
+  expect((await initial).ok()).toBeTruthy()
+  const b = await browser.newPage()
+  await login(b, email)
+  let renewals = 0
+  await b.route('**/auth/refresh', (route) => {
+    renewals++
+    return renewals === 1 ? route.continue() : route.fulfill({ status: 401 })
+  })
+  // Return the old pull's 401 only after the concurrent download has renewed.
+  const pending = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  await b.route(
+    '**/workspace/pull',
+    async (route) => {
+      pending.resolve()
+      await release.promise
+      await route.fulfill({ status: 401 })
+    },
+    { times: 1 },
+  )
+  await b.getByText('刷新目录', { exact: true }).click()
+  await pending.promise
+  await b.route('**/docs/*/snapshot', (route) => route.fulfill({ status: 401 }), { times: 1 })
+  await nav(b, '续期下载').click()
+  await expect(b.locator('.pager')).toContainText('1 / 1')
+  release.resolve()
+  await expect(b.getByText('刷新目录', { exact: true })).toBeVisible()
+  expect(renewals).toBe(1)
+  await b.route('**/workspace/pull', (route) => route.fulfill({ status: 401 }))
+  await b.getByText('刷新目录', { exact: true }).click()
+  await expect(b.getByText('会话已失效，请重新登录')).toBeVisible()
+  await expect(b.getByText('目录同步已暂停')).toBeVisible()
+  await b.evaluate(() => window.dispatchEvent(new Event('online')))
+  await addPage(b, 2)
+  await expect(b.getByText('目录同步已暂停')).toBeVisible()
+  expect(renewals).toBe(2)
+  await b.close()
+})
+
+test('a second rejection after successful renewal suspends polling', async ({ page }) => {
+  await login(page, `${randomUUID()}@example.org`, true)
+  let pulls = 0
+  await page.route('**/workspace/pull', (route) => {
+    pulls++
+    return route.fulfill({ status: 401 })
+  })
+  await page.getByText('刷新目录', { exact: true }).click()
+  await expect(page.getByText('会话已失效，请重新登录')).toBeVisible()
+  await expect(page.getByText('目录同步已暂停')).toBeVisible()
+  expect(pulls).toBe(2)
+})
+
+test('trashing an uncached note skips download and remote purge keeps the open editor usable', async ({
+  browser,
+  page: a,
+  request,
+}) => {
+  const email = `${randomUUID()}@example.org`
+  await login(a, email, true)
+  const initial = a.waitForResponse('**/docs/*/push')
+  await blank(a, '跨端删除')
+  const body = await initial
+  const id = body.url().split('/').at(-2)
+  const b = await browser.newPage()
+  await login(b, email)
+  const downloads: string[] = []
+  b.on('request', (r) => {
+    if (r.url().endsWith(`/docs/${id}/snapshot`)) downloads.push(r.url())
+  })
+  const trashed = b.waitForResponse('**/workspace/push')
+  await b.getByTitle('将「跨端删除」移入回收站').click()
+  const workspaceVersion = (await (await trashed).json()).version
+  await expect(nav(b, '跨端删除')).toHaveCount(0)
+  expect(downloads).toEqual([])
+  await b.close()
+
+  // Purge is a server operation outside the directory UI.
+  const session = await request.post('/api/v1/auth/login', {
+    data: {
+      email,
+      password: 'sync-test-password',
+      credentialDelivery: 'token',
+      deviceName: 'test',
+    },
+  })
+  expect(session.ok()).toBeTruthy()
+  const purge = await request.post('/api/v1/workspace/purge', {
+    headers: { Authorization: `Bearer ${(await session.json()).accessToken}` },
+    data: {
+      requestId: randomUUID(),
+      targetId: id,
+      workspaceVersion,
+      members: [{ id, kind: 'note', parentId: null, version: (await body.json()).version }],
+    },
+  })
+  expect(purge.ok()).toBeTruthy()
+  await refresh(a)
+  await expect(a.locator('header strong')).toContainText('云端已永久删除')
+  await addPage(a, 2)
+  await expect(nav(a, '跨端删除')).toHaveCount(0)
+  await expect(a.locator('header strong')).toContainText('云端已永久删除')
+})
+
+test('batch copy preserves embedded images and chapter backgrounds under the new note ID', async ({
+  page,
+}) => {
+  await page.goto('/')
+  await blank(page, '同批复制')
+  await blank(page, '图文笔记')
+  await page.getByText('＋ 页后批注').click()
+  await page.getByLabel('即时编辑正文').focus()
+  await page.keyboard.insertText('附图')
+  await page
+    .getByLabel('图片原件')
+    .setInputFiles(resolve('../tests/fixtures/media/sample_64x48.png'))
+  const image = page.locator('.chapters figure img')
+  await expect(image).toBeVisible()
+  await page.getByText('完成编辑').click()
+  const background = page.locator('.fixed-page canvas').first()
+  await expect(background).toBeVisible()
+  await login(page, `${randomUUID()}@example.org`, true)
+  await page.getByRole('button', { name: '复制本地笔记' }).click()
+  await page.getByRole('checkbox', { name: /同批复制/ }).check()
+  await page.getByRole('checkbox', { name: /图文笔记/ }).check()
+  await page.getByText('复制所选 (2)').click()
+  await expect(nav(page, '同批复制')).toHaveCount(1)
+  await nav(page, '图文笔记').click()
+  await page.getByTitle('下一页').click()
+  await expect(background).toBeVisible()
+  await page.getByText('编辑 Markdown', { exact: true }).click()
+  await expect(image).toBeVisible()
+  await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(64)
+})

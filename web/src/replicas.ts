@@ -1,4 +1,5 @@
 import type { Account } from './account'
+import { UNAUTHORIZED } from './types'
 import { covers } from '../pkg/note_client'
 
 async function digest(bytes: Uint8Array<ArrayBuffer>) {
@@ -8,27 +9,29 @@ async function digest(bytes: Uint8Array<ArrayBuffer>) {
 
 export function replicas(account: Account) {
   async function request(path: string, body?: string | Uint8Array<ArrayBuffer>) {
-    const token = account.accessToken
-    if (!token) throw Error('正文尚未下载，请联网并登录后重试')
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${token}`,
-    }
+    const headers: Record<string, string> = {}
     if (typeof body === 'string') headers['Content-Type'] = 'application/json'
     else if (body) {
       headers['Content-Type'] = 'application/octet-stream'
       headers['Content-Digest'] = await digest(body)
     }
-    const response = await fetch(`/api/v1/${path}`, {
-      method: body ? 'POST' : 'GET',
-      headers,
-      body,
-      cache: 'no-store',
-      redirect: 'error',
-      credentials: 'omit',
-      signal: AbortSignal.any([account.lifetime.signal, AbortSignal.timeout(30000)]),
-    }).catch((error) => {
-      if (account.lifetime.signal.aborted) throw error
-      throw Error('无法连接服务器，请检查网络后重试')
+    const response = await account.authorized(async () => {
+      const token = account.accessToken
+      if (!token) throw Error('正文尚未下载，请联网并登录后重试')
+      const result = await fetch(`/api/v1/${path}`, {
+        method: body ? 'POST' : 'GET',
+        headers: { ...headers, Authorization: `Bearer ${token}` },
+        body,
+        cache: 'no-store',
+        redirect: 'error',
+        credentials: 'omit',
+        signal: AbortSignal.any([account.lifetime.signal, AbortSignal.timeout(30000)]),
+      }).catch((error) => {
+        if (account.lifetime.signal.aborted) throw error
+        throw Error('无法连接服务器，请检查网络后重试')
+      })
+      if (result.status === 401) throw UNAUTHORIZED
+      return result
     })
     if (!response.ok) {
       if (response.status === 409 && (await response.json()).code === 'DOC_NOT_INITIALIZED')
@@ -39,14 +42,21 @@ export function replicas(account: Account) {
     }
     return response
   }
+  async function binary(response: Response) {
+    if (response.status !== 200) throw Error('未收到快照，请重试')
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    if ((await digest(bytes)) !== response.headers.get('Content-Digest'))
+      throw Error('下载数据校验失败')
+    return bytes
+  }
   return {
-    async download(path: string, have?: string) {
-      const response = await request(path, have ? `{"have":${have}}` : undefined)
-      if (response.status === 204 && have) return undefined
-      const bytes = new Uint8Array(await response.arrayBuffer())
-      if ((await digest(bytes)) !== response.headers.get('Content-Digest'))
-        throw Error('下载数据校验失败')
-      return bytes
+    async snapshot(id: string) {
+      return binary(await request(`docs/${id}/snapshot`))
+    },
+    async workspace(have?: string) {
+      if (!have) return binary(await request('workspace/snapshot'))
+      const response = await request('workspace/pull', `{"have":${have}}`)
+      if (response.status !== 204) return binary(response)
     },
     async version() {
       const { version } = await (await request('workspace/version')).json()

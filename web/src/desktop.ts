@@ -3,6 +3,7 @@ import { MAX_PDF_BYTES } from './pdf'
 import {
   catalog,
   type Client,
+  type CopyResult,
   type Header,
   type DirectoryItem,
   type Ink,
@@ -34,7 +35,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
     writable: true,
     async sync() {
       try {
-        await request('sync_workspace', {})
+        await account.authorized(() => request('sync_workspace', {}))
       } finally {
         events.refresh()
       }
@@ -43,22 +44,18 @@ export async function connect(account: Account, events: Events): Promise<Client>
       catalog(
         ...(JSON.parse(await request<string>('local_notes', {})) as [Header[], DirectoryItem[]]),
       ),
-    async copyLocal(id) {
-      await request('copy_local', { id, now: Date.now() })
-      events.refresh()
-      events.sync()
-    },
+    copyLocal: (ids) => request<CopyResult>('copy_local', { ids, now: Date.now() }),
     list: async () => catalog(...(await call<[Header[], DirectoryItem[]]>('list'))),
     async change(action) {
       await call('directory', JSON.stringify(action))
       events.sync()
     },
     async open(id) {
-      if (account.profile && !(await call<boolean>('cached', id))) {
-        await request('download_note', { id, now: Date.now() })
-        events.refresh()
-      }
-      return call('open', id)
+      if (!account.profile) return call('open', id)
+      const view = await account.authorized(() =>
+        request<string>('open_note', { id, now: Date.now() }),
+      )
+      return JSON.parse(view)
     },
     async create(seed, file) {
       if (!file) {

@@ -33,24 +33,29 @@ fn instance(request: &Request<'_>) -> Result<Uuid, String> {
 }
 #[tauri::command]
 async fn sync_workspace(host: Host<'_>, request: Request<'_>) -> Result<(), String> {
-    host.synchronize(instance(&request)?, None).await
+    host.synchronize(instance(&request)?).await
 }
 #[tauri::command]
-async fn download_note(
+async fn open_note(
     host: Host<'_>,
     request: Request<'_>,
     id: Uuid,
     now: f64,
-) -> Result<(), String> {
-    host.synchronize(instance(&request)?, Some((id, now))).await
+) -> Result<String, String> {
+    host.open_note(instance(&request)?, id, now).await
 }
 #[tauri::command]
 fn local_notes(host: Host<'_>, request: Request<'_>) -> Result<String, String> {
-    host.local(instance(&request)?, None)
+    host.local_notes(instance(&request)?)
 }
 #[tauri::command]
-fn copy_local(host: Host<'_>, request: Request<'_>, id: Uuid, now: f64) -> Result<String, String> {
-    host.local(instance(&request)?, Some((id, now)))
+async fn copy_local(
+    host: Host<'_>,
+    request: Request<'_>,
+    ids: Vec<Uuid>,
+    now: f64,
+) -> Result<store::CopyResult, String> {
+    host.copy_local(instance(&request)?, &ids, now)
 }
 #[tauri::command]
 fn notes(
@@ -223,7 +228,7 @@ fn main() {
             renew,
             notes,
             sync_workspace,
-            download_note,
+            open_note,
             local_notes,
             copy_local,
             open_external,

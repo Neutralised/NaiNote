@@ -1,4 +1,5 @@
-export const validUserId = (id: string) =>
+export const UNAUTHORIZED = 'REPLICA_UNAUTHORIZED'
+export const validId = (id: string) =>
   /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)
 
 export type ImageSource = { hash: string; width: number; height: number }
@@ -150,10 +151,11 @@ export function catalog(headers: Header[], items: DirectoryItem[]): Entry[] {
   const byId = new Map(headers.map((h) => [h.id, h]))
   return items.map((item) => ({ modified: 0, ...byId.get(item.id), ...item }))
 }
+export type CopyResult = { copied: number; error?: string }
 export interface Client {
   sync(): Promise<void>
   localNotes(): Promise<Entry[]>
-  copyLocal(id: string): Promise<void>
+  copyLocal(ids: string[]): Promise<CopyResult>
   storeLayout(pdf: ArrayBuffer): Promise<string>
   layoutAsset(key: string): Promise<ArrayBuffer>
   importImage(file: File, expected?: string): Promise<ImageSource>

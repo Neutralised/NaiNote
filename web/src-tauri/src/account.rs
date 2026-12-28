@@ -519,6 +519,7 @@ mod tests {
             let other = grant(Uuid::now_v7());
             for (action, reply, length) in [
                 ("register", signed_in.as_str(), signed_in.len()),
+                ("snapshot", "", 0),
                 ("refresh", "{", 100), // Connection closed before Content-Length.
                 ("refresh", "{", 1),   // Complete response containing malformed JSON.
                 ("refresh", other.as_str(), other.len()),
@@ -530,6 +531,11 @@ mod tests {
                 let mut headers = String::new();
                 while !headers.ends_with("\r\n\r\n") {
                     assert!(reader.read_line(&mut headers).unwrap() > 0);
+                }
+                if action == "snapshot" {
+                    assert!(headers.starts_with("GET /api/v1/workspace/snapshot "));
+                    write!(socket, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
                 }
                 assert!(headers.starts_with(&format!("POST /api/v1/auth/{action} ")));
                 let request_length = headers
@@ -566,6 +572,10 @@ mod tests {
             .await
             .unwrap();
         assert!(!serde_json::to_string(&session).unwrap().contains("secret"));
+        assert_eq!(
+            accounts.synchronize(session.instance).await.unwrap_err(),
+            "REPLICA_UNAUTHORIZED"
+        );
         assert!(matches!(
             accounts.renew(session.instance).await.unwrap(),
             Renewal::Offline

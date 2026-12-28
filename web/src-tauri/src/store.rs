@@ -1,16 +1,48 @@
 use note_client::{Entry, Session, hash};
 use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
 use std::{
     error::Error,
     fs::{self, File},
-    io::Write,
-    path::PathBuf,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const MAX_PDF_BYTES: usize = 200 * 1024 * 1024;
 const COMPACT_EDITS: u32 = 128;
 const COMPACT_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(serde::Serialize)]
+pub struct CopyResult {
+    pub copied: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+// The original may be missing or unreadable. Only publish a complete, verified file.
+// Disk errors at the destination must still fail the copy.
+fn transfer(source: &Path, mut output: impl Write, key: &str) -> io::Result<bool> {
+    let Ok(file) = File::open(source) else {
+        return Ok(false);
+    };
+    let mut reader = file.take(MAX_PDF_BYTES as u64 + 1);
+    let mut hash = Sha256::new();
+    let mut buf = [0; 64 * 1024];
+    loop {
+        let Ok(len) = reader.read(&mut buf) else {
+            return Ok(false);
+        };
+        if reader.limit() == 0 {
+            return Ok(false);
+        }
+        if len == 0 {
+            return Ok(format!("{:x}", hash.finalize()) == key);
+        }
+        hash.update(&buf[..len]);
+        output.write_all(&buf[..len])?;
+    }
+}
 
 pub struct Store {
     _lock: File,
@@ -284,7 +316,19 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+    pub fn cached(&self, id: &str) -> Result<bool> {
+        self.ensure_saved()?;
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
     pub fn cache(&mut self, id: &str, snapshot: &[u8], now: f64) -> Result<()> {
+        // The store lock was released during download. Another open may have won.
+        if self.cached(id)? {
+            return Ok(());
+        }
         let note = Session::download(id, snapshot, now)?;
         let tx = self.db.transaction()?;
         if !note_client::directory_items(&Self::directory(&tx)?)?
@@ -298,12 +342,34 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    pub fn copy_from(&mut self, local: &Store, id: &str, now: f64) -> Result<()> {
-        let item = note_client::directory_items(&Self::directory(&local.db)?)?
+    pub fn copy_from(&mut self, local: &Store, ids: &[uuid::Uuid], now: f64) -> Result<CopyResult> {
+        self.ensure_saved()?;
+        let mut titles = note_client::directory_items(&Self::directory(&local.db)?)?
             .into_iter()
-            .find(|item| item.id == id && !item.trashed)
-            .ok_or("本地笔记不存在")?;
-        let note = local.load(id)?.0.duplicate(&item.title, now)?;
+            .filter(|item| !item.trashed)
+            .map(|item| (item.id, item.title))
+            .collect::<std::collections::HashMap<_, _>>();
+        for (copied, id) in ids.iter().enumerate() {
+            let key = id.to_string();
+            let result = titles
+                .remove(&key)
+                .ok_or_else(|| "本地笔记不存在".into())
+                .and_then(|title| self.copy_one(local, &key, &title, now));
+            if let Err(error) = result {
+                return Ok(CopyResult {
+                    copied,
+                    error: Some(error.to_string()),
+                });
+            }
+        }
+        Ok(CopyResult {
+            copied: ids.len(),
+            error: None,
+        })
+    }
+    fn copy_one(&mut self, local: &Store, id: &str, title: &str, now: f64) -> Result<()> {
+        let note = local.load(id)?.0.duplicate(title, now)?;
+        let mut asset_size = None;
         for key in note.asset_keys() {
             for layout in [false, true] {
                 let path = |store: &Store, doc: &str| {
@@ -314,29 +380,32 @@ impl Store {
                     }
                 };
                 let source = path(local, id);
-                if !source.is_file() || source.metadata()?.len() > MAX_PDF_BYTES as u64 {
-                    continue;
-                }
-                let data = fs::read(source)?;
-                if hash(&data) != key {
-                    continue;
-                }
                 let target = path(self, &note.entry().id);
-                fs::create_dir_all(target.parent().unwrap())?;
-                self.publish_to(target, &key, &data, false)?;
+                if !transfer(&target, io::sink(), &key)? {
+                    if !source.is_file() {
+                        continue;
+                    }
+                    let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
+                    if !transfer(&source, &mut temp, &key)? {
+                        continue;
+                    }
+                    temp.as_file().sync_all()?;
+                    fs::create_dir_all(target.parent().unwrap())?;
+                    temp.persist(&target)?;
+                }
+                if !layout && note.entry().asset.as_ref() == Some(&key) {
+                    asset_size = Some(target.metadata()?.len());
+                }
             }
         }
         let tx = self.db.transaction()?;
-        Self::insert_directory(&tx, &note, &self.root)?;
+        Self::insert_directory(&tx, &note, asset_size)?;
         Self::insert_body(&tx, &note, true)?;
         tx.commit()?;
         Ok(())
     }
-    fn insert_directory(tx: &Connection, session: &Session, root: &std::path::Path) -> Result<()> {
-        if let Some(key) = &session.entry().asset
-            && root.join(key).is_file()
-        {
-            let size = root.join(key).metadata()?.len();
+    fn insert_directory(tx: &Connection, session: &Session, asset_size: Option<u64>) -> Result<()> {
+        if let (Some(key), Some(size)) = (&session.entry().asset, asset_size) {
             tx.execute(
                 "INSERT OR REPLACE INTO assets VALUES(?1,?2)",
                 params![key, size],
@@ -364,14 +433,6 @@ impl Store {
             self.ensure_saved()?;
         }
         match op {
-            "cached" => {
-                let cached: bool = self.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)",
-                    [arg],
-                    |r| r.get(0),
-                )?;
-                return Ok(cached.to_string());
-            }
             "list" => {
                 let mut stmt = self.db.prepare("SELECT entry FROM notes")?;
                 let entries = stmt
@@ -458,7 +519,12 @@ impl Store {
         let bytes = session.bytes();
         let tx = self.db.transaction()?;
         if entry.position == 0 {
-            Self::insert_directory(&tx, session, &self.root)?;
+            let size = entry
+                .asset
+                .as_ref()
+                .map(|key| self.root.join(key).metadata().map(|m| m.len()))
+                .transpose()?;
+            Self::insert_directory(&tx, session, size)?;
         }
         Self::insert_body(&tx, session, true)?;
         tx.commit()?;
@@ -523,7 +589,13 @@ mod tests {
         )
         .unwrap();
         let id = original["entry"]["id"].as_str().unwrap();
-        target.copy_from(&source, id, 3.).unwrap();
+        assert_eq!(
+            target
+                .copy_from(&source, &[id.parse().unwrap()], 3.)
+                .unwrap()
+                .copied,
+            1
+        );
         let list: Value = serde_json::from_str(&target.execute("list", "", 4.).unwrap()).unwrap();
         assert_eq!(list[1].as_array().unwrap().len(), 1);
         let copy = list[1][0]["id"].as_str().unwrap();
@@ -535,6 +607,22 @@ mod tests {
             serde_json::from_str(&source.execute("open", id, 7.).unwrap()).unwrap();
         assert_eq!(reopened, original);
         assert_eq!(source.asset(true).unwrap(), pdf);
+    }
+
+    #[test]
+    fn a_late_download_does_not_replace_local_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = Store::open(root.path().into()).unwrap();
+        let note = note_client::Session::create(r#"{"title":"A","pages":[]}"#, 1., None).unwrap();
+        let id = &note.entry().id;
+        let add = json!({"type":"add","id":id,"title":"A"});
+        host.execute("directory", &add.to_string(), 1.).unwrap();
+        host.cache(id, note.bytes(), 2.).unwrap();
+        host.execute("open", id, 3.).unwrap();
+        host.execute("edit", r#"{"type":"add"}"#, 4.).unwrap();
+        host.cache(id, note.bytes(), 5.).unwrap();
+        let view: Value = serde_json::from_str(&host.execute("open", id, 6.).unwrap()).unwrap();
+        assert_eq!(view["pages"].as_array().unwrap().len(), 2);
     }
 
     #[test]
@@ -556,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn reopen_discards_only_unreferenced_chapter_backgrounds() {
+    fn reopen_and_partial_batch_copy_preserve_referenced_chapter_backgrounds() {
         let folder = tempfile::tempdir().unwrap();
         let mut host = Store::open(folder.path().into()).unwrap();
         let first: Value = serde_json::from_str(
@@ -579,6 +667,17 @@ mod tests {
         assert_eq!(host.layout_asset(&hash).unwrap(), b"current");
         assert!(host.layout_asset(&unused).is_err());
         assert!(folder.path().join(unused).is_file());
+
+        let mut target = Store::open(folder.path().join("account")).unwrap();
+        let ids = [id.parse().unwrap(), uuid::Uuid::now_v7()];
+        let batch = target.copy_from(&host, &ids, 5.).unwrap();
+        assert_eq!(batch.copied, 1);
+        assert!(batch.error.is_some());
+        let list: Value = serde_json::from_str(&target.execute("list", "", 6.).unwrap()).unwrap();
+        let copy = list[1][0]["id"].as_str().unwrap();
+        assert_ne!(copy, id);
+        target.execute("open", copy, 7.).unwrap();
+        assert_eq!(target.layout_asset(&hash).unwrap(), b"current");
     }
 
     #[test]

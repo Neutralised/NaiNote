@@ -543,10 +543,13 @@ async function applyEdit(result: EditResult) {
       page.value = index ? index - 1 : Math.max(0, Math.min(page.value, reading.value.length - 1))
     }
   }
-  entries.value = [
-    { ...selected.value!, ...result.entry },
-    ...entries.value.filter((n) => n.id !== result.entry.id),
-  ]
+  // A server purge can remove the entry while the local writer still holds the note.
+  if (selected.value) {
+    entries.value = [
+      { ...selected.value, ...result.entry },
+      ...entries.value.filter((n) => n.id !== result.entry.id),
+    ]
+  }
   status.value = '已保存到本机'
 }
 async function retryAll() {
@@ -584,10 +587,19 @@ const paperProps = computed(() => ({
   onPen: pen,
 }))
 const chapters = useChapters(current, () => client, frozen, retry, writable, saveChapter)
-const accountMenuOpen = ref(false)
+const accountMenuOpen = ref(false),
+  copyOpen = ref(false)
 const navigationLocked = computed(
-  () => accountMenuOpen.value || chapters.state.switching || (frozen.value && !autosaving.value),
+  () =>
+    copyOpen.value ||
+    accountMenuOpen.value ||
+    chapters.state.switching ||
+    (frozen.value && !autosaving.value),
 )
+function copied() {
+  void refresh()
+  void sync()
+}
 async function leaveNote() {
   if (await chapters.change()) await run(home)
 }
@@ -769,7 +781,7 @@ function key(e: KeyboardEvent) {
   }
 }
 function leave(e: BeforeUnloadEvent) {
-  if (chapters.locked || frozen.value || chapters.state.dirty) {
+  if (copyOpen.value || chapters.locked || frozen.value || chapters.state.dirty) {
     void chapters.flush()
     e.preventDefault()
   }
@@ -866,14 +878,18 @@ onUnmounted(() => {
               </small>
             </span>
           </button>
-          <button
-            v-if="!trash && n.pages === undefined"
-            :title="`重命名「${n.title}」`"
-            :disabled="frozen"
-            @click="rename(n)"
-          >
-            <Pencil />
-          </button>
+          <template v-if="!trash && n.pages === undefined">
+            <button :title="`重命名「${n.title}」`" :disabled="navigationLocked" @click="rename(n)">
+              <Pencil />
+            </button>
+            <button
+              :title="`将「${n.title}」移入回收站`"
+              :disabled="navigationLocked"
+              @click="toggleTrash(n)"
+            >
+              <Trash2 />
+            </button>
+          </template>
         </div>
         <p v-if="!filtered.length">
           {{ query ? '没有匹配的笔记' : trash ? '回收站为空' : '新建的笔记会出现在这里' }}
@@ -886,6 +902,9 @@ onUnmounted(() => {
         <CopyLocal
           :client="client"
           :email="account.profile.email"
+          :prepare="() => chapters.change()"
+          @visible="copyOpen = $event"
+          @copied="copied"
           :disabled="navigationLocked || chapters.locked"
         />
       </template>
@@ -905,7 +924,7 @@ onUnmounted(() => {
         <button :disabled="writing" title="切换侧栏" @click="sidebar = !sidebar">
           <PanelLeft />
         </button>
-        <strong>{{ selected?.title || '笔记库' }}</strong>
+        <strong>{{ selected?.title ?? (current ? '云端已永久删除，修改仅保存在本机' : '笔记库') }}</strong>
         <template v-if="selected">
           <button title="重命名" :disabled="frozen" @click="rename(selected)"><Pencil /></button>
           <button

@@ -705,6 +705,9 @@ mod browser {
         pub fn version_json(&self) -> std::result::Result<String, String> {
             self.entry().wire_version().map_err(|e| e.to_string())
         }
+        pub fn matches_version(&self, version: &[u8]) -> bool {
+            self.entry().version == version
+        }
         pub fn header(&self) -> String {
             serde_json::to_string(self.entry()).unwrap()
         }

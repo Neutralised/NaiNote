@@ -11,7 +11,7 @@ import init, {
 } from '../pkg/note_client'
 import {
   catalog,
-  validUserId,
+  validId,
   type Client,
   type DirectoryItem,
   type EraseBatch,
@@ -54,7 +54,7 @@ function grant(text: string): Grant {
   const { userId, expiresAt, accessToken } = data ?? {}
   if (
     typeof userId !== 'string' ||
-    !validUserId(userId) ||
+    !validId(userId) ||
     !Number.isSafeInteger(expiresAt) ||
     typeof accessToken !== 'string' ||
     !accessToken.trim()
@@ -226,7 +226,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
     return next
   }
   async function read(key: string) {
-    if (!(await db.getKey('notes', key))) await download(key)
+    if (account.profile && !(await db.getKey('notes', key))) await download(key)
     const next = await recover(db, key, true)
     active?.free()
     active = next
@@ -360,14 +360,12 @@ export async function connect(account: Account, events: Events): Promise<Client>
       ])
     })
     channel.postMessage({ type: 'changed', id: entry.id })
-    events.refresh()
-    if (copied) events.sync()
+    if (!copied) events.refresh()
   }
   async function download(key: string) {
-    if (!account.profile || !validUserId(key)) throw Error('本机笔记不存在')
-    const bytes = await api.download(`docs/${key}/snapshot`)
+    if (!validId(key)) throw Error('本机笔记不存在')
+    const bytes = await api.snapshot(key)
     signal.throwIfAborted()
-    if (!bytes) throw Error('未收到正文快照，请重试')
     const note = Session.from_cloud(key, bytes, Date.now())
     try {
       await storeInitial(note)
@@ -380,9 +378,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
     await navigator.locks.request(name + ':sync', { signal }, async () => {
       const before = await db.get('workspace', 'local')
       const have = before && directory_version(before.data)
-      const remote = have
-        ? await api.download('workspace/pull', have)
-        : await api.download('workspace/snapshot')
+      const remote = await api.workspace(have)
       // No network I/O inside the directory lock. Re-read after pull to retain concurrent edits.
       const { row, pending } = await navigator.locks.request(
         name + ':workspace',
@@ -436,8 +432,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
             const tx = db.transaction('notes', 'readwrite')
             const current = await tx.store.get(id)
             if (current) {
-              const sent: Header = JSON.parse(note.header())
-              const changed = String(current.version) !== String(sent.version)
+              const changed = !note.matches_version(new Uint8Array(current.version))
               await tx.store.put({ ...current, initialized: true, pending: changed }, id)
             }
             await tx.done
@@ -445,6 +440,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
             note.free()
           }
         } catch (error) {
+          if (!account.online.value) throw error
           failure = error
         }
       }
@@ -460,31 +456,52 @@ export async function connect(account: Account, events: Events): Promise<Client>
       local.close()
     }
   }
-  async function copyLocal(key: string) {
-    await withLocal(async (local) => {
-      const item = (await list(local)).find((n) => n.id === key && !n.trashed)
-      if (!item) throw Error('本地笔记不存在')
-      const source = await recover(local, key)
+  async function copyLocal(ids: string[]) {
+    return withLocal(async (local) => {
+      const notes = new Map((await list(local)).filter((n) => !n.trashed).map((n) => [n.id, n]))
+      let copied = 0
       try {
-        const copy = source.copy_note(item.title, Date.now())
-        try {
-          const target = JSON.parse(copy.header()).id
-          const files = new Map<string, File>()
-          for (const hashKey of copy.referenced_assets()) {
-            for (const prefix of ['', `layout:${key}:`]) {
+        for (const id of ids) {
+          const item = notes.get(id)
+          if (!item) throw Error('本地笔记不存在')
+          await copyOne(local, id, item.title)
+          copied++
+        }
+        return { copied }
+      } catch (error) {
+        return { copied, error: String(error) }
+      }
+    })
+  }
+  async function copyOne(local: IDBPDatabase<Local>, key: string, title: string) {
+    const source = await recover(local, key)
+    try {
+      const copy = source.copy_note(title, Date.now())
+      try {
+        const target = JSON.parse(copy.header()).id
+        const files = new Map<string, File>()
+        for (const hashKey of copy.referenced_assets()) {
+          for (const prefix of ['', `layout:${key}:`]) {
+            try {
               const file = await local.get('assets', prefix + hashKey)
               if (file && (await hash(await file.arrayBuffer())) === hashKey)
                 files.set((prefix ? `layout:${target}:` : '') + hashKey, file)
+            } catch (error) {
+              if (
+                !(error instanceof DOMException) ||
+                !['NotReadableError', 'NotFoundError'].includes(error.name)
+              )
+                throw error
             }
           }
-          await storeInitial(copy, item.title, files)
-        } finally {
-          copy.free()
         }
+        await storeInitial(copy, title, files)
       } finally {
-        source.free()
+        copy.free()
       }
-    })
+    } finally {
+      source.free()
+    }
   }
   return {
     close,

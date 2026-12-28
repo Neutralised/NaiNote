@@ -1,10 +1,13 @@
 use super::{Accounts, STALE, Store};
+use crate::store::CopyResult;
 use note_client::{ContentDigest, covers, directory_updates, directory_version};
-use reqwest::{RequestBuilder, StatusCode};
+use reqwest::{RequestBuilder, Response, StatusCode};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const UNAVAILABLE: &str = "正文尚未下载，请检查网络和登录状态后重试";
+const UNAUTHORIZED: &str = "REPLICA_UNAUTHORIZED";
 const NETWORK: &str = "同步请求失败，请稍后重试";
 
 // HTTP never holds the store lock. Every completion is scoped to the same instance.
@@ -12,6 +15,7 @@ struct Remote<'a> {
     host: &'a Accounts,
     instance: Uuid,
     token: String,
+    tasks: CancellationToken,
 }
 impl Remote<'_> {
     fn get(&self, path: &str) -> RequestBuilder {
@@ -26,34 +30,54 @@ impl Remote<'_> {
             .post(format!("{}/api/v1/{path}", self.host.origin))
             .bearer_auth(&self.token)
     }
-    async fn binary(&self, request: RequestBuilder) -> Result<Option<Vec<u8>>, String> {
-        let response = request.send().await.map_err(|_| UNAVAILABLE)?;
-        if response.status() == StatusCode::NO_CONTENT {
-            return Ok(None);
-        }
-        if response.status() == StatusCode::CONFLICT {
-            if response.json::<Value>().await.map_err(|_| NETWORK)?["code"] == "DOC_NOT_INITIALIZED"
-            {
-                return Err("等待创建端上传首份正文，请稍后重新打开".into());
+    async fn send(&self, request: RequestBuilder, failure: &str) -> Result<Response, String> {
+        let response = request.send().await.map_err(|_| failure)?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            let mut guard = self.host.active.lock().unwrap();
+            let owner = guard
+                .as_mut()
+                .filter(|a| a.instance == self.instance)
+                .ok_or(STALE)?;
+            if owner.access.as_ref() == Some(&self.token) {
+                owner.access = None;
             }
-            return Err(NETWORK.into());
+            // The account controller owns the renewal timer and bounded retry.
+            return Err(UNAUTHORIZED.into());
         }
-        let response = response.error_for_status().map_err(|_| UNAVAILABLE)?;
+        Ok(response)
+    }
+    async fn binary(response: Response, failure: &str) -> Result<Vec<u8>, String> {
+        if response.status() != StatusCode::OK {
+            return Err(failure.into());
+        }
         let digest = response
             .headers()
             .get("content-digest")
             .and_then(|h| h.to_str().ok())
             .ok_or("缺少下载摘要")?
             .to_owned();
-        let bytes = response.bytes().await.map_err(|_| UNAVAILABLE)?;
+        let bytes = response.bytes().await.map_err(|_| failure)?;
         ContentDigest::verify_header(&digest, &bytes).map_err(|e| e.to_string())?;
-        Ok(Some(bytes.to_vec()))
+        Ok(bytes.to_vec())
+    }
+    async fn workspace(&self, have: &str) -> Result<Option<Vec<u8>>, String> {
+        if have.is_empty() {
+            let snapshot = self.send(self.get("workspace/snapshot"), NETWORK).await?;
+            return Self::binary(snapshot, NETWORK).await.map(Some);
+        }
+        let version: Value = serde_json::from_str(have).map_err(|e| e.to_string())?;
+        let pull = self.post("workspace/pull").json(&json!({"have":version}));
+        let response = self.send(pull, NETWORK).await?;
+        if response.status() == StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        Self::binary(response, NETWORK).await.map(Some)
     }
     async fn version(&self, request: RequestBuilder) -> Result<String, String> {
-        let response = request
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
+        let response = self
+            .send(request, NETWORK)
+            .await?
+            .error_for_status()
             .map_err(|_| NETWORK)?;
         Ok(response.json::<Value>().await.map_err(|_| NETWORK)?["version"].to_string())
     }
@@ -76,16 +100,7 @@ impl Remote<'_> {
     }
     async fn sync(&self) -> Result<(), String> {
         let have = self.host.with_store(self.instance, |s| s.have())?;
-        let request = if have.is_empty() {
-            self.get("workspace/snapshot")
-        } else {
-            let version: Value = serde_json::from_str(&have).map_err(|e| e.to_string())?;
-            self.post("workspace/pull").json(&json!({"have":version}))
-        };
-        let remote = self.binary(request).await?;
-        if remote.is_none() && have.is_empty() {
-            return Err("缺少目录快照".into());
-        }
+        let remote = self.workspace(&have).await?;
         let (pending, ids) = self
             .host
             .with_store(self.instance, |s| s.reconcile(remote.as_deref()))?;
@@ -102,67 +117,82 @@ impl Remote<'_> {
         let mut outcome = Ok(());
         for id in ids {
             if let Err(error) = self.initialize(&id).await {
+                if error == UNAUTHORIZED {
+                    return Err(error);
+                }
                 outcome = Err(error);
             }
         }
         outcome
     }
     async fn download(&self, id: Uuid, now: f64) -> Result<(), String> {
-        let data = self
-            .binary(self.get(&format!("docs/{id}/snapshot")))
-            .await?
-            .ok_or(UNAVAILABLE)?;
+        let response = self
+            .send(self.get(&format!("docs/{id}/snapshot")), UNAVAILABLE)
+            .await?;
+        if response.status() == StatusCode::CONFLICT {
+            if response.json::<Value>().await.map_err(|_| NETWORK)?["code"] == "DOC_NOT_INITIALIZED"
+            {
+                return Err("等待创建端上传首份正文，请稍后重新打开".into());
+            }
+            return Err(NETWORK.into());
+        }
+        let data = Self::binary(response, UNAVAILABLE).await?;
         self.host
             .with_store(self.instance, |s| s.cache(&id.to_string(), &data, now))
     }
 }
 impl Accounts {
-    pub async fn synchronize(
-        &self,
-        instance: Uuid,
-        note: Option<(Uuid, f64)>,
-    ) -> Result<(), String> {
-        let (token, tasks) = {
-            let guard = self.active.lock().unwrap();
-            let owner = guard
-                .as_ref()
-                .filter(|a| a.instance == instance)
-                .ok_or(STALE)?;
-            (
-                owner.access.clone().ok_or(UNAVAILABLE)?,
-                owner.tasks.clone(),
-            )
-        };
-        let remote = Remote {
+    fn remote(&self, instance: Uuid, failure: &str) -> Result<Remote<'_>, String> {
+        let guard = self.active.lock().unwrap();
+        let owner = guard
+            .as_ref()
+            .filter(|a| a.instance == instance)
+            .ok_or(STALE)?;
+        Ok(Remote {
             host: self,
             instance,
-            token,
-        };
-        tokio::select! {
-            _ = tasks.cancelled() => Err(STALE.into()),
-            result = async {
-                match note {
-                    Some((id, now)) => remote.download(id, now).await,
-                    None => remote.sync().await,
-                }
-            } => result,
-        }
+            token: owner.access.clone().ok_or(failure)?,
+            tasks: owner.tasks.clone(),
+        })
     }
-    pub fn local(&self, instance: Uuid, copy: Option<(Uuid, f64)>) -> Result<String, String> {
+    pub async fn synchronize(&self, instance: Uuid) -> Result<(), String> {
+        let remote = self.remote(instance, NETWORK)?;
+        remote
+            .tasks
+            .run_until_cancelled(remote.sync())
+            .await
+            .ok_or(STALE)?
+    }
+    pub async fn open_note(&self, instance: Uuid, id: Uuid, now: f64) -> Result<String, String> {
+        let key = id.to_string();
+        if !self.with_store(instance, |s| s.cached(&key))? {
+            let remote = self.remote(instance, UNAVAILABLE)?;
+            remote
+                .tasks
+                .run_until_cancelled(remote.download(id, now))
+                .await
+                .ok_or(STALE)??;
+        }
+        self.with_store(instance, |s| s.execute("open", &key, now))
+    }
+    fn with_local<T>(
+        &self,
+        instance: Uuid,
+        work: impl FnOnce(&mut Store, &mut Store) -> Result<T, Box<dyn std::error::Error>>,
+    ) -> Result<T, String> {
         let mut guard = self.active.lock().unwrap();
         let owner = guard
             .as_mut()
             .filter(|a| a.instance == instance && a.user().is_some())
             .ok_or(STALE)?;
         let mut local = Store::open(self.root.join("local")).map_err(|e| e.to_string())?;
-        if let Some((id, now)) = copy {
-            owner
-                .store
-                .copy_from(&local, &id.to_string(), now)
-                .map_err(|e| e.to_string())?;
-            return Ok("null".into());
-        }
-        local.execute("list", "", 0.).map_err(|e| e.to_string())
+        work(&mut owner.store, &mut local).map_err(|e| e.to_string())
+    }
+    pub fn local_notes(&self, instance: Uuid) -> Result<String, String> {
+        self.with_local(instance, |_, local| local.execute("list", "", 0.))
+    }
+    pub fn copy_local(&self, instance: Uuid, ids: &[Uuid], now: f64) -> Result<CopyResult, String> {
+        self.with_local(instance, |target, local| target.copy_from(local, ids, now))
     }
 }
 
@@ -203,8 +233,8 @@ mod tests {
         )
         .unwrap();
         let id = note["entry"]["id"].as_str().unwrap();
-        a.synchronize(x, None).await.unwrap();
-        b.synchronize(y, None).await.unwrap();
+        a.synchronize(x).await.unwrap();
+        b.synchronize(y).await.unwrap();
         let list = |host: &Accounts, instance| -> Value {
             serde_json::from_str(
                 &host
@@ -216,14 +246,12 @@ mod tests {
         let items = list(&b, y);
         assert_eq!(items[0], json!([]));
         assert_eq!(items[1][0]["id"], id);
-        b.synchronize(y, Some((id.parse().unwrap(), 3.)))
-            .await
-            .unwrap();
+        b.open_note(y, id.parse().unwrap(), 3.).await.unwrap();
         let rename = json!({"type":"rename","id":id,"title":"新标题"});
         b.with_store(y, |s| s.execute("directory", &rename.to_string(), 4.))
             .unwrap();
-        b.synchronize(y, None).await.unwrap();
-        a.synchronize(x, None).await.unwrap();
+        b.synchronize(y).await.unwrap();
+        a.synchronize(x).await.unwrap();
         assert_eq!(list(&a, x)[1][0]["title"], "新标题");
         b.enter(Some(y), Choice::Logout).await.unwrap();
         a.enter(Some(x), Choice::Logout).await.unwrap();

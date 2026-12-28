@@ -6,18 +6,22 @@ const props = defineProps<{
   client: Client
   disabled: boolean
   email: string
+  prepare: () => Promise<boolean>
 }>()
+const emit = defineEmits<{ visible: [boolean]; copied: [] }>()
 const dialog = ref<HTMLDialogElement>()
 const notes = ref<Entry[]>([]),
   selected = ref<string[]>([]),
   error = ref(''),
   busy = ref(false)
 async function show() {
+  if (!(await props.prepare())) return
   busy.value = true
   error.value = ''
   selected.value = []
   notes.value = []
   dialog.value?.showModal()
+  emit('visible', true)
   try {
     notes.value = (await props.client.localNotes()).filter((n) => !n.trashed)
   } catch (e) {
@@ -30,12 +34,14 @@ async function copy() {
   busy.value = true
   error.value = ''
   try {
-    for (const id of [...selected.value]) {
-      await props.client.copyLocal(id)
-      selected.value = selected.value.filter((key) => key !== id)
-      notes.value = notes.value.filter((n) => n.id !== id)
+    const result = await props.client.copyLocal([...selected.value])
+    if (result.copied) {
+      const done = new Set(selected.value.splice(0, result.copied))
+      notes.value = notes.value.filter((n) => !done.has(n.id))
+      emit('copied')
     }
-    dialog.value?.close()
+    if (result.error) error.value = result.error
+    else dialog.value?.close()
   } catch (e) {
     error.value = String(e)
   } finally {
@@ -45,7 +51,12 @@ async function copy() {
 </script>
 <template>
   <button :disabled="disabled" @click="show"><Copy />复制本地笔记</button>
-  <dialog ref="dialog" @cancel="busy && $event.preventDefault()" aria-label="复制本地笔记">
+  <dialog
+    ref="dialog"
+    @close="emit('visible', false)"
+    @cancel="busy && $event.preventDefault()"
+    aria-label="复制本地笔记"
+  >
     <h2>复制本地笔记</h2>
     <p>将所选笔记和可用附件复制到 {{ email }}。本地原件会保留。</p>
     <p v-if="error" role="alert">{{ error }}</p>

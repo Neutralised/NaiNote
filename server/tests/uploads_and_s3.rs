@@ -1299,24 +1299,16 @@ async fn heartbeat_prevents_steal_verifying_cancel_works_expired_uploads_stop_an
                     .unwrap();
                 assert_eq!(quota_after["reservedBytes"], 0);
 
-                // Also verify low-frequency `ListMultipartUploads` orphan sweep still aborts untracked MPUs!
-                let orphan_mpu_key = format!("assets/{user_id}/orphan-mpu-{}", Uuid::now_v7());
-                app.s3
-                    .create_multipart_upload(&orphan_mpu_key, "application/pdf")
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    app.s3.list_multipart_uploads("assets/").await.unwrap().len(),
-                    1
-                );
-                run_maintenance_cycle(&app.state, Utc::now() + chrono::Duration::seconds(2)).await;
-                assert!(
-                    app.s3
-                        .list_multipart_uploads("assets/")
-                        .await
-                        .unwrap()
-                        .is_empty()
-                );
+                // The object store clock may be ahead of the test host.
+                for prefix in ["assets/", "exports/"] {
+                    let key = format!("{prefix}{user_id}/orphan-mpu-{}", Uuid::now_v7());
+                    app.s3.create_multipart_upload(&key, "application/pdf").await.unwrap();
+                    let uploads = app.s3.list_multipart_uploads(prefix).await.unwrap();
+                    assert_eq!(uploads.len(), 1);
+                    let initiated = uploads[0].initiated.unwrap();
+                    run_maintenance_cycle(&app.state, initiated).await;
+                    assert!(app.s3.list_multipart_uploads(prefix).await.unwrap().is_empty());
+                }
             }
         },
     )

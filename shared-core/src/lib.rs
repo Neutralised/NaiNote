@@ -45,7 +45,9 @@ pub use protocol::{
     UploadLayout, WireVersion, version_eq, version_leq,
 };
 pub use replica::{AssetUsage, HiddenRef, NoteAssets, NoteReplica, VALIDATOR_VERSION};
-pub use schema::{ExportUnit, Paper, Pattern, parse_id, require_v7};
+pub use schema::{
+    Bookmark, BookmarkTarget, ExportUnit, ExportView, Paper, Pattern, parse_id, require_v7,
+};
 pub use uuid::Uuid;
 pub use workspace::{
     PurgeMember, PurgePlan, WorkspaceEntry as WorkspaceTreeEntry, WorkspaceEntryKind,

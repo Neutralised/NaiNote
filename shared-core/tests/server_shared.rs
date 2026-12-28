@@ -715,3 +715,47 @@ fn workspace_replica_enforces_purge_permissions_and_promotes_orphaned_offline_ch
     ));
     Ok(())
 }
+
+#[test]
+fn export_outline_preserves_visible_order_and_groups_only_surviving_descendants() -> Result<()> {
+    use shared_core::BookmarkTarget;
+    let mut doc = NoteDoc::new()?;
+    let page = doc.add_page(PageKind::default())?;
+    let raw = doc.replica().fork_loro();
+    raw.get_map("meta").insert("defaultPageHeight", 1.25)?;
+    let tree = raw.get_tree("outline");
+    tree.enable_fractional_index(0);
+    let add = |parent, unit: Uuid, hidden: bool| -> Result<_> {
+        let node = tree.create(parent)?;
+        let map = tree.get_meta(node)?;
+        let id = Uuid::now_v7();
+        map.insert("bookmarkId", id.to_string())?;
+        map.insert("title", "page")?;
+        let masks = map.insert_container("hiddenBy", LoroMap::new())?;
+        if hidden {
+            masks.insert(&Uuid::now_v7().to_string(), true)?;
+        }
+        map.insert(
+            "target",
+            loro_value!({"unitId":unit.to_string(),"point":[0.1,0.2]}),
+        )?;
+        Ok((node, id))
+    };
+    let (root, id) = add(None, Uuid::now_v7(), false)?;
+    let (_, child) = add(Some(root), page, false)?;
+    add(None, Uuid::now_v7(), false)?;
+    let (hidden, _) = add(None, page, true)?;
+    add(Some(hidden), page, false)?;
+    let view = NoteReplica::from_snapshot(&raw.export(ExportMode::Snapshot)?)?.export_view()?;
+    assert_eq!(view.default_canvas.height(), 1.25);
+    assert_eq!(view.bookmarks.len(), 2);
+    assert_eq!(view.bookmarks[0].id, id);
+    assert_eq!(view.bookmarks[0].target, BookmarkTarget::Group);
+    assert_eq!(view.bookmarks[1].parent, Some(id));
+    assert_eq!(view.bookmarks[1].id, child);
+    assert_eq!(
+        view.bookmarks[1].target,
+        BookmarkTarget::Unit(page, Some((0.1, 0.2)))
+    );
+    Ok(())
+}

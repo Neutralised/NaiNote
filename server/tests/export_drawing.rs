@@ -1,4 +1,6 @@
-use server::service::exports::drawing::{Appearance, Command, Frame, appearance, draw, quadratic};
+use server::service::exports::drawing::{
+    Annotation, Appearance, Command, Frame, appearance, draw, quadratic,
+};
 use shared_core::{
     ExportUnit, InkPoint, NoteDoc, PageKind, Pattern, PdfSource, Pen, Points, Rotation,
 };
@@ -48,7 +50,7 @@ fn rotated_paper_and_pdf_share_the_same_clip_and_ink() {
     let frozen =
         shared_core::NoteReplica::from_snapshot(&raw.export(loro::ExportMode::Snapshot).unwrap())
             .unwrap();
-    let mut units = frozen.export_units().unwrap();
+    let mut units = frozen.export_view().unwrap().units;
     assert_eq!(units.len(), 1);
     let ExportUnit::Page(sheet, Some(paper)) = units.remove(0) else {
         panic!()
@@ -77,6 +79,41 @@ fn rotated_paper_and_pdf_share_the_same_clip_and_ink() {
     assert_eq!(canvas.iter().filter(|c| **c == Command::Fill).count(), 2);
     assert!(canvas.contains(&Command::BeginInk(0xff0000ff)));
     assert_eq!(canvas.last(), Some(&Command::Restore));
+    assert_eq!(Frame::pdf(&sheet, 600.).size(), [600., 800.]);
+    for pattern in [
+        Pattern::Blank,
+        Pattern::Lined,
+        Pattern::Dotted,
+        Pattern::Cornell,
+    ] {
+        let mut cmds = vec![];
+        draw(
+            &sheet,
+            Some(shared_core::Paper {
+                pattern,
+                top_margin: 0.7,
+                ..paper
+            }),
+            |c| cmds.push(c),
+        );
+        let tiles: Vec<_> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                Command::Tile { pattern, .. } => Some(*pattern),
+                _ => None,
+            })
+            .collect();
+        match pattern {
+            Pattern::Blank => assert!(tiles.is_empty()),
+            Pattern::Cornell => {
+                assert_eq!(tiles, [Pattern::Lined]);
+                assert!(
+                    matches!(cmds[3],Command::Rule{from,to,..} if from==to && from[1]==0.75*0.8)
+                );
+            }
+            _ => assert_eq!(tiles, [pattern]),
+        }
+    }
     let source = PdfSource::new(
         "0".repeat(64),
         0,
@@ -96,6 +133,20 @@ fn rotated_paper_and_pdf_share_the_same_clip_and_ink() {
         svg.map([0.25, 0.15]),
         svg.source_point(&source, [130., 220.])
     );
+    for rotation in [Rotation::Deg180, Rotation::Deg270] {
+        let src = PdfSource::new("0".repeat(64), 0, [0., 0., 600., 800.], 2., rotation).unwrap();
+        let mut rotated = original.clone();
+        rotated.extra_rotation = Rotation::Deg0;
+        rotated.kind = PageKind::Pdf(src.clone());
+        let frame = Frame::pdf(&rotated, 600.);
+        let (size, corner) = if rotation == Rotation::Deg180 {
+            ([1200., 1600.], [1200., 0.])
+        } else {
+            ([1600., 1200.], [0., 0.])
+        };
+        assert_eq!(frame.size(), size);
+        assert_eq!(frame.source_point(&src, [0., 800.]), corner);
+    }
     let mut output = vec![];
     draw(&original, None, |c| output.push(c));
     assert_eq!(output[1], Command::Original(&source));
@@ -108,10 +159,73 @@ fn rotated_paper_and_pdf_share_the_same_clip_and_ink() {
 
 #[test]
 fn static_appearances_are_painted_once_and_missing_visible_ones_are_reported() {
-    assert_eq!(appearance(4, Some("42"), false), Appearance::Paint("42"));
-    assert_eq!(appearance(4, Some("42"), true), Appearance::Skip);
-    for flags in [1, 2, 32] {
-        assert_eq!(appearance::<()>(flags, None, false), Appearance::Skip)
+    assert_eq!(
+        appearance(Annotation::Other, 4, Some("42"), false),
+        Appearance::Paint("42")
+    );
+    assert_eq!(
+        appearance(Annotation::Other, 4, Some("42"), true),
+        Appearance::Skip
+    );
+    for kind in [Annotation::Link, Annotation::Popup] {
+        assert_eq!(appearance::<()>(kind, 0, None, false), Appearance::Skip);
+        assert_eq!(
+            appearance(kind, 0, Some("saved"), false),
+            Appearance::Paint("saved")
+        );
     }
-    assert_eq!(appearance::<()>(0, None, true), Appearance::WarnMissing);
+    for flags in [1, 2, 32] {
+        assert_eq!(
+            appearance::<()>(Annotation::Other, flags, None, false),
+            Appearance::Skip
+        )
+    }
+    assert_eq!(
+        appearance::<()>(Annotation::Other, 0, None, true),
+        Appearance::WarnMissing
+    );
+}
+
+#[test]
+fn straight_ink_collapses_but_pressure_peaks_and_reversals_survive() {
+    let page_for = |samples: &[InkPoint]| {
+        let mut doc = NoteDoc::new().unwrap();
+        let id = doc.add_page(Default::default()).unwrap();
+        doc.add_stroke(
+            id,
+            Points::new(samples).unwrap(),
+            Pen::new(0x80ff0000, 0.01, 1.).unwrap(),
+        )
+        .unwrap();
+        let ExportUnit::Page(page, _) = doc.replica().export_view().unwrap().units.remove(0) else {
+            panic!()
+        };
+        page
+    };
+    fn commands(page: &shared_core::Page) -> Vec<Command<'_>> {
+        let mut out = vec![];
+        draw(page, None, |c| out.push(c));
+        out
+    }
+    let line: Vec<_> = (0..=10000)
+        .map(|i| InkPoint {
+            u: i as f32 / 10000.,
+            v: 0.4,
+            pressure: 0.5,
+        })
+        .collect();
+    let (a, b) = (line[0], line[10000]);
+    let simple = page_for(&[a, b]);
+    let expected = commands(&simple);
+    assert_eq!(commands(&page_for(&line)), expected);
+    let peak = InkPoint {
+        pressure: 1.,
+        ..line[5000]
+    };
+    for samples in [[a, b, a], [a, peak, b]] {
+        assert!(commands(&page_for(&samples)).len() > expected.len());
+    }
+    for samples in [[line[5000], peak], [peak, line[5000]]] {
+        assert_eq!(commands(&page_for(&samples)), commands(&page_for(&[peak])));
+    }
 }

@@ -4,12 +4,18 @@ use crate::{
     error::ApiResult,
     object_store::{ObjectStore, ObjectStoreError},
     service::{AppState, workers::MAX_TASK_ATTEMPTS},
-    store::{ExportFormat, ExportResult},
+    store::{ExportAttempt, ExportFormat, ExportResult},
 };
-use bytes::Bytes;
 use memmap2::Mmap;
+use sha2::{Digest, Sha256};
 use shared_core::{AssetHash, NoteReplica, WireVersion};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{Read, Seek},
+    sync::Arc,
+    time::Duration,
+};
 
 pub struct FrozenNote {
     pub title: String,
@@ -38,14 +44,19 @@ pub enum RenderError {
     #[error("render failed: {0}")]
     Render(String),
     #[error(transparent)]
+    Database(#[from] crate::error::ApiError),
+    #[error(transparent)]
+    Output(#[from] std::io::Error),
+    #[error(transparent)]
     Storage(#[from] ObjectStoreError),
 }
 
 #[async_trait::async_trait]
 pub trait Exporter: Send + Sync {
     fn format(&self) -> ExportFormat;
-    /// Perform CPU-intensive rendering off the async runtime threads.
-    async fn render(&self, input: FrozenNote) -> Result<Bytes, RenderError>;
+    /// Write the finished artifact to an anonymous, seekable temporary file.
+    /// Run CPU-intensive work off the async runtime threads.
+    async fn render(&self, input: FrozenNote) -> Result<File, RenderError>;
 }
 
 pub async fn run_export_worker(state: Arc<AppState>, renderer: impl Exporter) {
@@ -65,21 +76,31 @@ pub async fn run_export_once(state: &AppState, renderer: &impl Exporter) -> ApiR
     let secs = state.config.worker_lease_secs.max(1);
     let recheck = state.config.late_write_recheck_secs;
     let format = renderer.format();
-    let Some(mut task) = state.store.claim_export(format, secs, recheck).await? else {
+    let Some(mut task) = state
+        .store
+        .claim_export(format, secs, recheck, MAX_TASK_ATTEMPTS)
+        .await?
+    else {
         return Ok(false);
     };
     let snapshot = std::mem::take(&mut task.snapshot);
     let title = std::mem::take(&mut task.title);
     let pins = std::mem::take(&mut task.pins);
     let version = task.version.to_vv();
-    let work = async {
-        let note = tokio::task::spawn_blocking(move || {
-            NoteReplica::recover_trusted(&snapshot, &version, [], None)
+    let execute = async {
+        let permit = state
+            .cpu_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| RenderError::Render(e.to_string()))?;
+        let (note, permit) = tokio::task::spawn_blocking(move || {
+            NoteReplica::recover_trusted(&snapshot, &version, [], None).map(|note| (note, permit))
         })
         .await
         .map_err(|e| RenderError::Render(e.to_string()))?
         .map_err(|e| RenderError::Render(e.to_string()))?;
-        let body = renderer
+        let file = renderer
             .render(FrozenNote {
                 title,
                 version: task.version.clone(),
@@ -88,62 +109,133 @@ pub async fn run_export_once(state: &AppState, renderer: &impl Exporter) -> ApiR
                 objects: state.objects.clone(),
             })
             .await?;
-        if body.is_empty() {
-            return Err(RenderError::Render("empty output".into()));
-        }
-        tokio::task::spawn_blocking(move || {
-            let hash = AssetHash::digest(&body);
-            (body, hash)
-        })
-        .await
-        .map_err(|e| RenderError::Render(e.to_string()))
+        drop(permit);
+        upload(state, &task, format, file, secs).await
     };
     let heartbeat = async {
+        let lease = Duration::from_secs(secs as u64);
+        // Allow transient errors, but don't keep rendering through a database
+        // outage longer than a lease. Only the database can confirm ownership.
         loop {
-            tokio::time::sleep(Duration::from_secs(secs as u64) / 3).await;
-            if !state.store.renew_export(&task, secs).await? {
-                return Ok(true);
+            let renew = async {
+                loop {
+                    tokio::time::sleep(lease / 3).await;
+                    match state.store.renew_export(&task, secs).await {
+                        Ok(owned) => return owned,
+                        Err(error) => tracing::warn!(job=%task.id,%error,"export heartbeat failed"),
+                    }
+                }
+            };
+            if !matches!(tokio::time::timeout(lease, renew).await, Ok(true)) {
+                break;
             }
         }
     };
-    let execute = async {
-        let (body, hash) = match work.await {
-            Ok(output) => output,
-            Err(error) => return Ok(Some(Err(error))),
-        };
-        // Rendering may outlive the late-write recheck window. Authorize the
-        // bounded S3 operation again before starting it, even after a long pause.
-        if !state.store.renew_export(&task, secs).await? {
-            return Ok(None);
-        }
-        let size = body.len() as i64;
-        let result = state
-            .objects
-            .put_object(&task.key, body, format.media_type())
-            .await
-            .map(|_| ExportResult::Published { size, hash })
-            .map_err(RenderError::Storage);
-        Ok::<_, crate::error::ApiError>(Some(result))
+    let outcome = tokio::select! {
+        result = execute => result,
+        () = heartbeat => return Ok(true),
     };
-    let Some(outcome) = tokio::select! (
-        result = execute => result?,
-        lost = heartbeat => return lost,
-    ) else {
-        return Ok(true);
-    };
-    let result = outcome.unwrap_or_else(|error| {
-        tracing::warn!(job=%task.id,%error,"export attempt failed");
-        match error {
-            RenderError::Storage(ObjectStoreError::Transient(_))
-                if task.attempts < MAX_TASK_ATTEMPTS =>
-            {
-                ExportResult::Retry("STORAGE_ERROR")
+    let result = match outcome {
+        Ok(None) => return Ok(true),
+        Ok(Some(result)) => result,
+        Err(error) => {
+            tracing::warn!(job=%task.id,%error,"export attempt failed");
+            match error {
+                RenderError::Storage(ObjectStoreError::Transient(_))
+                    if task.attempts < MAX_TASK_ATTEMPTS =>
+                {
+                    ExportResult::Retry("STORAGE_ERROR")
+                }
+                RenderError::Storage(_) => ExportResult::Failed("STORAGE_ERROR"),
+                RenderError::InvalidOriginal => ExportResult::Failed("INVALID_ORIGINAL"),
+                RenderError::Render(_) => ExportResult::Failed("RENDER_FAILED"),
+                RenderError::Output(_) => ExportResult::Failed("OUTPUT_ERROR"),
+                RenderError::Database(error) => return Err(error),
             }
-            RenderError::Storage(_) => ExportResult::Failed("STORAGE_ERROR"),
-            RenderError::InvalidOriginal => ExportResult::Failed("INVALID_ORIGINAL"),
-            RenderError::Render(_) => ExportResult::Failed("RENDER_FAILED"),
         }
-    });
+    };
     state.store.finish_export(&task, result, recheck).await?;
     Ok(true)
+}
+
+/// Read and hash the same bounded chunk that goes to S3. The final PUT or
+/// multipart completion is the only operation that makes an object visible.
+async fn upload(
+    state: &AppState,
+    task: &ExportAttempt,
+    format: ExportFormat,
+    mut file: File,
+    secs: i64,
+) -> Result<Option<ExportResult>, RenderError> {
+    let size = file.metadata()?.len();
+    if size == 0 || size > 10_000 * shared_core::DEFAULT_PART_SIZE {
+        return Err(RenderError::Render("invalid export length".into()));
+    }
+    file.rewind()?;
+    let mut hash = Sha256::new();
+    let mut parts = Vec::new();
+    let mut multipart = None;
+    let key = &task.key;
+    let objects = &state.objects;
+    let transfer = async {
+        let mut remaining = size;
+        while remaining > 0 {
+            let count = remaining.min(shared_core::DEFAULT_PART_SIZE);
+            let permit = state
+                .cpu_permits
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|e| RenderError::Render(e.to_string()))?;
+            let (next, digest, data) = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let mut data = vec![0; count as usize];
+                file.read_exact(&mut data)?;
+                hash.update(&data);
+                Ok::<_, std::io::Error>((file, hash, bytes::Bytes::from(data)))
+            })
+            .await
+            .map_err(|e| RenderError::Render(e.to_string()))??;
+            file = next;
+            hash = digest;
+            remaining -= count;
+            if multipart.is_none() {
+                if !state.store.renew_export(task, secs).await? {
+                    return Ok(None);
+                }
+                if remaining == 0 {
+                    objects.put_object(key, data, format.media_type()).await?;
+                    break;
+                }
+                multipart = Some(
+                    objects
+                        .create_multipart_upload(key, format.media_type())
+                        .await?,
+                );
+            }
+            let number = parts.len() as u32 + 1;
+            let etag = objects
+                .upload_part(key, multipart.as_deref().unwrap(), number, data)
+                .await?;
+            parts.push((number, etag));
+        }
+        if let Some(id) = &multipart {
+            if !state.store.renew_export(task, secs).await? {
+                return Ok(None);
+            }
+            objects.complete_multipart_upload(key, id, &parts).await?;
+        }
+        Ok(Some(ExportResult::Published {
+            size: size as i64,
+            hash: AssetHash::from_bytes(hash.finalize().into()),
+        }))
+    }
+    .await;
+    if !matches!(transfer, Ok(Some(_)))
+        && let Some(id) = multipart
+        && let Err(error) = objects.abort_multipart_upload(key, &id).await
+    {
+        tracing::warn!(%error,job=%task.id,"deferred incomplete export to multipart sweep");
+    }
+    transfer
 }

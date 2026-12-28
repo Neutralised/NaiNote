@@ -628,20 +628,24 @@ impl NoteReplica {
                 if only.is_some_and(|wanted| wanted != id) {
                     continue;
                 }
-                let blocks: Vec<_> = project(&unit, true)?.into_iter().map(|p| p.block).collect();
-                sections.push(Section {
-                    standalone: unit.get("role").is_some(),
-                    source_hash: fingerprint(&blocks)?,
-                    layout: crate::layout::publication(&unit)?,
-                    id,
-                    deleted,
-                    blocks,
-                });
+                sections.push(project_section(&unit, id, deleted)?);
             }
         }
         Ok(sections)
     }
 }
+pub(crate) fn project_section(unit: &LoroMap, id: Uuid, deleted: bool) -> Result<Section> {
+    let blocks: Vec<_> = project(unit, true)?.into_iter().map(|p| p.block).collect();
+    Ok(Section {
+        standalone: unit.get("role").is_some(),
+        source_hash: fingerprint(&blocks)?,
+        layout: crate::layout::publication(unit)?,
+        id,
+        deleted,
+        blocks,
+    })
+}
+
 fn boundary(text: &str, offset: usize) -> Result<usize> {
     let (mut u, mut chars) = (0, 0);
     for g in text.graphemes(true) {

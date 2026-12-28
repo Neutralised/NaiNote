@@ -362,6 +362,7 @@ impl PgStore {
         format: ExportFormat,
         secs: i64,
         recheck: i64,
+        max_attempts: i32,
     ) -> ApiResult<Option<ExportAttempt>> {
         let mut tx = self.pool.begin().await?;
         let lease = Uuid::now_v7();
@@ -371,22 +372,36 @@ impl PgStore {
                 AND retry_at <= statement_timestamp() AND deadline > statement_timestamp()
                 AND (lease_until IS NULL OR lease_until <= statement_timestamp())
                 ORDER BY retry_at,id LIMIT 1 FOR UPDATE SKIP LOCKED)
-            UPDATE exports e SET status='running', lease_id=$2, attempts=attempts+1,
-              lease_until=LEAST(deadline,clock_timestamp()+make_interval(secs=>$3)),
-              object_key='exports/'||user_id||'/'||e.id||'/'||$2::uuid
+            UPDATE exports e SET
+              status=CASE WHEN attempts >= $4 THEN 'failed' ELSE 'running' END,
+              error_code=CASE WHEN attempts >= $4 THEN 'ATTEMPTS_EXHAUSTED' END,
+              title=CASE WHEN attempts < $4 THEN title END,
+              snapshot=CASE WHEN attempts < $4 THEN snapshot END,
+              version=CASE WHEN attempts < $4 THEN version END,
+              lease_id=CASE WHEN attempts < $4 THEN $2::uuid END,
+              lease_until=CASE WHEN attempts < $4 THEN LEAST(deadline,clock_timestamp()+make_interval(secs=>$3)) END,
+              object_key=CASE WHEN attempts < $4 THEN 'exports/'||user_id||'/'||e.id||'/'||$2::uuid END,
+              attempts=LEAST(attempts+1,$4)
             FROM candidate c WHERE e.id=c.id
             RETURNING e.id,e.user_id,e.object_key,OLD.object_key AS abandoned,
-                      e.title,e.version,e.snapshot,e.attempts",
+                      e.title,e.version,e.snapshot,e.attempts,e.status",
         )
         .bind(format)
         .bind(lease)
         .bind(secs as f64)
+        .bind(max_attempts)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else { return Ok(None) };
         let id = row.try_get("id")?;
         let user = row.try_get("user_id")?;
-        if let Some(key) = row.try_get::<Option<String>, _>("abandoned")? {
+        let abandoned = row.try_get::<Option<String>, _>("abandoned")?;
+        if row.try_get::<&str, _>("status")? == "failed" {
+            release_export_resources_tx(&mut tx, user, vec![(id, abandoned)], recheck).await?;
+            tx.commit().await?;
+            return Ok(None);
+        }
+        if let Some(key) = abandoned {
             enqueue_deletion_tx(
                 &mut tx,
                 user,

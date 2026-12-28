@@ -85,12 +85,25 @@ pub enum Appearance<T> {
     Paint(T),
     WarnMissing,
 }
-pub fn appearance<T>(flags: u32, normal: Option<T>, already_painted: bool) -> Appearance<T> {
+#[derive(Clone, Copy)]
+pub enum Annotation {
+    Link,
+    Popup,
+    Other,
+}
+
+pub fn appearance<T>(
+    kind: Annotation,
+    flags: u32,
+    normal: Option<T>,
+    already_painted: bool,
+) -> Appearance<T> {
     const INVISIBLE_OR_HIDDEN_OR_NO_VIEW: u32 = 1 | 2 | 32;
     if flags & INVISIBLE_OR_HIDDEN_OR_NO_VIEW != 0 {
         return Appearance::Skip;
     }
     match normal {
+        None if matches!(kind, Annotation::Link | Annotation::Popup) => Appearance::Skip,
         None => Appearance::WarnMissing,
         Some(_) if already_painted => Appearance::Skip,
         Some(stream) => Appearance::Paint(stream),
@@ -111,6 +124,7 @@ pub enum Command<'a> {
         pattern: Pattern,
         color: u32,
         step: Point,
+        /// First grid intersection. Never extend the pattern above origin.y.
         origin: Point,
     },
     Rule {
@@ -170,16 +184,42 @@ pub fn draw<'a>(page: &'a Page, paper: Option<Paper>, mut emit: impl FnMut(Comma
     for stroke in page.visible_strokes() {
         emit(BeginInk(stroke.pen.color));
         for path in stroke.visible_paths() {
-            if let [dot] = path.as_slice() {
-                disk(*dot, &mut emit)
-            }
-            for pair in path.windows(2) {
-                sweep(pair[0], pair[1], &mut emit)
-            }
+            draw_path(&path, &mut emit);
         }
         emit(Fill);
     }
     emit(Restore);
+}
+
+/// Removing an intermediate tip preserves the convex hull only when it is
+/// between the endpoints in position AND radius. Never bridge separate erasures.
+fn redundant(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> bool {
+    let Some(axis) = (0..3).find(|&i| a[i] != c[i]) else {
+        return a == b;
+    };
+    let (width, offset) = (c[axis] - a[axis], b[axis] - a[axis]);
+    offset.abs() <= width.abs()
+        && offset * width >= 0.
+        && (0..3).all(|i| (b[i] - a[i]) * width == (c[i] - a[i]) * offset)
+}
+
+fn draw_path<'a>(path: &[[f64; 3]], emit: &mut impl FnMut(Command<'a>)) {
+    let Some((&first, rest)) = path.split_first() else {
+        return;
+    };
+    let mut start = first;
+    let Some((&second, rest)) = rest.split_first() else {
+        return disk(start, emit);
+    };
+    let mut end = second;
+    for &next in rest {
+        if !redundant(start, end, next) {
+            sweep(start, end, emit);
+            start = end;
+        }
+        end = next;
+    }
+    sweep(start, end, emit);
 }
 
 pub fn quadratic(start: Point, control: Point, end: Point) -> Command<'static> {

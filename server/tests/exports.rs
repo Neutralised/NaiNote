@@ -154,6 +154,12 @@ async fn expiring_a_completed_export_removes_only_the_file_and_keeps_its_metadat
         .fetch_one(store.pool())
         .await
         .unwrap();
+        assert_error(
+            file(&app, &token, job).await,
+            StatusCode::GONE,
+            "EXPORT_UNAVAILABLE",
+        )
+        .await;
         store.run_periodic_maintenance(Utc::now(), 1).await.unwrap();
         assert_error(
             file(&app, &token, job).await,
@@ -557,6 +563,17 @@ async fn an_export_blocks_release_until_purge_cancels_it_and_deletes_its_output(
             .unwrap();
         assert_error(release, StatusCode::CONFLICT, "VERSION_CHANGED").await;
 
+        let gate = Arc::new(Notify::new());
+        let worker = tokio::spawn({
+            let state = app.state.clone();
+            let stub = Stub {
+                hash,
+                pause: Some(gate.clone()),
+                output: b"cancelled",
+            };
+            async move { run_export_once(&state, &stub).await.unwrap() }
+        });
+        wait_status(&app, &token, job, "running").await;
         // Another attempt has produced an object, but has not published it yet.
         let second = json!({"requestId":"other", "format":"pdf", "version":hidden_version});
         let running = accepted(submit(&app, &token, id, &second).await).await;
@@ -604,6 +621,8 @@ async fn an_export_blocks_release_until_purge_cancels_it_and_deletes_its_output(
             .await
             .unwrap();
         assert_eq!(purge.status(), StatusCode::OK);
+        gate.notify_one();
+        assert!(worker.await.unwrap());
         for cancelled in [job, running] {
             let result = status(&app, &token, cancelled)
                 .await
@@ -850,7 +869,7 @@ impl Exporter for Stub {
     fn format(&self) -> ExportFormat {
         ExportFormat::Pdf
     }
-    async fn render(&self, input: FrozenNote) -> Result<bytes::Bytes, RenderError> {
+    async fn render(&self, input: FrozenNote) -> Result<std::fs::File, RenderError> {
         assert_eq!(input.title, "采样定理");
         assert_eq!(
             input.version,
@@ -864,7 +883,9 @@ impl Exporter for Stub {
         if let Some(gate) = &self.pause {
             gate.notified().await;
         }
-        Ok(bytes::Bytes::from_static(self.output))
+        let mut out = tempfile::tempfile()?;
+        std::io::Write::write_all(&mut out, self.output)?;
+        Ok(out)
     }
 }
 
@@ -892,30 +913,43 @@ async fn reclaimed_export_publishes_only_the_new_attempt_and_signs_the_pinned_ou
             "EXPORT_NOT_READY",
         )
         .await;
-        let gate = Arc::new(Notify::new());
+        // Hold publication at the account lock, after the real S3 write.
+        let mut lock = app.state.store.pool().begin().await.unwrap();
+        sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
+            .bind(user)
+            .execute(&mut *lock)
+            .await
+            .unwrap();
         let renderer = Stub {
             hash,
-            pause: Some(gate.clone()),
+            pause: None,
             output: b"stale",
         };
         let state = app.state.clone();
         let old = tokio::spawn(async move { run_export_once(&state, &renderer).await.unwrap() });
         wait_status(&app, &token, job, "running").await;
-        let key: String = sqlx::query_scalar(
-            "UPDATE exports SET lease_until='epoch' WHERE id=$1 RETURNING object_key",
-        )
-        .bind(job)
-        .fetch_one(app.state.store.pool())
-        .await
-        .unwrap();
-        app.s3
-            .put_object(
-                &key,
-                bytes::Bytes::from_static(b"partial"),
-                "application/pdf",
-            )
+        let key: String = sqlx::query_scalar("SELECT object_key FROM exports WHERE id=$1")
+            .bind(job)
+            .fetch_one(app.state.store.pool())
             .await
             .unwrap();
+        common::wait_until(Duration::from_secs(5), || async {
+            app.s3.head_object(&key).await.unwrap().is_some()
+        })
+        .await;
+        sqlx::query("UPDATE exports SET lease_until='epoch' WHERE id=$1")
+            .bind(job)
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        lock.commit().await.unwrap();
+        assert!(old.await.unwrap());
+        assert_error(
+            file(&app, &token, job).await,
+            StatusCode::CONFLICT,
+            "EXPORT_NOT_READY",
+        )
+        .await;
         let renderer = Stub {
             hash,
             pause: None,
@@ -923,8 +957,7 @@ async fn reclaimed_export_publishes_only_the_new_attempt_and_signs_the_pinned_ou
         };
         assert!(run_export_once(&app.state, &renderer).await.unwrap());
         wait_status(&app, &token, job, "completed").await;
-        gate.notify_one();
-        assert!(old.await.unwrap());
+
         common::wait_until(Duration::from_secs(5), || async {
             app.s3.head_object(&key).await.unwrap().is_none()
         })
@@ -993,6 +1026,21 @@ async fn interrupted_export_is_reclaimed_and_failed_render_releases_pins() {
             hash,
             ..
         } = hide_after_enqueue(&app).await;
+        // A sequence advances even when the first renewal transaction rolls back.
+        sqlx::raw_sql(
+            "CREATE SEQUENCE renewals;
+            CREATE FUNCTION fail_first_renewal() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF nextval('renewals') = 1 THEN RAISE EXCEPTION 'transient renewal failure'; END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER fail_once BEFORE UPDATE OF lease_until ON exports
+            FOR EACH ROW WHEN (OLD.status='running' AND NEW.lease_id=OLD.lease_id)
+            EXECUTE FUNCTION fail_first_renewal()",
+        )
+        .execute(app.state.store.pool())
+        .await
+        .unwrap();
         let first = tokio::spawn(run_export_worker(
             app.state.clone(),
             Stub {
@@ -1019,6 +1067,9 @@ async fn interrupted_export_is_reclaimed_and_failed_render_releases_pins() {
                 .unwrap()["status"],
             "running"
         );
+        assert!(sqlx::query_scalar::<_,bool>(
+            "SELECT attempts=1 AND (SELECT last_value FROM renewals)>=2 FROM exports WHERE id=$1"
+        ).bind(job).fetch_one(app.state.store.pool()).await.unwrap());
         first.abort();
         wait_status(&app, &token, job, "failed").await;
         assert_error(
@@ -1039,4 +1090,168 @@ async fn interrupted_export_is_reclaimed_and_failed_render_releases_pins() {
         next.abort();
     })
     .await;
+}
+
+struct LargeZip;
+#[async_trait::async_trait]
+impl Exporter for LargeZip {
+    fn format(&self) -> ExportFormat {
+        ExportFormat::MarkdownZip
+    }
+    async fn render(&self, _: FrozenNote) -> Result<std::fs::File, RenderError> {
+        let mut file = tempfile::tempfile()?;
+        std::io::Write::write_all(&mut file, b"first")?;
+        file.set_len(shared_core::DEFAULT_PART_SIZE + 17)?;
+        Ok(file)
+    }
+}
+
+#[tokio::test]
+async fn only_matching_workers_claim_jobs_and_multipart_preserves_bytes() {
+    run_test(|app| async move {
+        let PinnedPage {
+            token,
+            id,
+            hidden_version,
+            job,
+            ..
+        } = hide_after_enqueue(&app).await;
+        assert!(!run_export_once(&app.state, &LargeZip).await.unwrap());
+        let body = json!({"requestId":"zip","version":hidden_version,"format":"markdown_zip"});
+        let zip = accepted(submit(&app, &token, id, &body).await).await;
+        assert!(run_export_once(&app.state, &LargeZip).await.unwrap());
+        wait_status(&app, &token, job, "queued").await;
+        let result = file(&app, &token, zip)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let bytes = app
+            .client
+            .get(result["url"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(bytes.len() as u64, shared_core::DEFAULT_PART_SIZE + 17);
+        assert_eq!(&bytes[..5], b"first");
+        assert!(bytes[5..].iter().all(|&b| b == 0));
+        assert_eq!(result["hash"], json!(AssetHash::digest(&bytes)));
+        assert_eq!(result["size"], bytes.len());
+        assert_eq!(result["mediaType"], "application/zip");
+    })
+    .await;
+}
+
+enum Failure {
+    Storage,
+    Unpinned,
+}
+#[async_trait::async_trait]
+impl Exporter for Failure {
+    fn format(&self) -> ExportFormat {
+        ExportFormat::Pdf
+    }
+    async fn render(&self, input: FrozenNote) -> Result<std::fs::File, RenderError> {
+        match self {
+            Self::Storage => {
+                Err(server::object_store::ObjectStoreError::Transient("busy".into()).into())
+            }
+            Self::Unpinned => {
+                input.original(AssetHash::digest(b"unrelated")).await?;
+                panic!("read unpinned original")
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn terminal_failures_release_originals_and_bound_attempts() {
+    for code in ["ATTEMPTS_EXHAUSTED", "STORAGE_ERROR", "INVALID_ORIGINAL"] {
+        run_test(move |app| async move {
+            let PinnedPage {
+                token, user, job, ..
+            } = hide_after_enqueue(&app).await;
+            let pool = app.state.store.pool();
+            match code {
+                "ATTEMPTS_EXHAUSTED" => {
+                    sqlx::query(
+                        "UPDATE exports SET status='running', attempts=5,
+                         lease_until='epoch' WHERE id=$1",
+                    )
+                    .bind(job)
+                    .execute(pool)
+                    .await
+                    .unwrap();
+                    run_export_once(&app.state, &Failure::Storage)
+                        .await
+                        .unwrap();
+                }
+                "STORAGE_ERROR" => {
+                    assert!(
+                        run_export_once(&app.state, &Failure::Storage)
+                            .await
+                            .unwrap()
+                    );
+                    assert!(
+                        sqlx::query_scalar::<_, bool>(
+                            "SELECT status='queued' AND attempts=1 AND retry_at>clock_timestamp()
+                         AND object_key IS NULL AND last_error='STORAGE_ERROR'
+                         FROM exports WHERE id=$1"
+                        )
+                        .bind(job)
+                        .fetch_one(pool)
+                        .await
+                        .unwrap()
+                    );
+                    assert!(
+                        app.state
+                            .store
+                            .list_unused_assets(user, Utc::now())
+                            .await
+                            .unwrap()
+                            .is_empty()
+                    );
+                    sqlx::query("UPDATE exports SET attempts=4,retry_at='epoch' WHERE id=$1")
+                        .bind(job)
+                        .execute(pool)
+                        .await
+                        .unwrap();
+                    assert!(
+                        run_export_once(&app.state, &Failure::Storage)
+                            .await
+                            .unwrap()
+                    );
+                }
+                _ => assert!(
+                    run_export_once(&app.state, &Failure::Unpinned)
+                        .await
+                        .unwrap()
+                ),
+            }
+            let info = status(&app, &token, job)
+                .await
+                .json::<Value>()
+                .await
+                .unwrap();
+            assert_eq!(info["status"], "failed");
+            assert_eq!(info["errorCode"], code);
+            assert_eq!(
+                app.state
+                    .store
+                    .list_unused_assets(user, Utc::now())
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        })
+        .await;
+    }
 }

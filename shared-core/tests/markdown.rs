@@ -551,6 +551,16 @@ fn offline_chapter_layers_converge_and_survive_reflow() -> Result<()> {
     assert_eq!(sheets[0].visible_strokes().count(), 2);
     assert!(matches!(sheets[1].kind, PageKind::Canvas(_)));
     assert_eq!(sheets[1].visible_strokes().count(), 2);
+    let view = reopened.replica().export_view()?;
+    let shared_core::ExportUnit::Markdown {
+        section: frozen_section,
+        sheets: exported,
+    } = &view.units[1]
+    else {
+        panic!()
+    };
+    assert_eq!(frozen_section.id, id);
+    assert_eq!(exported, &sheets);
     assert_eq!(reopened.replica().assets().len(), 1);
     assert!(reopened.replica().assets()[&hash].required);
     assert!(a.undo()?);

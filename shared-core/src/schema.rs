@@ -411,12 +411,16 @@ impl Paper {
 
 pub enum ExportUnit {
     Page(Page, Option<Paper>),
-    Markdown(Uuid),
+    Markdown {
+        section: crate::markdown::Section,
+        sheets: Vec<Page>,
+    },
 }
 
 impl crate::NoteReplica {
-    /// Visible units in reading order. Markdown bodies are available via `markdown()`.
-    pub fn export_units(&self) -> Result<Vec<ExportUnit>> {
+    /// Resolve all visible units from this one version, including the physical
+    /// chapter layers which are separate from inline handwriting blocks.
+    pub fn export_view(&self) -> Result<ExportView> {
         let mut units = Vec::new();
         for item in maps(&self.raw_doc().get_movable_list("units")) {
             let unit = item?;
@@ -424,7 +428,16 @@ impl crate::NoteReplica {
                 continue;
             }
             if unit.get("layers").is_some() {
-                units.push(ExportUnit::Markdown(id(&unit, "unitId")?));
+                let section = crate::markdown::project_section(&unit, id(&unit, "unitId")?, false)?;
+                let mut sheets = match &section.layout {
+                    Some(layout) => crate::layout::sheets(&unit, layout, true)?,
+                    None => Vec::new(),
+                };
+                sheets.retain(|sheet| {
+                    matches!(sheet.kind, PageKind::Pdf(_))
+                        || sheet.visible_strokes().next().is_some()
+                });
+                units.push(ExportUnit::Markdown { section, sheets });
                 continue;
             }
             let mut reader = Reader::new();
@@ -436,8 +449,106 @@ impl crate::NoteReplica {
             }
             units.push(ExportUnit::Page(page, paper));
         }
-        Ok(units)
+        let default_canvas = Canvas::new(number(
+            &self.raw_doc().get_map("meta").get_value()["defaultPageHeight"],
+        )?)?;
+        let bookmarks = visible_bookmarks(&self.raw_doc().get_tree("outline"), &units)?;
+        Ok(ExportView {
+            default_canvas,
+            units,
+            bookmarks,
+        })
     }
+}
+
+pub struct ExportView {
+    pub default_canvas: Canvas,
+    pub units: Vec<ExportUnit>,
+    /// Depth-first in document order. A missing parent denotes a root.
+    pub bookmarks: Vec<Bookmark>,
+}
+
+pub struct Bookmark {
+    pub id: Uuid,
+    pub parent: Option<Uuid>,
+    pub title: String,
+    pub target: BookmarkTarget,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum BookmarkTarget {
+    Group,
+    Unit(Uuid, Option<(f64, f64)>),
+    Block(Uuid, Uuid),
+}
+
+fn visible_bookmarks(tree: &LoroTree, units: &[ExportUnit]) -> Result<Vec<Bookmark>> {
+    let mut pending: Vec<_> = tree.roots().into_iter().rev().map(|n| (n, None)).collect();
+    if pending.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut ids = HashSet::new();
+    let mut blocks = HashSet::new();
+    for unit in units {
+        match unit {
+            ExportUnit::Page(p, _) => {
+                ids.insert(p.unit_id);
+            }
+            ExportUnit::Markdown { section, .. } => {
+                ids.insert(section.id);
+                blocks.extend(
+                    section
+                        .blocks
+                        .iter()
+                        .filter_map(|b| b.id.map(|id| (section.id, id))),
+                );
+            }
+        }
+    }
+    let mut nodes = vec![];
+    while let Some((node, parent)) = pending.pop() {
+        let meta = tree.get_meta(node)?;
+        if !child_map(&meta, "hiddenBy")?.is_empty() {
+            continue;
+        }
+        let id = id(&meta, "bookmarkId")?;
+        let fields = meta.get_value();
+        nodes.push(Bookmark {
+            id,
+            parent,
+            title: string(&fields["title"])?.into(),
+            target: outline_target(&fields["target"])?,
+        });
+        pending.extend(
+            tree.children(node)
+                .unwrap_or_default()
+                .into_iter()
+                .rev()
+                .map(|child| (child, Some(id))),
+        );
+    }
+    // A missing target survives as a group only if it has a surviving child.
+    let mut parents = HashSet::new();
+    nodes.reverse();
+    nodes.retain_mut(|node| {
+        let visible = match node.target {
+            BookmarkTarget::Group => true,
+            BookmarkTarget::Unit(id, _) => ids.contains(&id),
+            BookmarkTarget::Block(id, b) => blocks.contains(&(id, b)),
+        };
+        if !visible {
+            if !parents.contains(&node.id) {
+                return false;
+            }
+            node.target = BookmarkTarget::Group;
+        }
+        if let Some(parent) = node.parent {
+            parents.insert(parent);
+        }
+        true
+    });
+    nodes.reverse();
+    Ok(nodes)
 }
 
 enum Projection {
@@ -889,7 +1000,7 @@ impl Reader {
             let _bookmark_id = self.entity_id(string(&fields["bookmarkId"])?)?;
             Self::parse_hidden_by(&meta, "hiddenBy")?;
             string(&fields["title"])?;
-            validate_outline_target(&fields["target"])?;
+            outline_target(&fields["target"])?;
         }
         Ok(())
     }
@@ -1052,9 +1163,9 @@ fn validate_text_block_style(style: &LoroValue) -> Result<()> {
     Ok(())
 }
 
-fn validate_outline_target(target: &LoroValue) -> Result<()> {
+fn outline_target(target: &LoroValue) -> Result<BookmarkTarget> {
     if target.is_null() {
-        return Ok(());
+        return Ok(BookmarkTarget::Group);
     }
     let map = target.as_map().ok_or(Error::Invalid("outline target"))?;
     if map.is_empty()
@@ -1064,10 +1175,11 @@ fn validate_outline_target(target: &LoroValue) -> Result<()> {
                 .and_then(|v| v.as_string())
                 .is_some_and(|s| s.as_str() == "group"))
     {
-        return Ok(());
+        return Ok(BookmarkTarget::Group);
     }
     let unit_val = map.get("unitId").ok_or(Error::Invalid("outline unitId"))?;
-    parse_id(string(unit_val)?)?;
+    let unit = parse_id(string(unit_val)?)?;
+    let mut target = BookmarkTarget::Unit(unit, None);
     for (k, v) in map.iter() {
         match k.as_str() {
             "unitId" => {}
@@ -1075,17 +1187,18 @@ fn validate_outline_target(target: &LoroValue) -> Result<()> {
                 if map.contains_key("point") {
                     return Err(Error::Invalid("outline target"));
                 }
-                parse_id(string(v)?)?;
+                target = BookmarkTarget::Block(unit, parse_id(string(v)?)?);
             }
             "point" => {
                 if !v.is_null() {
-                    validate_point_2d(v, "outline point")?;
+                    target =
+                        BookmarkTarget::Unit(unit, Some(validate_point_2d(v, "outline point")?));
                 }
             }
             _ => return Err(Error::Invalid("outline target field")),
         }
     }
-    Ok(())
+    Ok(target)
 }
 
 fn validate_point_2d(value: &LoroValue, label: &'static str) -> Result<(f64, f64)> {

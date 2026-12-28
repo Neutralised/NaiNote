@@ -715,3 +715,115 @@ fn workspace_replica_enforces_purge_permissions_and_promotes_orphaned_offline_ch
     ));
     Ok(())
 }
+
+#[test]
+fn export_outline_preserves_visible_order_and_groups_only_surviving_descendants() -> Result<()> {
+    use shared_core::BookmarkTarget;
+    let mut doc = NoteDoc::new()?;
+    let page = doc.add_page(PageKind::default())?;
+    let raw = doc.replica().fork_loro();
+    raw.get_map("meta").insert("defaultPageHeight", 1.25)?;
+    let tree = raw.get_tree("outline");
+    tree.enable_fractional_index(0);
+    let add = |parent, unit: Uuid, hidden: bool| -> Result<_> {
+        let node = tree.create(parent)?;
+        let map = tree.get_meta(node)?;
+        let id = Uuid::now_v7();
+        map.insert("bookmarkId", id.to_string())?;
+        map.insert("title", "page")?;
+        let masks = map.insert_container("hiddenBy", LoroMap::new())?;
+        if hidden {
+            masks.insert(&Uuid::now_v7().to_string(), true)?;
+        }
+        map.insert(
+            "target",
+            loro_value!({"unitId":unit.to_string(),"point":[0.1,0.2]}),
+        )?;
+        Ok((node, id))
+    };
+    let (root, id) = add(None, Uuid::now_v7(), false)?;
+    let (_, child) = add(Some(root), page, false)?;
+    add(None, Uuid::now_v7(), false)?;
+    let (hidden, _) = add(None, page, true)?;
+    add(Some(hidden), page, false)?;
+    let view = NoteReplica::from_snapshot(&raw.export(ExportMode::Snapshot)?)?.export_view()?;
+    assert_eq!(view.default_canvas.height(), 1.25);
+    assert_eq!(view.bookmarks.len(), 2);
+    assert_eq!(view.bookmarks[0].id, id);
+    assert_eq!(view.bookmarks[0].target, BookmarkTarget::Group);
+    assert_eq!(view.bookmarks[1].parent, Some(id));
+    assert_eq!(view.bookmarks[1].id, child);
+    assert_eq!(
+        view.bookmarks[1].target,
+        BookmarkTarget::Unit(page, Some((0.1, 0.2)))
+    );
+    Ok(())
+}
+
+#[test]
+fn export_appearances_select_states_and_place_sheared_forms() -> Result<()> {
+    use shared_core::appearance::{ObjectIdentifier, Placement, page_appearances};
+    let sample = include_bytes!("../../docs/assets/pdf_reference.pdf");
+    let pages = page_appearances(sample.to_vec(), [0, 1])?;
+    assert!(pages[&0].paints.is_empty() && !pages[&0].missing);
+    assert_eq!(
+        pages[&1].paints.iter().map(|p| p.id).collect::<Vec<_>>(),
+        [ObjectIdentifier::new(10, 0), ObjectIdentifier::new(12, 0)]
+    );
+    assert!(pages[&1].missing);
+    let fixture = |state: &str| {
+        assemble_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 240] /Annots 4 0 R >>".into(),
+        format!("[<< /Subtype /Widget /AS /{state} /Rect [200 180 80 60] /AP << /N 5 0 R >> >>
+            << /Subtype /Widget /Rect [0 0 0 10] /AP << /N 6 0 R >> >>
+            << /Subtype /Link >> << /Subtype /Popup >> << /F 1 >> << /F 2 >> << /F 32 >>]"),
+        "<< /Yes 6 0 R /Off 7 0 R >>".into(),
+        "<< /Type /XObject /Subtype /Form /BBox [10 20 90 60] /Matrix [0 1 -1 -1 70 55] /Length 3 >>\nstream\nq Q\nendstream".into(),
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 0 0] /Length 0 >>\nstream\n\nendstream".into(),
+    ], "")
+    };
+    let checked = page_appearances(fixture("Yes"), [0])?;
+    assert_eq!(
+        checked[&0].paints,
+        [Placement {
+            id: ObjectIdentifier::new(6, 0),
+            transform: [3., 0., 0., 1., 50., 55.]
+        }]
+    );
+    assert!(!checked[&0].missing);
+    let off = page_appearances(fixture("Off"), [0])?;
+    assert!(off[&0].paints.is_empty() && !off[&0].missing);
+    let unknown = page_appearances(fixture("Unknown"), [0])?;
+    assert!(unknown[&0].paints.is_empty() && unknown[&0].missing);
+    Ok(())
+}
+
+#[test]
+fn export_appearances_skip_null_entries_but_reject_malformed_geometry() -> Result<()> {
+    use shared_core::appearance::page_appearances;
+    let inspect = |entries: &str| {
+        let data = assemble_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [{entries} 4 0 R] >>"),
+            "<< /Subtype /Stamp /Rect [0 0 10 10] /AP << /N 5 0 R >> >>".into(),
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length 3 >>\nstream\nq Q\nendstream".into(),
+        ], "");
+        page_appearances(data, [0])
+    };
+    for (entries, missing) in [
+        ("99 0 R null", false),
+        ("/BadEntry", true),
+        (
+            "<< /Subtype /Stamp /Rect [0 0 10 10 /Extra] /AP << /N 5 0 R >> >>",
+            true,
+        ),
+    ] {
+        let pages = inspect(entries)?;
+        assert_eq!(pages[&0].paints.len(), 1, "{entries}");
+        assert_eq!(pages[&0].missing, missing, "{entries}");
+    }
+    Ok(())
+}

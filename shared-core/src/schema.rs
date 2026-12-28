@@ -361,6 +361,202 @@ impl InspectedNote {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pattern {
+    Blank,
+    Lined,
+    Grid,
+    Dotted,
+    Cornell,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Paper {
+    pub pattern: Pattern,
+    pub paper_color: u32,
+    pub line_color: u32,
+    pub spacing: f64,
+    pub top_margin: f64,
+}
+
+impl Paper {
+    pub(crate) fn parse(template: &LoroValue) -> Result<Self> {
+        exact_fields(
+            template,
+            &["pattern", "paperColor", "lineColor", "spacing", "topMargin"],
+            "canvas template",
+        )?;
+        let pattern = match string(&template["pattern"])? {
+            "blank" => Pattern::Blank,
+            "lined" => Pattern::Lined,
+            "grid" => Pattern::Grid,
+            "dotted" => Pattern::Dotted,
+            "cornell" => Pattern::Cornell,
+            _ => return Err(Error::Invalid("template pattern")),
+        };
+        let spacing = number(&template["spacing"])?;
+        let top_margin = number(&template["topMargin"])?;
+        if spacing <= 0. || top_margin < 0. {
+            return Err(Error::Invalid("canvas template"));
+        }
+        Ok(Self {
+            pattern,
+            spacing,
+            top_margin,
+            paper_color: unsigned(&template["paperColor"])?,
+            line_color: unsigned(&template["lineColor"])?,
+        })
+    }
+}
+
+pub enum ExportUnit {
+    Page(Page, Option<Paper>),
+    Markdown {
+        section: crate::markdown::Section,
+        sheets: Vec<Page>,
+    },
+}
+
+impl crate::NoteReplica {
+    /// Resolve all visible units from this one version, including the physical
+    /// chapter layers which are separate from inline handwriting blocks.
+    pub fn export_view(&self) -> Result<ExportView> {
+        let mut units = Vec::new();
+        for item in maps(&self.raw_doc().get_movable_list("units")) {
+            let unit = item?;
+            if !child_map(&unit, "hiddenBy")?.is_empty() {
+                continue;
+            }
+            if unit.get("layers").is_some() {
+                let section = crate::markdown::project_section(&unit, id(&unit, "unitId")?, false)?;
+                let mut sheets = match &section.layout {
+                    Some(layout) => crate::layout::sheets(&unit, layout, true)?,
+                    None => Vec::new(),
+                };
+                sheets.retain(|sheet| {
+                    matches!(sheet.kind, PageKind::Pdf(_))
+                        || sheet.visible_strokes().next().is_some()
+                });
+                units.push(ExportUnit::Markdown { section, sheets });
+                continue;
+            }
+            let mut reader = Reader::new();
+            let (page, paper) = reader
+                .unit(&unit, Projection::Export)?
+                .ok_or(Error::Invalid("page"))?;
+            if let Some(feature) = reader.unsupported {
+                return Err(Error::UnsupportedFeature(feature));
+            }
+            units.push(ExportUnit::Page(page, paper));
+        }
+        let default_canvas = Canvas::new(number(
+            &self.raw_doc().get_map("meta").get_value()["defaultPageHeight"],
+        )?)?;
+        let bookmarks = visible_bookmarks(&self.raw_doc().get_tree("outline"), &units)?;
+        Ok(ExportView {
+            default_canvas,
+            units,
+            bookmarks,
+        })
+    }
+}
+
+pub struct ExportView {
+    pub default_canvas: Canvas,
+    pub units: Vec<ExportUnit>,
+    /// Depth-first in document order. A missing parent denotes a root.
+    pub bookmarks: Vec<Bookmark>,
+}
+
+pub struct Bookmark {
+    pub id: Uuid,
+    pub parent: Option<Uuid>,
+    pub title: String,
+    pub target: BookmarkTarget,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum BookmarkTarget {
+    Group,
+    Unit(Uuid, Option<(f64, f64)>),
+    Block(Uuid, Uuid),
+}
+
+fn visible_bookmarks(tree: &LoroTree, units: &[ExportUnit]) -> Result<Vec<Bookmark>> {
+    let mut pending: Vec<_> = tree.roots().into_iter().rev().map(|n| (n, None)).collect();
+    if pending.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut ids = HashSet::new();
+    let mut blocks = HashSet::new();
+    for unit in units {
+        match unit {
+            ExportUnit::Page(p, _) => {
+                ids.insert(p.unit_id);
+            }
+            ExportUnit::Markdown { section, .. } => {
+                ids.insert(section.id);
+                blocks.extend(
+                    section
+                        .blocks
+                        .iter()
+                        .filter_map(|b| b.id.map(|id| (section.id, id))),
+                );
+            }
+        }
+    }
+    let mut nodes = vec![];
+    while let Some((node, parent)) = pending.pop() {
+        let meta = tree.get_meta(node)?;
+        if !child_map(&meta, "hiddenBy")?.is_empty() {
+            continue;
+        }
+        let id = id(&meta, "bookmarkId")?;
+        let fields = meta.get_value();
+        nodes.push(Bookmark {
+            id,
+            parent,
+            title: string(&fields["title"])?.into(),
+            target: outline_target(&fields["target"])?,
+        });
+        pending.extend(
+            tree.children(node)
+                .unwrap_or_default()
+                .into_iter()
+                .rev()
+                .map(|child| (child, Some(id))),
+        );
+    }
+    // A missing target survives as a group only if it has a surviving child.
+    let mut parents = HashSet::new();
+    nodes.reverse();
+    nodes.retain_mut(|node| {
+        let visible = match node.target {
+            BookmarkTarget::Group => true,
+            BookmarkTarget::Unit(id, _) => ids.contains(&id),
+            BookmarkTarget::Block(id, b) => blocks.contains(&(id, b)),
+        };
+        if !visible {
+            if !parents.contains(&node.id) {
+                return false;
+            }
+            node.target = BookmarkTarget::Group;
+        }
+        if let Some(parent) = node.parent {
+            parents.insert(parent);
+        }
+        true
+    });
+    nodes.reverse();
+    Ok(nodes)
+}
+
+enum Projection {
+    Layout,
+    Client,
+    Export,
+}
+
 struct Reader {
     ids: HashSet<Uuid>,
     unsupported: Option<&'static str>,
@@ -425,34 +621,25 @@ impl Reader {
         Ok((creation_undone, hidden_by))
     }
 
-    fn template(&mut self, template: &LoroValue) -> Result<()> {
-        exact_fields(
-            template,
-            &["pattern", "paperColor", "lineColor", "spacing", "topMargin"],
-            "canvas template",
-        )?;
-        choice(
-            &template["pattern"],
-            &["blank", "lined", "grid", "dotted", "cornell"],
-            "template pattern",
-        )?;
-        unsigned(&template["paperColor"])?;
-        unsigned(&template["lineColor"])?;
-        if number(&template["spacing"])? <= 0.0 || number(&template["topMargin"])? < 0.0 {
-            return Err(Error::Invalid("canvas template"));
-        }
+    fn template(&mut self, template: &LoroValue) -> Result<Paper> {
+        let paper = Paper::parse(template)?;
         if template != &blank_paper() && template != &legacy_blank_paper_e0() {
             self.unsupported.get_or_insert("canvas template");
         }
-        Ok(())
+        Ok(paper)
     }
 
-    fn unit(&mut self, page: &LoroMap, with_ink: bool) -> Result<Option<Page>> {
+    fn unit(
+        &mut self,
+        page: &LoroMap,
+        projection: Projection,
+    ) -> Result<Option<(Page, Option<Paper>)>> {
         let fields = page.get_value();
         let unit_id = self.entity_id(string(&fields["unitId"])?)?;
         let (creation_undone, hidden_by) = Self::parse_hidden_by(page, "hiddenBy")?;
         let unit_visible = !creation_undone && hidden_by.is_empty();
 
+        let mut paper = None;
         let kind = match string(&fields["kind"])? {
             "pdfPage" => {
                 exact_fields(&fields, PDF_PAGE_FIELDS, "PDF page fields")?;
@@ -488,7 +675,10 @@ impl Reader {
             }
             "canvasPage" => {
                 exact_fields(&fields, CANVAS_PAGE_FIELDS, "canvas page fields")?;
-                self.template(&fields["template"])?;
+                paper = Some(match projection {
+                    Projection::Export => Paper::parse(&fields["template"])?,
+                    _ => self.template(&fields["template"])?,
+                });
                 PageKind::Canvas(Canvas::new(number(&fields["height"])?)?)
             }
             "markdownSection" => {
@@ -530,7 +720,7 @@ impl Reader {
                         )?;
                         self.entity_id(string(&layer.get_value()["unitId"])?)?;
                         let list = ink(&layer)?;
-                        if with_ink {
+                        if !matches!(projection, Projection::Layout) {
                             for stroke in maps(&list) {
                                 self.stroke(&stroke?)?;
                             }
@@ -551,21 +741,24 @@ impl Reader {
         };
         let extra_rotation = Rotation::try_from(integer(&fields["extraRotation"])?)?;
         let mut strokes = Vec::new();
-        if with_ink {
+        if !matches!(projection, Projection::Layout) {
             for map in maps(&ink(page)?) {
                 if let Some(stroke) = self.stroke(&map?)? {
                     strokes.push(stroke);
                 }
             }
         }
-        Ok(Some(Page {
-            unit_id,
-            kind,
-            extra_rotation,
-            hidden_by,
-            creation_undone,
-            strokes,
-        }))
+        Ok(Some((
+            Page {
+                unit_id,
+                kind,
+                extra_rotation,
+                hidden_by,
+                creation_undone,
+                strokes,
+            },
+            paper,
+        )))
     }
 
     fn validate_markdown_section(
@@ -807,7 +1000,7 @@ impl Reader {
             let _bookmark_id = self.entity_id(string(&fields["bookmarkId"])?)?;
             Self::parse_hidden_by(&meta, "hiddenBy")?;
             string(&fields["title"])?;
-            validate_outline_target(&fields["target"])?;
+            outline_target(&fields["target"])?;
         }
         Ok(())
     }
@@ -970,9 +1163,9 @@ fn validate_text_block_style(style: &LoroValue) -> Result<()> {
     Ok(())
 }
 
-fn validate_outline_target(target: &LoroValue) -> Result<()> {
+fn outline_target(target: &LoroValue) -> Result<BookmarkTarget> {
     if target.is_null() {
-        return Ok(());
+        return Ok(BookmarkTarget::Group);
     }
     let map = target.as_map().ok_or(Error::Invalid("outline target"))?;
     if map.is_empty()
@@ -982,10 +1175,11 @@ fn validate_outline_target(target: &LoroValue) -> Result<()> {
                 .and_then(|v| v.as_string())
                 .is_some_and(|s| s.as_str() == "group"))
     {
-        return Ok(());
+        return Ok(BookmarkTarget::Group);
     }
     let unit_val = map.get("unitId").ok_or(Error::Invalid("outline unitId"))?;
-    parse_id(string(unit_val)?)?;
+    let unit = parse_id(string(unit_val)?)?;
+    let mut target = BookmarkTarget::Unit(unit, None);
     for (k, v) in map.iter() {
         match k.as_str() {
             "unitId" => {}
@@ -993,17 +1187,18 @@ fn validate_outline_target(target: &LoroValue) -> Result<()> {
                 if map.contains_key("point") {
                     return Err(Error::Invalid("outline target"));
                 }
-                parse_id(string(v)?)?;
+                target = BookmarkTarget::Block(unit, parse_id(string(v)?)?);
             }
             "point" => {
                 if !v.is_null() {
-                    validate_point_2d(v, "outline point")?;
+                    target =
+                        BookmarkTarget::Unit(unit, Some(validate_point_2d(v, "outline point")?));
                 }
             }
             _ => return Err(Error::Invalid("outline target field")),
         }
     }
-    Ok(())
+    Ok(target)
 }
 
 fn validate_point_2d(value: &LoroValue, label: &'static str) -> Result<(f64, f64)> {
@@ -1174,7 +1369,7 @@ fn validate_shape_geometry(
 
 pub fn page_for_ink(page: &LoroMap) -> Result<Page> {
     let mut reader = Reader::new();
-    let result = reader.unit(page, true)?;
+    let result = reader.unit(page, Projection::Client)?.map(|(p, _)| p);
     if let Some((feature, _)) = reader.unprojected_invalid {
         return Err(Error::UnsupportedFeature(feature));
     }
@@ -1284,7 +1479,14 @@ fn inspect_units(doc: &LoroDoc, with_ink: bool) -> Result<InspectedNote> {
     let doc_id = reader.entity_id(string(&fields["docId"])?)?;
     let mut pages = Vec::new();
     for map in maps(&doc.get_movable_list("units")) {
-        if let Some(page) = reader.unit(&map?, with_ink)? {
+        if let Some((page, _)) = reader.unit(
+            &map?,
+            if with_ink {
+                Projection::Client
+            } else {
+                Projection::Layout
+            },
+        )? {
             pages.push(page);
         }
     }

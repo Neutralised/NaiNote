@@ -40,7 +40,7 @@ pub enum ExportFormat {
 }
 
 impl ExportFormat {
-    fn media_type(self) -> &'static str {
+    pub(crate) fn media_type(self) -> &'static str {
         match self {
             Self::Pdf => "application/pdf",
             Self::MarkdownZip => "application/zip",
@@ -98,7 +98,7 @@ impl PgStore {
             lock_user_exclusive(&mut tx, user_id).await?;
             let timed_out = sqlx::query_as(
                 "UPDATE exports
-                 SET status = 'failed', error_code = 'EXPORT_TIMEOUT', title = NULL,
+                 SET status = 'failed', lease_id = NULL, lease_until = NULL, error_code = 'EXPORT_TIMEOUT', title = NULL,
                      version = NULL, snapshot = NULL, object_key = NULL
                  WHERE user_id = $1 AND status IN ('queued', 'running')
                    AND deadline <= statement_timestamp()
@@ -294,7 +294,7 @@ pub(super) async fn cancel_purged_exports_tx(
 ) -> ApiResult<()> {
     let cancelled = sqlx::query_as(
         "UPDATE exports
-         SET status = 'cancelled', title = NULL, version = NULL, snapshot = NULL,
+         SET status = 'cancelled', lease_id = NULL, lease_until = NULL, title = NULL, version = NULL, snapshot = NULL,
              object_key = NULL, size_bytes = NULL, sha256 = NULL, expires_at = NULL
          WHERE user_id = $1 AND doc_id = ANY($2)
            AND status IN ('queued', 'running', 'completed')
@@ -336,4 +336,259 @@ async fn release_export_resources_tx(
         }
     }
     Ok(())
+}
+
+pub(crate) struct ExportAttempt {
+    pub id: Uuid,
+    user: Uuid,
+    lease: Uuid,
+    pub key: String,
+    pub title: String,
+    pub version: WireVersion,
+    pub snapshot: Vec<u8>,
+    pub pins: std::collections::HashMap<AssetHash, String>,
+    pub attempts: i32,
+}
+
+pub(crate) enum ExportResult {
+    Published { size: i64, hash: AssetHash },
+    Failed(&'static str),
+    Retry,
+}
+
+impl PgStore {
+    pub(crate) async fn claim_export(
+        &self,
+        format: ExportFormat,
+        secs: i64,
+        recheck: i64,
+        max_attempts: i32,
+    ) -> ApiResult<Option<ExportAttempt>> {
+        let (mut tx, id, user, abandoned) = loop {
+            let mut tx = self.pool.begin().await?;
+            let candidate = sqlx::query_as::<_, (Uuid, Uuid, Option<String>, i32)>(
+                "SELECT id,user_id,object_key,attempts FROM exports
+             WHERE format=$1 AND status IN ('queued','running')
+               AND retry_at <= statement_timestamp() AND deadline > statement_timestamp()
+               AND (lease_until IS NULL OR lease_until <= statement_timestamp())
+             ORDER BY retry_at,id LIMIT 1 FOR UPDATE SKIP LOCKED",
+            )
+            .bind(format)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((id, user, abandoned, attempts)) = candidate else {
+                return Ok(None);
+            };
+            if attempts >= max_attempts {
+                sqlx::query(
+                    "UPDATE exports SET status='failed',error_code='ATTEMPTS_EXHAUSTED',
+                     title=NULL,snapshot=NULL,version=NULL,lease_id=NULL,lease_until=NULL,object_key=NULL
+                     WHERE id=$1",
+                )
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+                release_export_resources_tx(&mut tx, user, vec![(id, abandoned)], recheck).await?;
+                tx.commit().await?;
+                continue;
+            }
+            break (tx, id, user, abandoned);
+        };
+
+        if let Some(key) = abandoned {
+            enqueue_deletion_tx(
+                &mut tx,
+                user,
+                &key,
+                DeletionKind::DeleteObject,
+                None,
+                None,
+                Some(recheck),
+            )
+            .await?;
+        }
+        let lease = Uuid::now_v7();
+        let key = format!("exports/{user}/{id}/{lease}");
+        let row = sqlx::query(
+            "UPDATE exports SET status='running', lease_id=$2, object_key=$3, attempts=attempts+1,
+             lease_until=LEAST(deadline, clock_timestamp()+make_interval(secs=>$4))
+             WHERE id=$1 RETURNING title,version,snapshot,attempts",
+        )
+        .bind(id)
+        .bind(lease)
+        .bind(&key)
+        .bind(secs as f64)
+        .fetch_one(&mut *tx)
+        .await?;
+        let pins = sqlx::query_as::<_, (Vec<u8>, String)>(
+            "SELECT hash,object_key FROM export_asset_pins WHERE export_id=$1",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .map(|(h, k)| Ok((parse_hash_bytes(&h)?, k)))
+        .collect::<ApiResult<_>>()?;
+        let task = ExportAttempt {
+            id,
+            user,
+            lease,
+            key,
+            title: row.try_get("title")?,
+            version: parse_wire_version(row.try_get("version")?)?,
+            snapshot: row.try_get("snapshot")?,
+            attempts: row.try_get("attempts")?,
+            pins,
+        };
+        tx.commit().await?;
+        Ok(Some(task))
+    }
+
+    pub(crate) async fn renew_export(&self, task: &ExportAttempt, secs: i64) -> ApiResult<bool> {
+        let result = sqlx::query(
+            "WITH locked AS (SELECT id, LEAST(lease_until,deadline) AS valid_until FROM exports
+             WHERE id=$1 AND lease_id=$2 AND status='running' FOR UPDATE)
+            UPDATE exports e
+            SET lease_until=LEAST(deadline,clock_timestamp()+make_interval(secs=>$3))
+            FROM locked WHERE e.id=locked.id AND locked.valid_until>clock_timestamp()",
+        )
+        .bind(task.id)
+        .bind(task.lease)
+        .bind(secs as f64)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(crate) async fn finish_export(
+        &self,
+        task: &ExportAttempt,
+        result: ExportResult,
+        recheck: i64,
+    ) -> ApiResult<()> {
+        let mut tx = self.pool.begin().await?;
+        lock_user_shared(&mut tx, task.user).await?;
+        // Check the clock only after acquiring both locks. A purge or takeover may
+        // have completed while this worker was waiting for either one.
+        let limit: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT LEAST(lease_until,deadline) FROM exports
+            WHERE id=$1 AND status='running' AND lease_id=$2 FOR UPDATE",
+        )
+        .bind(task.id)
+        .bind(task.lease)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let now = database_time(&mut tx).await?;
+        if limit.is_none_or(|until| until <= now) {
+            // A slow PUT or multipart completion may outlive even the final
+            // deletion recheck. Each lease writes a distinct, never reused key.
+            if matches!(result, ExportResult::Published { .. }) {
+                enqueue_deletion_tx(
+                    &mut tx,
+                    task.user,
+                    &task.key,
+                    DeletionKind::DeleteObject,
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+                tx.commit().await?;
+            }
+            return Ok(());
+        }
+        let mut discard = None;
+        match result {
+            ExportResult::Published { size, hash } => {
+                sqlx::query(
+                    "UPDATE exports SET status='completed', title=NULL, version=NULL,
+                     snapshot=NULL, lease_id=NULL, lease_until=NULL,
+                     size_bytes=$2, sha256=$3, expires_at=$4 WHERE id=$1",
+                )
+                .bind(task.id)
+                .bind(size)
+                .bind(hash.as_bytes().as_slice())
+                .bind(now + Duration::days(1))
+                .execute(&mut *tx)
+                .await?;
+            }
+            ExportResult::Failed(code) => {
+                sqlx::query(
+                    "UPDATE exports SET status='failed',error_code=$2,
+                     title=NULL, version=NULL, snapshot=NULL,
+                    lease_id=NULL,lease_until=NULL,object_key=NULL WHERE id=$1",
+                )
+                .bind(task.id)
+                .bind(code)
+                .execute(&mut *tx)
+                .await?;
+                discard = Some(task.key.clone());
+            }
+            ExportResult::Retry => {
+                sqlx::query(
+                    "UPDATE exports SET status='queued',lease_id=NULL,lease_until=NULL,
+                    object_key=NULL,retry_at=$2 WHERE id=$1",
+                )
+                .bind(task.id)
+                .bind(now + Duration::seconds(1 << task.attempts.min(6)))
+                .execute(&mut *tx)
+                .await?;
+                enqueue_deletion_tx(
+                    &mut tx,
+                    task.user,
+                    &task.key,
+                    DeletionKind::DeleteObject,
+                    None,
+                    None,
+                    Some(recheck),
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(());
+            }
+        }
+        release_export_resources_tx(&mut tx, task.user, vec![(task.id, discard)], recheck).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+pub(crate) struct Download {
+    pub key: String,
+    pub size: u64,
+    pub hash: AssetHash,
+    pub format: ExportFormat,
+    pub expires: DateTime<Utc>,
+    pub now: DateTime<Utc>,
+}
+
+impl PgStore {
+    pub(crate) async fn export_download(&self, user: Uuid, id: Uuid) -> ApiResult<Download> {
+        let row = sqlx::query(
+            "SELECT e.status,e.format,e.object_key,e.sha256,e.size_bytes,e.expires_at,
+            r.purged_at IS NOT NULL AS purged,clock_timestamp() AS now FROM exports e
+            JOIN replicas r USING(user_id,doc_id) WHERE e.user_id=$1 AND e.id=$2",
+        )
+        .bind(user)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+        match row.try_get::<&str, _>("status")? {
+            "cancelled" => return Err(ApiError::ExportUnavailable),
+            _ if row.try_get("purged")? => return Err(ApiError::ExportUnavailable),
+            "completed" => (),
+            _ => return Err(ApiError::ExportNotReady),
+        }
+        Ok(Download {
+            key: row
+                .try_get::<Option<_>, _>("object_key")?
+                .ok_or(ApiError::ExportUnavailable)?,
+            size: row.try_get::<i64, _>("size_bytes")? as u64,
+            hash: parse_hash_bytes(row.try_get("sha256")?)?,
+            format: row.try_get("format")?,
+            expires: row.try_get("expires_at")?,
+            now: row.try_get("now")?,
+        })
+    }
 }

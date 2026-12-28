@@ -459,7 +459,8 @@ impl PgStore {
                    AND s3_upload_id = $2 \
                    AND status IN ('uploading', 'completing') \
                    AND expires_at > clock_timestamp() \
-             )",
+             ) OR EXISTS(SELECT 1 FROM exports WHERE object_key=$1 AND status='running' \
+                 AND lease_until > clock_timestamp() AND deadline > clock_timestamp())",
         )
         .bind(object_key)
         .bind(s3_upload_id)

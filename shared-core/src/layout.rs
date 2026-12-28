@@ -155,6 +155,13 @@ impl NoteDoc {
     }
 }
 
+pub(crate) fn sheets(unit: &LoroMap, layout: &Layout, with_ink: bool) -> Result<Vec<Page>> {
+    groups(unit)?
+        .into_iter()
+        .map(|(i, g)| page(&g, i, layout, with_ink))
+        .collect()
+}
+
 type WritingTarget = (Vec<LoroMap>, Option<(u32, Layout)>);
 
 impl NoteDoc {
@@ -164,10 +171,7 @@ impl NoteDoc {
         let Some(layout) = publication(&unit)? else {
             return Ok(vec![]);
         };
-        groups(&unit)?
-            .into_iter()
-            .map(|(i, g)| page(&g, i, &layout, with_ink))
-            .collect()
+        sheets(&unit, &layout, with_ink)
     }
     /// Decode only the cover ink for an on-screen deleted item. Hidden creation
     /// markers are not deletions, even when another replica also deleted it.

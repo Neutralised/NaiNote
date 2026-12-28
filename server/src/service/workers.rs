@@ -21,7 +21,7 @@ use crate::service::AppState;
 use crate::store::{ClaimedDeletionTask, ClaimedUploadTask, DeletionKind};
 
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
-const MAX_TASK_ATTEMPTS: i32 = 5;
+pub(super) const MAX_TASK_ATTEMPTS: i32 = 5;
 
 pub fn spawn_background_workers(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
     let u_state = Arc::clone(&state);
@@ -520,40 +520,42 @@ async fn process_one_deletion_task(state: &Arc<AppState>) -> bool {
 async fn sweep_stale_multipart_uploads(state: &Arc<AppState>, now: DateTime<Utc>) {
     let cutoff = now - ChronoDuration::seconds(state.config.orphan_grace_secs.max(0));
 
-    match state.objects.list_multipart_uploads("assets/").await {
-        Ok(uploads) => {
-            for entry in uploads {
-                if entry.initiated.is_some_and(|initiated| initiated > cutoff) {
-                    continue;
-                }
-                match state
-                    .store
-                    .is_active_multipart_upload(&entry.key, &entry.upload_id)
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        if let Err(err) = state
-                            .objects
-                            .abort_multipart_upload(&entry.key, &entry.upload_id)
-                            .await
-                        {
-                            tracing::warn!(
-                                error = %err,
-                                key = %entry.key,
-                                upload_id = %entry.upload_id,
-                                "failed to abort orphaned S3 multipart upload"
-                            );
-                        }
+    for prefix in ["assets/", "exports/"] {
+        match state.objects.list_multipart_uploads(prefix).await {
+            Ok(uploads) => {
+                for entry in uploads {
+                    if entry.initiated.is_some_and(|initiated| initiated > cutoff) {
+                        continue;
                     }
-                    Err(err) => {
-                        tracing::error!(error = %err, "failed to verify multipart upload liveness");
+                    match state
+                        .store
+                        .is_active_multipart_upload(&entry.key, &entry.upload_id)
+                        .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if let Err(err) = state
+                                .objects
+                                .abort_multipart_upload(&entry.key, &entry.upload_id)
+                                .await
+                            {
+                                tracing::warn!(
+                                    error = %err,
+                                    key = %entry.key,
+                                    upload_id = %entry.upload_id,
+                                    "failed to abort orphaned S3 multipart upload"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!(error = %err, "failed to verify multipart upload liveness");
+                        }
                     }
                 }
             }
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "S3 ListMultipartUploads sweep failed");
+            Err(err) => {
+                tracing::warn!(error = %err, "S3 ListMultipartUploads sweep failed");
+            }
         }
     }
 }

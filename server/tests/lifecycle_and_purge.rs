@@ -127,7 +127,14 @@ async fn asset_protection_unused_release_auto_gc_and_concurrent_idempotency() {
             app.push_bytes(&token, &path, &note.updates_since(&before_delete).unwrap())
                 .await;
 
-            tokio::time::sleep(Duration::from_millis(2200)).await;
+            // Upload protection starts on the database clock, while maintenance
+            // and the unused-assets endpoint compare it with the host clock.
+            let until: chrono::DateTime<Utc> =
+                sqlx::query_scalar("SELECT max(protected_until) FROM assets")
+                    .fetch_one(app.state.store.pool())
+                    .await
+                    .unwrap();
+            wait_until(Duration::from_secs(10), || async { Utc::now() >= until }).await;
 
             run_maintenance_cycle(&app.state, Utc::now()).await;
 

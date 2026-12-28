@@ -154,7 +154,19 @@ async fn expiring_a_completed_export_removes_only_the_file_and_keeps_its_metadat
         .fetch_one(store.pool())
         .await
         .unwrap();
+        assert_error(
+            file(&app, &token, job).await,
+            StatusCode::GONE,
+            "EXPORT_UNAVAILABLE",
+        )
+        .await;
         store.run_periodic_maintenance(Utc::now(), 1).await.unwrap();
+        assert_error(
+            file(&app, &token, job).await,
+            StatusCode::GONE,
+            "EXPORT_UNAVAILABLE",
+        )
+        .await;
         assert!(!store.is_protected_object_key(&key).await.unwrap());
         common::wait_until(std::time::Duration::from_secs(5), || async {
             app.s3.head_object(&key).await.unwrap().is_none()
@@ -519,6 +531,7 @@ async fn an_export_blocks_release_until_purge_cancels_it_and_deletes_its_output(
     let mut config = common::default_test_config();
     // Purge starts a new protection period when it removes the last reference.
     config.asset_protection_secs = 0;
+    config.max_concurrent_cpu_jobs = 1;
     common::run_test_with_config(config, |app| async move {
         let PinnedPage {
             user,
@@ -551,9 +564,29 @@ async fn an_export_blocks_release_until_purge_cancels_it_and_deletes_its_output(
             .unwrap();
         assert_error(release, StatusCode::CONFLICT, "VERSION_CHANGED").await;
 
+        let gate = Arc::new(RenderGate::default());
+        let worker = tokio::spawn({
+            let state = app.state.clone();
+            let stub = Stub {
+                hash,
+                pause: Some(gate.clone()),
+                output: b"cancelled",
+            };
+            async move { run_export_once(&state, &stub).await.unwrap() }
+        });
+        wait_status(&app, &token, job, "running").await;
+        // Park the renderer in an async wait. Foreground sync and purge must
+        // still be able to acquire the only CPU slot.
+        tokio::time::timeout(Duration::from_secs(5), gate.waiting.notified())
+            .await
+            .unwrap();
         // Another attempt has produced an object, but has not published it yet.
         let second = json!({"requestId":"other", "format":"pdf", "version":hidden_version});
-        let running = accepted(submit(&app, &token, id, &second).await).await;
+        let response =
+            tokio::time::timeout(Duration::from_secs(5), submit(&app, &token, id, &second))
+                .await
+                .expect("async rendering blocked foreground snapshot creation");
+        let running = accepted(response).await;
         let key = format!("exports/{user}/{running}/{}", Uuid::now_v7());
         sqlx::query("UPDATE exports SET status = 'running', object_key = $2 WHERE id = $1")
             .bind(running)
@@ -598,6 +631,8 @@ async fn an_export_blocks_release_until_purge_cancels_it_and_deletes_its_output(
             .await
             .unwrap();
         assert_eq!(purge.status(), StatusCode::OK);
+        gate.resume.notify_one();
+        assert!(worker.await.unwrap());
         for cancelled in [job, running] {
             let result = status(&app, &token, cancelled)
                 .await
@@ -605,6 +640,12 @@ async fn an_export_blocks_release_until_purge_cancels_it_and_deletes_its_output(
                 .await
                 .unwrap();
             assert_eq!(result["status"], "cancelled");
+            assert_error(
+                file(&app, &token, cancelled).await,
+                StatusCode::GONE,
+                "EXPORT_UNAVAILABLE",
+            )
+            .await;
         }
         assert_eq!(accepted(submit(&app, &token, id, &body).await).await, job);
         let fresh = json!({"requestId":"after-purge","version":hidden_version,"format":"pdf"});
@@ -807,6 +848,559 @@ async fn purge_during_snapshot_preparation_reports_the_final_version() {
         });
         let error = assert_error(response, StatusCode::GONE, "DOC_PURGED").await;
         assert_eq!(error["finalVersion"], json!(version));
+    })
+    .await;
+}
+
+use server::service::exports::{
+    Exporter, FrozenNote, RenderError, run_export_once, run_export_worker,
+};
+use server::store::ExportFormat;
+use std::{sync::Arc, time::Duration};
+use tokio::sync::Notify;
+
+#[derive(Default)]
+struct RenderGate {
+    waiting: Notify,
+    resume: Notify,
+}
+
+async fn file(app: &TestApp, token: &str, job: Uuid) -> Response {
+    app.client
+        .get(format!("{}/exports/{job}/file", app.base_url))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+}
+
+struct Stub {
+    hash: AssetHash,
+    pause: Option<Arc<RenderGate>>,
+    output: &'static [u8],
+}
+
+#[async_trait::async_trait]
+impl Exporter for Stub {
+    fn format(&self) -> ExportFormat {
+        ExportFormat::Pdf
+    }
+    async fn render(&self, input: FrozenNote) -> Result<std::fs::File, RenderError> {
+        assert_eq!(input.title, "采样定理");
+        assert_eq!(
+            input.version,
+            shared_core::WireVersion::from_vv(&input.note.version()).unwrap()
+        );
+        assert!(input.note.assets()[&self.hash].required);
+        assert_eq!(
+            &input.original(self.hash).await?[..],
+            common::reference_pdf_bytes()
+        );
+        if let Some(gate) = &self.pause {
+            gate.waiting.notify_one();
+            gate.resume.notified().await;
+        }
+        let output = self.output;
+        input
+            .render_blocking(move |_| {
+                let mut out = tempfile::tempfile()?;
+                std::io::Write::write_all(&mut out, output)?;
+                Ok(out)
+            })
+            .await
+    }
+}
+
+async fn wait_status(app: &TestApp, token: &str, job: Uuid, expected: &str) {
+    common::wait_until(Duration::from_secs(8), || async {
+        status(app, token, job).await.json::<Value>().await.unwrap()["status"] == expected
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn reclaimed_export_publishes_only_the_new_attempt_and_signs_the_pinned_output() {
+    run_test(|app| async move {
+        let PinnedPage {
+            user,
+            token,
+            job,
+            hash,
+            ..
+        } = hide_after_enqueue(&app).await;
+        let (_, other) = account(&app, "outsider@example.com").await;
+        assert_error(
+            file(&app, &token, job).await,
+            StatusCode::CONFLICT,
+            "EXPORT_NOT_READY",
+        )
+        .await;
+        // Hold publication at the account lock, after the real S3 write.
+        let mut lock = app.state.store.pool().begin().await.unwrap();
+        sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
+            .bind(user)
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let renderer = Stub {
+            hash,
+            pause: None,
+            output: b"stale",
+        };
+        let state = app.state.clone();
+        let old = tokio::spawn(async move { run_export_once(&state, &renderer).await.unwrap() });
+        wait_status(&app, &token, job, "running").await;
+        let key: String = sqlx::query_scalar("SELECT object_key FROM exports WHERE id=$1")
+            .bind(job)
+            .fetch_one(app.state.store.pool())
+            .await
+            .unwrap();
+        common::wait_until(Duration::from_secs(5), || async {
+            app.s3.head_object(&key).await.unwrap().is_some()
+        })
+        .await;
+        sqlx::query("UPDATE exports SET lease_until='epoch' WHERE id=$1")
+            .bind(job)
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        lock.commit().await.unwrap();
+        assert!(old.await.unwrap());
+        assert_error(
+            file(&app, &token, job).await,
+            StatusCode::CONFLICT,
+            "EXPORT_NOT_READY",
+        )
+        .await;
+        let renderer = Stub {
+            hash,
+            pause: None,
+            output: b"published",
+        };
+        assert!(run_export_once(&app.state, &renderer).await.unwrap());
+        wait_status(&app, &token, job, "completed").await;
+
+        common::wait_until(Duration::from_secs(5), || async {
+            app.s3.head_object(&key).await.unwrap().is_none()
+        })
+        .await;
+        assert_error(
+            file(&app, &other, job).await,
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+        )
+        .await;
+        let until: chrono::DateTime<Utc> = sqlx::query_scalar(
+            "UPDATE exports SET expires_at=clock_timestamp()+interval '30 seconds'
+             WHERE id=$1 RETURNING expires_at",
+        )
+        .bind(job)
+        .fetch_one(app.state.store.pool())
+        .await
+        .unwrap();
+        let result = file(&app, &token, job)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert!(result["expiresAt"].as_i64().unwrap() <= until.timestamp_millis());
+        let url = result["url"].as_str().unwrap();
+        assert!(!url.contains(&key));
+        let data = app
+            .client
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(&data[..], b"published");
+        assert_eq!(result["hash"], json!(AssetHash::digest(&data)));
+        assert_eq!(result["size"], data.len());
+        assert_eq!(result["mediaType"], "application/pdf");
+        assert_eq!(
+            app.state
+                .store
+                .list_unused_assets(user, Utc::now())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn interrupted_export_is_reclaimed_and_failed_render_releases_pins() {
+    let mut config = common::default_test_config();
+    config.worker_lease_secs = 1;
+    common::run_test_with_config(config, |app| async move {
+        let PinnedPage {
+            user,
+            token,
+            job,
+            hash,
+            ..
+        } = hide_after_enqueue(&app).await;
+        // A sequence advances even when the first renewal transaction rolls back.
+        sqlx::raw_sql(
+            "CREATE SEQUENCE renewals;
+            CREATE FUNCTION fail_first_renewal() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF nextval('renewals') = 1 THEN RAISE EXCEPTION 'transient renewal failure'; END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER fail_once BEFORE UPDATE OF lease_until ON exports
+            FOR EACH ROW WHEN (OLD.status='running' AND NEW.lease_id=OLD.lease_id)
+            EXECUTE FUNCTION fail_first_renewal()",
+        )
+        .execute(app.state.store.pool())
+        .await
+        .unwrap();
+        let first = tokio::spawn(run_export_worker(
+            app.state.clone(),
+            Stub {
+                hash,
+                pause: Some(Arc::new(RenderGate::default())),
+                output: b"interrupted",
+            },
+        ));
+        wait_status(&app, &token, job, "running").await;
+        // A second renderer cannot claim the job even after the initial lease expires.
+        let contender = Stub {
+            hash,
+            pause: None,
+            output: b"",
+        };
+        let initial_lease = Duration::from_secs(app.state.config.worker_lease_secs as u64);
+        tokio::time::sleep(initial_lease).await;
+        assert!(!run_export_once(&app.state, &contender).await.unwrap());
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        common::wait_until(Duration::from_secs(5), || async {
+            run_export_once(&app.state, &contender).await.unwrap()
+        })
+        .await;
+        wait_status(&app, &token, job, "failed").await;
+        assert_error(
+            file(&app, &token, job).await,
+            StatusCode::CONFLICT,
+            "EXPORT_NOT_READY",
+        )
+        .await;
+        assert_eq!(
+            app.state
+                .store
+                .list_unused_assets(user, Utc::now())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    })
+    .await;
+}
+
+struct LargeZip;
+#[async_trait::async_trait]
+impl Exporter for LargeZip {
+    fn format(&self) -> ExportFormat {
+        ExportFormat::MarkdownZip
+    }
+    async fn render(&self, input: FrozenNote) -> Result<std::fs::File, RenderError> {
+        input
+            .render_blocking(|_| {
+                let mut file = tempfile::tempfile()?;
+                std::io::Write::write_all(&mut file, b"first")?;
+                file.set_len(shared_core::DEFAULT_PART_SIZE + 17)?;
+                Ok(file)
+            })
+            .await
+    }
+}
+
+#[tokio::test]
+async fn only_matching_workers_claim_jobs_and_multipart_preserves_bytes() {
+    run_test(|app| async move {
+        let PinnedPage {
+            token,
+            id,
+            hidden_version,
+            job,
+            ..
+        } = hide_after_enqueue(&app).await;
+        assert!(!run_export_once(&app.state, &LargeZip).await.unwrap());
+        let body = json!({"requestId":"zip","version":hidden_version,"format":"markdown_zip"});
+        let zip = accepted(submit(&app, &token, id, &body).await).await;
+        assert!(run_export_once(&app.state, &LargeZip).await.unwrap());
+        wait_status(&app, &token, job, "queued").await;
+        let result = file(&app, &token, zip)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let bytes = app
+            .client
+            .get(result["url"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(bytes.len() as u64, shared_core::DEFAULT_PART_SIZE + 17);
+        assert_eq!(&bytes[..5], b"first");
+        assert!(bytes[5..].iter().all(|&b| b == 0));
+        assert_eq!(result["hash"], json!(AssetHash::digest(&bytes)));
+        assert_eq!(result["size"], bytes.len());
+        assert_eq!(result["mediaType"], "application/zip");
+    })
+    .await;
+}
+
+enum Failure {
+    Storage,
+    Unpinned,
+}
+#[async_trait::async_trait]
+impl Exporter for Failure {
+    fn format(&self) -> ExportFormat {
+        ExportFormat::Pdf
+    }
+    async fn render(&self, input: FrozenNote) -> Result<std::fs::File, RenderError> {
+        match self {
+            Self::Storage => {
+                Err(server::object_store::ObjectStoreError::Transient("busy".into()).into())
+            }
+            Self::Unpinned => {
+                input.original(AssetHash::digest(b"unrelated")).await?;
+                panic!("read unpinned original")
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn terminal_failures_release_originals_and_bound_attempts() {
+    for code in ["ATTEMPTS_EXHAUSTED", "STORAGE_ERROR", "INVALID_ORIGINAL"] {
+        run_test(move |app| async move {
+            let PinnedPage {
+                token,
+                user,
+                job,
+                id,
+                hidden_version,
+                ..
+            } = hide_after_enqueue(&app).await;
+            let pool = app.state.store.pool();
+            match code {
+                "ATTEMPTS_EXHAUSTED" => {
+                    let key = format!("exports/{user}/{job}/{}", Uuid::now_v7());
+                    app.s3
+                        .put_object(
+                            &key,
+                            common::reference_pdf_bytes().into(),
+                            "application/pdf",
+                        )
+                        .await
+                        .unwrap();
+                    sqlx::query(
+                        "UPDATE exports SET status='running', attempts=5,
+                         lease_until='epoch', object_key=$2 WHERE id=$1",
+                    )
+                    .bind(job)
+                    .bind(&key)
+                    .execute(pool)
+                    .await
+                    .unwrap();
+                    let second =
+                        json!({"requestId":"next","version":hidden_version,"format":"pdf"});
+                    let next = accepted(submit(&app, &token, id, &second).await).await;
+                    assert!(
+                        run_export_once(&app.state, &Failure::Unpinned)
+                            .await
+                            .unwrap()
+                    );
+                    wait_status(&app, &token, next, "failed").await;
+                    common::wait_until(Duration::from_secs(5), || async {
+                        app.s3.head_object(&key).await.unwrap().is_none()
+                    })
+                    .await;
+                }
+                "STORAGE_ERROR" => {
+                    assert!(
+                        run_export_once(&app.state, &Failure::Storage)
+                            .await
+                            .unwrap()
+                    );
+                    wait_status(&app, &token, job, "queued").await;
+                    assert!(
+                        !run_export_once(&app.state, &Failure::Storage)
+                            .await
+                            .unwrap()
+                    );
+                    assert!(
+                        app.state
+                            .store
+                            .list_unused_assets(user, Utc::now())
+                            .await
+                            .unwrap()
+                            .is_empty()
+                    );
+                    sqlx::query("UPDATE exports SET attempts=4,retry_at='epoch' WHERE id=$1")
+                        .bind(job)
+                        .execute(pool)
+                        .await
+                        .unwrap();
+                    assert!(
+                        run_export_once(&app.state, &Failure::Storage)
+                            .await
+                            .unwrap()
+                    );
+                }
+                _ => assert!(
+                    run_export_once(&app.state, &Failure::Unpinned)
+                        .await
+                        .unwrap()
+                ),
+            }
+            let info = status(&app, &token, job)
+                .await
+                .json::<Value>()
+                .await
+                .unwrap();
+            assert_eq!(info["status"], "failed");
+            assert_eq!(info["errorCode"], code);
+            assert_eq!(
+                app.state
+                    .store
+                    .list_unused_assets(user, Utc::now())
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn lost_lease_cleans_late_put_and_aborts_incomplete_multipart() {
+    use common::ExportWrite::*;
+    for step in [Put, Create, Part, Complete] {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let mut config = common::default_test_config();
+        config.worker_lease_secs = 1;
+        common::run_test_with_object_wrapper(
+            config,
+            move |s3| {
+                let mut gate = common::GatedObjectStore::new(s3);
+                Arc::get_mut(&mut gate).unwrap().pause_export = Some(step);
+                send.send(gate.clone()).ok().unwrap();
+                gate
+            },
+            move |app| async move {
+                verify_lost_upload(app, receive.await.unwrap(), step).await;
+            },
+        )
+        .await;
+    }
+}
+
+async fn verify_lost_upload(
+    app: Arc<TestApp>,
+    gate: Arc<common::GatedObjectStore>,
+    step: common::ExportWrite,
+) {
+    let multipart = step != common::ExportWrite::Put;
+    let PinnedPage {
+        token,
+        hash,
+        job,
+        id,
+        hidden_version,
+        ..
+    } = hide_after_enqueue(&app).await;
+    let job = if multipart {
+        let body = json!({"requestId":"zip","format":"markdown_zip","version":hidden_version});
+        accepted(submit(&app, &token, id, &body).await).await
+    } else {
+        job
+    };
+    let worker = tokio::spawn({
+        let state = app.state.clone();
+        async move {
+            if multipart {
+                run_export_once(&state, &LargeZip).await.unwrap()
+            } else {
+                run_export_once(
+                    &state,
+                    &Stub {
+                        hash,
+                        pause: None,
+                        output: b"late",
+                    },
+                )
+                .await
+                .unwrap()
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.entered_export.notified())
+        .await
+        .unwrap();
+    let store = &app.state.store;
+    let key: String =
+        sqlx::query_scalar("UPDATE exports SET deadline='epoch' WHERE id=$1 RETURNING object_key")
+            .bind(job)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    store.run_periodic_maintenance(Utc::now(), 1).await.unwrap();
+    common::wait_until(Duration::from_secs(6), || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM storage_deletions WHERE object_key=$1 AND status='done')",
+        )
+        .bind(&key)
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+    })
+    .await;
+    gate.release_export.notify_one();
+    assert!(worker.await.unwrap());
+    wait_status(&app, &token, job, "failed").await;
+    if multipart {
+        assert!(
+            app.s3
+                .list_multipart_uploads(&key)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        gate.export_written
+            .load(std::sync::atomic::Ordering::Acquire),
+        matches!(
+            step,
+            common::ExportWrite::Put | common::ExportWrite::Complete
+        ),
+        "{step:?}"
+    );
+    common::wait_until(Duration::from_secs(5), || async {
+        app.s3.head_object(&key).await.unwrap().is_none()
     })
     .await;
 }

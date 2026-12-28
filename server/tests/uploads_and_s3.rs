@@ -7,12 +7,12 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::Utc;
+use common::GatedObjectStore;
 use common::{
     TestApp, build_many_pages_pdf, default_test_config, fixture_large_icc_jpeg_bytes,
     fixture_large_webp_bytes, fixture_png_bytes, replace_db_name, run_test, run_test_with_config,
@@ -21,15 +21,13 @@ use common::{
 use reqwest::StatusCode;
 use serde_json::{Value as JsonValue, json};
 use server::object_store::{
-    BUCKET_OWNER_SENTINEL_KEY, MultipartUploadEntry, ObjectHead, ObjectStore, ObjectStoreError,
-    S3ObjectStore, VerifiedObjectStream,
+    BUCKET_OWNER_SENTINEL_KEY, ObjectStore, ObjectStoreError, S3ObjectStore,
 };
 use server::service::ServerConfig;
 use server::service::workers::run_maintenance_cycle;
 use server::store::{AcquirePartLeaseParams, PartLeaseOutcome, PgStore};
 use shared_core::{AssetHash, ContentDigest, MediaType, NoteDoc, PageKind, Uuid, VersionVector};
 use sqlx::postgres::PgPoolOptions;
-use tokio::sync::Notify;
 
 #[tokio::test]
 async fn multipart_resume_6600_page_pdf_real_webp_large_icc_jpeg_and_range_download() {
@@ -828,112 +826,6 @@ async fn bucket_owner_sentinel_prevents_switched_empty_database_from_deleting_du
     .await;
 }
 
-/// Pause verification or inject a single transient read error against a real S3 bucket.
-struct GatedObjectStore {
-    inner: Arc<S3ObjectStore>,
-    fail_next_verification: AtomicBool,
-    pause_verification: AtomicBool,
-    entered_verification: Notify,
-    release_verification: Notify,
-}
-
-impl GatedObjectStore {
-    fn new(inner: Arc<S3ObjectStore>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            fail_next_verification: AtomicBool::new(false),
-            pause_verification: AtomicBool::new(false),
-            entered_verification: Notify::new(),
-            release_verification: Notify::new(),
-        })
-    }
-}
-
-#[async_trait]
-impl ObjectStore for GatedObjectStore {
-    async fn put_object(
-        &self,
-        key: &str,
-        body: Bytes,
-        content_type: &str,
-    ) -> Result<String, ObjectStoreError> {
-        self.inner.put_object(key, body, content_type).await
-    }
-
-    async fn create_multipart_upload(
-        &self,
-        key: &str,
-        content_type: &str,
-    ) -> Result<String, ObjectStoreError> {
-        self.inner.create_multipart_upload(key, content_type).await
-    }
-
-    async fn upload_part(
-        &self,
-        key: &str,
-        upload_id: &str,
-        part_number: u32,
-        body: Bytes,
-    ) -> Result<String, ObjectStoreError> {
-        self.inner
-            .upload_part(key, upload_id, part_number, body)
-            .await
-    }
-
-    async fn complete_multipart_upload(
-        &self,
-        key: &str,
-        upload_id: &str,
-        parts: &[(u32, String)],
-    ) -> Result<String, ObjectStoreError> {
-        self.inner
-            .complete_multipart_upload(key, upload_id, parts)
-            .await
-    }
-
-    async fn abort_multipart_upload(
-        &self,
-        key: &str,
-        upload_id: &str,
-    ) -> Result<(), ObjectStoreError> {
-        self.inner.abort_multipart_upload(key, upload_id).await
-    }
-
-    async fn head_object(&self, key: &str) -> Result<Option<ObjectHead>, ObjectStoreError> {
-        self.inner.head_object(key).await
-    }
-
-    async fn stream_for_verification(
-        &self,
-        key: &str,
-    ) -> Result<VerifiedObjectStream, ObjectStoreError> {
-        if self.fail_next_verification.swap(false, Ordering::AcqRel) {
-            return Err(ObjectStoreError::Transient("interrupted GetObject".into()));
-        }
-        let res = self.inner.stream_for_verification(key).await;
-        if self.pause_verification.load(Ordering::Acquire) {
-            self.entered_verification.notify_waiters();
-            self.release_verification.notified().await;
-        }
-        res
-    }
-
-    async fn delete_object(&self, key: &str) -> Result<(), ObjectStoreError> {
-        self.inner.delete_object(key).await
-    }
-
-    async fn presign_get(&self, key: &str, ttl_secs: u64) -> Result<String, ObjectStoreError> {
-        self.inner.presign_get(key, ttl_secs).await
-    }
-
-    async fn list_multipart_uploads(
-        &self,
-        prefix: &str,
-    ) -> Result<Vec<MultipartUploadEntry>, ObjectStoreError> {
-        self.inner.list_multipart_uploads(prefix).await
-    }
-}
-
 #[tokio::test]
 async fn verification_can_retry_after_the_last_multipart_completion_attempt() {
     use server::service::uploads::{CreateUploadRequest, create_upload};
@@ -1294,24 +1186,16 @@ async fn heartbeat_prevents_steal_verifying_cancel_works_expired_uploads_stop_an
                     .unwrap();
                 assert_eq!(quota_after["reservedBytes"], 0);
 
-                // Also verify low-frequency `ListMultipartUploads` orphan sweep still aborts untracked MPUs!
-                let orphan_mpu_key = format!("assets/{user_id}/orphan-mpu-{}", Uuid::now_v7());
-                app.s3
-                    .create_multipart_upload(&orphan_mpu_key, "application/pdf")
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    app.s3.list_multipart_uploads("assets/").await.unwrap().len(),
-                    1
-                );
-                run_maintenance_cycle(&app.state, Utc::now() + chrono::Duration::seconds(2)).await;
-                assert!(
-                    app.s3
-                        .list_multipart_uploads("assets/")
-                        .await
-                        .unwrap()
-                        .is_empty()
-                );
+                // The object store clock may be ahead of the test host.
+                for prefix in ["assets/", "exports/"] {
+                    let key = format!("{prefix}{user_id}/orphan-mpu-{}", Uuid::now_v7());
+                    app.s3.create_multipart_upload(&key, "application/pdf").await.unwrap();
+                    let uploads = app.s3.list_multipart_uploads(prefix).await.unwrap();
+                    assert_eq!(uploads.len(), 1);
+                    let initiated = uploads[0].initiated.unwrap();
+                    run_maintenance_cycle(&app.state, initiated).await;
+                    assert!(app.s3.list_multipart_uploads(prefix).await.unwrap().is_empty());
+                }
             }
         },
     )

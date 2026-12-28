@@ -64,6 +64,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Cloud exports
         .route("/docs/{doc_id}/exports", post(create_export_handler))
         .route("/exports/{job_id}", get(export_status_handler))
+        .route("/exports/{job_id}/file", get(export_file_handler))
         // Assets & Uploads
         .route("/assets/missing", post(missing_assets_handler))
         .route("/assets/unused", get(unused_assets_handler))
@@ -693,6 +694,18 @@ async fn create_export_handler(
     };
     let body = create_export(&state, auth.user_id, doc_id, req).await?;
     Ok((StatusCode::ACCEPTED, Json(body)).into_response())
+}
+
+async fn export_file_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let auth = require_auth(&state, &headers).await?;
+    Ok(Json(
+        crate::service::exports::download(&state, auth.user_id, parse_uuid_v7_param(&job_id)?)
+            .await?,
+    ))
 }
 
 async fn export_status_handler(

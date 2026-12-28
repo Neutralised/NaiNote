@@ -20,7 +20,8 @@ use reqwest::{Client, StatusCode};
 use serde_json::{Value as JsonValue, json};
 use server::http::build_router;
 use server::object_store::{
-    DEFAULT_S3_OPERATION_TIMEOUT_SECS, ObjectStore, S3Config, S3ObjectStore,
+    DEFAULT_S3_OPERATION_TIMEOUT_SECS, MultipartUploadEntry, ObjectHead, ObjectStore,
+    ObjectStoreError, S3Config, S3ObjectStore, VerifiedObjectStream,
 };
 use server::provision_user;
 use server::service::workers::spawn_background_workers;
@@ -30,7 +31,7 @@ use shared_core::{AssetHash, ContentDigest, MediaType, Uuid, WireVersion};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -554,4 +555,159 @@ pub fn build_many_pages_pdf(page_count: usize) -> Vec<u8> {
             .as_bytes(),
     );
     out
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ExportWrite {
+    Put,
+    Create,
+    Part,
+    Complete,
+}
+
+/// Gate real S3 requests so tests can advance the task lifecycle during I/O.
+pub struct GatedObjectStore {
+    pub pause_export: Option<ExportWrite>,
+    pub export_written: AtomicBool,
+    pub entered_export: Notify,
+    pub release_export: Notify,
+    inner: Arc<S3ObjectStore>,
+    pub fail_next_verification: AtomicBool,
+    pub pause_verification: AtomicBool,
+    pub entered_verification: Notify,
+    pub release_verification: Notify,
+}
+
+impl GatedObjectStore {
+    async fn pause_write(&self, key: &str, step: ExportWrite) {
+        if key.starts_with("exports/") && self.pause_export == Some(step) {
+            self.entered_export.notify_one();
+            self.release_export.notified().await;
+        }
+    }
+
+    pub fn new(inner: Arc<S3ObjectStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            pause_export: None,
+            export_written: AtomicBool::new(false),
+            entered_export: Notify::new(),
+            release_export: Notify::new(),
+            fail_next_verification: AtomicBool::new(false),
+            pause_verification: AtomicBool::new(false),
+            entered_verification: Notify::new(),
+            release_verification: Notify::new(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for GatedObjectStore {
+    async fn put_object(
+        &self,
+        key: &str,
+        body: Bytes,
+        content_type: &str,
+    ) -> Result<String, ObjectStoreError> {
+        self.pause_write(key, ExportWrite::Put).await;
+        let result = self.inner.put_object(key, body, content_type).await?;
+        if key.starts_with("exports/") {
+            self.export_written.store(true, Ordering::Release);
+        }
+        Ok(result)
+    }
+
+    async fn create_multipart_upload(
+        &self,
+        key: &str,
+        content_type: &str,
+    ) -> Result<String, ObjectStoreError> {
+        let id = self
+            .inner
+            .create_multipart_upload(key, content_type)
+            .await?;
+        self.pause_write(key, ExportWrite::Create).await;
+        Ok(id)
+    }
+
+    async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u32,
+        body: Bytes,
+    ) -> Result<String, ObjectStoreError> {
+        let etag = self
+            .inner
+            .upload_part(key, upload_id, part_number, body)
+            .await?;
+        if part_number == 1 {
+            self.pause_write(key, ExportWrite::Part).await;
+        }
+        Ok(etag)
+    }
+
+    async fn complete_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: &[(u32, String)],
+    ) -> Result<String, ObjectStoreError> {
+        self.pause_write(key, ExportWrite::Complete).await;
+        let result = self
+            .inner
+            .complete_multipart_upload(key, upload_id, parts)
+            .await?;
+        if key.starts_with("exports/") {
+            self.export_written.store(true, Ordering::Release);
+        }
+        Ok(result)
+    }
+
+    async fn abort_multipart_upload(
+        &self,
+        key: &str,
+        upload_id: &str,
+    ) -> Result<(), ObjectStoreError> {
+        self.inner.abort_multipart_upload(key, upload_id).await
+    }
+
+    async fn head_object(&self, key: &str) -> Result<Option<ObjectHead>, ObjectStoreError> {
+        self.inner.head_object(key).await
+    }
+
+    async fn stream_for_verification(
+        &self,
+        key: &str,
+    ) -> Result<VerifiedObjectStream, ObjectStoreError> {
+        if self.fail_next_verification.swap(false, Ordering::AcqRel) {
+            return Err(ObjectStoreError::Transient("interrupted GetObject".into()));
+        }
+        let res = self.inner.stream_for_verification(key).await;
+        if self.pause_verification.load(Ordering::Acquire) {
+            self.entered_verification.notify_waiters();
+            self.release_verification.notified().await;
+        }
+        res
+    }
+
+    async fn delete_object(&self, key: &str) -> Result<(), ObjectStoreError> {
+        self.inner.delete_object(key).await
+    }
+
+    async fn presign_get(
+        &self,
+        key: &str,
+        start: std::time::SystemTime,
+        ttl_secs: u64,
+    ) -> Result<String, ObjectStoreError> {
+        self.inner.presign_get(key, start, ttl_secs).await
+    }
+
+    async fn list_multipart_uploads(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<MultipartUploadEntry>, ObjectStoreError> {
+        self.inner.list_multipart_uploads(prefix).await
+    }
 }

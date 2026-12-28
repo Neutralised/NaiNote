@@ -36,6 +36,8 @@ pub struct Block {
     pub continuation: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ink: Vec<Trace>,
+    #[serde(skip)]
+    pub ink_layout: Option<(f64, crate::Paper)>,
 }
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Trace {
@@ -335,6 +337,7 @@ impl Projected {
                 continuation: None,
                 spans: vec![],
                 ink: vec![],
+                ink_layout: None,
             },
             marker: pos,
             ranges: vec![],
@@ -447,6 +450,10 @@ fn project(unit: &LoroMap, include_ink: bool) -> Result<Vec<Projected>> {
                             b.style = json!({"source":fields["source"].to_json_value(),"widthRatio":fields["widthRatio"].to_json_value()});
                         }
                         "inkBlock" => {
+                            b.ink_layout = Some((
+                                schema::number(&fields["height"])?,
+                                crate::Paper::parse(&fields["template"])?,
+                            ));
                             if include_ink {
                                 b.ink = schema::block_strokes(&m)?
                                     .into_iter()
@@ -628,20 +635,24 @@ impl NoteReplica {
                 if only.is_some_and(|wanted| wanted != id) {
                     continue;
                 }
-                let blocks: Vec<_> = project(&unit, true)?.into_iter().map(|p| p.block).collect();
-                sections.push(Section {
-                    standalone: unit.get("role").is_some(),
-                    source_hash: fingerprint(&blocks)?,
-                    layout: crate::layout::publication(&unit)?,
-                    id,
-                    deleted,
-                    blocks,
-                });
+                sections.push(project_section(&unit, id, deleted)?);
             }
         }
         Ok(sections)
     }
 }
+pub(crate) fn project_section(unit: &LoroMap, id: Uuid, deleted: bool) -> Result<Section> {
+    let blocks: Vec<_> = project(unit, true)?.into_iter().map(|p| p.block).collect();
+    Ok(Section {
+        standalone: unit.get("role").is_some(),
+        source_hash: fingerprint(&blocks)?,
+        layout: crate::layout::publication(unit)?,
+        id,
+        deleted,
+        blocks,
+    })
+}
+
 fn boundary(text: &str, offset: usize) -> Result<usize> {
     let (mut u, mut chars) = (0, 0);
     for g in text.graphemes(true) {

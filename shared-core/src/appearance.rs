@@ -1,8 +1,9 @@
 //! Saved PDF annotation appearances in source-page order, before page rotation.
 use crate::{Error, Result, media::open_pdf};
+pub use hayro_syntax::{PdfData, object::ObjectIdentifier};
 use hayro_syntax::{
-    PdfData,
-    object::{Array, Dict, Name, Object, ObjectIdentifier, Stream},
+    object::{Array, Dict, MaybeRef, Name, Object, Stream},
+    xref::XRef,
 };
 use std::collections::BTreeMap;
 
@@ -34,20 +35,29 @@ pub fn page_appearances(
             .ok_or(Error::Invalid("PDF page index"))?;
         result
             .entry(index)
-            .or_insert_with(|| appearances(page.raw()));
+            .or_insert_with(|| appearances(pdf.xref(), page.raw()));
     }
     Ok(result)
 }
 
-fn appearances(page: &Dict<'_>) -> PageAppearances {
+fn appearances<'a>(xref: &'a XRef, page: &Dict<'a>) -> PageAppearances {
     let mut result = PageAppearances::default();
     let Some(annots) = page.get::<Array<'_>>(b"Annots") else {
         return result;
     };
-    for obj in annots.iter::<Object<'_>>() {
-        let Object::Dict(annot) = obj else {
-            result.missing = true;
-            continue;
+    // A dangling reference is a PDF null, not the end of the array.
+    for entry in annots.raw_iter() {
+        let obj = match entry {
+            MaybeRef::Ref(r) => xref.get::<Object<'_>>(r.into()),
+            MaybeRef::NotRef(obj) => Some(obj),
+        };
+        let annot = match obj {
+            None | Some(Object::Null(_)) => continue,
+            Some(Object::Dict(dict)) => dict,
+            Some(_) => {
+                result.missing = true;
+                continue;
+            }
         };
         const INVISIBLE_OR_HIDDEN_OR_NO_VIEW: i32 = 1 | 2 | 32;
         if annot.get::<i32>(b"F").unwrap_or(0) & INVISIBLE_OR_HIDDEN_OR_NO_VIEW != 0 {
@@ -69,12 +79,13 @@ fn appearances(page: &Dict<'_>) -> PageAppearances {
     result
 }
 fn numbers<const N: usize>(dict: &Dict<'_>, key: &[u8]) -> Option<[f64; N]> {
-    let mut iter = dict.get::<Array<'_>>(key)?.iter::<f64>();
+    let array = dict.get::<Array<'_>>(key)?;
+    let mut iter = array.iter::<f64>();
     let mut result = [0.; N];
     for value in &mut result {
         *value = iter.next().filter(|v| v.is_finite())?;
     }
-    iter.next().is_none().then_some(result)
+    array.raw_iter().nth(N).is_none().then_some(result)
 }
 
 // A valid empty appearance (e.g. an unchecked widget) paints nothing.

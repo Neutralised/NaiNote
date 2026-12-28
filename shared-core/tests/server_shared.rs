@@ -762,8 +762,7 @@ fn export_outline_preserves_visible_order_and_groups_only_surviving_descendants(
 
 #[test]
 fn export_appearances_select_states_and_place_sheared_forms() -> Result<()> {
-    use hayro_syntax::object::ObjectIdentifier;
-    use shared_core::appearance::{Placement, page_appearances};
+    use shared_core::appearance::{ObjectIdentifier, Placement, page_appearances};
     let sample = include_bytes!("../../docs/assets/pdf_reference.pdf");
     let pages = page_appearances(sample.to_vec(), [0, 1])?;
     assert!(pages[&0].paints.is_empty() && !pages[&0].missing);
@@ -798,5 +797,33 @@ fn export_appearances_select_states_and_place_sheared_forms() -> Result<()> {
     assert!(off[&0].paints.is_empty() && !off[&0].missing);
     let unknown = page_appearances(fixture("Unknown"), [0])?;
     assert!(unknown[&0].paints.is_empty() && unknown[&0].missing);
+    Ok(())
+}
+
+#[test]
+fn export_appearances_skip_null_entries_but_reject_malformed_geometry() -> Result<()> {
+    use shared_core::appearance::page_appearances;
+    let inspect = |entries: &str| {
+        let data = assemble_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [{entries} 4 0 R] >>"),
+            "<< /Subtype /Stamp /Rect [0 0 10 10] /AP << /N 5 0 R >> >>".into(),
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length 3 >>\nstream\nq Q\nendstream".into(),
+        ], "");
+        page_appearances(data, [0])
+    };
+    for (entries, missing) in [
+        ("99 0 R null", false),
+        ("/BadEntry", true),
+        (
+            "<< /Subtype /Stamp /Rect [0 0 10 10 /Extra] /AP << /N 5 0 R >> >>",
+            true,
+        ),
+    ] {
+        let pages = inspect(entries)?;
+        assert_eq!(pages[&0].paints.len(), 1, "{entries}");
+        assert_eq!(pages[&0].missing, missing, "{entries}");
+    }
     Ok(())
 }

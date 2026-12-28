@@ -203,53 +203,52 @@ async fn upload(
     let objects = &state.objects;
     let part_size = shared_core::DEFAULT_PART_SIZE;
     let mut multipart = None;
-    if size > part_size {
-        if !state.store.renew_export(task, secs).await? {
-            return Ok(None);
-        }
-        // Even on lease loss we need the returned ID to abort the upload.
-        let create = objects.create_multipart_upload(key, format.media_type());
-        tokio::pin!(create);
-        tokio::select! {
-            id = &mut create => multipart = Some(id?),
-            () = &mut heartbeat => {
-                let id = create.await?;
-                objects.abort_multipart_upload(key, &id).await?;
+    let transfer = async {
+        if size > part_size {
+            if !state.store.renew_export(task, secs).await? {
                 return Ok(None);
             }
-        }
-    }
-    let prepare = async {
-        let mut hash = Sha256::new();
-        let mut parts = Vec::new();
-        let mut remaining = size;
-        let mut single = None;
-        while remaining > 0 {
-            let count = remaining.min(part_size);
-            let (next, digest, data) = run_cpu(state.cpu_permits.clone(), move || {
-                let mut data = vec![0; count as usize];
-                file.read_exact(&mut data)?;
-                hash.update(&data);
-                Ok((file, hash, bytes::Bytes::from(data)))
-            })
-            .await?;
-            file = next;
-            hash = digest;
-            remaining -= count;
-            if let Some(id) = &multipart {
-                let number = parts.len() as u32 + 1;
-                let etag = objects.upload_part(key, id, number, data).await?;
-                parts.push((number, etag));
-            } else {
-                single = Some(data);
+            // Even on lease loss we need the returned ID to abort the upload.
+            let create = objects.create_multipart_upload(key, format.media_type());
+            tokio::pin!(create);
+            tokio::select! {
+                id = &mut create => multipart = Some(id?),
+                () = &mut heartbeat => {
+                    multipart = create.await.ok();
+                    return Ok(None);
+                }
             }
         }
-        if !state.store.renew_export(task, secs).await? {
-            return Ok(None);
-        }
-        Ok::<_, RenderError>(Some((hash, parts, single)))
-    };
-    let transfer = async {
+        let prepare = async {
+            let mut hash = Sha256::new();
+            let mut parts = Vec::new();
+            let mut remaining = size;
+            let mut single = None;
+            while remaining > 0 {
+                let count = remaining.min(part_size);
+                let (next, digest, data) = run_cpu(state.cpu_permits.clone(), move || {
+                    let mut data = vec![0; count as usize];
+                    file.read_exact(&mut data)?;
+                    hash.update(&data);
+                    Ok((file, hash, bytes::Bytes::from(data)))
+                })
+                .await?;
+                file = next;
+                hash = digest;
+                remaining -= count;
+                if let Some(id) = &multipart {
+                    let number = parts.len() as u32 + 1;
+                    let etag = objects.upload_part(key, id, number, data).await?;
+                    parts.push((number, etag));
+                } else {
+                    single = Some(data);
+                }
+            }
+            if !state.store.renew_export(task, secs).await? {
+                return Ok(None);
+            }
+            Ok::<_, RenderError>(Some((hash, parts, single)))
+        };
         let prepared = tokio::select! {
             result = prepare => result?,
             () = &mut heartbeat => return Ok(None),

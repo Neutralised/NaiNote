@@ -1722,7 +1722,7 @@ test('IME backspace demotes a list, pasted lines remain literal',async({page})=>
     el.dispatchEvent(new ClipboardEvent('paste',{bubbles:true,cancelable:true,clipboardData}))
   })
   await page.getByText('源码',{exact:true}).click()
-  expect(await page.locator('.cm-line').allTextContents()).toEqual(['A','- B','C'])
+  await expect.poll(() => page.locator('.cm-line').allTextContents()).toEqual(['A','- B','C'])
 })
 
 test('caption follows an image after a move and closes when the image is removed', async ({ page }) => {

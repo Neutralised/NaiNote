@@ -1,61 +1,79 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![recursion_limit = "256"]
+mod account;
+mod credentials;
 mod store;
-use std::sync::Mutex;
-use store::Store;
+use account::{Accounts, Choice, Grant, Workspace};
 use tauri::{
     Manager, State,
     ipc::{InvokeBody, Request, Response},
 };
+use uuid::Uuid;
 
-type Host<'a> = State<'a, Mutex<Store>>;
+type Host<'a> = State<'a, Accounts>;
 #[tauri::command]
-fn notes(host: Host<'_>, op: String, arg: String, now: f64) -> Result<String, String> {
-    host.lock()
-        .unwrap()
-        .execute(&op, &arg, now)
-        .map_err(|e| e.to_string())
+async fn enter(
+    host: Host<'_>,
+    previous: Option<Uuid>,
+    choice: Choice,
+) -> Result<Workspace, String> {
+    host.enter(previous, choice).await
+}
+#[tauri::command]
+async fn renew(host: Host<'_>, instance: Uuid) -> Result<Option<Grant>, String> {
+    host.renew(instance).await
+}
+fn instance(request: &Request<'_>) -> Result<Uuid, String> {
+    request
+        .headers()
+        .get("x-nainote-instance")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| "缺少工作区标识".into())
+}
+#[tauri::command]
+fn notes(
+    host: Host<'_>,
+    request: Request<'_>,
+    op: String,
+    arg: String,
+    now: f64,
+) -> Result<String, String> {
+    host.with_store(instance(&request)?, |store| store.execute(&op, &arg, now))
 }
 #[tauri::command]
 fn store_layout(host: Host<'_>, request: Request<'_>) -> Result<String, String> {
     let InvokeBody::Raw(data) = request.body() else {
         return Err("expected PDF bytes".into());
     };
-    host.lock()
-        .unwrap()
-        .store_layout(data)
-        .map_err(|e| e.to_string())
+    host.with_store(instance(&request)?, |store| store.store_layout(data))
 }
 #[tauri::command]
-fn layout_asset(host: Host<'_>, key: String) -> Result<Response, String> {
-    host.lock()
-        .unwrap()
-        .layout_asset(&key)
-        .map(Response::new)
-        .map_err(|e| e.to_string())
+fn layout_asset(host: Host<'_>, request: Request<'_>, key: String) -> Result<Response, String> {
+    host.with_store(instance(&request)?, |store| {
+        store.layout_asset(&key).map(Response::new)
+    })
 }
 #[tauri::command]
 fn import_image(host: Host<'_>, request: Request<'_>) -> Result<String, String> {
     let InvokeBody::Raw(data) = request.body() else {
         return Err("expected image bytes".into());
     };
-    host.lock()
-        .unwrap()
-        .import_image(
+    host.with_store(instance(&request)?, |store| {
+        store.import_image(
             data,
             request
                 .headers()
                 .get("x-nainote-asset")
                 .map(|value| value.to_str().unwrap_or_default()),
         )
-        .map_err(|e| e.to_string())
+    })
 }
 #[tauri::command]
-fn image(host: Host<'_>, key: String) -> Result<Response, String> {
-    host.lock()
-        .unwrap()
-        .image(&key)
-        .map(Response::new)
-        .map_err(|e| e.to_string())
+fn image(host: Host<'_>, request: Request<'_>, key: String) -> Result<Response, String> {
+    host.with_store(instance(&request)?, |store| {
+        store.image(&key).map(Response::new)
+    })
 }
 #[tauri::command]
 fn import_pdf(host: Host<'_>, request: Request<'_>) -> Result<String, String> {
@@ -63,10 +81,9 @@ fn import_pdf(host: Host<'_>, request: Request<'_>) -> Result<String, String> {
         return Err("expected PDF bytes".into());
     };
     let now = std::time::UNIX_EPOCH.elapsed().map_err(|e| e.to_string())?;
-    host.lock()
-        .unwrap()
-        .import_pdf(data, now.as_secs_f64() * 1000.)
-        .map_err(|e| e.to_string())
+    host.with_store(instance(&request)?, |store| {
+        store.import_pdf(data, now.as_secs_f64() * 1000.)
+    })
 }
 #[tauri::command]
 fn restore_asset(host: Host<'_>, request: Request<'_>) -> Result<(), String> {
@@ -78,18 +95,20 @@ fn restore_asset(host: Host<'_>, request: Request<'_>) -> Result<(), String> {
         .get("x-nainote-asset")
         .and_then(|value| value.to_str().ok())
         .ok_or("expected PDF digest")?;
-    host.lock()
-        .unwrap()
-        .restore_asset(key, data)
-        .map_err(|e| e.to_string())
+    host.with_store(instance(&request)?, |store| store.restore_asset(key, data))
 }
 #[tauri::command]
-fn asset(host: Host<'_>, verify: bool, check_only: bool) -> Result<Response, String> {
-    host.lock()
-        .unwrap()
-        .asset(verify)
-        .map(|bytes| Response::new(if check_only { Vec::new() } else { bytes }))
-        .map_err(|e| e.to_string())
+fn asset(
+    host: Host<'_>,
+    request: Request<'_>,
+    verify: bool,
+    check_only: bool,
+) -> Result<Response, String> {
+    host.with_store(instance(&request)?, |store| {
+        store
+            .asset(verify)
+            .map(|bytes| Response::new(if check_only { Vec::new() } else { bytes }))
+    })
 }
 #[test]
 fn external_links_require_valid_web_or_mail_targets() {
@@ -172,12 +191,15 @@ fn open_external(url: String) -> Result<(), String> {
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
-            app.manage(Mutex::new(Store::open(
-                app.path().app_local_data_dir()?.join("local"),
-            )?));
+            app.manage(Accounts::new(
+                app.path().app_local_data_dir()?,
+                option_env!("NAINOTE_API_ORIGIN").unwrap_or("http://127.0.0.1:3000"),
+            )?);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            enter,
+            renew,
             notes,
             open_external,
             store_layout,

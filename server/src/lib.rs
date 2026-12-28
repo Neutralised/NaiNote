@@ -90,6 +90,8 @@ async fn verify_registered_assets(
     Ok(count)
 }
 
+pub const DEFAULT_QUOTA_BYTES: i64 = 2 * 1024 * 1024 * 1024;
+
 /// Provision a new user account together with its cloud-initialized `WorkspaceReplica`.
 pub async fn provision_user(
     store: &PgStore,

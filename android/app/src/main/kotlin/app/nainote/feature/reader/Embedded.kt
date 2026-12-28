@@ -13,8 +13,8 @@ internal data class BlockBrush(val tools: InkTools, val color: Int)
 internal val LocalBlockBrush = staticCompositionLocalOf<BlockBrush> { error("missing brush") }
 private const val IMAGE_LIMIT = 20 * 1024 * 1024
 
-internal fun importImage(app: Context, uri: Uri, expected: String? = null): JSONObject {
-    val temp = File.createTempFile("image-", ".tmp", app.filesDir)
+internal fun importImage(app: Context, files: File, uri: Uri, expected: String? = null): JSONObject {
+    val temp = File.createTempFile("image-", ".tmp", files)
     try {
         app.contentResolver.openInputStream(uri)?.use { input ->
             temp.outputStream().use { out ->
@@ -32,7 +32,7 @@ internal fun importImage(app: Context, uri: Uri, expected: String? = null): JSON
         } ?: throw IOException("无法打开图片")
         val source = JSONObject(imageSource(temp.readBytes()))
         require(expected == null || source.getString("hash") == expected) { "所选图片与原件不一致" }
-        if (!temp.renameTo(File(app.filesDir, source.getString("hash")))) throw IOException("图片保存失败")
+        if (!temp.renameTo(File(files, source.getString("hash")))) throw IOException("图片保存失败")
         return source
     } finally { temp.delete() }
 }

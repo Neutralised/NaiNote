@@ -59,6 +59,8 @@ internal class ReaderSession {
     var chapterDraft by mutableStateOf<String?>(null)
     var version by mutableStateOf(byteArrayOf())
         private set
+    lateinit var files: java.io.File
+        private set
     lateinit var layoutDirectory: java.io.File
         private set
     private var opened = false
@@ -118,6 +120,7 @@ internal class ReaderSession {
     suspend fun run(local: LocalNote, template: NoteView? = null, ready: (NoteView) -> Unit) = withContext(Dispatchers.IO) {
         try {
             local.open { importPages(checkNotNull(template) { "本地快照缺失" }) }.use { core ->
+                files = local.files
                 layoutDirectory = local.layoutDirectory(core)
                 val projection = core.project(template, loadInk = true)
                 val initialVersion = local.version

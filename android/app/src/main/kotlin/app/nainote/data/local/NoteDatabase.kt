@@ -78,7 +78,7 @@ internal interface Journal {
     version = 1, exportSchema = false)
 internal abstract class NoteDatabase : RoomDatabase() {
     abstract fun journal(): Journal
-    lateinit var layouts: java.io.File
+    lateinit var files: java.io.File
         private set
 
     companion object {
@@ -91,9 +91,8 @@ internal abstract class NoteDatabase : RoomDatabase() {
             instances.remove(context.getDatabasePath(name).path)?.close()
         }
 
-        fun open(context: Context, name: String) = Room.databaseBuilder(context, NoteDatabase::class.java, name).build().apply {
-            layouts = java.io.File(context.filesDir, "layouts")
-        }
+        fun open(context: Context, name: String, root: java.io.File = context.filesDir) =
+            Room.databaseBuilder(context, NoteDatabase::class.java, name).build().apply { files = root }
     }
 }
 
@@ -120,8 +119,9 @@ internal fun Journal.checkpoint(id: String): Checkpoint? {
 
 /** Used only by the serial worker holding the replica's write lock. */
 internal class LocalNote(private val db: NoteDatabase, private val id: String, private val asset: PdfAsset?) {
+    val files get() = db.files
     fun layoutDirectory(core: NoteSession): java.io.File {
-        val dir = java.io.File(db.layouts, core.writerState().docId)
+        val dir = java.io.File(files, "layouts/${core.writerState().docId}")
         val files = dir.listFiles() ?: return dir
         val keep = core.referencedAssets().toSet()
         for (file in files) {

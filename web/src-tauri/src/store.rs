@@ -39,10 +39,14 @@ impl Store {
             log_bytes: 0,
         })
     }
-    pub fn import_pdf(&mut self, body: &[u8], now: f64) -> Result<String> {
+    pub fn ensure_saved(&self) -> Result<()> {
         if self.pending {
             return Err("retry save first".into());
         }
+        Ok(())
+    }
+    pub fn import_pdf(&mut self, body: &[u8], now: f64) -> Result<String> {
+        self.ensure_saved()?;
         let end = body
             .iter()
             .position(|&b| b == b'\n')
@@ -219,8 +223,8 @@ impl Store {
         }
     }
     pub fn execute(&mut self, op: &str, arg: &str, now: f64) -> Result<String> {
-        if self.pending && op != "retry" {
-            return Err("retry save first".into());
+        if op != "retry" {
+            self.ensure_saved()?;
         }
         match op {
             "list" => {

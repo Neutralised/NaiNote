@@ -35,6 +35,7 @@ internal class OpenNote(val entry: LibraryEntry, file: File?, val reader: Reader
 class LibraryModel @JvmOverloads constructor(
     app: Application, private val library: NoteLibrary = NoteLibrary(app)
 ) : AndroidViewModel(app) {
+    private var writer: Job? = null
     private var current: ReaderSession? = null
     internal var editor by mutableStateOf<OpenNote?>(null)
         private set
@@ -142,7 +143,7 @@ class LibraryModel @JvmOverloads constructor(
         val reader = ReaderSession()
         current = reader
         // Appending already accepted edits must survive the ViewModel being cleared.
-        CoroutineScope(Dispatchers.Main.immediate).launch {
+        writer = CoroutineScope(Dispatchers.Main.immediate).launch {
             var opened: OpenedNote? = null
             try {
                 val handle = library.open(entry.docId) { reader.closing }
@@ -181,5 +182,14 @@ class LibraryModel @JvmOverloads constructor(
         note.reader.close()
     }
 
-    override fun onCleared() { current?.close() }
+    override fun onCleared() {
+        current?.close()
+        // The writer can outlive cancellation while it drains accepted pen-up events.
+        val operations = viewModelScope.coroutineContext[Job]
+        CoroutineScope(Dispatchers.IO).launch {
+            operations?.join()
+            writer?.join()
+            library.close()
+        }
+    }
 }

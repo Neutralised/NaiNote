@@ -32,7 +32,7 @@ import java.io.ByteArrayInputStream
 internal const val origin = "https://appassets.androidplatform.net"
 
 // Only the selected chapter and its verified local images are visible to this WebView.
-internal class LayoutClient(private val app: Context, @Volatile var blocks: JSONArray) : WebViewClient() {
+internal class LayoutClient(private val app: Context, private val files: File, @Volatile var blocks: JSONArray) : WebViewClient() {
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
 
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
@@ -48,7 +48,7 @@ internal class LayoutClient(private val app: Context, @Volatile var blocks: JSON
                     if ((0 until blocks.length()).none {
                         blocks.getJSONObject(it).optJSONObject("style")?.optJSONObject("source")?.optString("hash") == hash
                     }) return missing()
-                    WebResourceResponse("application/octet-stream", null, readImage(app.filesDir, hash).first.inputStream())
+                    WebResourceResponse("application/octet-stream", null, readImage(files, hash).first.inputStream())
                 }
                 path == "/editor.html" || path == "/layout.html" || path.matches(Regex("/assets/[a-zA-Z0-9_.-]+")) -> {
                     val mime = when (path.substringAfterLast('.')) {
@@ -115,7 +115,7 @@ private class PdfSink(private val root: File, private val done: (String, Int, In
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-internal fun ChapterLayout(root: File, blocks: JSONArray, done: (String, Int, Int) -> Unit, error: (String) -> Unit,
+internal fun ChapterLayout(root: File, files: File, blocks: JSONArray, done: (String, Int, Int) -> Unit, error: (String) -> Unit,
                            cancel: (() -> Unit)?) {
     val onDone by rememberUpdatedState(done)
     val onError by rememberUpdatedState(error)
@@ -129,7 +129,7 @@ internal fun ChapterLayout(root: File, blocks: JSONArray, done: (String, Int, In
             settings.allowContentAccess = false
             settings.blockNetworkLoads = true
             settings.javaScriptEnabled = true
-            webViewClient = LayoutClient(context.applicationContext, blocks)
+            webViewClient = LayoutClient(context.applicationContext, files, blocks)
             addJavascriptInterface(sink, "NativeLayout")
             loadUrl("$origin/layout.html")
         }

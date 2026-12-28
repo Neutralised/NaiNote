@@ -30,23 +30,19 @@ impl PgStore {
 
         let mut tx = self.pool.begin().await?;
 
-        let insert_res = sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO users (id, email, password_hash, quota_bytes) \
-             VALUES ($1, $2, $3, $4)",
+             VALUES ($1, $2, $3, $4) ON CONFLICT (email) DO NOTHING",
         )
         .bind(user_id)
         .bind(email)
         .bind(password_hash)
         .bind(quota_bytes)
         .execute(&mut *tx)
-        .await;
-
-        if let Err(sqlx::Error::Database(db_err)) = &insert_res
-            && db_err.code().as_deref() == Some("23505")
-        {
-            return Err(ApiError::InvalidData("email is already registered".into()));
+        .await?;
+        if inserted.rows_affected() == 0 {
+            return Err(ApiError::EmailTaken);
         }
-        insert_res?;
 
         sqlx::query(
             "INSERT INTO replicas (id, user_id, kind, doc_id, initialized, paused, head_position, version) \
@@ -205,6 +201,7 @@ impl PgStore {
         &self,
         credential_hash: &[u8; 32],
         expected_delivery: CredentialDelivery,
+        expected_user: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> ApiResult<Option<(Uuid, Uuid)>> {
         let mut tx = self.pool.begin().await?;
@@ -222,7 +219,9 @@ impl PgStore {
         let Some((session_id, user_id, delivery_raw, revoked_at)) = row else {
             return Ok(None);
         };
-        if delivery_raw != expected_delivery.as_str() {
+        if delivery_raw != expected_delivery.as_str()
+            || expected_user.is_some_and(|id| id != user_id)
+        {
             return Ok(None);
         }
 

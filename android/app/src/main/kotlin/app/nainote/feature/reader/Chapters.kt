@@ -218,7 +218,7 @@ internal class Chapters(val reader: ReaderSession, val report: (String) -> Unit)
             val section = task.section
             val output = result
             if (output == null) key(task) {
-                ChapterLayout(directory, requireNotNull(section.content), done = { hash, count, warnings ->
+                ChapterLayout(directory, reader.files, requireNotNull(section.content), done = { hash, count, warnings ->
                     result = Result(hash, count, warnings)
                 }, error = { stop(it) }, cancel = if (task.next == null) null else ({ stop() }))
             } else {

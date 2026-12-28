@@ -1,3 +1,6 @@
+export const validUserId = (id: string) =>
+  /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)
+
 export type ImageSource = { hash: string; width: number; height: number }
 export type Chapter = {
   standalone: boolean

@@ -16,6 +16,9 @@ pub enum ApiError {
     #[error("unsupported format version: {0}")]
     UnsupportedVersion(String),
 
+    #[error("email is already registered")]
+    EmailTaken,
+
     #[error("authentication required")]
     Unauthorized(&'static str),
 
@@ -118,6 +121,11 @@ impl IntoResponse for ApiError {
             Self::UnsupportedVersion(msg) => (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "code": "UNSUPPORTED_VERSION", "message": msg })),
+            )
+                .into_response(),
+            Self::EmailTaken => (
+                StatusCode::CONFLICT,
+                Json(json!({ "code": "EMAIL_TAKEN", "message": "email is already registered" })),
             )
                 .into_response(),
             Self::Unauthorized(msg) => (

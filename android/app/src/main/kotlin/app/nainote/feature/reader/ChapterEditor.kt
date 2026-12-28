@@ -35,7 +35,7 @@ internal class ChapterEditor(
     var id = initial.unitId
         private set
     private val reader = actions.reader
-    private val client = LayoutClient(context.applicationContext, requireNotNull(initial.content))
+    private val client = LayoutClient(context.applicationContext, reader.files, requireNotNull(initial.content))
     private val main = Handler(Looper.getMainLooper())
     private val scope = MainScope()
     private var ready by mutableStateOf(false)
@@ -136,7 +136,7 @@ internal class ChapterEditor(
             picker.launch(arrayOf("image/png", "image/jpeg", "image/webp"))
             selection.await()?.let { uri ->
                 val app = view.context.applicationContext
-                withContext(Dispatchers.IO) { importImage(app, uri, expected) }
+                withContext(Dispatchers.IO) { importImage(app, reader.files, uri, expected) }
             }
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()

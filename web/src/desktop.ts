@@ -11,10 +11,23 @@ import {
   type EditResult,
   type Events,
 } from './types'
-async function call<T = View>(op: string, arg = ''): Promise<T> {
-  return JSON.parse(await invoke<string>('notes', { op, arg, now: Date.now() }))
+import type { Account, Choice, Grant, Workspace } from './account'
+
+export function enter(choice: Choice, previous?: Workspace) {
+  return invoke<Workspace>('enter', { choice, previous: previous?.instance })
 }
-export async function connect(_events: Events): Promise<Client> {
+export async function renew(instance: string, _signal: AbortSignal) {
+  return invoke<Grant | null>('renew', { instance })
+}
+export async function connect(account: Account, _events: Events): Promise<Client> {
+  function request<T>(command: string, args: Record<string, unknown> | ArrayBuffer, key?: string) {
+    const headers: Record<string, string> = { 'x-nainote-instance': account.instance }
+    if (key) headers['x-nainote-asset'] = key
+    return invoke<T>(command, args, { headers })
+  }
+  async function call<T = View>(op: string, arg = ''): Promise<T> {
+    return JSON.parse(await request<string>('notes', { op, arg, now: Date.now() }))
+  }
   return {
     writable: true,
     list: async () => catalog(...(await call<[Header[], DirectoryItem[]]>('list'))),
@@ -24,7 +37,7 @@ export async function connect(_events: Events): Promise<Client> {
       if (!file) return call('create', JSON.stringify(seed))
       // Keep the original binary. JSON.stringify escapes newlines inside the seed.
       const body = new Blob([JSON.stringify(seed), '\n', file])
-      return JSON.parse(await invoke<string>('import_pdf', await body.arrayBuffer()))
+      return JSON.parse(await request<string>('import_pdf', await body.arrayBuffer()))
     },
     edit: (action) => call<EditResult>('edit', JSON.stringify(action)),
     deletedInk: (page) => call<Ink[]>('deleted_ink', page),
@@ -32,19 +45,19 @@ export async function connect(_events: Events): Promise<Client> {
     cancelErase: () => call<InkDelta[]>('cancel_erase'),
     retry: () => call('retry'),
     asset: (_, mode = 'open') =>
-      invoke<ArrayBuffer>('asset', { verify: mode !== 'open', checkOnly: mode === 'check' }),
-    storeLayout: (pdf) => invoke<string>('store_layout', pdf),
-    layoutAsset: (key) => invoke<ArrayBuffer>('layout_asset', { key }),
-    async importImage(file, expected){
-      if(!file.size||file.size>20*1024*1024)throw Error('图片大小应在 20 MiB 以内')
-      return JSON.parse(await invoke<string>('import_image',await file.arrayBuffer(), expected ? {headers:{'x-nainote-asset':expected}} : undefined))
+      request<ArrayBuffer>('asset', { verify: mode !== 'open', checkOnly: mode === 'check' }),
+    storeLayout: (pdf) => request<string>('store_layout', pdf),
+    layoutAsset: (key) => request<ArrayBuffer>('layout_asset', { key }),
+    async importImage(file, expected) {
+      if (!file.size || file.size > 20 * 1024 * 1024) throw Error('图片大小应在 20 MiB 以内')
+      return JSON.parse(await request<string>('import_image', await file.arrayBuffer(), expected))
     },
-    image:key=>invoke<ArrayBuffer>('image',{key}),
+    image: (key) => request<ArrayBuffer>('image', { key }),
     async restoreAsset(key, file) {
       if (!file.size) throw Error('PDF 文件为空')
       if (file.size > MAX_PDF_BYTES) throw Error('PDF 超过 200 MiB 上限')
       const bytes = await file.arrayBuffer()
-      await invoke<void>('restore_asset', bytes, { headers: { 'x-nainote-asset': key } })
+      await request<void>('restore_asset', bytes, key)
       return bytes
     },
     close: () => call<void>('close'),

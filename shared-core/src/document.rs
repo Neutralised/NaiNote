@@ -62,14 +62,16 @@ pub struct NoteDoc {
 
 impl NoteDoc {
     pub fn new() -> Result<Self> {
-        let replica = NoteReplica::new()?;
-        let history = local_history(replica.raw_doc());
-        Ok(Self {
-            history,
+        Ok(Self::from_replica(NoteReplica::new()?))
+    }
+
+    fn from_replica(replica: NoteReplica) -> Self {
+        Self {
+            history: local_history(replica.raw_doc()),
             gesture: None,
             replica,
             imported_view: None,
-        })
+        }
     }
 
     pub fn replica(&self) -> &NoteReplica {
@@ -119,16 +121,7 @@ impl NoteDoc {
     /// the copy. Only the temporary fork sees a rewrite of immutable meta.docId.
     pub fn duplicate(&self) -> Result<Self> {
         self.require_idle()?;
-        let source = self.replica.fork_loro();
-        source
-            .get_map("meta")
-            .insert("docId", Uuid::now_v7().to_string())?;
-        source.commit();
-        let state = source.diff(&Default::default(), &source.state_frontiers())?;
-        let target = LoroDoc::new();
-        schema::configure_note_text_styles(&target);
-        target.apply_diff(state)?;
-        Self::from_snapshot(&target.export(loro::ExportMode::Snapshot)?)
+        Ok(Self::from_replica(self.replica.duplicate()?))
     }
 
     /// Start an independent replica with a fresh writer identity.

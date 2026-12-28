@@ -212,7 +212,10 @@ fn duplicate_preserves_content_with_a_disjoint_history() -> Result<()> {
         serde_json::to_value(doc.replica().markdown()?).unwrap()
     );
     assert!(!copy.undo()?);
+    let writer = copy.writer_state().peer_id();
     copy.add_page(Default::default())?;
+    assert_eq!(copy.version().len(), 1);
+    assert!(copy.version().contains_key(&writer));
     assert_eq!(doc.view()?.pages.len(), 1);
     assert_eq!(
         shared_core::NoteReplica::from_snapshot(&copy.snapshot()?)?.id(),

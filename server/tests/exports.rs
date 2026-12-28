@@ -531,6 +531,7 @@ async fn an_export_blocks_release_until_purge_cancels_it_and_deletes_its_output(
     let mut config = common::default_test_config();
     // Purge starts a new protection period when it removes the last reference.
     config.asset_protection_secs = 0;
+    config.max_concurrent_cpu_jobs = 1;
     common::run_test_with_config(config, |app| async move {
         let PinnedPage {
             user,
@@ -563,7 +564,7 @@ async fn an_export_blocks_release_until_purge_cancels_it_and_deletes_its_output(
             .unwrap();
         assert_error(release, StatusCode::CONFLICT, "VERSION_CHANGED").await;
 
-        let gate = Arc::new(Notify::new());
+        let gate = Arc::new(RenderGate::default());
         let worker = tokio::spawn({
             let state = app.state.clone();
             let stub = Stub {
@@ -574,6 +575,17 @@ async fn an_export_blocks_release_until_purge_cancels_it_and_deletes_its_output(
             async move { run_export_once(&state, &stub).await.unwrap() }
         });
         wait_status(&app, &token, job, "running").await;
+        // Park the renderer in an async wait. Foreground sync and purge must
+        // still be able to acquire the only CPU slot.
+        tokio::time::timeout(Duration::from_secs(5), gate.waiting.notified())
+            .await
+            .unwrap();
+        drop(
+            tokio::time::timeout(Duration::from_secs(5), app.state.cpu_permits.acquire())
+                .await
+                .expect("async rendering blocked foreground CPU work")
+                .unwrap(),
+        );
         // Another attempt has produced an object, but has not published it yet.
         let second = json!({"requestId":"other", "format":"pdf", "version":hidden_version});
         let running = accepted(submit(&app, &token, id, &second).await).await;
@@ -621,7 +633,7 @@ async fn an_export_blocks_release_until_purge_cancels_it_and_deletes_its_output(
             .await
             .unwrap();
         assert_eq!(purge.status(), StatusCode::OK);
-        gate.notify_one();
+        gate.resume.notify_one();
         assert!(worker.await.unwrap());
         for cancelled in [job, running] {
             let result = status(&app, &token, cancelled)
@@ -849,6 +861,12 @@ use server::store::ExportFormat;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Notify;
 
+#[derive(Default)]
+struct RenderGate {
+    waiting: Notify,
+    resume: Notify,
+}
+
 async fn file(app: &TestApp, token: &str, job: Uuid) -> Response {
     app.client
         .get(format!("{}/exports/{job}/file", app.base_url))
@@ -860,7 +878,7 @@ async fn file(app: &TestApp, token: &str, job: Uuid) -> Response {
 
 struct Stub {
     hash: AssetHash,
-    pause: Option<Arc<Notify>>,
+    pause: Option<Arc<RenderGate>>,
     output: &'static [u8],
 }
 
@@ -881,11 +899,17 @@ impl Exporter for Stub {
             common::reference_pdf_bytes()
         );
         if let Some(gate) = &self.pause {
-            gate.notified().await;
+            gate.waiting.notify_one();
+            gate.resume.notified().await;
         }
-        let mut out = tempfile::tempfile()?;
-        std::io::Write::write_all(&mut out, self.output)?;
-        Ok(out)
+        let output = self.output;
+        input
+            .render_blocking(move |_| {
+                let mut out = tempfile::tempfile()?;
+                std::io::Write::write_all(&mut out, output)?;
+                Ok(out)
+            })
+            .await
     }
 }
 
@@ -1045,7 +1069,7 @@ async fn interrupted_export_is_reclaimed_and_failed_render_releases_pins() {
             app.state.clone(),
             Stub {
                 hash,
-                pause: Some(Arc::new(Notify::new())),
+                pause: Some(Arc::new(RenderGate::default())),
                 output: b"interrupted",
             },
         ));
@@ -1098,11 +1122,15 @@ impl Exporter for LargeZip {
     fn format(&self) -> ExportFormat {
         ExportFormat::MarkdownZip
     }
-    async fn render(&self, _: FrozenNote) -> Result<std::fs::File, RenderError> {
-        let mut file = tempfile::tempfile()?;
-        std::io::Write::write_all(&mut file, b"first")?;
-        file.set_len(shared_core::DEFAULT_PART_SIZE + 17)?;
-        Ok(file)
+    async fn render(&self, input: FrozenNote) -> Result<std::fs::File, RenderError> {
+        input
+            .render_blocking(|_| {
+                let mut file = tempfile::tempfile()?;
+                std::io::Write::write_all(&mut file, b"first")?;
+                file.set_len(shared_core::DEFAULT_PART_SIZE + 17)?;
+                Ok(file)
+            })
+            .await
     }
 }
 
@@ -1181,17 +1209,31 @@ async fn terminal_failures_release_originals_and_bound_attempts() {
             let pool = app.state.store.pool();
             match code {
                 "ATTEMPTS_EXHAUSTED" => {
+                    let key = format!("exports/{user}/{job}/{}", Uuid::now_v7());
+                    app.s3
+                        .put_object(
+                            &key,
+                            common::reference_pdf_bytes().into(),
+                            "application/pdf",
+                        )
+                        .await
+                        .unwrap();
                     sqlx::query(
                         "UPDATE exports SET status='running', attempts=5,
-                         lease_until='epoch' WHERE id=$1",
+                         lease_until='epoch', object_key=$2 WHERE id=$1",
                     )
                     .bind(job)
+                    .bind(&key)
                     .execute(pool)
                     .await
                     .unwrap();
                     run_export_once(&app.state, &Failure::Storage)
                         .await
                         .unwrap();
+                    common::wait_until(Duration::from_secs(5), || async {
+                        app.s3.head_object(&key).await.unwrap().is_none()
+                    })
+                    .await;
                 }
                 "STORAGE_ERROR" => {
                     assert!(

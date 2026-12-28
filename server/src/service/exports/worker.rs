@@ -17,7 +17,28 @@ use std::{
     time::Duration,
 };
 
+use tokio::sync::Semaphore;
+
+// The blocking job owns the permit so cancellation cannot release it while
+// the thread is still working. Async storage waits never occupy a CPU slot.
+async fn run_cpu<T: Send + 'static>(
+    permits: Arc<Semaphore>,
+    work: impl FnOnce() -> Result<T, RenderError> + Send + 'static,
+) -> Result<T, RenderError> {
+    let permit = permits
+        .acquire_owned()
+        .await
+        .map_err(|e| RenderError::Render(e.to_string()))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|e| RenderError::Render(e.to_string()))?
+}
+
 pub struct FrozenNote {
+    cpu_permits: Arc<Semaphore>,
     pub title: String,
     pub version: WireVersion,
     pub note: NoteReplica,
@@ -26,6 +47,14 @@ pub struct FrozenNote {
 }
 
 impl FrozenNote {
+    /// After fetching originals, render the frozen input on the bounded blocking pool.
+    pub async fn render_blocking(
+        self,
+        render: impl FnOnce(Self) -> Result<File, RenderError> + Send + 'static,
+    ) -> Result<File, RenderError> {
+        run_cpu(self.cpu_permits.clone(), move || render(self)).await
+    }
+
     /// Only read the exact objects pinned when this version was submitted.
     pub async fn original(&self, hash: AssetHash) -> Result<Arc<Mmap>, RenderError> {
         let key = self.pins.get(&hash).ok_or(RenderError::InvalidOriginal)?;
@@ -55,7 +84,7 @@ pub enum RenderError {
 pub trait Exporter: Send + Sync {
     fn format(&self) -> ExportFormat;
     /// Write the finished artifact to an anonymous, seekable temporary file.
-    /// Run CPU-intensive work off the async runtime threads.
+    /// Fetch originals asynchronously, then use [`FrozenNote::render_blocking`] for rendering.
     async fn render(&self, input: FrozenNote) -> Result<File, RenderError>;
 }
 
@@ -88,20 +117,14 @@ pub async fn run_export_once(state: &AppState, renderer: &impl Exporter) -> ApiR
     let pins = std::mem::take(&mut task.pins);
     let version = task.version.to_vv();
     let execute = async {
-        let permit = state
-            .cpu_permits
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|e| RenderError::Render(e.to_string()))?;
-        let (note, permit) = tokio::task::spawn_blocking(move || {
-            NoteReplica::recover_trusted(&snapshot, &version, [], None).map(|note| (note, permit))
+        let note = run_cpu(state.cpu_permits.clone(), move || {
+            NoteReplica::recover_trusted(&snapshot, &version, [], None)
+                .map_err(|e| RenderError::Render(e.to_string()))
         })
-        .await
-        .map_err(|e| RenderError::Render(e.to_string()))?
-        .map_err(|e| RenderError::Render(e.to_string()))?;
+        .await?;
         let file = renderer
             .render(FrozenNote {
+                cpu_permits: state.cpu_permits.clone(),
                 title,
                 version: task.version.clone(),
                 note,
@@ -109,7 +132,6 @@ pub async fn run_export_once(state: &AppState, renderer: &impl Exporter) -> ApiR
                 objects: state.objects.clone(),
             })
             .await?;
-        drop(permit);
         upload(state, &task, format, file, secs).await
     };
     let heartbeat = async {
@@ -181,21 +203,13 @@ async fn upload(
         let mut remaining = size;
         while remaining > 0 {
             let count = remaining.min(shared_core::DEFAULT_PART_SIZE);
-            let permit = state
-                .cpu_permits
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|e| RenderError::Render(e.to_string()))?;
-            let (next, digest, data) = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
+            let (next, digest, data) = run_cpu(state.cpu_permits.clone(), move || {
                 let mut data = vec![0; count as usize];
                 file.read_exact(&mut data)?;
                 hash.update(&data);
-                Ok::<_, std::io::Error>((file, hash, bytes::Bytes::from(data)))
+                Ok((file, hash, bytes::Bytes::from(data)))
             })
-            .await
-            .map_err(|e| RenderError::Render(e.to_string()))??;
+            .await?;
             file = next;
             hash = digest;
             remaining -= count;

@@ -582,6 +582,11 @@ fn offline_chapter_layers_converge_and_survive_reflow() -> Result<()> {
     let overflow = sheets[1].unit_id;
     assert_eq!(a.clear_overflow(overflow)?.len(), 2);
     assert_eq!(a.page_view(overflow)?.visible_strokes().count(), 0);
+    let cleared = a.replica().export_view()?;
+    assert!(
+        matches!(&cleared.units[1], shared_core::ExportUnit::Markdown { sheets, .. }
+        if sheets.len() == 1 && sheets[0].unit_id != overflow)
+    );
     assert_eq!(a.ink_history(false)?.len(), 2);
     assert_eq!(a.page_view(overflow)?.visible_strokes().count(), 2);
     assert_eq!(a.ink_history(true)?.len(), 2);

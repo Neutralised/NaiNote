@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use loro::{
-    Container, ContainerID, ExpandType, Index, LoroDoc, LoroMap, LoroMovableList, LoroText,
-    LoroTree, LoroValue, StyleConfig, StyleConfigMap, TreeParentId, ValueOrContainer, loro_value,
+    Container, ContainerID, ContainerTrait, ExpandType, Index, LoroDoc, LoroMap, LoroMovableList,
+    LoroText, LoroTree, LoroValue, StyleConfig, StyleConfigMap, TreeParentId, ValueOrContainer,
+    loro_value,
 };
 
 use crate::{
@@ -35,7 +36,7 @@ const CANVAS_PAGE_FIELDS: &[&str] = &[
     "extraRotation",
     "ink",
 ];
-const SECTION_FIELDS: &[&str] = &["unitId", "kind", "hiddenBy", "flow", "blocks"];
+const SECTION_FIELDS: &[&str] = &["unitId", "kind", "hiddenBy", "flow", "blocks", "layers"];
 const STROKE_FIELDS: &[&str] = &[
     "objectId",
     "erasedSpans",
@@ -62,7 +63,7 @@ const BRUSH_FIELDS: &[&str] = &[
 ];
 const OUTLINE_NODE_FIELDS: &[&str] = &["bookmarkId", "hiddenBy", "title", "target"];
 
-fn blank_paper() -> LoroValue {
+pub(crate) fn blank_paper() -> LoroValue {
     loro_value!({
         "pattern": "blank", "paperColor": 0xffff_ffffu32, "lineColor": 0xffdd_ddddu32,
         "spacing": 0.04, "topMargin": 0.0
@@ -81,7 +82,7 @@ fn legacy_blank_paper_e0() -> LoroValue {
 /// whereas `blockId`, `link`, `code`, and `math` do not expand at either boundary (`None`).
 pub fn configure_note_text_styles(doc: &LoroDoc) {
     let mut styles = StyleConfigMap::new();
-    for non_expanding in ["blockId", "link", "code", "math"] {
+    for non_expanding in ["blockId", "link", "code", "math", "mdSyntax", "moveId"] {
         styles.insert(
             non_expanding.into(),
             StyleConfig {
@@ -226,18 +227,18 @@ fn read_ranges(value: &LoroValue, end: Option<f64>) -> Result<Vec<InkRange>> {
 
 // The init commit is excluded from local undo. Its removal and the
 // initialization are always exported together by the public editing session.
-fn reveal(doc: &LoroDoc, masks: LoroMap) -> Result<()> {
+pub(crate) fn reveal(doc: &LoroDoc, masks: LoroMap) -> Result<()> {
     doc.set_next_commit_origin("init");
     doc.commit();
     masks.delete("init")?;
     Ok(())
 }
 
-pub fn append_page(doc: &LoroDoc, kind: PageKind) -> Result<Uuid> {
+pub fn insert_page(doc: &LoroDoc, kind: PageKind, pos: usize) -> Result<Uuid> {
     let unit_id = Uuid::now_v7();
     let page = doc
         .get_movable_list("units")
-        .push_container(LoroMap::new())?;
+        .insert_container(pos, LoroMap::new())?;
     page.insert("unitId", unit_id.to_string())?;
     page.insert("extraRotation", 0)?;
     page.insert_container("ink", LoroMovableList::new())?;
@@ -491,7 +492,51 @@ impl Reader {
                 PageKind::Canvas(Canvas::new(number(&fields["height"])?)?)
             }
             "markdownSection" => {
-                exact_fields(&fields, SECTION_FIELDS, "Markdown section fields")?;
+                let layout = crate::layout::publication(page)?;
+                let standalone = page.get("role").is_some();
+                if standalone && string(&fields["role"])? != "page" {
+                    return Err(Error::Invalid("Markdown role"));
+                }
+                let expected =
+                    SECTION_FIELDS.len() + usize::from(layout.is_some()) + usize::from(standalone);
+                if fields.as_map().is_none_or(|m| {
+                    m.len() != expected || SECTION_FIELDS.iter().any(|k| !m.contains_key(*k))
+                }) {
+                    return Err(Error::Invalid("Markdown section fields"));
+                }
+                let groups = crate::layout::groups(page)?;
+                if let Some(layout) = layout {
+                    if layout.count as usize > groups.len() {
+                        return Err(Error::Invalid("missing layout pages"));
+                    }
+                    self.record_asset(
+                        layout.hash,
+                        unit_visible,
+                        HiddenRef {
+                            unit_id,
+                            block_id: None,
+                        },
+                    );
+                }
+                for (slot, (index, group)) in groups.into_iter().enumerate() {
+                    if slot != index as usize {
+                        return Err(Error::Invalid("layout page index"));
+                    }
+                    for layer in group {
+                        exact_fields(
+                            &layer.get_value(),
+                            &["unitId", "index", "ink"],
+                            "chapter layer",
+                        )?;
+                        self.entity_id(string(&layer.get_value()["unitId"])?)?;
+                        let list = ink(&layer)?;
+                        if with_ink {
+                            for stroke in maps(&list) {
+                                self.stroke(&stroke?)?;
+                            }
+                        }
+                    }
+                }
                 let flow = child_text(page, "flow")?;
                 let blocks = child_map(page, "blocks")?;
                 // Always enforce global UUIDv7 uniqueness on block keys in core envelope pass.
@@ -499,14 +544,7 @@ impl Reader {
                 for key in blocks.keys() {
                     block_ids.push((key.to_string(), self.entity_id(&key)?));
                 }
-                let inner = self.validate_markdown_section(
-                    unit_id,
-                    unit_visible,
-                    &flow,
-                    &blocks,
-                    &block_ids,
-                );
-                self.record_unprojected_check("Markdown section", inner);
+                self.validate_markdown_section(unit_id, unit_visible, &flow, &blocks, &block_ids)?;
                 return Ok(None);
             }
             _ => return Err(Error::Invalid("page kind")),
@@ -539,6 +577,7 @@ impl Reader {
         block_ids: &[(String, Uuid)],
     ) -> Result<()> {
         let mut marker_ids = HashSet::new();
+        let mut positions = HashSet::new();
         let richtext = flow.get_richtext_value();
         let deltas = richtext
             .as_list()
@@ -553,6 +592,12 @@ impl Reader {
                     .as_map()
                     .ok_or(Error::Invalid("flow attributes"))?;
                 self.validate_inline_attributes(attrs)?;
+                if let Some(value) = attrs.get("moveId").filter(|v| !v.is_null()) {
+                    if text != "\u{fffc}" || attrs.get("blockId").is_some_and(|v| !v.is_null()) {
+                        return Err(Error::Invalid("move marker"));
+                    }
+                    positions.insert(self.entity_id(string(value)?)?);
+                }
                 if let Some(block_id_val) = attrs.get("blockId")
                     && !block_id_val.is_null()
                 {
@@ -573,6 +618,11 @@ impl Reader {
             let Some(ValueOrContainer::Container(Container::Map(block))) = blocks.get(key) else {
                 return Err(Error::Invalid("section block container"));
             };
+            if let Some(position) = block.get_value().as_map().and_then(|m| m.get("position"))
+                && !positions.remove(&parse_id(string(position)?)?)
+            {
+                return Err(Error::Invalid("missing or shared move marker"));
+            }
             self.validate_block(unit_id, section_visible, *block_id, &block)?;
         }
 
@@ -588,7 +638,7 @@ impl Reader {
                 continue;
             }
             match key.as_str() {
-                "blockId" => {
+                "blockId" | "moveId" => {
                     parse_id(string(val)?)?;
                 }
                 "bold" | "italic" | "strikethrough" | "code" | "math" => {
@@ -596,6 +646,18 @@ impl Reader {
                         return Err(Error::Invalid("inline bool attribute"));
                     }
                 }
+                "mdSyntax"
+                    if string(val).is_ok_and(|s| {
+                        (2..=32).contains(&s.len()) && s.bytes().all(|c| c == b'`')
+                    }) =>
+                {
+                    ()
+                }
+                "mdSyntax" => choice(
+                    val,
+                    &["escape", "paren", "adjacentDollar", "adjacentParen"],
+                    "inline Markdown syntax",
+                )?,
                 "highlight" => {
                     unsigned(val)?;
                 }
@@ -643,20 +705,47 @@ impl Reader {
             "codeBlock" => {
                 exact_fields(
                     &fields,
-                    &["kind", "hiddenBy", "language", "code"],
+                    if let Some(fence) = fields.as_map().and_then(|m| m.get("fence")) {
+                        if !crate::markdown::source::valid_fence(string(fence)?) {
+                            return Err(Error::Invalid("code fence"));
+                        }
+                        &["kind", "hiddenBy", "language", "code", "fence"]
+                    } else {
+                        &["kind", "hiddenBy", "language", "code"]
+                    },
                     "codeBlock fields",
                 )?;
                 string(&fields["language"])?;
                 child_text(block, "code")?;
             }
             "mathBlock" => {
-                exact_fields(&fields, &["kind", "hiddenBy", "latex"], "mathBlock fields")?;
+                if let Some(delimiter) = fields.as_map().and_then(|m| m.get("delimiter")) {
+                    exact_fields(
+                        &fields,
+                        &["kind", "hiddenBy", "latex", "delimiter"],
+                        "mathBlock fields",
+                    )?;
+                    choice(delimiter, &["brackets"], "display math delimiter")?;
+                } else {
+                    exact_fields(&fields, &["kind", "hiddenBy", "latex"], "mathBlock fields")?;
+                }
                 child_text(block, "latex")?;
             }
             "imageBlock" => {
                 exact_fields(
                     &fields,
-                    &["kind", "hiddenBy", "source", "widthRatio", "alt"],
+                    if fields.as_map().is_some_and(|m| m.contains_key("position")) {
+                        &[
+                            "kind",
+                            "hiddenBy",
+                            "source",
+                            "widthRatio",
+                            "alt",
+                            "position",
+                        ]
+                    } else {
+                        &["kind", "hiddenBy", "source", "widthRatio", "alt"]
+                    },
                     "imageBlock fields",
                 )?;
                 let source = &fields["source"];
@@ -664,9 +753,7 @@ impl Reader {
                 let hash = AssetHash::parse(string(&source["hash"])?)?;
                 let w = unsigned(&source["width"])?;
                 let h = unsigned(&source["height"])?;
-                if w == 0 || h == 0 {
-                    return Err(Error::Invalid("imageBlock dimensions"));
-                }
+                crate::media::check_dimensions(w, h)?;
                 let ratio = number(&fields["widthRatio"])?;
                 if !(0.1..=1.0).contains(&ratio) {
                     return Err(Error::Invalid("imageBlock widthRatio"));
@@ -684,7 +771,11 @@ impl Reader {
             "inkBlock" => {
                 exact_fields(
                     &fields,
-                    &["kind", "hiddenBy", "height", "template", "ink"],
+                    if fields.as_map().is_some_and(|m| m.contains_key("position")) {
+                        &["kind", "hiddenBy", "height", "template", "ink", "position"]
+                    } else {
+                        &["kind", "hiddenBy", "height", "template", "ink"]
+                    },
                     "inkBlock fields",
                 )?;
                 let height = number(&fields["height"])?;
@@ -822,7 +913,7 @@ impl Reader {
     }
 }
 
-fn is_valid_link_target(target: &str) -> bool {
+pub(crate) fn is_valid_link_target(target: &str) -> bool {
     if let Some(id_str) = target.strip_prefix("#unit:") {
         parse_id(id_str).is_ok()
     } else if let Some(id_str) = target.strip_prefix("#block:") {
@@ -1093,19 +1184,72 @@ pub fn page_for_ink(page: &LoroMap) -> Result<Page> {
     result.ok_or(Error::UnsupportedFeature("ink page"))
 }
 
-pub fn history_stroke(doc: &LoroDoc, container: &ContainerID) -> Result<Option<(Uuid, Stroke)>> {
+pub(crate) fn block_strokes(block: &LoroMap) -> Result<Vec<Stroke>> {
+    let mut reader = Reader::new();
+    let mut strokes = Vec::new();
+    for map in maps(&ink(block)?) {
+        if let Some(stroke) = reader.stroke(&map?)? {
+            strokes.push(stroke);
+        }
+    }
+    if let Some(feature) = reader.unsupported {
+        return Err(Error::UnsupportedFeature(feature));
+    }
+    Ok(strokes)
+}
+
+pub fn history_stroke(
+    doc: &LoroDoc,
+    container: &ContainerID,
+    chapter_layers: &mut std::collections::HashMap<ContainerID, LoroMap>,
+) -> Result<Option<(Uuid, Stroke)>> {
     let Some(path) = doc.get_path_to_container(container) else {
         return Ok(None);
     };
-    let [_, (page, _), _, (stroke, _), (_, Index::Key(key))] = path.as_slice() else {
-        return Ok(None);
+    let (page, stroke, key) = match path.as_slice() {
+        [_, (page, _), _, (stroke, _), (_, Index::Key(key))] => (page, stroke, key),
+        [
+            _,
+            (unit, _),
+            (_, Index::Key(layers)),
+            (layer, _),
+            _,
+            (stroke, _),
+            (_, Index::Key(key)),
+        ] if layers.as_str() == "layers" => {
+            // Resolve aliases once per touched chapter, including a whole surplus-page undo.
+            if !chapter_layers.contains_key(layer) {
+                let Some(Container::Map(parent)) = doc.get_container(unit.clone()) else {
+                    return Err(Error::Invalid("history section"));
+                };
+                for group in crate::layout::groups(&parent)?.into_values() {
+                    for item in &group {
+                        chapter_layers.insert(item.id(), group[0].clone());
+                    }
+                }
+            }
+            let first = chapter_layers
+                .get(layer)
+                .ok_or(Error::Invalid("history layer"))?
+                .clone();
+            return history_update(doc, first, stroke, key.as_str());
+        }
+        _ => return Ok(None),
     };
-    if key.as_str() != "erasedSpans" {
-        return Ok(None);
-    }
     let Some(Container::Map(page)) = doc.get_container(page.clone()) else {
         return Err(Error::Invalid("history page"));
     };
+    history_update(doc, page, stroke, key.as_str())
+}
+fn history_update(
+    doc: &LoroDoc,
+    page: LoroMap,
+    stroke: &ContainerID,
+    key: &str,
+) -> Result<Option<(Uuid, Stroke)>> {
+    if key != "erasedSpans" {
+        return Ok(None);
+    }
     let Some(Container::Map(stroke)) = doc.get_container(stroke.clone()) else {
         return Err(Error::Invalid("history stroke"));
     };
@@ -1182,6 +1326,17 @@ pub fn extract_note_assets(doc: &LoroDoc) -> Result<NoteAssets> {
                 }
             }
             "markdownSection" => {
+                if let Some(layout) = crate::layout::publication(&unit)? {
+                    let usage = assets.entry(layout.hash).or_default();
+                    if unit_visible {
+                        usage.required = true;
+                    } else {
+                        usage.hidden_refs.insert(HiddenRef {
+                            unit_id,
+                            block_id: None,
+                        });
+                    }
+                }
                 let blocks = child_map(&unit, "blocks")?;
                 for key in blocks.keys() {
                     let Some(ValueOrContainer::Container(Container::Map(block))) = blocks.get(&key)

@@ -12,6 +12,7 @@ use std::error::Error;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+pub use shared_core::{AssetHash, MAX_IMAGE_BYTES, markdown::ImageSource};
 pub fn hash(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
@@ -40,11 +41,24 @@ struct Seed {
     pages: Vec<Source>,
     #[serde(rename = "blankPages", default)]
     blank_pages: Option<usize>,
+    markdown: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum Action {
-    Add,
+    ClearOverflow {
+        page: String,
+    },
+    Markdown {
+        version: Vec<u8>,
+        edit: shared_core::markdown::Edit,
+    },
+    Add {
+        after: Option<Uuid>,
+    },
+    AddMarkdown {
+        after: Option<Uuid>,
+    },
     Undo,
     Redo,
     Rotate {
@@ -158,6 +172,12 @@ impl Sheet {
     }
 }
 #[derive(Serialize)]
+struct Chapter {
+    #[serde(flatten)]
+    section: shared_core::markdown::Section,
+    sheets: Vec<Sheet>,
+}
+#[derive(Serialize)]
 struct DeletedSheet {
     #[serde(flatten)]
     sheet: Sheet,
@@ -174,6 +194,12 @@ impl DeletedSheet {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Change {
+    Source {
+        patch: shared_core::markdown::Patch,
+    },
+    Markdown {
+        sections: Vec<Chapter>,
+    },
     Append {
         page: String,
         appended: Ink,
@@ -181,16 +207,23 @@ enum Change {
     Ink {
         changed: Vec<InkDelta>,
     },
+    AddChapter {
+        chapter: Box<Chapter>,
+    },
     Add {
         added: Sheet,
     },
-    Pages {
+    Full {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sections: Option<Vec<Chapter>>,
         pages: Vec<Sheet>,
         deleted: Vec<DeletedSheet>,
     },
 }
 #[derive(Serialize)]
 struct View<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    order: Option<Vec<shared_core::layout::ReadingUnit>>,
     entry: &'a Entry,
     #[serde(flatten)]
     change: Change,
@@ -216,32 +249,41 @@ impl Session {
             title,
             pages,
             blank_pages,
+            markdown,
         } = serde_json::from_str(seed)?;
         let title = shared_core::WorkspaceDoc::parse_title(&title)?.to_owned();
         if pages.len() > 2000 || asset.is_some() == pages.is_empty() {
             return Err("invalid note".into());
         }
-        let mut doc = NoteDoc::new()?;
-        if let Some(hash) = &asset {
-            for (index, p) in pages.into_iter().enumerate() {
-                let src = PdfSource::new(
-                    hash,
-                    index as u32,
-                    p.bounds,
-                    p.unit,
-                    Rotation::try_from(p.rotation)?,
-                )?;
-                doc.add_page(PageKind::Pdf(src))?;
+        let mut doc = if let Some(text) = markdown {
+            if asset.is_some() || blank_pages.is_some() {
+                return Err("ambiguous note type".into());
             }
+            NoteDoc::from_markdown(text)?
         } else {
-            let count = blank_pages.unwrap_or(1);
-            if !(1..=100).contains(&count) {
-                return Err("blank pages must be between 1 and 100".into());
+            let mut doc = NoteDoc::new()?;
+            if let Some(hash) = &asset {
+                for (index, p) in pages.into_iter().enumerate() {
+                    let src = PdfSource::new(
+                        hash,
+                        index as u32,
+                        p.bounds,
+                        p.unit,
+                        Rotation::try_from(p.rotation)?,
+                    )?;
+                    doc.add_page(PageKind::Pdf(src))?;
+                }
+            } else {
+                let count = blank_pages.unwrap_or(1);
+                if !(1..=100).contains(&count) {
+                    return Err("blank pages must be between 1 and 100".into());
+                }
+                for _ in 0..count {
+                    doc.add_page(PageKind::Canvas(Canvas::A4))?;
+                }
             }
-            for _ in 0..count {
-                doc.add_page(PageKind::Canvas(Canvas::A4))?;
-            }
-        }
+            doc
+        };
         doc.clear_history();
         let pending = doc.snapshot()?;
         let writer = doc.writer_state();
@@ -361,10 +403,40 @@ impl Session {
     pub fn edit(&mut self, action: &str, now: f64) -> Result<bool> {
         let before = self.doc.version();
         self.change = Some(match serde_json::from_str(action)? {
-            Action::Add => {
+            Action::ClearOverflow { page } => Change::Ink {
+                changed: self
+                    .doc
+                    .clear_overflow(parse_id(&page)?)?
+                    .into_iter()
+                    .map(|hit| InkDelta {
+                        page: page.clone(),
+                        id: hit.object_id.to_string(),
+                        paths: vec![],
+                    })
+                    .collect(),
+            },
+            Action::Markdown { version, edit } => {
+                let vv = shared_core::VersionVector::decode(&version)?;
+                match self
+                    .doc
+                    .edit_markdown_with_patch(&shared_core::WireVersion::from_vv(&vv)?, edit)?
+                {
+                    Some(patch) => Change::Source { patch },
+                    None => Change::Markdown {
+                        sections: self.chapters()?,
+                    },
+                }
+            }
+            Action::AddMarkdown { after } => Change::AddChapter {
+                chapter: Box::new(Chapter {
+                    section: self.doc.insert_markdown_page(after)?,
+                    sheets: vec![],
+                }),
+            },
+            Action::Add { after } => {
                 let kind = PageKind::default();
                 let height = kind.height();
-                let id = self.doc.add_page(kind)?;
+                let id = self.doc.insert_page(kind, after)?;
                 self.entry.pages += 1;
                 Change::Add {
                     added: Sheet {
@@ -379,7 +451,7 @@ impl Session {
             action @ (Action::Undo | Action::Redo) => {
                 let strokes = self.doc.stroke_history(matches!(action, Action::Redo))?;
                 if strokes.is_empty() && self.doc.version() != before {
-                    self.page_change()?
+                    self.page_change(true)?
                 } else {
                     Change::Ink {
                         changed: strokes
@@ -396,19 +468,19 @@ impl Session {
             Action::Rotate { page, rotation } => {
                 self.doc
                     .set_rotation(parse_id(&page)?, Rotation::try_from(rotation)?)?;
-                self.page_change()?
+                self.page_change(false)?
             }
             Action::Move { page, to } => {
-                self.doc.move_page(parse_id(&page)?, to)?;
-                self.page_change()?
+                self.doc.move_unit(parse_id(&page)?, to)?;
+                self.page_change(false)?
             }
             Action::DeletePage { page } => {
                 self.doc.delete_page(parse_id(&page)?)?;
-                self.page_change()?
+                self.page_change(false)?
             }
             Action::RestorePage { page } => {
                 self.doc.restore_page(parse_id(&page)?)?;
-                self.page_change()?
+                self.page_change(false)?
             }
             Action::Pen {
                 page,
@@ -451,6 +523,14 @@ impl Session {
         let add = serde_json::json!({"type":"add","id":self.entry.id,"title":self.title});
         Ok(change_directory(data, &add.to_string())?)
     }
+    pub fn asset_keys(&self) -> Vec<String> {
+        self.doc
+            .replica()
+            .assets()
+            .keys()
+            .map(|key| key.to_hex())
+            .collect()
+    }
     pub fn entry(&self) -> &Entry {
         &self.entry
     }
@@ -471,13 +551,29 @@ impl Session {
         }
     }
     pub fn deleted_ink(&self, id: &str) -> Result<String> {
-        let page = self.doc.page_view(parse_id(id)?)?;
-        if page.creation_undone || page.hidden_by.is_empty() {
-            return Err("page is not deleted".into());
-        }
+        let page = self.doc.deleted_cover(parse_id(id)?)?;
         Ok(serde_json::to_string(
             &page.visible_strokes().map(Ink::from).collect::<Vec<_>>(),
         )?)
+    }
+    fn chapters(&self) -> Result<Vec<Chapter>> {
+        self.doc
+            .replica()
+            .markdown()?
+            .into_iter()
+            .map(|section| {
+                let sheets = if section.layout.is_some() && !section.deleted {
+                    self.doc
+                        .chapter_pages(section.id, true)?
+                        .iter()
+                        .map(|p| Sheet::new(p, Some(ink(p, true))))
+                        .collect()
+                } else {
+                    vec![]
+                };
+                Ok(Chapter { section, sheets })
+            })
+            .collect()
     }
     pub fn view(&self) -> Result<String> {
         let note = self.doc.view()?;
@@ -492,9 +588,13 @@ impl Session {
             .filter(|p| !p.creation_undone && !p.hidden_by.is_empty())
             .map(|p| DeletedSheet::new(p, p.visible_strokes().count()))
             .collect();
-        self.serialize(Change::Pages { pages, deleted })
+        self.serialize(Change::Full {
+            sections: Some(self.chapters()?),
+            pages,
+            deleted,
+        })
     }
-    fn page_change(&mut self) -> Result<Change> {
+    fn page_change(&mut self, history: bool) -> Result<Change> {
         let note = self.doc.page_layout()?;
         let mut pages = Vec::new();
         let mut deleted = Vec::new();
@@ -520,10 +620,23 @@ impl Session {
             }
         }
         self.entry.pages = pages.len();
-        Ok(Change::Pages { pages, deleted })
+        Ok(Change::Full {
+            sections: history.then(|| self.chapters()).transpose()?,
+            pages,
+            deleted,
+        })
     }
     fn serialize(&self, change: Change) -> Result<String> {
         Ok(serde_json::to_string(&View {
+            order: matches!(
+                change,
+                Change::Full { .. }
+                    | Change::Markdown { .. }
+                    | Change::Add { .. }
+                    | Change::AddChapter { .. }
+            )
+            .then(|| self.doc.reading_order())
+            .transpose()?,
             entry: &self.entry,
             change,
             undo: self.doc.can_undo(),
@@ -536,6 +649,11 @@ impl Session {
 mod browser {
     use super::*;
     use wasm_bindgen::prelude::*;
+    #[wasm_bindgen]
+    pub fn inspect_image(bytes: &[u8]) -> std::result::Result<String, String> {
+        let source = ImageSource::inspect(bytes).map_err(|e| e.to_string())?;
+        serde_json::to_string(&source).map_err(|e| e.to_string())
+    }
     #[wasm_bindgen]
     impl Session {
         pub fn new_note(
@@ -567,6 +685,9 @@ mod browser {
         }
         pub fn read_deleted_ink(&self, id: &str) -> std::result::Result<String, String> {
             self.deleted_ink(id).map_err(|e| e.to_string())
+        }
+        pub fn referenced_assets(&self) -> Vec<String> {
+            self.asset_keys()
         }
         pub fn read(&self) -> std::result::Result<String, String> {
             self.view().map_err(|e| e.to_string())

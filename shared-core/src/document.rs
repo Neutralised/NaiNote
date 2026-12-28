@@ -94,7 +94,7 @@ impl NoteDoc {
 
     /// Project one page, including soft-deleted pages, without decoding other pages' ink.
     pub fn page_view(&self, unit_id: Uuid) -> Result<crate::Page> {
-        schema::page_for_ink(&self.page(unit_id)?)
+        self.writing_page(unit_id, false)
     }
 
     pub fn version(&self) -> VersionVector {
@@ -159,19 +159,26 @@ impl NoteDoc {
     }
 
     pub fn add_page(&mut self, kind: PageKind) -> Result<Uuid> {
+        self.insert_page(kind, None)
+    }
+
+    /// Insert immediately after a visible top-level unit, or append when absent.
+    pub fn insert_page(&mut self, kind: PageKind, after: Option<Uuid>) -> Result<Uuid> {
         let asset = match &kind {
             PageKind::Pdf(source) => Some(AssetHash::parse(source.hash())?),
             PageKind::Canvas(_) => None,
         };
-        let id = self.edit(false, |doc| schema::append_page(doc, kind))?;
+        let id = self.edit(false, |doc| {
+            schema::insert_page(doc, kind, crate::markdown::page_position(doc, after)?)
+        })?;
         if let Some(hash) = asset {
             self.replica.require_asset(hash);
         }
         Ok(id)
     }
 
-    /// Move to a zero-based position in the visible page sequence.
-    pub fn move_page(&mut self, unit_id: Uuid, to: usize) -> Result<()> {
+    /// Move one top-level page or whole chapter to a visible unit index.
+    pub fn move_unit(&mut self, unit_id: Uuid, to: usize) -> Result<()> {
         let units = self.replica.raw_doc().get_movable_list("units");
         let mut visible = Vec::new();
         let mut from = None;
@@ -240,7 +247,7 @@ impl NoteDoc {
     }
 
     pub fn add_stroke(&mut self, unit_id: Uuid, points: Points, pen: Pen) -> Result<Uuid> {
-        let ink = schema::ink(&self.visible_page(unit_id)?)?;
+        let ink = schema::ink(&self.writing_layers(unit_id, true)?[0])?;
         self.edit(false, |doc| schema::append_stroke(doc, &ink, points, pen))
     }
 
@@ -255,7 +262,7 @@ impl NoteDoc {
         if !radius.is_finite() || radius <= 0. {
             return Err(Error::Invalid("eraser radius"));
         }
-        let source = schema::page_for_ink(&self.visible_page(page)?)?;
+        let source = self.writing_page(page, true)?;
         self.gesture = Some(Gesture::new(&source, mode, radius));
         Ok(source.strokes)
     }
@@ -334,33 +341,35 @@ impl NoteDoc {
         if remaining.is_empty() {
             return Err(Error::Invalid("empty eraser gesture"));
         }
-        let ink = schema::ink(&self.visible_page(unit_id)?)?;
         let mut targets = Vec::new();
-        for stroke in schema::maps(&ink) {
-            let stroke = stroke?;
-            if let Some(ranges) = remaining.remove(&schema::id(&stroke, "objectId")?) {
-                let masks = schema::child_map(&stroke, "erasedSpans")?;
-                let points = schema::points(&stroke.get_value())?;
-                if !masks.is_empty() {
-                    let visible = schema::read_masks(&masks, &points)?
-                        .visible_ranges(schema::domain_end(&points));
-                    if visible.is_empty()
-                        || ranges.as_ref().is_some_and(|ranges| {
-                            !ranges
-                                .iter()
-                                .any(|r| visible.iter().any(|v| v.start < r.end && r.start < v.end))
-                        })
-                    {
-                        return Err(Error::Invalid("already erased stroke"));
+        for layer in self.writing_layers(unit_id, true)? {
+            let ink = schema::ink(&layer)?;
+            for stroke in schema::maps(&ink) {
+                let stroke = stroke?;
+                if let Some(ranges) = remaining.remove(&schema::id(&stroke, "objectId")?) {
+                    let masks = schema::child_map(&stroke, "erasedSpans")?;
+                    let points = schema::points(&stroke.get_value())?;
+                    if !masks.is_empty() {
+                        let visible = schema::read_masks(&masks, &points)?
+                            .visible_ranges(schema::domain_end(&points));
+                        if visible.is_empty()
+                            || ranges.as_ref().is_some_and(|ranges| {
+                                !ranges.iter().any(|r| {
+                                    visible.iter().any(|v| v.start < r.end && r.start < v.end)
+                                })
+                            })
+                        {
+                            return Err(Error::Invalid("already erased stroke"));
+                        }
                     }
-                }
-                let value = match ranges {
-                    Some(r) => schema::encode_ranges(&points, r)?,
-                    None => schema::full_span(&points),
-                };
-                targets.push((masks, value));
-                if remaining.is_empty() {
-                    break;
+                    let value = match ranges {
+                        Some(r) => schema::encode_ranges(&points, r)?,
+                        None => schema::full_span(&points),
+                    };
+                    targets.push((masks, value));
+                    if remaining.is_empty() {
+                        break;
+                    }
                 }
             }
         }
@@ -378,13 +387,15 @@ impl NoteDoc {
     }
 
     pub fn undo_erase(&mut self, unit_id: Uuid, erase_id: Uuid) -> Result<()> {
-        let ink = schema::ink(&self.page(unit_id)?)?;
         let key = erase_id.to_string();
         let mut targets = Vec::new();
-        for stroke in schema::maps(&ink) {
-            let masks = schema::child_map(&stroke?, "erasedSpans")?;
-            if masks.get(&key).is_some() {
-                targets.push(masks);
+        for layer in self.writing_layers(unit_id, false)? {
+            let ink = schema::ink(&layer)?;
+            for stroke in schema::maps(&ink) {
+                let masks = schema::child_map(&stroke?, "erasedSpans")?;
+                if masks.get(&key).is_some() {
+                    targets.push(masks);
+                }
             }
         }
         if targets.is_empty() {
@@ -432,8 +443,9 @@ impl NoteDoc {
         let doc = self.replica.raw_doc();
         let changed = doc.try_get_changed_containers_in(start, count)?;
         let mut updates = Vec::new();
+        let mut chapter_layers = std::collections::HashMap::new();
         for container in changed {
-            if let Some(update) = schema::history_stroke(doc, &container)? {
+            if let Some(update) = schema::history_stroke(doc, &container, &mut chapter_layers)? {
                 updates.push(update);
             }
         }
@@ -480,7 +492,7 @@ impl NoteDoc {
         self.history.clear();
     }
 
-    fn page(&self, unit_id: Uuid) -> Result<LoroMap> {
+    pub(crate) fn unit(&self, unit_id: Uuid) -> Result<LoroMap> {
         for page in schema::maps(&self.replica.raw_doc().get_movable_list("units")) {
             let page = page?;
             if schema::id(&page, "unitId")? == unit_id {
@@ -488,6 +500,14 @@ impl NoteDoc {
             }
         }
         Err(Error::PageNotFound(unit_id))
+    }
+
+    fn page(&self, unit_id: Uuid) -> Result<LoroMap> {
+        let page = self.unit(unit_id)?;
+        if schema::string(&page.get_value()["kind"])? == "markdownSection" {
+            return Err(Error::Invalid("expected a page"));
+        }
+        Ok(page)
     }
 
     fn visible_page(&self, unit_id: Uuid) -> Result<LoroMap> {
@@ -498,7 +518,7 @@ impl NoteDoc {
         Ok(page)
     }
 
-    fn edit<T>(
+    pub(crate) fn edit<T>(
         &mut self,
         refresh_unit_assets: bool,
         action: impl FnOnce(&LoroDoc) -> Result<T>,
@@ -516,6 +536,7 @@ impl NoteDoc {
 fn local_history(doc: &LoroDoc) -> UndoManager {
     let mut history = UndoManager::new(doc);
     history.add_exclude_origin_prefix("init");
+    history.add_exclude_origin_prefix("layout");
     history.set_merge_interval(0);
     history
 }

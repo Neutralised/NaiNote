@@ -28,8 +28,8 @@ class StylusTest {
     @get:Rule(order = 1) val ui = createAndroidComposeRule<ReaderPreviewActivity>()
 
     private fun write(end: Int, number: Int = 1, wide: Boolean = false,
-                      router: PenRouter? = null, beforeLift: (() -> Unit)? = null) {
-        val page = hasContentDescription("课件第 $number 页")
+                      router: PenRouter? = null, missing: Boolean = false, beforeLift: (() -> Unit)? = null) {
+        val page = hasContentDescription(if (missing) "底图暂缺第 $number 页" else "课件第 $number 页")
         ui.waitUntil(10000) { ui.onAllNodes(page).fetchSemanticsNodes().isNotEmpty() }
         val bounds = ui.onNode(page).fetchSemanticsNode().boundsInRoot
         val start = SystemClock.uptimeMillis()
@@ -69,6 +69,56 @@ class StylusTest {
     private fun click(text: String) {
         ui.waitUntil(5000) { ui.onAllNodes(hasText(text) and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
         ui.onNodeWithText(text).performScrollTo().performClick()
+    }
+
+    @Test fun writingWithoutThePdfSurvivesRestorationUndoAndReopen() {
+        val library = NoteLibrary(storage.context, storage.name)
+        val source = java.io.File.createTempFile("missing", ".pdf", storage.context.cacheDir)
+        val uri = android.net.Uri.fromFile(source)
+        val router = PenRouter()
+        val model = ui.runOnIdle {
+            LibraryModel(ui.activity.application, library).also { model ->
+                ui.activity.setContent { LibraryScreen(model, router) }
+            }
+        }
+        val bytes = storage.context.assets.open("reader.pdf").use { it.readBytes() } + "\n% ${source.name}\n".toByteArray()
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
+        val original = java.io.File(storage.context.filesDir, "$hash.pdf")
+        fun awaitPage(description: String) = ui.waitUntil(10000) {
+            ui.onAllNodesWithContentDescription(description).fetchSemanticsNodes().isNotEmpty()
+        }
+        try {
+            source.writeBytes(bytes)
+            val entry = runBlocking { library.importPdf(uri) }
+            assertTrue(original.delete())
+            ui.waitUntil(10000) { !model.busy }
+            ui.runOnIdle { model.open(entry) }
+            awaitPage("底图暂缺第 1 页")
+            ui.onNodeWithText("底图暂缺 · 补回原件").performClick()
+            ui.onNodeWithText(hash, substring = true).assertExists()
+            ui.onNodeWithText("关联页码　1、2、3、4").assertExists()
+            ui.onNodeWithText("重试加载").performClick()
+            ui.waitUntil(10000) { ui.onAllNodesWithText("大小异常", substring = true).fetchSemanticsNodes().isNotEmpty() }
+            write(MotionEvent.ACTION_UP, router = router, missing = true)
+            ui.waitUntil(10000) { ui.onAllNodes(hasText("撤销") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+            ui.runOnIdle { model.recoverPdf(entry.docId, uri) }
+            awaitPage("课件第 1 页")
+            click("撤销")
+            click("重做")
+            ui.waitUntil(10000) { ui.onAllNodes(hasText("撤销") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithText("返回笔记库").performClick()
+            ui.waitUntil(10000) { !model.busy }
+            assertEquals(entry.docId, runBlocking { library.list() }.single().docId)
+            ui.runOnIdle { model.open(entry) }
+            awaitPage("课件第 1 页")
+            click("页面")
+            ui.onNodeWithText("PDF P.1 · 1 笔").assertExists()
+        } finally {
+            ui.runOnIdle { model.close() }
+            ui.waitUntil(10000) { !model.busy }
+            source.delete()
+            original.delete()
+        }
     }
 
     @Test fun failedSaveRequiresConfirmationAndReleasesTheNoteForReopen() {

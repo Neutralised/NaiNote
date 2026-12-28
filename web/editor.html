@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <style>
+      body {
+        margin: 0;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      button,
+      select {
+        font: inherit;
+        padding: 6px;
+        border: 0;
+        border-radius: 6px;
+      }
+      button:disabled {
+        opacity: 0.55;
+      }
+      #app .md { --writing-height: max(230px, 100dvh - 78px); }
+    </style>
+  </head>
+  <body>
+    <div id="app">正在加载编辑器…</div>
+    <script type="module" src="/src/android-editor.ts"></script>
+  </body>
+</html>

@@ -66,6 +66,18 @@ class PdfReferenceTest {
         ui.onNodeWithText("第 2 页   /   6").assertIsDisplayed()
     }
 
+    @Test fun zoomKeepsTheRightSourceAcrossThumbnailAndPageSwitches() = reference { file, page, controls ->
+        file.withPdf { pdf ->
+            val crop = PdfWindow(3.75f, -.75f, -1.25f)
+            val original = pdf.renderWindow(controls, 800, 600, crop)
+            assertTrue(original.sameAs(pdf.renderWindow(controls, 800, 600, crop)))
+            pdf.renderPage(page, 160, retain = false)
+            assertTrue(original.sameAs(pdf.renderWindow(controls, 800, 600, crop)))
+            assertTrue(pdf.renderPage(controls, 800).missingAppearance)
+            assertTrue(!pdf.renderPage(page, 800).missingAppearance)
+        }
+    }
+
     @Test fun rendersReferenceTargetsAnnotationsAndForms() = reference { file, page, controls ->
         file.withPdf { pdf ->
             assertTrue(pdf.count == 2)

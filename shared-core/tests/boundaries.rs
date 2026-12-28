@@ -70,7 +70,7 @@ fn invalid_edits_do_not_change_content_or_version() -> Result<()> {
     let stroke = note.add_stroke(page, samples.clone(), Pen::default())?;
     let before = note.version();
     let view = note.view()?;
-    assert!(note.move_page(page, 1).is_err());
+    assert!(note.move_unit(page, 1).is_err());
     assert!(note.erase_strokes(page, &[stroke, Uuid::now_v7()]).is_err());
     assert_eq!(note.view()?, view);
     assert_eq!(note.version(), before);

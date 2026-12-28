@@ -16,6 +16,48 @@ fn notes(host: Host<'_>, op: String, arg: String, now: f64) -> Result<String, St
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
+fn store_layout(host: Host<'_>, request: Request<'_>) -> Result<String, String> {
+    let InvokeBody::Raw(data) = request.body() else {
+        return Err("expected PDF bytes".into());
+    };
+    host.lock()
+        .unwrap()
+        .store_layout(data)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn layout_asset(host: Host<'_>, key: String) -> Result<Response, String> {
+    host.lock()
+        .unwrap()
+        .layout_asset(&key)
+        .map(Response::new)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn import_image(host: Host<'_>, request: Request<'_>) -> Result<String, String> {
+    let InvokeBody::Raw(data) = request.body() else {
+        return Err("expected image bytes".into());
+    };
+    host.lock()
+        .unwrap()
+        .import_image(
+            data,
+            request
+                .headers()
+                .get("x-nainote-asset")
+                .map(|value| value.to_str().unwrap_or_default()),
+        )
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn image(host: Host<'_>, key: String) -> Result<Response, String> {
+    host.lock()
+        .unwrap()
+        .image(&key)
+        .map(Response::new)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
 fn import_pdf(host: Host<'_>, request: Request<'_>) -> Result<String, String> {
     let InvokeBody::Raw(data) = request.body() else {
         return Err("expected PDF bytes".into());
@@ -27,13 +69,106 @@ fn import_pdf(host: Host<'_>, request: Request<'_>) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
-fn asset(host: Host<'_>, verify: bool) -> Result<Response, String> {
+fn restore_asset(host: Host<'_>, request: Request<'_>) -> Result<(), String> {
+    let InvokeBody::Raw(data) = request.body() else {
+        return Err("expected PDF bytes".into());
+    };
+    let key = request
+        .headers()
+        .get("x-nainote-asset")
+        .and_then(|value| value.to_str().ok())
+        .ok_or("expected PDF digest")?;
+    host.lock()
+        .unwrap()
+        .restore_asset(key, data)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn asset(host: Host<'_>, verify: bool, check_only: bool) -> Result<Response, String> {
     host.lock()
         .unwrap()
         .asset(verify)
-        .map(|bytes| Response::new(if verify { Vec::new() } else { bytes }))
+        .map(|bytes| Response::new(if check_only { Vec::new() } else { bytes }))
         .map_err(|e| e.to_string())
 }
+#[test]
+fn external_links_require_valid_web_or_mail_targets() {
+    for invalid in [
+        "file:///note",
+        "javascript:void(0)",
+        "https://user:pass@example.org",
+        "mailto:a@b.test%0D%0Abcc:foo",
+    ] {
+        assert!(external_url(invalid).is_err());
+    }
+    for c in [' ', '\t', '"', '\\', '<', '>', '`'] {
+        assert!(external_url(&format!("mailto:a{c}b@example.org")).is_err());
+    }
+    let mail = "mailto:a@example.org?subject=hello%20world";
+    assert_eq!(external_url(mail).unwrap().as_str(), mail);
+}
+
+fn external_url(url: &str) -> Result<tauri::Url, String> {
+    let parsed = tauri::Url::parse(url).map_err(|_| "链接无效")?;
+    let allowed = match parsed.scheme() {
+        "http" | "https" => {
+            parsed.has_host() && parsed.username().is_empty() && parsed.password().is_none()
+        }
+        "mailto" => !parsed.path().is_empty(),
+        _ => false,
+    };
+    let lower = url.to_ascii_lowercase();
+    if !allowed
+        || url.contains(|c: char| {
+            c.is_control() || c.is_whitespace() || matches!(c, '"' | '\\' | '<' | '>' | '`')
+        })
+        || lower.contains("%0a")
+        || lower.contains("%0d")
+    {
+        return Err("链接无效".into());
+    }
+    Ok(parsed)
+}
+
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    let parsed = external_url(&url)?;
+    #[cfg(windows)]
+    {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let wide: Vec<_> = parsed.as_str().encode_utf16().chain([0]).collect();
+        // SAFETY: the validated URL is NUL-terminated and remains alive for the call.
+        let result = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                windows_sys::core::w!("open"),
+                wide.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (result as isize) <= 32 {
+            return Err("无法打开链接".into());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let command = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new(command)
+                .arg(parsed.as_str())
+                .status();
+        });
+    }
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -42,7 +177,17 @@ fn main() {
             )?));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![notes, import_pdf, asset])
+        .invoke_handler(tauri::generate_handler![
+            notes,
+            open_external,
+            store_layout,
+            layout_asset,
+            import_image,
+            image,
+            import_pdf,
+            restore_asset,
+            asset
+        ])
         .run(tauri::generate_context!())
         .expect("NaiNote desktop failed");
 }

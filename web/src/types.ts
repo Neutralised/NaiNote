@@ -1,4 +1,69 @@
+export type ImageSource = { hash: string; width: number; height: number }
+export type Chapter = {
+  standalone: boolean
+  layout: { hash: string; sourceHash: string; count: number } | null
+  sourceHash: string
+  sheets: Sheet[]
+  id: string
+  deleted: boolean
+  blocks: Paragraph[]
+}
+export type Paragraph = {
+  emoji?: boolean
+  id: string | null
+  text: string
+  kind: string
+  checked: boolean
+  ink?: Ink[]
+  syntax?: string
+  style: {
+    type?: string
+    cells?: [number, number][]
+    align?: ('left' | 'center' | 'right')[]
+    marks?: [number, number, string, string | boolean][]
+    language?: string
+    height?: number
+    source?: ImageSource
+    widthRatio?: number
+    level?: number
+    quoteDepth?: number
+    listKind?: string
+    start?: number
+    depth?: number
+  }
+  continuation?: string
+  delimiters?: [number, string][]
+  spans: {
+    start: number
+    end: number
+    syntax?: string
+    attrs: Record<string, string | number | boolean>
+  }[]
+}
+export type BlockEdit =
+  | { op: 'moveBlock'; before: number }
+  | { op: 'removeBlock' }
+  | { op: 'resize'; size: number }
+  | { op: 'draw'; samples: Point[]; width: number; color: number }
+  | { op: 'caption'; text: string }
+  | { op: 'check'; checked: boolean }
+type SourcePoint = { block: number; offset: number }
+export type Intent =
+  | { op: 'undo' }
+  | { op: 'redo' }
+  | { op: 'replace'; from: SourcePoint; to: SourcePoint; text: string }
+  | (BlockEdit & { block: number })
+  | (SourcePoint & {
+      op: 'embed'
+      content: { kind: 'imageBlock'; source: ImageSource; text: string } | { kind: 'inkBlock' }
+    })
+type ChapterEdit =
+  | (Exclude<Intent, { op: 'undo' } | { op: 'redo' }> & { id: string })
+  | { op: 'insert'; after: string | null; text: string }
+  | { op: 'delete' | 'restore'; id: string }
+  | { op: 'publish'; id: string; hash: string; sourceHash: string; count: number }
 export type Header = {
+  version: number[]
   id: string
   position: number
   modified: number
@@ -23,28 +88,51 @@ type Paper = {
 }
 export type Sheet = Paper & { ink: Ink[] }
 export type DeletedSheet = Paper & { strokes: number }
-export type View = {
+type Order = { order: { id: string; deleted: boolean; sheets: string[] | null }[] }
+export type View = Order & {
+  sections: Chapter[]
   entry: Header
   pages: Sheet[]
   deleted: DeletedSheet[]
   undo: boolean
   redo: boolean
 }
-export type EditResult = Pick<View, 'entry' | 'undo' | 'redo'> & (
-  | { pages: (Paper & { ink?: Ink[] })[]; deleted: DeletedSheet[] }
-  | { page: string; appended: Ink }
-  | { changed: InkDelta[] }
-  | { added: Sheet }
-)
+export type EditResult = Pick<View, 'entry' | 'undo' | 'redo'> &
+  (
+    | (Order & {
+        pages: (Paper & { ink?: Ink[] })[]
+        deleted: DeletedSheet[]
+        sections?: Chapter[]
+      })
+    | { page: string; appended: Ink }
+    | { changed: InkDelta[] }
+    | (Order & { chapter: Chapter })
+    | (Order & { added: Sheet })
+    | {
+        patch: Pick<Chapter, 'id' | 'sourceHash' | 'blocks'> & {
+          start: number
+          deleteCount: number
+        }
+      }
+    | (Order & { sections: Chapter[] })
+  )
 export type Source = { bounds: number[]; unit: number; rotation: number }
-export type Seed = { title: string; pages: Source[]; blankPages?: number }
+export type Seed = { title: string; pages: Source[]; blankPages?: number; markdown?: string }
 export type Edit =
-  | { type: 'add' | 'undo' | 'redo' }
+  | { type: 'markdown'; version: number[]; edit: ChapterEdit }
+  | { type: 'add' | 'addMarkdown'; after: string | null }
+  | { type: 'undo' | 'redo' }
   | { type: 'rotate'; page: string; rotation: number }
   | { type: 'move'; page: string; to: number }
-  | { type: 'deletePage'; page: string }
+  | { type: 'deletePage' | 'clearOverflow'; page: string }
   | { type: 'restorePage'; page: string }
-  | { type: 'pen'; page: string; samples: Point[]; color: number; width: number }
+  | {
+      type: 'pen'
+      page: string
+      samples: Point[]
+      color: number
+      width: number
+    }
   | ({ type: 'erase' } & EraseBatch)
 export type PenEdit = Extract<Edit, { type: 'pen' }>
 export type DirectoryItem = { id: string; title: string; trashed: boolean }
@@ -61,6 +149,10 @@ export function catalog(headers: Header[], items: DirectoryItem[]): Entry[] {
   })
 }
 export interface Client {
+  storeLayout(pdf: ArrayBuffer): Promise<string>
+  layoutAsset(key: string): Promise<ArrayBuffer>
+  importImage(file: File, expected?: string): Promise<ImageSource>
+  image(key: string): Promise<ArrayBuffer>
   change(action: Change): Promise<void>
   list(): Promise<Entry[]>
   create(seed: Seed, data?: File): Promise<View>
@@ -70,10 +162,15 @@ export interface Client {
   erasePreview(batch: EraseBatch): Promise<InkDelta[]>
   cancelErase(): Promise<InkDelta[]>
   retry(): Promise<View>
-  asset(key: string): Promise<Blob>
-  verifyAsset(key: string): Promise<void>
+  asset(key: string, mode?: 'open' | 'check' | 'recover'): Promise<ArrayBuffer>
+  restoreAsset(key: string, file: File): Promise<ArrayBuffer>
   close(): void | Promise<void>
   takeover(): Promise<void>
   readonly writable: boolean
 }
-export type Events = { refresh: () => void; canYield: () => boolean; readOnly: () => void }
+export type Events = {
+  refresh: () => void
+  restored: (hash: string) => void
+  canYield: () => boolean
+  readOnly: () => void
+}

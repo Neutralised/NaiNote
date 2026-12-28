@@ -1,5 +1,10 @@
 import type { Ink, Point } from './types'
 
+export function pressureOf(e: PointerEvent): number {
+  if (e.pointerType !== 'pen') return 0.5
+  return Number.isFinite(e.pressure) ? Math.min(1, Math.max(0, e.pressure)) : 0.5
+}
+
 // Matches shared-core::Pen::default().thinning() and Android Freehand.
 const THINNING = 5 / 9
 

@@ -11,6 +11,7 @@ import androidx.compose.runtime.setValue
 import app.nainote.data.local.LocalNote
 import app.nainote.feature.ink.InkChange
 import app.nainote.feature.ink.InkSession
+import app.nainote.feature.reader.WritingPage
 import app.nainote.feature.reader.BlankPage
 import app.nainote.feature.reader.PageSpace
 import app.nainote.data.pdf.PdfSource
@@ -26,7 +27,11 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
 
 internal sealed interface PageOp {
-    data object AddBlank : PageOp
+    class Markdown(val version: ByteArray, val encode: () -> String) : PageOp {
+        var patch: String? = null
+    }
+    class ClearOverflow(val unitId: String) : PageOp
+    class Add(val after: String?, val markdown: Boolean) : PageOp { lateinit var id: String }
     class Rotate(val unitId: String, val degrees: Int) : PageOp
     class Move(val unitId: String, val to: Int) : PageOp
     class Delete(val unitId: String) : PageOp
@@ -49,6 +54,13 @@ internal class ReaderSession {
         if (it is Command.Snapshot) it.result.cancel()
     })
     private val retry = Channel<Unit>(Channel.CONFLATED)
+    // Activity recreation disposes the WebView. Only the open chapter and its unsaved source survive.
+    var activeChapter by mutableStateOf<String?>(null)
+    var chapterDraft by mutableStateOf<String?>(null)
+    var version by mutableStateOf(byteArrayOf())
+        private set
+    lateinit var layoutDirectory: java.io.File
+        private set
     private var opened = false
     val closing get() = ink.closed
     var document by mutableStateOf<NoteView?>(null)
@@ -84,7 +96,7 @@ internal class ReaderSession {
         onError: (String) -> Unit = {},
         onDone: (NoteView) -> Unit = {},
     ) {
-        if (!opened || closing || ink.paused || ink.editing || ink.busy || pageBusy || saveError != null) return
+        if (!opened || closing || ink.paused || ink.editing || ink.busy || pageBusy || saveError != null) { onError("请等待当前编辑保存后重试"); return }
         pageBusy = true
         ink.paused = true
         val result = commands.trySend(Command.PageAction(op, onDone, onError))
@@ -94,7 +106,7 @@ internal class ReaderSession {
         }
     }
 
-    /** Main-thread barrier for PDF and ink only. Markdown is a separate fixture overlay. */
+    /** Snapshot barrier for all committed edits. */
     fun pdfSnapshot(): Deferred<ByteArray> {
         check(opened && saveError == null) { "PDF session is not ready" }
         check(!ink.editing && !pageBusy) { "Unfinished edit" }
@@ -106,10 +118,13 @@ internal class ReaderSession {
     suspend fun run(local: LocalNote, template: NoteView? = null, ready: (NoteView) -> Unit) = withContext(Dispatchers.IO) {
         try {
             local.open { importPages(checkNotNull(template) { "本地快照缺失" }) }.use { core ->
+                layoutDirectory = local.layoutDirectory(core)
                 val projection = core.project(template, loadInk = true)
+                val initialVersion = local.version
                 val initialUndo = core.canUndo()
                 val initialRedo = core.canRedo()
                 withContext(Dispatchers.Main) {
+                    version = initialVersion
                     opened = true
                     document = projection
                     ink.syncHistory(initialUndo, initialRedo)
@@ -126,7 +141,9 @@ internal class ReaderSession {
                             val commit = local.prepare(core, nextView?.sheets?.size)
                             if (commit != null && !save(commit)) return@withContext
                         }
+                        val changedVersion = local.version
                         withContext(Dispatchers.Main) {
+                            version = changedVersion
                             if (nextView != null) document = nextView
                             if (!closing && !pageBusy) ink.paused = false
                             command.accept(delta)
@@ -134,23 +151,39 @@ internal class ReaderSession {
                     }
                     is Command.PageAction -> {
                         try {
+                            var added: org.json.JSONObject? = null
+                            var cleared: InkDelta? = null
+                            var patch: String? = null
                             when (val op = command.op) {
-                                PageOp.AddBlank -> core.addBlankPage()
+                                is PageOp.Markdown -> patch = core.editMarkdown(op.version, op.encode())
+                                is PageOp.ClearOverflow -> cleared = core.clearOverflow(op.unitId)
+                                is PageOp.Add -> op.id = if (op.markdown) {
+                                    val section = org.json.JSONObject(core.insertMarkdownPage(op.after))
+                                    added = section
+                                    section.getString("id")
+                                } else core.insertBlankPage(op.after)
                                 is PageOp.Rotate -> core.setRotation(op.unitId, op.degrees)
-                                is PageOp.Move -> core.movePage(op.unitId, op.to.toUInt())
+                                is PageOp.Move -> core.moveUnit(op.unitId, op.to.toUInt())
                                 is PageOp.Delete -> core.deletePage(op.unitId)
                                 is PageOp.Restore -> core.restorePage(op.unitId)
                             }
-                            val nextView = core.project(template, loadInk = false)
+                            val nextView = patch?.let { requireNotNull(document).applyPatch(org.json.JSONObject(it)) }
+                                ?: core.project(template, loadInk = false, added = added, previous = document.takeUnless { command.op is PageOp.Markdown })
                             val commit = local.prepare(core, nextView.sheets.size)
                             if (commit != null && !save(commit)) return@withContext
+                            val nextVersion = local.version
                             val canUndo = core.canUndo()
                             val canRedo = core.canRedo()
                             withContext(Dispatchers.Main) {
+                                version = nextVersion
+                                cleared?.updates?.groupBy { it.unitId }?.forEach { (id, updates) ->
+                                    ink.page(id).applyUpdates(updates)
+                                }
                                 document = nextView
                                 ink.syncHistory(canUndo, canRedo)
                                 pageBusy = false
                                 if (!closing) ink.paused = false
+                                (command.op as? PageOp.Markdown)?.patch = patch
                                 command.accept(nextView)
                             }
                         } catch (error: CoreException) {
@@ -191,16 +224,30 @@ internal class ReaderSession {
         }
     }
 
+    private fun NoteView.applyPatch(delta: org.json.JSONObject) = NoteView(units.map { item ->
+        if (item !is MarkdownSection || item.unitId != delta.getString("id")) return@map item
+        val previous = requireNotNull(item.content)
+        val start = delta.getInt("start")
+        val changed = delta.getJSONArray("blocks")
+        val next = org.json.JSONArray()
+        repeat(start) { next.put(previous.getJSONObject(it)) }
+        repeat(changed.length()) { next.put(changed.getJSONObject(it)) }
+        for (i in start + delta.getInt("deleteCount") until previous.length()) next.put(previous.getJSONObject(i))
+        val hash = delta.getString("sourceHash")
+        item.copy(content = next, sourceHash = hash,
+            stale = item.layoutSource != null && hash != item.layoutSource)
+    })
+
     // Build the cache off-thread, before the UI can access any of its pages.
-    private fun NoteSession.project(template: NoteView?, loadInk: Boolean): NoteView {
+    private fun NoteSession.project(template: NoteView?, loadInk: Boolean, previous: NoteView? = null, added: org.json.JSONObject? = null): NoteView {
         val source = if (loadInk) view().pages else pageLayout()
-        val sheets = source.filter { !it.creationUndone }.map { sheet ->
+        fun projectSheet(sheet: app.nainote.core.Sheet): WritingPage {
             if (loadInk) {
                 val page = ink.page(sheet.unitId)
                 for (stroke in sheet.strokes) page.add(stroke.toStroke())
             }
             val hidden = sheet.hiddenBy.toSet()
-            when (val paper = sheet.paper) {
+            return when (val paper = sheet.paper) {
                 is Paper.Blank -> BlankPage(sheet.unitId, PageSpace(paper.height.toFloat(), sheet.extraRotation), hidden)
                 is Paper.Pdf -> {
                     val box = paper.viewBox.map { it.toFloat() }
@@ -210,7 +257,23 @@ internal class ReaderSession {
                 }
             }
         }
-        if (template == null) return NoteView(sheets)
+        val sheets = source.filter { !it.creationUndone }.map(::projectSheet)
+        fun chapter(s: org.json.JSONObject): MarkdownSection {
+            val id = s.getString("id")
+            val layout = s.optJSONObject("layout")
+            val hash = s.getString("sourceHash")
+            return MarkdownSection(id, emptyList(), if (s.getBoolean("deleted")) setOf("deleted") else emptySet(),
+                s.getJSONArray("blocks"), hash,
+                layout != null && hash != layout.getString("sourceHash"),
+                if (layout == null) emptyList() else chapterPages(id, loadInk).map(::projectSheet), layout?.getString("sourceHash"),
+                standalone = s.getBoolean("standalone"))
+        }
+        val chapters = if (previous != null) previous.units.filterIsInstance<MarkdownSection>() + listOfNotNull(added?.let(::chapter))
+        else org.json.JSONArray(markdown()).let { data -> List(data.length()) { chapter(data.getJSONObject(it)) } }
+        val byId = (sheets + chapters).associateBy { it.unitId }
+        val order = org.json.JSONArray(readingOrder())
+        val units = List(order.length()) { byId.getValue(order.getJSONObject(it).getString("id")) }
+        if (template == null) return NoteView(units)
         // Fixture PDFs are imported in one batch. The core's monotonic UUIDv7s preserve
         // that import order even after a move, including copies of the same PDF page.
         val imported = sheets.filterIsInstance<Page>().sortedBy { it.unitId }
@@ -225,9 +288,9 @@ internal class ReaderSession {
         }
         return NoteView(buildList {
             addAll(sections[null].orEmpty())
-            for (sheet in sheets) {
-                add(sheet)
-                if (sheet.hiddenBy.isEmpty()) addAll(sections[sheet.unitId].orEmpty())
+            for (unit in units) {
+                add(unit)
+                if (unit.hiddenBy.isEmpty()) addAll(sections[unit.unitId].orEmpty())
             }
         })
     }

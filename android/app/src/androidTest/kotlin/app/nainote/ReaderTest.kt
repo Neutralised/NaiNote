@@ -30,7 +30,8 @@ class ReaderTest {
 
     @Test fun addingAndUndoingAPageKeepsFixtureAnnotations() {
         scrollTo("第 1 页批注")
-        ui.onNodeWithText("加页").performScrollTo().performClick()
+        ui.onNodeWithText("添加页面").performScrollTo().performClick()
+        ui.onNodeWithText("纯手写页").performClick()
         ui.waitUntil(10_000) { ui.onAllNodesWithText("第 5 页   /   5").fetchSemanticsNodes().isNotEmpty() }
         ui.onNodeWithText("撤销").performScrollTo().performClick()
         ui.waitUntil(10_000) { ui.onAllNodes(hasText("重做") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }

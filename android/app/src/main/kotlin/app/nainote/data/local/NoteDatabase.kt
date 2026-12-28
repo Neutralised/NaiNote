@@ -78,6 +78,8 @@ internal interface Journal {
     version = 1, exportSchema = false)
 internal abstract class NoteDatabase : RoomDatabase() {
     abstract fun journal(): Journal
+    lateinit var layouts: java.io.File
+        private set
 
     companion object {
         private val instances = mutableMapOf<String, NoteDatabase>()
@@ -89,7 +91,9 @@ internal abstract class NoteDatabase : RoomDatabase() {
             instances.remove(context.getDatabasePath(name).path)?.close()
         }
 
-        fun open(context: Context, name: String) = Room.databaseBuilder(context, NoteDatabase::class.java, name).build()
+        fun open(context: Context, name: String) = Room.databaseBuilder(context, NoteDatabase::class.java, name).build().apply {
+            layouts = java.io.File(context.filesDir, "layouts")
+        }
     }
 }
 
@@ -116,11 +120,21 @@ internal fun Journal.checkpoint(id: String): Checkpoint? {
 
 /** Used only by the serial worker holding the replica's write lock. */
 internal class LocalNote(private val db: NoteDatabase, private val id: String, private val asset: PdfAsset?) {
+    fun layoutDirectory(core: NoteSession): java.io.File {
+        val dir = java.io.File(db.layouts, core.writerState().docId)
+        val files = dir.listFiles() ?: return dir
+        val keep = core.referencedAssets().toSet()
+        for (file in files) {
+            if (file.extension == "tmp" || (file.extension == "pdf" && file.nameWithoutExtension !in keep)) file.delete()
+        }
+        return dir
+    }
     private val journal = db.journal()
     private var position = 0L
     private var checkpointPosition = 0L
     private var logBytes = 0L
-    private lateinit var version: ByteArray
+    lateinit var version: ByteArray
+        private set
 
     fun create(core: NoteSession, stats: NoteStats? = null) {
         version = core.version()

@@ -3,6 +3,7 @@ package app.nainote
 import android.app.Application
 import android.net.Uri
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
@@ -21,7 +22,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.isActive
 
-internal class OpenNote(val entry: LibraryEntry, val file: File?, val reader: ReaderSession) {
+internal class OpenNote(val entry: LibraryEntry, file: File?, val reader: ReaderSession,
+                        val pdfHash: String?) {
+    var editOnOpen = false
+    var file by mutableStateOf(file)
+    var pdfRevision by mutableIntStateOf(0)
+    var pdfIssue by mutableStateOf<String?>(null)
+    var checkingPdf by mutableStateOf(false)
     var status by mutableStateOf("手写笔书写 · 手指滚动")
 }
 
@@ -44,10 +51,10 @@ class LibraryModel @JvmOverloads constructor(
 
     private val initialRefresh: Job? = change { null }
 
-    private fun failed(e: Exception) {
+    private fun message(e: Exception): String {
         if (e is CancellationException) throw e
         android.util.Log.e("NoteLibrary", "Local operation failed", e)
-        error = when (e) {
+        return when (e) {
             is SecurityException -> "无法读取文件，请检查授权或选择无需密码的 PDF。"
             is IOException -> "无法读取或保存文件，请检查 PDF 是否完整及本机剩余空间。"
             is android.database.sqlite.SQLiteException -> "无法读写本地笔记库，请检查剩余空间后重试。"
@@ -64,18 +71,18 @@ class LibraryModel @JvmOverloads constructor(
             try {
                 block()
             } catch (e: Exception) {
-                failed(e)
+                error = message(e)
             } finally {
                 if (current == null) busy = false
             }
         }
     }
 
-    private fun change(block: suspend () -> LibraryEntry?): Job? = operation {
+    private fun change(markdown: Boolean = false, block: suspend () -> LibraryEntry?): Job? = operation {
         val created = block()
         if (created != null) {
             entries = listOf(created) + entries.filterNot { it.docId == created.docId }
-            startEditor(created)
+            startEditor(created, markdown)
         } else {
             entries = library.list()
         }
@@ -88,8 +95,35 @@ class LibraryModel @JvmOverloads constructor(
         }
     }
 
+    /** A file picker result belongs to the note that launched it. Keep its writer and undo stack. */
+    fun recoverPdf(id: String, uri: Uri? = null) {
+        val note = editor ?: return
+        if (id != note.entry.docId || !note.entry.pdf || note.checkingPdf) return
+        note.checkingPdf = true
+        viewModelScope.launch {
+            try {
+                note.file = if (uri == null) library.verifyPdf(id) else library.restorePdf(id, uri)
+                note.pdfRevision++ // Replacement can keep the same path but change the open file descriptor.
+                note.pdfIssue = null
+                note.status = if (uri == null) "PDF 原件校验通过" else "已补回 PDF 原件"
+            } catch (e: Exception) {
+                if (uri == null) note.file = null
+                note.status = message(e)
+                note.pdfIssue = note.status
+            } finally {
+                note.checkingPdf = false
+            }
+        }
+    }
+
     fun refresh() { change { null } }
     fun create(name: String, pages: Int) { change { library.create(name, pages) } }
+
+    fun createMarkdown(name: String) { change(markdown = true) { library.createMarkdown(name) } }
+    fun importMarkdown(uri: Uri) { viewModelScope.launch {
+        initialRefresh?.join()
+        change(markdown = true) { library.importMarkdown(uri) }
+    } }
 
     fun importPdf(uri: Uri) {
         if (!viewModelScope.isActive) return
@@ -104,7 +138,7 @@ class LibraryModel @JvmOverloads constructor(
 
     fun open(entry: LibraryEntry) { operation { startEditor(entry) } }
 
-    private fun startEditor(entry: LibraryEntry) {
+    private fun startEditor(entry: LibraryEntry, markdown: Boolean = false) {
         val reader = ReaderSession()
         current = reader
         // Appending already accepted edits must survive the ViewModel being cleared.
@@ -122,11 +156,11 @@ class LibraryModel @JvmOverloads constructor(
                         else note.allPages.all { it.source.hash == handle.pdfHash }
                     ) { "笔记页面与目录不符" }
                     if (!viewModelScope.isActive) return@run
-                    editor = OpenNote(handle.entry.copy(pages = note.sheets.size), handle.file, reader)
+                    editor = OpenNote(handle.entry.copy(pages = note.sheets.size), handle.file, reader, handle.pdfHash).also { it.editOnOpen = markdown }
                     busy = false
                 }
             } catch (e: Exception) {
-                failed(e)
+                error = message(e)
             } finally {
                 opened?.release()
                 editor = null
@@ -141,7 +175,7 @@ class LibraryModel @JvmOverloads constructor(
         val note = editor ?: return
         if (note.reader.saveError != null) {
             if (!discardUnsaved) return
-        } else if (note.reader.ink.busy || note.reader.ink.editing || note.reader.pageBusy) return
+        } else if (note.reader.ink.busy || note.reader.ink.editing || note.reader.chapterDraft != null || note.reader.pageBusy) return
         busy = true
         editor = null
         note.reader.close()

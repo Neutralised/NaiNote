@@ -36,12 +36,21 @@ internal suspend fun OpenPdf.linkAt(page: Page, x: Float, y: Float): PdfLink? = 
     if (target in 0 until count) return@read PdfLink.Destination(target)
     val end = bytes.indexOf(0)
     if (end <= 0) return@read null
-    val uri = bytes.decodeToString(0, end).toUri()
-    if (uri.scheme?.lowercase() in setOf("https", "http") && !uri.host.isNullOrBlank()) PdfLink.Web(uri)
-    else null
+    externalUri(bytes.decodeToString(0, end))?.let { PdfLink.Web(it) }
 }
 
-internal suspend fun OpenPdf.renderPage(page: Page, widthPx: Int): RenderedPage = read(page.source.pageIndex) { handle, g ->
+internal fun externalUri(value: String): Uri? {
+    if (value.any { it.isWhitespace() || it.isISOControl() || it in "\"\\<>`" } ||
+        value.contains("%0a", true) || value.contains("%0d", true)) return null
+    val uri = value.toUri().normalizeScheme()
+    return when (uri.scheme) {
+        "http", "https" -> uri.takeIf { !it.host.isNullOrBlank() && it.userInfo == null }
+        "mailto" -> uri.takeIf { !it.schemeSpecificPart.substringBefore('?').isBlank() }
+        else -> null
+    }
+}
+
+internal suspend fun OpenPdf.renderPage(page: Page, widthPx: Int, retain: Boolean = true): RenderedPage = read(page.source.pageIndex, retain) { handle, g ->
     val ratio = if (page.extraRotation % 180 == 0) g[0] / g[1] else g[1] / g[0]
     if (ratio !in 0.1f..10f) throw IOException("Unsupported PDF dimensions")
     val box = page.source.viewBox
@@ -53,7 +62,7 @@ internal suspend fun OpenPdf.renderPage(page: Page, widthPx: Int): RenderedPage 
         aligned, g[7] != 0f)
 }
 
-internal suspend fun OpenPdf.renderWindow(page: Page, width: Int, height: Int, window: PdfWindow): Bitmap = read(page.source.pageIndex) { handle, _ ->
+internal suspend fun OpenPdf.renderWindow(page: Page, width: Int, height: Int, window: PdfWindow): Bitmap = read(page.source.pageIndex, retain = true) { handle, _ ->
     require(width > 0 && height > 0)
     val factor = minOf(1.0, sqrt(4194304.0 / width / height), 4096.0 / maxOf(width, height))
     renderBitmap(handle, (width * factor).toInt().coerceAtLeast(1), (height * factor).toInt().coerceAtLeast(1), page.extraRotation, window)

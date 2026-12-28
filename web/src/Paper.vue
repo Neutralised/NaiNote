@@ -4,6 +4,7 @@ import type { PenEdit, EraseBatch, InkDelta, Point, Sheet } from './types'
 import type { useEditor } from './useEditor'
 import {
   buildStroke,
+  pressureOf,
   clearCanvas,
   displayRectToIntrinsic,
   draw,
@@ -20,8 +21,16 @@ import {
   type CachedStroke,
   type PageSpace,
 } from './ink'
+import { openExternal } from './links'
 import { render, renderCrop, type Link, type Pdf } from './pdf'
 
+async function followLink(target: string) {
+  try {
+    await openExternal(target)
+  } catch {
+    window.alert('无法打开链接，请检查系统默认应用')
+  }
+}
 const props = defineProps<{
   page: Sheet
   pdf?: Pdf
@@ -48,6 +57,7 @@ const surface = ref<HTMLDivElement>(),
 const width = ref(0),
   near = ref(false),
   warning = ref(''),
+  detailWarning = ref(''),
   links = ref<Link[]>([])
 
 const detailStyle = ref<Record<string, string> | null>(null)
@@ -191,7 +201,7 @@ function computeViewportCrop(rect: DOMRect, pad = 32, maxDim = 4096): CropMetric
 
 function needsHighResDetail(w: number): boolean {
   if (!near.value || !w) return false
-  if (props.page.pdf === null && !hasInk.value) return false
+  if ((props.page.pdf === null || !props.pdf) && !hasInk.value) return false
   const [baseW] = pageSize(w)
   return w * devicePixelRatio > baseW + 2
 }
@@ -273,11 +283,7 @@ watch(
   async ([w, isNear], _, onCleanup) => {
     links.value = []
     warning.value = ''
-    if (!isNear || !w || props.page.pdf === null) return
-    if (!props.pdf) {
-      warning.value = 'PDF 原件暂不可用，仍可阅读笔迹'
-      return
-    }
+    if (!isNear || !w || props.page.pdf === null || !props.pdf) return
     if (!back.value) return
     const [size] = pageSize(w)
     const abort = new AbortController()
@@ -317,6 +323,8 @@ function cancelDetail() {
 
 function hideDetail() {
   cancelDetail()
+  if (detailPdf.value) detailPdf.value.width = detailPdf.value.height = 0
+  detailWarning.value = ''
   detailActive.value = false
   detailStyle.value = null
   lastDetailCrop = null
@@ -345,19 +353,20 @@ async function renderDetail() {
   lastDetailCrop = crop
   detailStyle.value = crop.style
   detailActive.value = true
+  const { pdf, page: { pdf: index, rotation } } = props
   const abort = new AbortController()
   detailAbort = abort
 
   // Wait for v-if detail canvases to mount if newly activated.
   await nextTick()
-  if (abort.signal.aborted) return
+  if (abort.signal.aborted || props.pdf !== pdf || props.page.pdf !== index || props.page.rotation !== rotation) return
 
   paintDetailInk(crop)
-  if (props.page.pdf !== null && props.pdf && detailPdf.value) {
+  if (index !== null && pdf && detailPdf.value) {
     try {
       await renderCrop(
-        props.pdf,
-        props.page.pdf,
+        pdf,
+        index,
         crop.fullW,
         crop.cropX,
         crop.cropY,
@@ -365,13 +374,13 @@ async function renderDetail() {
         crop.cropH,
         detailPdf.value,
         abort.signal,
-        props.page.rotation,
+        rotation,
       )
+      if (!abort.signal.aborted) detailWarning.value = ''
     } catch (e) {
       if (abort.signal.aborted) return
       hideDetail()
-      warning.value = '高清底图渲染失败 · ' + e
-      emit('pdfError')
+      detailWarning.value = '高清底图渲染失败 · ' + e
     }
   }
 }
@@ -396,14 +405,15 @@ watch(
     () => props.page.id,
     () => props.page.rotation,
     () => props.pdf,
+    () => props.page.pdf,
   ],
-  ([w, isNear, inkNow], [, , prevInk, , prevId, prevRot]) => {
+  ([w, isNear, inkNow], [, , prevInk, , prevId, prevRot, prevPdf, prevIndex]) => {
     if (!isNear || !needsHighResDetail(w)) {
       hideDetail()
-    } else if (props.page.id !== prevId || props.page.rotation !== prevRot) {
+    } else if (props.page.id !== prevId || props.page.rotation !== prevRot || props.pdf !== prevPdf || props.page.pdf !== prevIndex) {
       hideDetail()
       scheduleDetail(120)
-    } else if (inkNow && !prevInk && props.page.pdf === null) {
+    } else if (inkNow && !prevInk && (props.page.pdf === null || !props.pdf)) {
       // First stroke on a blank page: activate high-res detail immediately without 120ms blur.
       scheduleDetail(0)
     } else {
@@ -594,10 +604,6 @@ function start(e: PointerEvent) {
   sample(e)
 }
 
-function pressureOf(e: PointerEvent): number {
-  if (e.pointerType !== 'pen') return 0.5
-  return Number.isFinite(e.pressure) ? Math.min(1, Math.max(0, e.pressure)) : 0.5
-}
 
 function cancelIfMoved() {
   if (!gesture || !surface.value) return
@@ -704,7 +710,7 @@ function finish(e: PointerEvent) {
     :style="{ aspectRatio: String(space.displayWidth / space.displayHeight) }"
   >
     <template v-if="near">
-      <canvas v-if="page.pdf !== null" ref="back" />
+      <canvas v-if="page.pdf !== null && pdf" ref="back" />
       <canvas
         ref="ink"
         aria-label="已保存笔迹"
@@ -715,10 +721,10 @@ function finish(e: PointerEvent) {
       <div
         v-if="detailActive && detailStyle"
         class="detail-layer"
-        :class="{ blank: page.pdf === null }"
+        :class="{ blank: page.pdf === null || !pdf }"
         :style="detailStyle"
       >
-        <canvas v-if="page.pdf !== null" ref="detailPdf" />
+        <canvas v-if="page.pdf !== null && pdf" ref="detailPdf" />
         <canvas ref="detailInk" :style="{ visibility: hasInk ? 'visible' : 'hidden' }" />
       </div>
       <canvas v-if="pens?.length && !held" ref="queued" aria-label="待保存笔迹" />
@@ -739,12 +745,13 @@ function finish(e: PointerEvent) {
         @lostpointercapture="cancel"
         @pointercancel="cancel"
       />
-      <template v-if="tool === 'read' || disabled">
+      <template v-if="tool === 'read'">
         <template v-for="(link, i) in links" :key="i">
           <a
             v-if="typeof link.target === 'string'"
             :style="link.style"
             :href="link.target"
+            @click.prevent="followLink(link.target)"
             target="_blank"
             rel="noopener noreferrer"
             aria-label="打开链接"
@@ -757,7 +764,7 @@ function finish(e: PointerEvent) {
           />
         </template>
       </template>
-      <span class="pdf-warning" v-if="warning">{{ warning }}</span>
+      <span class="pdf-warning" v-if="warning || detailWarning">{{ warning || detailWarning }}</span>
     </template>
   </div>
 </template>

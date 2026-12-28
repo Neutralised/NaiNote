@@ -1,25 +1,25 @@
 import { AnnotationMode, GlobalWorkerOptions, getDocument, type PDFDocumentProxy, type PDFPageProxy } from 'pdfjs-dist'
+import { externalLink } from './links'
 import worker from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import type { Source } from './types'
 GlobalWorkerOptions.workerSrc = worker
 export type Pdf = PDFDocumentProxy
 export const MAX_PDF_BYTES = 200 * 1024 * 1024
-export async function loadPdf(file: Blob) {
+export async function loadPdf(bytes: ArrayBuffer) {
   const base = new URL('/pdf/', location.href).href
   return getDocument({
-    data: new Uint8Array(await file.arrayBuffer()),
+    data: new Uint8Array(bytes),
     cMapUrl: base + 'cmaps/',
     cMapPacked: true,
     standardFontDataUrl: base + 'standard_fonts/',
     wasmUrl: base + 'wasm/',
     iccUrl: base + 'iccs/',
-    isEvalSupported: false,
   }).promise
 }
 export async function inspect(file: File) {
   if (file.size === 0) throw Error('PDF 文件为空')
   if (file.size > MAX_PDF_BYTES) throw Error('PDF 超过 200 MiB 上限')
-  const pdf = await loadPdf(file)
+  const pdf = await loadPdf(await file.arrayBuffer())
   try {
     if (pdf.numPages > 2000) throw Error('单份 PDF 最多支持 2000 页')
     const pages: Source[] = []
@@ -29,7 +29,7 @@ export async function inspect(file: File) {
     }
     return pages
   } finally {
-    await pdf.destroy()
+    await pdf.loadingTask.destroy()
   }
 }
 export type Link = { target: number | string; style: Record<string, string> }
@@ -55,13 +55,15 @@ export async function render(
       continue
     }
     let target: number | string
-    if (a.url && /^https?:\/\//i.test(a.url)) target = a.url
+    const url = externalLink(a.url)
+    if (url) target = url
     else {
       const dest = typeof a.dest === 'string' ? await pdf.getDestination(a.dest) : a.dest
       if (!dest?.length) continue
       target = typeof dest[0] === 'number' ? dest[0] : await pdf.getPageIndex(dest[0])
     }
-    const [x, y, u, v] = viewport.convertToViewportRectangle(a.rect)
+    const [x, y] = viewport.convertToViewportPoint(a.rect[0], a.rect[1])
+    const [u, v] = viewport.convertToViewportPoint(a.rect[2], a.rect[3])
     links.push({
       target,
       style: {
@@ -73,6 +75,12 @@ export async function render(
     })
   }
   return { warning, links }
+}
+function requestPage(pdf: Pdf, index: number, signal: AbortSignal) {
+  signal.throwIfAborted()
+  if (!Number.isInteger(index) || index < 0 || index >= pdf.numPages)
+    throw Error(`PDF 页码 ${index + 1} 超出原件范围（共 ${pdf.numPages} 页）`)
+  return pdf.getPage(index + 1)
 }
 export async function renderCrop(
   pdf: Pdf,
@@ -86,7 +94,7 @@ export async function renderCrop(
   signal: AbortSignal,
   extraRotation = 0,
 ) {
-  const page = await pdf.getPage(index + 1)
+  const page = await requestPage(pdf, index, signal)
   const viewport = pageViewport(page, pageWidthPx, extraRotation)
   signal.throwIfAborted()
   canvas.width = Math.max(1, Math.ceil(cropW))
@@ -108,7 +116,7 @@ export async function renderPage(
   signal: AbortSignal,
   extraRotation = 0,
 ) {
-  const page = await pdf.getPage(index + 1)
+  const page = await requestPage(pdf, index, signal)
   const viewport = pageViewport(page, width, extraRotation)
   signal.throwIfAborted()
   canvas.width = Math.max(1, Math.ceil(viewport.width))

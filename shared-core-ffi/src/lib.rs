@@ -30,6 +30,8 @@ pub enum CoreError {
     HiddenPage { id: String },
     #[error("unknown stroke {id}")]
     StrokeNotFound { id: String },
+    #[error("target version or scope changed")]
+    VersionChanged,
     #[error("core failure: {reason}")]
     Failure { reason: String },
 }
@@ -58,9 +60,7 @@ impl From<Error> for CoreError {
             Error::FileTooLarge { size, limit } => Self::Invalid {
                 reason: format!("file size {size} exceeds limit {limit}"),
             },
-            Error::VersionChanged => Self::Failure {
-                reason: error.to_string(),
-            },
+            Error::VersionChanged => Self::VersionChanged,
             Error::Loro(_) | Error::Encode(_) => Self::Failure {
                 reason: error.to_string(),
             },
@@ -274,6 +274,11 @@ impl NoteSession {
     }
 
     #[uniffi::constructor]
+    pub fn from_markdown(text: String) -> Result<Arc<Self>> {
+        Ok(Self::wrap(NoteDoc::from_markdown(text)?))
+    }
+
+    #[uniffi::constructor]
     pub fn from_snapshot(snapshot: Vec<u8>) -> Result<Arc<Self>> {
         Ok(Self::wrap(NoteDoc::from_snapshot(&snapshot)?))
     }
@@ -309,6 +314,33 @@ impl NoteSession {
         Ok(self.doc()?.snapshot()?)
     }
 
+    pub fn referenced_assets(&self) -> Result<Vec<String>> {
+        Ok(self
+            .doc()?
+            .replica()
+            .assets()
+            .keys()
+            .map(|key| key.to_hex())
+            .collect())
+    }
+    pub fn reading_order(&self) -> Result<String> {
+        serde_json::to_string(&self.doc()?.reading_order()?)
+            .map_err(|_| Error::Invalid("reading order").into())
+    }
+    pub fn markdown(&self) -> Result<String> {
+        serde_json::to_string(&self.doc()?.replica().markdown()?)
+            .map_err(|_| Error::Invalid("section projection").into())
+    }
+    pub fn edit_markdown(&self, version: Vec<u8>, edit: String) -> Result<Option<String>> {
+        let vv = VersionVector::decode(&version).map_err(|_| Error::Invalid("version vector"))?;
+        let action = serde_json::from_str(&edit).map_err(|_| Error::Invalid("section edit"))?;
+        self.doc()?
+            .edit_markdown_with_patch(&WireVersion::from_vv(&vv)?, action)?
+            .map(|patch| {
+                serde_json::to_string(&patch).map_err(|_| Error::Invalid("section patch").into())
+            })
+            .transpose()
+    }
     pub fn version(&self) -> Result<Vec<u8>> {
         Ok(self.doc()?.version().encode())
     }
@@ -348,6 +380,29 @@ impl NoteSession {
             .collect())
     }
 
+    pub fn chapter_pages(&self, section: String, with_ink: bool) -> Result<Vec<Sheet>> {
+        Ok(self
+            .doc()?
+            .chapter_pages(id(&section)?, with_ink)?
+            .into_iter()
+            .map(Sheet::from)
+            .collect())
+    }
+    pub fn insert_markdown_page(&self, after: Option<String>) -> Result<String> {
+        let section = self
+            .doc()?
+            .insert_markdown_page(after.as_deref().map(id).transpose()?)?;
+        serde_json::to_string(&section).map_err(|_| Error::Invalid("Markdown projection").into())
+    }
+    pub fn insert_blank_page(&self, after: Option<String>) -> Result<String> {
+        Ok(self
+            .doc()?
+            .insert_page(
+                PageKind::Canvas(Canvas::A4),
+                after.as_deref().map(id).transpose()?,
+            )?
+            .to_string())
+    }
     pub fn add_blank_page(&self) -> Result<String> {
         Ok(self
             .doc()?
@@ -359,8 +414,8 @@ impl NoteSession {
         Ok(self.doc()?.add_page(paper.try_into()?)?.to_string())
     }
 
-    pub fn move_page(&self, page: String, position: u32) -> Result<()> {
-        Ok(self.doc()?.move_page(id(&page)?, position as usize)?)
+    pub fn move_unit(&self, page: String, position: u32) -> Result<()> {
+        Ok(self.doc()?.move_unit(id(&page)?, position as usize)?)
     }
 
     pub fn set_rotation(&self, page: String, degrees: i32) -> Result<()> {
@@ -427,6 +482,13 @@ impl NoteSession {
         let mut doc = self.doc()?;
         let changes = doc.cancel_erase();
         Ok(InkDelta::new(&doc, changes, 0))
+    }
+
+    pub fn clear_overflow(&self, page: String) -> Result<InkDelta> {
+        let mut doc = self.doc()?;
+        let changes = doc.clear_overflow(id(&page)?)?;
+        let count = changes.len();
+        Ok(InkDelta::new(&doc, changes, count))
     }
 
     pub fn ink_history(&self, redo: bool) -> Result<InkDelta> {
@@ -602,4 +664,10 @@ pub fn version_at_most(left: Vec<u8>, right: Vec<u8>) -> Result<bool> {
     let a = VersionVector::decode(&left).map_err(|_| Error::Invalid("version vector"))?;
     let b = VersionVector::decode(&right).map_err(|_| Error::Invalid("version vector"))?;
     Ok(version_leq(&a, &b))
+}
+
+#[uniffi::export]
+pub fn image_source(data: Vec<u8>) -> Result<String> {
+    let source = shared_core::markdown::ImageSource::inspect(&data)?;
+    serde_json::to_string(&source).map_err(|_| Error::Invalid("image source").into())
 }

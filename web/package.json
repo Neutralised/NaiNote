@@ -15,19 +15,39 @@
     "preview": "vite preview"
   },
   "pnpm": {
-    "onlyBuiltDependencies": ["esbuild"]
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
   },
   "dependencies": {
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/lang-markdown": "^6.5.3",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/legacy-modes": "^6.5.5",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.5",
+    "@expo-google-fonts/noto-emoji": "^0.4.8",
+    "@expo-google-fonts/noto-sans-sc": "0.4.4",
+    "@expo-google-fonts/roboto-mono": "^0.4.2",
+    "@lezer/cpp": "^1.1.6",
+    "@lezer/highlight": "^1.2.5",
+    "@lezer/javascript": "^1.5.8",
+    "@lezer/python": "^1.1.22",
+    "@milkdown/prose": "7.27.0",
+    "@pdfmake/svg-to-pdfkit": "0.2.0",
     "@tauri-apps/api": "~2.10.0",
     "idb": "^8.0.4",
     "lucide-vue-next": "^1.0.0",
-    "pdfjs-dist": "^5.4.624",
+    "mathjax-full": "3.2.2",
+    "pdfjs-dist": "^6.5.438",
+    "pdfkit": "0.21.0",
     "vue": "^3.5.48"
   },
   "devDependencies": {
     "@playwright/test": "^1.66.1",
     "@tauri-apps/cli": "^2.13.1",
     "@types/node": "^22.20.8",
+    "@types/pdfkit": "^0.17.7",
     "@vitejs/plugin-vue": "^6.1.2",
     "prettier": "^3.10.3",
     "typescript": "^5.9.3",

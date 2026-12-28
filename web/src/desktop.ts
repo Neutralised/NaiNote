@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
+import { MAX_PDF_BYTES } from './pdf'
 import {
   catalog,
   type Client,
@@ -30,11 +31,21 @@ export async function connect(_events: Events): Promise<Client> {
     erasePreview: (batch) => call<InkDelta[]>('erase_preview', JSON.stringify(batch)),
     cancelErase: () => call<InkDelta[]>('cancel_erase'),
     retry: () => call('retry'),
-    async asset() {
-      return new Blob([await invoke<ArrayBuffer>('asset', { verify: false })], { type: 'application/pdf' })
+    asset: (_, mode = 'open') =>
+      invoke<ArrayBuffer>('asset', { verify: mode !== 'open', checkOnly: mode === 'check' }),
+    storeLayout: (pdf) => invoke<string>('store_layout', pdf),
+    layoutAsset: (key) => invoke<ArrayBuffer>('layout_asset', { key }),
+    async importImage(file, expected){
+      if(!file.size||file.size>20*1024*1024)throw Error('图片大小应在 20 MiB 以内')
+      return JSON.parse(await invoke<string>('import_image',await file.arrayBuffer(), expected ? {headers:{'x-nainote-asset':expected}} : undefined))
     },
-    async verifyAsset() {
-      await invoke('asset', { verify: true })
+    image:key=>invoke<ArrayBuffer>('image',{key}),
+    async restoreAsset(key, file) {
+      if (!file.size) throw Error('PDF 文件为空')
+      if (file.size > MAX_PDF_BYTES) throw Error('PDF 超过 200 MiB 上限')
+      const bytes = await file.arrayBuffer()
+      await invoke<void>('restore_asset', bytes, { headers: { 'x-nainote-asset': key } })
+      return bytes
     },
     close: () => call<void>('close'),
     async takeover() {},

@@ -33,16 +33,25 @@ export function useEditor(client: () => Client, apply: (result: EditResult) => P
     status.value = retry.value ? '尚未保存' : '操作失败'
   }
 
-  async function run(work: Work) {
+  const autosaving = ref(false)
+  async function run(work: Work, background = false) {
     if (frozen.value) return
     busy.value = true
     error.value = ''
-    status.value = '正在处理…'
+    autosaving.value = background
+    // Preserve the writer lock immediately. Only surface slow background writes.
+    const timer = background ? window.setTimeout(() => {
+      autosaving.value = false
+      status.value = '保存中…'
+    }, 250) : undefined
+    if (!background) status.value = '正在处理…'
     try {
       await work()
     } catch (e) {
       report(e)
     } finally {
+      clearTimeout(timer)
+      autosaving.value = false
       busy.value = false
     }
   }
@@ -118,6 +127,6 @@ export function useEditor(client: () => Client, apply: (result: EditResult) => P
   }
   return {
     busy, retry, writing, writable, status, error, disabled, canStart, frozen, pensByPage,
-    run, waitForWork, saveAgain, pen, beginErase,
+    autosaving, run, waitForWork, saveAgain, pen, beginErase,
   }
 }

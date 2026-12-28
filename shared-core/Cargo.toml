@@ -9,10 +9,13 @@ crc32fast = "1"
 hayro-syntax = "0.10"
 imagesize = "0.15"
 loro = "1.21.1"
+pulldown-cmark = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
+unicode-properties = { version = "0.1.5", default-features = false, features = ["emoji"] }
+unicode-segmentation = "1"
 uuid = { version = "1", features = ["v7", "serde"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]

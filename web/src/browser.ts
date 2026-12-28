@@ -1,6 +1,6 @@
-import { MAX_PDF_BYTES } from './pdf'
 import { openDB, type DBSchema } from 'idb'
-import init, { Session, directory, change_directory } from '../pkg/note_client'
+import { MAX_PDF_BYTES } from './pdf'
+import init, { inspect_image, Session, directory, change_directory } from '../pkg/note_client'
 import {
   catalog,
   type Client,
@@ -46,11 +46,6 @@ export async function connect(events: Events): Promise<Client> {
     newTitle = '',
     unsaved = false,
     logBytes = 0
-  async function asset(key: string) {
-    const file = await db.get('assets', key)
-    if (!file?.size || file.size > MAX_PDF_BYTES) throw Error('PDF 原件缺失或大小不符')
-    return file
-  }
   function unlock() {
     release?.()
     release = undefined
@@ -71,7 +66,8 @@ export async function connect(events: Events): Promise<Client> {
     if (data.type === 'take' && data.id === id && release && !unsaved && events.canYield()) {
       unlock()
       events.readOnly()
-    } else if (data.type === 'changed' && (!release || id !== data.id)) events.refresh()
+    } else if (data.type === 'restored') events.restored(data.hash)
+    else if (data.type === 'changed' && (!release || id !== data.id)) events.refresh()
   }
   function close() {
     if (unsaved) throw Error('请先重试保存')
@@ -101,6 +97,15 @@ export async function connect(events: Events): Promise<Client> {
     active?.free()
     active = next
     id = key
+    // Undo history is session-local. Only a freshly recovered writer can prune old PDFs.
+    if (release) {
+      const prefix = `layout:${id}:`
+      const keep = new Set(next.referenced_assets())
+      const cleanup = db.transaction('assets', 'readwrite')
+      const keys = await cleanup.store.getAllKeys(IDBKeyRange.bound(prefix, prefix + '~'))
+      for (const name of keys) if (!keep.has(name.slice(prefix.length))) await cleanup.store.delete(name)
+      await cleanup.done
+    }
     logBytes = records.reduce((sum, r, pos) => (pos === 0 ? 0 : sum + r.length), 0)
     return JSON.parse(next.read()) as View
   }
@@ -170,6 +175,13 @@ export async function connect(events: Events): Promise<Client> {
       throw Error('SAVE: ' + e)
     }
   }
+  async function asset(key: string, mode = 'open', name = key) {
+    const file = await db.get('assets', name)
+    if (!file?.size || file.size > MAX_PDF_BYTES) throw Error('PDF 原件缺失或大小异常')
+    const bytes = await file.arrayBuffer()
+    if (mode !== 'open' && (await hash(bytes)) !== key) throw Error('PDF 原件校验失败')
+    return bytes
+  }
   return {
     close,
     get writable() {
@@ -209,8 +221,8 @@ export async function connect(events: Events): Promise<Client> {
       if (key !== id) {
         close()
         id = key
+        await lock(key)
       }
-      if (!release) await lock(key)
       try {
         return await read(key)
       } catch (e) {
@@ -231,7 +243,9 @@ export async function connect(events: Events): Promise<Client> {
     },
     async edit(action) {
       if (!active || !release) throw Error('本页只读')
-      return active.apply(JSON.stringify(action), Date.now()) ? commit(true) : JSON.parse(active.read_edit())
+      return active.apply(JSON.stringify(action), Date.now())
+        ? commit(true)
+        : JSON.parse(active.read_edit())
     },
     async deletedInk(page) {
       if (!active) throw Error('笔记未打开')
@@ -247,9 +261,51 @@ export async function connect(events: Events): Promise<Client> {
     },
     retry: commit,
     asset,
-    async verifyAsset(key) {
-      const file = await asset(key)
-      if ((await hash(await file.arrayBuffer())) !== key) throw Error('PDF 原件校验失败')
+    async storeLayout(pdf) {
+      if (!pdf.byteLength || pdf.byteLength > MAX_PDF_BYTES) throw Error('排版文件大小超限')
+      const note = active
+      const key = await hash(pdf)
+      if (!note || note !== active || !release) throw Error('当前笔记不可写')
+      const tx = db.transaction('assets', 'readwrite', { durability: 'strict' })
+      await Promise.all([
+        tx.store.put(new File([pdf], key, { type: 'application/pdf' }), `layout:${id}:${key}`),
+        tx.done,
+      ])
+      return key
+    },
+    layoutAsset(key) {
+      return asset(key, 'check', `layout:${id}:${key}`)
+    },
+    async importImage(file, expected) {
+      if (!file.size || file.size > 20 * 1024 * 1024) throw Error('图片大小应在 20 MiB 以内')
+      const bytes = await file.arrayBuffer()
+      const source = JSON.parse(inspect_image(new Uint8Array(bytes)))
+      if (expected && source.hash !== expected) throw Error('所选图片与原件不一致')
+      await db.put('assets', new File([bytes], source.hash), source.hash)
+      return source
+    },
+    async image(key) {
+      const file = await db.get('assets', key)
+      if (!file?.size || file.size > 20 * 1024 * 1024) throw Error('图片原件缺失')
+      const bytes = await file.arrayBuffer()
+      if (JSON.parse(inspect_image(new Uint8Array(bytes))).hash !== key) throw Error('图片校验失败')
+      return bytes
+    },
+    async restoreAsset(key, file) {
+      if (!file.size) throw Error('PDF 文件为空')
+      if (file.size > MAX_PDF_BYTES) throw Error('PDF 超过 200 MiB 上限')
+      const note = active
+      if (!note || (await db.get('notes', id))?.asset !== key)
+        throw Error('当前笔记的 PDF 原件已改变')
+      const bytes = await file.arrayBuffer()
+      if ((await hash(bytes)) !== key) throw Error('所选文件与 PDF 原件的 SHA-256 不一致')
+      if (active !== note) throw Error('当前笔记已切换')
+      // Persist exactly the bytes checked, even if the user changes the source file on disk.
+      const original = new File([bytes], `${key}.pdf`, { type: 'application/pdf' })
+      const tx = db.transaction('assets', 'readwrite', { durability: 'strict' })
+      await Promise.all([tx.store.put(original, key), tx.done])
+      channel.postMessage({ type: 'restored', hash: key })
+      return bytes
     },
   }
 }

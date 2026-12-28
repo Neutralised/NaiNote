@@ -29,7 +29,7 @@ internal fun InkToolbar(
     select: (InkTools) -> Unit,
     pageBusy: Boolean = false,
     pagesOpen: Boolean = false,
-    onAddBlank: (() -> Unit)? = null,
+    onAddPage: (() -> Unit)? = null,
     onManagePages: (() -> Unit)? = null,
 ) {
     val brush = tools.brush
@@ -80,10 +80,10 @@ internal fun InkToolbar(
             ColorSlots(palette, if (tools.erasing) null else brush.slot) { slot ->
                 select(tools.copy(brush = brush.copy(slot = slot), eraser = null))
             }
-            if (onAddBlank != null || onManagePages != null) {
+            if (onAddPage != null || onManagePages != null) {
                 DividerMark()
-                if (onAddBlank != null) {
-                    TextButton(enabled = !locked, onClick = onAddBlank) { Text("加页") }
+                if (onAddPage != null) {
+                    TextButton(enabled = !locked, onClick = onAddPage) { Text("添加页面") }
                 }
                 if (onManagePages != null) {
                     FilterChip(

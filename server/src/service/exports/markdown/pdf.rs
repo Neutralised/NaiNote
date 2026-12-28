@@ -47,7 +47,8 @@ fn flatten(doc: &mut Document, id: ObjectId, paints: &[Placement]) -> lopdf::Res
             while xobjects.has(format!("NaiNote{n}").as_bytes()) {
                 n += 1;
             }
-            xobjects.set(format!("NaiNote{n}"), *form);
+            let object: ObjectId = (form.obj_number, form.gen_number.try_into()?);
+            xobjects.set(format!("NaiNote{n}"), object);
             commands.push_str(&format!("q {a} 0 0 {d} {e} {f} cm /NaiNote{n} Do Q\n"));
             n += 1;
         }

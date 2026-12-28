@@ -132,7 +132,12 @@ pub trait ObjectStore: Send + Sync + 'static {
 
     async fn delete_object(&self, key: &str) -> Result<(), ObjectStoreError>;
 
-    async fn presign_get(&self, key: &str, ttl_secs: u64) -> Result<String, ObjectStoreError>;
+    async fn presign_get(
+        &self,
+        key: &str,
+        start: std::time::SystemTime,
+        ttl_secs: u64,
+    ) -> Result<String, ObjectStoreError>;
 
     async fn list_multipart_uploads(
         &self,
@@ -745,8 +750,16 @@ impl ObjectStore for S3ObjectStore {
         }
     }
 
-    async fn presign_get(&self, key: &str, ttl_secs: u64) -> Result<String, ObjectStoreError> {
-        let presign_cfg = PresigningConfig::expires_in(Duration::from_secs(ttl_secs.max(1)))
+    async fn presign_get(
+        &self,
+        key: &str,
+        start: std::time::SystemTime,
+        ttl_secs: u64,
+    ) -> Result<String, ObjectStoreError> {
+        let presign_cfg = PresigningConfig::builder()
+            .start_time(start)
+            .expires_in(Duration::from_secs(ttl_secs))
+            .build()
             .map_err(|e| {
                 ObjectStoreError::Transient(format!("invalid presigning duration: {e}"))
             })?;

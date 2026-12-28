@@ -27,6 +27,10 @@ pub enum ApiError {
 
     #[error("resource not found")]
     NotFound,
+    #[error("export is not ready")]
+    ExportNotReady,
+    #[error("export is unavailable")]
+    ExportUnavailable,
 
     #[error("note has not received its initial content yet")]
     DocNotInitialized,
@@ -136,6 +140,16 @@ impl IntoResponse for ApiError {
             Self::Forbidden(msg) => (
                 StatusCode::FORBIDDEN,
                 Json(json!({ "code": "FORBIDDEN", "message": msg })),
+            )
+                .into_response(),
+            Self::ExportNotReady => (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"EXPORT_NOT_READY", "message":self.to_string()})),
+            )
+                .into_response(),
+            Self::ExportUnavailable => (
+                StatusCode::GONE,
+                Json(json!({"code":"EXPORT_UNAVAILABLE", "message":self.to_string()})),
             )
                 .into_response(),
             Self::NotFound => (

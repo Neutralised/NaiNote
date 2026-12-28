@@ -21,7 +21,7 @@ use crate::service::AppState;
 use crate::store::{ClaimedDeletionTask, ClaimedUploadTask, DeletionKind};
 
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
-const MAX_TASK_ATTEMPTS: i32 = 5;
+pub(super) const MAX_TASK_ATTEMPTS: i32 = 5;
 
 pub fn spawn_background_workers(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
     let u_state = Arc::clone(&state);

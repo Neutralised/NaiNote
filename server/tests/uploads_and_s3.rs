@@ -922,8 +922,13 @@ impl ObjectStore for GatedObjectStore {
         self.inner.delete_object(key).await
     }
 
-    async fn presign_get(&self, key: &str, ttl_secs: u64) -> Result<String, ObjectStoreError> {
-        self.inner.presign_get(key, ttl_secs).await
+    async fn presign_get(
+        &self,
+        key: &str,
+        start: std::time::SystemTime,
+        ttl_secs: u64,
+    ) -> Result<String, ObjectStoreError> {
+        self.inner.presign_get(key, start, ttl_secs).await
     }
 
     async fn list_multipart_uploads(

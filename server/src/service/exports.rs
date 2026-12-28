@@ -127,3 +127,35 @@ async fn freeze_and_enqueue(
     }
     Err(ApiError::VersionChanged)
 }
+
+pub(crate) async fn download(
+    state: &AppState,
+    user: Uuid,
+    id: Uuid,
+) -> ApiResult<super::uploads::PresignedDownloadResponse> {
+    let file = state.store.export_download(user, id).await?;
+    // SigV4 uses whole seconds. Pin the signing instant so rounding and SDK
+    // scheduling cannot extend a URL beyond the object's retention deadline.
+    let start = file.now.timestamp();
+    let ttl = (file.expires.timestamp() - start).max(0) as u64;
+    let ttl = ttl.min(state.config.presign_ttl_secs);
+    if ttl == 0 {
+        return Err(ApiError::ExportUnavailable);
+    }
+    let url = state
+        .objects
+        .presign_get(&file.key, file.now.into(), ttl)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(super::uploads::PresignedDownloadResponse {
+        url,
+        expires_at: (start + ttl as i64) * 1000,
+        size: file.size,
+        media_type: file.format.media_type().into(),
+        hash: file.hash,
+    })
+}
+
+pub mod drawing;
+mod worker;
+pub use worker::{Exporter, FrozenNote, RenderError, run_export_once, run_export_worker};

@@ -361,6 +361,91 @@ impl InspectedNote {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pattern {
+    Blank,
+    Lined,
+    Grid,
+    Dotted,
+    Cornell,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Paper {
+    pub pattern: Pattern,
+    pub paper_color: u32,
+    pub line_color: u32,
+    pub spacing: f64,
+    pub top_margin: f64,
+}
+
+impl Paper {
+    fn parse(template: &LoroValue) -> Result<Self> {
+        exact_fields(
+            template,
+            &["pattern", "paperColor", "lineColor", "spacing", "topMargin"],
+            "canvas template",
+        )?;
+        let pattern = match string(&template["pattern"])? {
+            "blank" => Pattern::Blank,
+            "lined" => Pattern::Lined,
+            "grid" => Pattern::Grid,
+            "dotted" => Pattern::Dotted,
+            "cornell" => Pattern::Cornell,
+            _ => return Err(Error::Invalid("template pattern")),
+        };
+        let spacing = number(&template["spacing"])?;
+        let top_margin = number(&template["topMargin"])?;
+        if spacing <= 0. || top_margin < 0. {
+            return Err(Error::Invalid("canvas template"));
+        }
+        Ok(Self {
+            pattern,
+            spacing,
+            top_margin,
+            paper_color: unsigned(&template["paperColor"])?,
+            line_color: unsigned(&template["lineColor"])?,
+        })
+    }
+}
+
+pub enum ExportUnit {
+    Page(Page, Option<Paper>),
+    Markdown(Uuid),
+}
+
+impl crate::NoteReplica {
+    /// Visible units in reading order. Markdown bodies are available via `markdown()`.
+    pub fn export_units(&self) -> Result<Vec<ExportUnit>> {
+        let mut units = Vec::new();
+        for item in maps(&self.raw_doc().get_movable_list("units")) {
+            let unit = item?;
+            if !child_map(&unit, "hiddenBy")?.is_empty() {
+                continue;
+            }
+            if unit.get("layers").is_some() {
+                units.push(ExportUnit::Markdown(id(&unit, "unitId")?));
+                continue;
+            }
+            let mut reader = Reader::new();
+            let (page, paper) = reader
+                .unit(&unit, Projection::Export)?
+                .ok_or(Error::Invalid("page"))?;
+            if let Some(feature) = reader.unsupported {
+                return Err(Error::UnsupportedFeature(feature));
+            }
+            units.push(ExportUnit::Page(page, paper));
+        }
+        Ok(units)
+    }
+}
+
+enum Projection {
+    Layout,
+    Client,
+    Export,
+}
+
 struct Reader {
     ids: HashSet<Uuid>,
     unsupported: Option<&'static str>,
@@ -425,34 +510,25 @@ impl Reader {
         Ok((creation_undone, hidden_by))
     }
 
-    fn template(&mut self, template: &LoroValue) -> Result<()> {
-        exact_fields(
-            template,
-            &["pattern", "paperColor", "lineColor", "spacing", "topMargin"],
-            "canvas template",
-        )?;
-        choice(
-            &template["pattern"],
-            &["blank", "lined", "grid", "dotted", "cornell"],
-            "template pattern",
-        )?;
-        unsigned(&template["paperColor"])?;
-        unsigned(&template["lineColor"])?;
-        if number(&template["spacing"])? <= 0.0 || number(&template["topMargin"])? < 0.0 {
-            return Err(Error::Invalid("canvas template"));
-        }
+    fn template(&mut self, template: &LoroValue) -> Result<Paper> {
+        let paper = Paper::parse(template)?;
         if template != &blank_paper() && template != &legacy_blank_paper_e0() {
             self.unsupported.get_or_insert("canvas template");
         }
-        Ok(())
+        Ok(paper)
     }
 
-    fn unit(&mut self, page: &LoroMap, with_ink: bool) -> Result<Option<Page>> {
+    fn unit(
+        &mut self,
+        page: &LoroMap,
+        projection: Projection,
+    ) -> Result<Option<(Page, Option<Paper>)>> {
         let fields = page.get_value();
         let unit_id = self.entity_id(string(&fields["unitId"])?)?;
         let (creation_undone, hidden_by) = Self::parse_hidden_by(page, "hiddenBy")?;
         let unit_visible = !creation_undone && hidden_by.is_empty();
 
+        let mut paper = None;
         let kind = match string(&fields["kind"])? {
             "pdfPage" => {
                 exact_fields(&fields, PDF_PAGE_FIELDS, "PDF page fields")?;
@@ -488,7 +564,10 @@ impl Reader {
             }
             "canvasPage" => {
                 exact_fields(&fields, CANVAS_PAGE_FIELDS, "canvas page fields")?;
-                self.template(&fields["template"])?;
+                paper = Some(match projection {
+                    Projection::Export => Paper::parse(&fields["template"])?,
+                    _ => self.template(&fields["template"])?,
+                });
                 PageKind::Canvas(Canvas::new(number(&fields["height"])?)?)
             }
             "markdownSection" => {
@@ -530,7 +609,7 @@ impl Reader {
                         )?;
                         self.entity_id(string(&layer.get_value()["unitId"])?)?;
                         let list = ink(&layer)?;
-                        if with_ink {
+                        if !matches!(projection, Projection::Layout) {
                             for stroke in maps(&list) {
                                 self.stroke(&stroke?)?;
                             }
@@ -551,21 +630,24 @@ impl Reader {
         };
         let extra_rotation = Rotation::try_from(integer(&fields["extraRotation"])?)?;
         let mut strokes = Vec::new();
-        if with_ink {
+        if !matches!(projection, Projection::Layout) {
             for map in maps(&ink(page)?) {
                 if let Some(stroke) = self.stroke(&map?)? {
                     strokes.push(stroke);
                 }
             }
         }
-        Ok(Some(Page {
-            unit_id,
-            kind,
-            extra_rotation,
-            hidden_by,
-            creation_undone,
-            strokes,
-        }))
+        Ok(Some((
+            Page {
+                unit_id,
+                kind,
+                extra_rotation,
+                hidden_by,
+                creation_undone,
+                strokes,
+            },
+            paper,
+        )))
     }
 
     fn validate_markdown_section(
@@ -1174,7 +1256,7 @@ fn validate_shape_geometry(
 
 pub fn page_for_ink(page: &LoroMap) -> Result<Page> {
     let mut reader = Reader::new();
-    let result = reader.unit(page, true)?;
+    let result = reader.unit(page, Projection::Client)?.map(|(p, _)| p);
     if let Some((feature, _)) = reader.unprojected_invalid {
         return Err(Error::UnsupportedFeature(feature));
     }
@@ -1284,7 +1366,14 @@ fn inspect_units(doc: &LoroDoc, with_ink: bool) -> Result<InspectedNote> {
     let doc_id = reader.entity_id(string(&fields["docId"])?)?;
     let mut pages = Vec::new();
     for map in maps(&doc.get_movable_list("units")) {
-        if let Some(page) = reader.unit(&map?, with_ink)? {
+        if let Some((page, _)) = reader.unit(
+            &map?,
+            if with_ink {
+                Projection::Client
+            } else {
+                Projection::Layout
+            },
+        )? {
             pages.push(page);
         }
     }

@@ -431,7 +431,7 @@ pub async fn presign_asset(
     let ttl = state.config.presign_ttl_secs;
     let url = state
         .objects
-        .presign_get(&stored.object_key, ttl)
+        .presign_get(&stored.object_key, now.into(), ttl)
         .await
         .map_err(|e| ApiError::Internal(format!("failed to presign S3 download URL: {e}")))?;
     let expires_at = (now + Duration::seconds(ttl as i64)).timestamp_millis();

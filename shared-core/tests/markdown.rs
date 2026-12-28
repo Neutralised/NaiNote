@@ -1407,6 +1407,7 @@ fn concurrent_text_stays_on_the_unchanged_formula_when_its_neighbours_change() -
     for (text, peer, expected) in [
         ("z$$\n$$b$$\n$$c", 1, ["z", "b-peer", "c"]),
         ("x$$\n$$a$$\n$$z", 0, ["x", "a-peer", "z"]),
+        ("x$$\n$$a$$\n$$a", 0, ["x", "a-peer", "a"]),
     ] {
         let mut a = NoteDoc::from_markdown("$$a$$\n$$b$$".into())?;
         let mut b = NoteDoc::from_snapshot(&a.snapshot()?)?;
@@ -1421,6 +1422,52 @@ fn concurrent_text_stays_on_the_unchanged_formula_when_its_neighbours_change() -
             expected
         );
         assert_eq!(blocks[1].id, section.blocks[peer].id);
+    }
+    Ok(())
+}
+
+#[test]
+fn replacing_paragraphs_across_blocks_keeps_peer_edits_through_undo() -> Result<()> {
+    for (source, replacement, peer, target) in [
+        ("A\n$$E$$\nB", "A!\n$$E$$\nB\nC", 1, 1),
+        ("A**b**\n```js\nE\n```\nB", "A!\nX\n~~~ts\nE\n~~~", 1, 2),
+        ("A\n$$E$$\n```\ndrop\n```\nB\nC", "A!\n$$E$$\nC!", 1, 1),
+        (
+            "A\n$$x$$\nB\n```\nE\n```\nC",
+            "A!\nX\n$$x$$\n```\nE\n```",
+            3,
+            3,
+        ),
+    ] {
+        let mut a = NoteDoc::from_markdown(source.into())?;
+        let mut b = NoteDoc::from_snapshot(&a.snapshot()?)?;
+        let base = a.version();
+        let original = a.replica().markdown()?.remove(0);
+        let id = original.id;
+        let end = (original.blocks.len() - 1, 1);
+        apply(&mut a, splice(id, (0, 1), end, &replacement[1..]))?;
+        let block = &original.blocks[peer];
+        let at = (
+            peer,
+            block.markdown_source().unwrap().find('E').unwrap() + 1,
+        );
+        apply(&mut b, splice(id, at, at, "+1"))?;
+        let peer_only = b.replica().markdown()?;
+        let changes = a.updates_since(&base)?;
+        a.merge(&b.updates_since(&base)?)?;
+        b.merge(&changes)?;
+        let merged = a.replica().markdown()?.remove(0);
+        assert_eq!(merged, b.replica().markdown()?[0]);
+        assert_eq!(merged.blocks[target].id, block.id, "{replacement}");
+        let text = merged
+            .blocks
+            .iter()
+            .map(|b| b.markdown_source().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(text, replacement.replace('E', "E+1"));
+        assert!(a.undo()?);
+        assert_eq!(a.replica().markdown()?, peer_only);
     }
     Ok(())
 }

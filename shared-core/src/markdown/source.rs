@@ -1,7 +1,7 @@
 //! Parse supported delimiters from source ranges, never from the parser's normalized text.
 use super::*;
 use pulldown_cmark::{Event, Options, Parser, Tag};
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
 struct Token {
     body: Range<usize>,
@@ -304,12 +304,11 @@ impl Line<'_> {
         )
     }
 
-    fn same_body(&self, block: &Block) -> bool {
+    fn body(&self) -> Option<(&'static str, &str)> {
         match self {
-            Self::Code(_, body, _) | Self::Math(body, _) => {
-                self.matches(block) && *body == block.text
-            }
-            Self::Text(_) => false,
+            Self::Math(body, _) => Some(("mathBlock", body)),
+            Self::Code(_, body, _) => Some(("codeBlock", body)),
+            Self::Text(_) => None,
         }
     }
 
@@ -383,24 +382,76 @@ impl Line<'_> {
     }
 }
 
-// A single save can edit a block and add neighbours. An unchanged code or
-// formula at the insertion boundary identifies which end kept the old run.
-fn aligned_start(old: &[Projected], lines: &[Line<'_>]) -> Option<usize> {
-    let shift = lines.len().checked_sub(old.len())?;
-    let last = old.len() - 1;
-    let fits = |start: usize| {
-        lines[start..]
-            .iter()
-            .zip(old)
-            .all(|(line, p)| line.matches(&p.block))
-    };
-    if (shift == 0 || lines[last].same_body(&old[last].block)) && fits(0) {
-        Some(0)
-    } else if lines[shift].same_body(&old[0].block) && fits(shift) {
-        Some(shift)
-    } else {
-        None
+// Match unchanged code and math by body, independently of fence or language edits.
+// Only unique, ordered matches split the splice into smaller replacements.
+fn align(old: &[Projected], lines: &[Line<'_>]) -> Vec<Option<usize>> {
+    let key = |j: usize| (old[j].block.kind.as_str(), old[j].block.text.as_str());
+    let mut positions = HashMap::new();
+    for (j, p) in old.iter().enumerate() {
+        if matches!(p.block.kind.as_str(), "mathBlock" | "codeBlock") {
+            positions
+                .entry(key(j))
+                .and_modify(|v| *v = None)
+                .or_insert(Some((j, 0)));
+        }
     }
+    for body in lines.iter().filter_map(Line::body) {
+        if let Some(Some((_, count))) = positions.get_mut(&body) {
+            *count += 1;
+        }
+    }
+    let anchors =
+        lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| match positions.get(&line.body()?)? {
+                Some((j, 1)) => Some((i, *j)),
+                _ => None,
+            });
+    let mut matched = vec![None; lines.len()];
+    let reuse = |j: usize| old[j].block.id.map(|_| j);
+    let mut new_start = 0;
+    let mut old_start = 0;
+    for (i, j) in anchors.chain([(lines.len(), old.len())]) {
+        if j < old_start {
+            continue;
+        }
+        let new = new_start..i;
+        let previous = old_start..j;
+        let pairs = new.clone().zip(previous.clone());
+        if new.len() == previous.len()
+            && pairs.clone().all(|(x, y)| lines[x].matches(&old[y].block))
+        {
+            for (x, y) in pairs {
+                matched[x] = reuse(y);
+            }
+        } else if !new.is_empty() && !previous.is_empty() {
+            // Repeated bodies are ambiguous. Prefer the nearest equal copy at each
+            // edge over giving an unrelated new block the old container.
+            let left = new
+                .clone()
+                .find(|&x| lines[x].body() == Some(key(old_start)));
+            let right = new.clone().rfind(|&x| lines[x].body() == Some(key(j - 1)));
+            let x = left.unwrap_or(new_start);
+            let y = right.unwrap_or(i - 1);
+            if lines[x].matches(&old[old_start].block)
+                && (x < y || left.is_some() || right.is_none())
+            {
+                matched[x] = reuse(old_start);
+            }
+            if (matched[x].is_none() || (previous.len() > 1 && x < y))
+                && lines[y].matches(&old[j - 1].block)
+            {
+                matched[y] = reuse(j - 1);
+            }
+        }
+        if i < lines.len() {
+            matched[i] = Some(j);
+        }
+        new_start = i + 1;
+        old_start = j + 1;
+    }
+    matched
 }
 
 fn opening(line: &str) -> Option<(&str, &str)> {
@@ -793,34 +844,18 @@ impl NoteDoc {
             if unchanged {
                 return Ok(());
             }
-            let aligned = aligned_start(old, &lines);
-            // Otherwise retain the two outside blocks, at most once each.
-            let keep_first =
-                lines[0].matches(first) && (lines.len() > 1 || !lines[0].same_body(last));
+            let matched = align(old, &lines);
             let mut updates = vec![];
             let mut created = vec![];
             let mut paragraphs = vec![];
-            let mut keep = vec![false; old.len()];
             // Put new markers before the surviving suffix. Splitting a paragraph leaves
             // the suffix's original Loro characters on the right side of the marker.
-            let mut pos = old[old.len() - 1].end;
+            let mut suffix_start = old[old.len() - 1].end;
+            let mut pos = suffix_start;
             for (i, line) in lines.iter().enumerate().rev() {
-                let index = if let Some(start) = aligned {
-                    i.checked_sub(start).filter(|&j| j < old.len())
-                } else if i == 0 && keep_first {
-                    Some(0)
-                } else if i + 1 == lines.len() && (old.len() > 1 || !keep_first) {
-                    Some(old.len() - 1)
-                } else {
-                    None
-                };
-                let retain =
-                    index.filter(|&j| old[j].block.id.is_some() && line.matches(&old[j].block));
+                let retain = matched[i];
                 if let Some(j) = retain {
-                    keep[j] = true;
-                    if i > 0 {
-                        pos = old[j].marker;
-                    }
+                    pos = old[j].marker;
                 }
                 if let Line::Text(raw) = line {
                     let (kind, plain, checked, depth) = prefix(raw);
@@ -843,6 +878,7 @@ impl NoteDoc {
                                 .last()
                                 .unwrap()
                                 .raw(last.text.chars().count() - suffix.min(limit));
+                            suffix_start = pos;
                         }
                         created.push(marker(&flow, &blocks, pos, kind, checked, depth)?);
                     }
@@ -856,7 +892,7 @@ impl NoteDoc {
             if !created.is_empty() {
                 doc.set_next_commit_origin("init");
                 doc.commit();
-                for mask in created {
+                for mask in &created {
                     mask.delete("init")?;
                 }
             }
@@ -864,32 +900,38 @@ impl NoteDoc {
             for (line, block) in updates {
                 line.update(&blocks, block)?;
             }
-            // Non-text replacements consume any ordinary flow characters as well.
-            if !matches!(lines.first(), Some(Line::Text(_)))
-                || first.kind != "textBlock"
-                || first.id.is_none()
-            {
-                for (p, retained) in old.iter().zip(&keep).rev() {
-                    if *retained {
-                        continue;
+            // Hiding a paragraph joins its text to a preceding retained paragraph.
+            // Else remove the orphaned characters, except for the split-off suffix.
+            let hide = |gap: &[Projected], shift: usize, join: bool| -> Result<()> {
+                for p in gap.iter().rev() {
+                    if let Some(key) = p.block.id {
+                        schema::child_map(&record(&blocks, key)?, "hiddenBy")?
+                            .insert(&Uuid::now_v7().to_string(), true)?;
                     }
-                    for range in p.ranges.iter().rev() {
-                        let end = range.end.min(pos);
-                        if end > range.start {
-                            flow.delete(range.start, end - range.start)?;
+                    if !join {
+                        for r in p.ranges.iter().rev() {
+                            let end = r.end.min(suffix_start);
+                            if r.start < end {
+                                flow.delete(r.start + shift, end - r.start)?;
+                            }
                         }
                     }
                 }
-            }
-            for (p, retained) in old.iter().zip(&keep) {
-                if let Some(key) = p.block.id
-                    && !retained
-                {
-                    schema::child_map(&record(&blocks, key)?, "hiddenBy")?
-                        .insert(&Uuid::now_v7().to_string(), true)?;
+                Ok(())
+            };
+            // Each new marker to the left shifts the old flow coordinates by one.
+            let mut shift = created.len();
+            let mut end = old.len();
+            for (i, &index) in matched.iter().enumerate().rev() {
+                if let Some(j) = index {
+                    hide(&old[j + 1..end], shift, matches!(lines[i], Line::Text(_)))?;
+                    end = j;
+                } else {
+                    shift -= 1;
                 }
             }
-            let changed_structure = old.len() != 1 || lines.len() != 1 || !keep[0];
+            hide(&old[..end], 0, false)?;
+            let changed_structure = old.len() != 1 || lines.len() != 1 || matched[0].is_none();
             let revised = if changed_structure && !paragraphs.is_empty() {
                 Some(project(&unit, false)?)
             } else {
@@ -935,7 +977,11 @@ impl NoteDoc {
                 if !part.is_empty() {
                     flow.insert(at, part)?;
                 }
-                if !p.block.spans.is_empty() || !parsed.marks.is_empty() {
+                // Inserted text can inherit marks through a new paragraph marker.
+                if (changed_structure && !part.is_empty())
+                    || !p.block.spans.is_empty()
+                    || !parsed.marks.is_empty()
+                {
                     formatted.push((i, parsed));
                 }
             }

@@ -5481,6 +5481,7 @@ dependencies = [
  "lopdf",
  "loro",
  "memmap2",
+ "parking_lot",
  "pdfium-render",
  "png",
  "rand 0.8.8",

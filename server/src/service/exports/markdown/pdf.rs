@@ -4,13 +4,14 @@ use super::{Result, error};
 use crate::service::exports::RenderError;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use memmap2::Mmap;
+use parking_lot::{Mutex, MutexGuard};
 use pdfium_render::prelude::*;
 use shared_core::appearance::{Placement, page_appearances};
 use shared_core::{Page, PageKind};
 use std::{
     collections::HashSet,
     io::{BufWriter, Seek},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, OnceLock, Weak},
 };
 
 fn resources(doc: &Document, mut id: ObjectId) -> lopdf::Result<Dictionary> {
@@ -73,8 +74,10 @@ fn flatten(doc: &mut Document, id: ObjectId, paints: &[Placement]) -> lopdf::Res
     Ok(())
 }
 
-// PDFium init/destroy are process-wide, including during cancelled exports.
-static PDFIUM: Mutex<()> = Mutex::new(());
+// PDFium's native state is process-wide. Serialize all native calls, including
+// document destruction, even if a previous worker is still unwinding.
+static PDFIUM: OnceLock<Pdfium> = OnceLock::new();
+static NATIVE: Mutex<()> = Mutex::new(());
 pub(super) fn render(
     bytes: Arc<Mmap>,
     pages: &[Page],
@@ -107,13 +110,17 @@ pub(super) fn render(
     } else {
         None
     };
-    let _guard = PDFIUM.lock().map_err(error)?;
-    let bindings = match std::env::var_os("PDFIUM_LIBRARY_PATH") {
-        Some(path) => Pdfium::bind_to_library(path),
-        None => Pdfium::bind_to_system_library(),
-    }
-    .map_err(error)?;
-    let pdfium = Pdfium::new(bindings);
+    let mut guard = NATIVE.lock();
+    let pdfium = if let Some(pdfium) = PDFIUM.get() {
+        pdfium
+    } else {
+        let bindings = match std::env::var_os("PDFIUM_LIBRARY_PATH") {
+            Some(path) => Pdfium::bind_to_library(path),
+            None => Pdfium::bind_to_system_library(),
+        }
+        .map_err(error)?;
+        PDFIUM.get_or_init(|| Pdfium::new(bindings))
+    };
     let pdf = match flattened {
         Some(file) => pdfium.load_pdf_from_reader(file, None),
         None => pdfium.load_pdf_from_byte_slice(&bytes, None),
@@ -148,18 +155,24 @@ pub(super) fn render(
             .render_annotations(false)
             .render_form_data(false);
         let bitmap = original.render_with_config(&config).map_err(error)?;
-        let mut png = vec![];
-        let mut encoder =
-            png::Encoder::new(&mut png, bitmap.width() as u32, bitmap.height() as u32);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        encoder
-            .write_header()
-            .map_err(error)?
-            .write_image_data(&bitmap.as_rgba_bytes())
-            .map_err(error)?;
-        emit(page, &png, appearances[&src.page_index].missing)?;
+        let (width, height) = (bitmap.width() as u32, bitmap.height() as u32);
+        let rgba = bitmap.as_rgba_bytes();
+        drop(bitmap);
+        drop(original);
+        MutexGuard::unlocked(&mut guard, || {
+            let mut png = vec![];
+            let mut encoder = png::Encoder::new(&mut png, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
+            encoder
+                .write_header()
+                .map_err(error)?
+                .write_image_data(&rgba)
+                .map_err(error)?;
+            drop(rgba);
+            emit(page, &png, appearances[&src.page_index].missing)
+        })?;
     }
     Ok(())
 }

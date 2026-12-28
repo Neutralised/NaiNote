@@ -53,7 +53,15 @@ impl Exporter for MarkdownZip {
                         MediaType::Pdf => return Err(RenderError::InvalidOriginal),
                     };
                     let path = format!("assets/images/{hash}.{ext}");
-                    archive.file(&path)?;
+                    // PNG, JPEG and WebP already contain compressed data.
+                    archive
+                        .zip
+                        .start_file(
+                            &path,
+                            SimpleFileOptions::default()
+                                .compression_method(zip::CompressionMethod::Stored),
+                        )
+                        .map_err(error)?;
                     archive.zip.write_all(&bytes)?;
                     archive.images.insert(hash, path);
                     Ok(archive)

@@ -66,13 +66,12 @@ impl Links {
 fn marks(b: &Block) -> impl Iterator<Item = &Value> {
     b.style["marks"].as_array().into_iter().flatten()
 }
-fn escape(out: &mut String, s: &str, table: bool) {
+fn escape(out: &mut String, s: &str) {
     for c in s.chars() {
         match c {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '&' => out.push_str("&amp;"),
-            '|' if table => out.push(c),
             _ => {
                 if "\\`*_{}[]#!~$=^|".contains(c) {
                     out.push('\\');
@@ -84,7 +83,7 @@ fn escape(out: &mut String, s: &str, table: bool) {
 }
 pub(super) fn image(alt: &str, path: &str) -> String {
     let mut out = String::from("![");
-    escape(&mut out, &alt.replace(['\n', '\r'], " "), false);
+    escape(&mut out, &alt.replace(['\n', '\r'], " "));
     format!("{out}]({path})")
 }
 fn ticks(text: &str, min: usize) -> String {
@@ -130,6 +129,17 @@ fn inline(b: &Block, links: &Links, table: bool) -> String {
     for s in &b.spans {
         cuts.extend([s.start, s.end]);
     }
+    // Use the same UTF-16 cell boundaries as the editor. Formatting may
+    // span several cells, but Markdown delimiters cannot cross a separator.
+    let cells = b.style["cells"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|cell| Some((cell[0].as_u64()? as usize, cell[1].as_u64()? as usize)));
+    for (start, end) in cells.clone() {
+        cuts.extend([start, end]);
+    }
+    let mut cells = cells.peekable();
     let mut marks = marks(b).collect::<Vec<_>>();
     let offset = |m: &Value, i: usize| m[i].as_u64().unwrap_or_default() as usize;
     for m in &marks {
@@ -155,6 +165,18 @@ fn inline(b: &Block, links: &Links, table: bool) -> String {
             bytes += c.len_utf8();
         }
         let text = &b.text[from..bytes];
+        if table {
+            while cells.peek().is_some_and(|&(_, z)| z <= start) {
+                cells.next();
+            }
+            if !cells.peek().is_some_and(|&(a, _)| a <= start) {
+                for (_, close) in tags.drain(..).rev() {
+                    out.push_str(&close);
+                }
+                out.push_str(text);
+                continue;
+            }
+        }
         while spans.peek().is_some_and(|s| s.end <= start) {
             spans.next();
         }
@@ -220,7 +242,7 @@ fn inline(b: &Block, links: &Links, table: bool) -> String {
             out.push_str(text);
             out.push('$');
         } else {
-            escape(&mut out, text, table && span.is_none());
+            escape(&mut out, text);
         }
     }
     for (_, close) in tags.into_iter().rev() {

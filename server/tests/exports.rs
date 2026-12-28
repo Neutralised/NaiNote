@@ -1492,6 +1492,7 @@ async fn markdown_zip_preserves_rich_text_assets_and_visible_order() {
                 "[首页](#unit:{}) [删除](#unit:{}) [官网](https://example.org)\n",
                 "😀==重点== $x+1$ ``a`b``\n|a|b|\n|---|---|\n|1|2|\n",
                 "|$|x|$|`a|b`|\n|\\||**加粗**|\n",
+                "|**甲|乙**|\n|$\\|x\\|$|`a\\|b`|\n",
                 "~~~~cpp\n```\n~~~~\n\\[a^2+b^2\\]\n<script>bad</script>"
             ),
             page, hidden
@@ -1571,6 +1572,8 @@ async fn markdown_zip_preserves_rich_text_assets_and_visible_order() {
             "|a|b|\n|---|---|\n|1|2|",
             r"|`\|x\|`|`a\|b`|",
             r"|\||**加粗**|",
+            "|**甲**|**乙**|",
+            r"|`\\|x\\|`|`a\\|b`|",
             "````cpp\n```\n````",
             "$$\na^2+b^2\n$$",
             "&lt;script&gt;",
@@ -1721,37 +1724,48 @@ async fn markdown_zip_keeps_source_and_only_annotated_chapter_sheets() {
             .await;
         let mut note = NoteDoc::from_markdown("# 独立页面".into()).unwrap();
         let section = note.replica().markdown().unwrap().remove(0);
-        note.edit_markdown(
-            &WireVersion::from_vv(&note.version()).unwrap(),
-            Edit::Publish {
-                id: section.id,
-                source_hash: section.source_hash,
-                hash,
-                count: 2,
-            },
-        )
-        .unwrap();
+        // Reflow removes the old PDF but keeps the last sheet's handwriting.
+        let publish = |note: &mut NoteDoc, hash, count| {
+            note.edit_markdown(
+                &WireVersion::from_vv(&note.version()).unwrap(),
+                Edit::Publish {
+                    id: section.id,
+                    source_hash: section.source_hash,
+                    hash,
+                    count,
+                },
+            )
+            .unwrap();
+        };
+        publish(&mut note, AssetHash::digest(b"previous layout"), 3);
         let sheets = note.chapter_pages(section.id, false).unwrap();
         let id = sheets[1].unit_id;
-        note.add_stroke(
-            id,
-            Points::new(&[InkPoint {
-                u: 0.2,
-                v: 0.3,
-                pressure: 0.5,
-            }])
-            .unwrap(),
-            Pen::default(),
-        )
-        .unwrap();
+        let overflow = sheets[2].unit_id;
+        for sheet in [id, overflow] {
+            note.add_stroke(
+                sheet,
+                Points::new(&[InkPoint {
+                    u: 0.2,
+                    v: 0.3,
+                    pressure: 0.5,
+                }])
+                .unwrap(),
+                Pen::default(),
+            )
+            .unwrap();
+        }
+        publish(&mut note, hash, 2);
         let (mut archive, index, manifest) = markdown_package(&app, &token, &note).await;
         assert!(index.starts_with("# 独立页面"));
         assert!(index.contains(&format!("![章节手写批注 2](assets/pages/{id}.svg)")));
         let section = &manifest["units"][0];
         assert_eq!(section["standalone"], true);
-        assert_eq!(section["sheets"].as_array().unwrap().len(), 1);
+        assert_eq!(section["sheets"].as_array().unwrap().len(), 2);
         assert_eq!(section["sheets"][0]["unitId"], json!(id));
-        assert_eq!(archive.len(), 3);
+        assert_eq!(section["sheets"][1]["unitId"], json!(overflow));
+        assert_eq!(section["sheets"][1]["kind"], "canvasPage");
+        assert!(index.contains(&format!("![章节手写批注 3](assets/pages/{overflow}.svg)")));
+        assert_eq!(archive.len(), 4);
         let mut svg = String::new();
         archive
             .by_name(section["sheets"][0]["path"].as_str().unwrap())
@@ -1759,6 +1773,13 @@ async fn markdown_zip_keeps_source_and_only_annotated_chapter_sheets() {
             .read_to_string(&mut svg)
             .unwrap();
         assert!(svg.contains("<image ") && svg.contains("<path "));
+        svg.clear();
+        archive
+            .by_name(section["sheets"][1]["path"].as_str().unwrap())
+            .unwrap()
+            .read_to_string(&mut svg)
+            .unwrap();
+        assert!(!svg.contains("<image ") && svg.contains("<path "));
     })
     .await;
 }

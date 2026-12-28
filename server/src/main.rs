@@ -7,7 +7,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use server::http::build_router;
 use server::object_store::{DEFAULT_S3_OPERATION_TIMEOUT_SECS, S3Config, S3ObjectStore};
-use server::service::exports::{MarkdownZip, run_export_worker};
+use server::service::exports::{MarkdownZip, PdfExport, run_export_worker};
 use server::service::workers::spawn_background_workers;
 use server::service::{AppState, ServerConfig};
 use server::store::PgStore;
@@ -175,6 +175,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             workers.push(tokio::spawn(run_export_worker(
                 Arc::clone(&state),
                 MarkdownZip,
+            )));
+            workers.push(tokio::spawn(run_export_worker(
+                Arc::clone(&state),
+                PdfExport,
             )));
             let app = build_router(state);
 

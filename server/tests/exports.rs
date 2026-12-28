@@ -1843,6 +1843,7 @@ async fn markdown_zip_keeps_source_and_only_annotated_chapter_sheets() {
 
 #[tokio::test]
 async fn stale_chapter_uses_frozen_text_and_retains_only_inked_overflow() {
+    use hayro_syntax::object::{Array, Dict};
     use shared_core::{
         InkPoint, Points,
         markdown::{Edit, SourcePoint},
@@ -1939,7 +1940,7 @@ async fn stale_chapter_uses_frozen_text_and_retains_only_inked_overflow() {
         // The stale publication is still referenced for sync but was never uploaded.
         assert!(note.assets()[&hash].required);
         use std::io::Read;
-        let (mut archive, index, manifest, _) = markdown_package(&app, &token, &note).await;
+        let (mut archive, index, manifest, version) = markdown_package(&app, &token, &note).await;
         let outline = &manifest["outline"][0];
         assert_eq!(outline["title"], "自定义书签");
         assert_eq!(outline["parentId"], Value::Null);
@@ -1964,6 +1965,287 @@ async fn stale_chapter_uses_frozen_text_and_retains_only_inked_overflow() {
             .read_to_string(&mut svg)
             .unwrap();
         assert!(svg.contains("<path ") && !svg.contains("<image "));
+        let bytes = download_export(
+            &app,
+            &token,
+            note.id(),
+            &version,
+            &server::service::exports::PdfExport,
+        )
+        .await;
+        let pdf = hayro_syntax::Pdf::new(bytes.to_vec()).unwrap();
+        assert_eq!(
+            pdf.pages()[0]
+                .raw()
+                .get::<Array>(b"Annots")
+                .unwrap()
+                .iter::<Dict>()
+                .count(),
+            1
+        );
+        let pages = pdf.pages();
+        assert_eq!(pages.len(), 2);
+        assert!(pages[1].page_stream().unwrap().contains(&b'f'));
+        let catalog = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+        let outline = catalog.get::<Dict>(b"Outlines").unwrap();
+        assert_eq!(outline.get::<i32>(b"Count"), Some(2));
+        let heading = outline.get::<Dict>(b"Last").unwrap();
+        let title = heading
+            .get::<hayro_syntax::object::String>(b"Title")
+            .unwrap();
+        assert_eq!(
+            &title.as_bytes()[2..],
+            "更新后的标题"
+                .encode_utf16()
+                .flat_map(u16::to_be_bytes)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            heading
+                .get::<Array>(b"Dest")
+                .unwrap()
+                .iter::<Dict>()
+                .next()
+                .unwrap()
+                .obj_id(),
+            pages[0].raw().obj_id()
+        );
+    })
+    .await;
+}
+
+async fn download_pdf(
+    app: &TestApp,
+    token: &str,
+    note: &shared_core::NoteReplica,
+) -> hayro_syntax::Pdf {
+    register_note(app, token, note.id()).await;
+    let version = push_replica(app, token, note).await;
+    let bytes = download_export(
+        app,
+        token,
+        note.id(),
+        &version,
+        &server::service::exports::PdfExport,
+    )
+    .await;
+    hayro_syntax::Pdf::new(bytes.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn mixed_pdf_preserves_order_links_and_static_appearances() {
+    use hayro_syntax::object::{Array, Dict};
+    use shared_core::{
+        InkPoint, MediaType, PageKind, Pen, Points, Rotation,
+        markdown::{Edit, EmbedContent, ImageSource},
+    };
+    run_test(|app| async move {
+        let (_, token) = account(&app, "pdf@example.org").await;
+        let mut note = NoteDoc::new().unwrap();
+        let bytes = common::reference_pdf_bytes();
+        let hash = AssetHash::digest(&bytes);
+        app.upload_complete_asset(&token, MediaType::Pdf, &bytes)
+            .await;
+        let pages = shared_core::inspect_pdf(hash, &bytes).unwrap();
+        note.add_page(PageKind::Pdf(pages[1].clone())).unwrap();
+        let target = note.add_page(PageKind::Pdf(pages[0].clone())).unwrap();
+        note.set_rotation(target, Rotation::Deg90).unwrap();
+        note.add_stroke(
+            target,
+            Points::new(&[
+                InkPoint {
+                    u: 0.25,
+                    v: 0.15,
+                    pressure: 0.5,
+                },
+                InkPoint {
+                    u: 0.28,
+                    v: 0.15,
+                    pressure: 0.5,
+                },
+            ])
+            .unwrap(),
+            Pen::new(0xff0000ff, 0.01, 0.5).unwrap(),
+        )
+        .unwrap();
+        let canvas = note.add_page(Default::default()).unwrap();
+        let hidden = note.add_page(Default::default()).unwrap();
+        note.delete_page(hidden).unwrap();
+        note.add_page(PageKind::Pdf(pages[0].clone())).unwrap();
+        let edit = |note: &mut NoteDoc, op| {
+            note.edit_markdown(
+                &shared_core::WireVersion::from_vv(&note.version()).unwrap(),
+                op,
+            )
+            .unwrap()
+        };
+        edit(
+            &mut note,
+            Edit::Insert {
+                after: Some(canvas),
+                text: format!(
+                    concat!(
+                        "A\n# 课后总结\n中文😀 [首页](#unit:{}) [网站](https://example.org)\n",
+                        "```cpp\nint main() {{}}\n```\n$$\\frac{{\\sqrt{{x_2}}}}{{y}}$$\n",
+                        "$$\\frac{{x}}$$\n|A|B|\n|---|---|\n|1|2|"
+                    ),
+                    target
+                ),
+            },
+        );
+        let id = note.replica().markdown().unwrap()[0].id;
+        let png = common::fixture_png_bytes();
+        app.upload_complete_asset(&token, MediaType::Png, &png)
+            .await;
+        for content in [
+            EmbedContent::ImageBlock {
+                source: ImageSource::inspect(&png).unwrap(),
+                text: "图示".into(),
+            },
+            EmbedContent::InkBlock,
+        ] {
+            edit(
+                &mut note,
+                Edit::Embed {
+                    id,
+                    block: 0,
+                    offset: 1,
+                    content,
+                },
+            );
+        }
+        edit(
+            &mut note,
+            Edit::Draw {
+                id,
+                block: 1,
+                samples: vec![[0.2, 0.1, 0.5], [0.3, 0.2, 0.8]],
+                color: 0x80335577,
+                width: 0.01,
+            },
+        );
+        let pdf = download_pdf(&app, &token, note.replica()).await;
+        let pages = pdf.pages();
+        assert_eq!(pages.len(), 6);
+        assert_eq!(pages[1].base_dimensions(), (600., 800.));
+        assert_eq!(pages.last().unwrap().base_dimensions(), (800., 600.));
+        let links = pages[0].raw().get::<Array>(b"Annots").unwrap();
+        let link = links.iter::<Dict>().next().unwrap();
+        assert_eq!(
+            link.get::<Array>(b"Dest")
+                .unwrap()
+                .iter::<Dict>()
+                .next()
+                .unwrap()
+                .obj_id(),
+            pages[1].raw().obj_id()
+        );
+        let chapter_links = pages[4].raw().get::<Array>(b"Annots").unwrap();
+        let targets: Vec<_> = chapter_links.iter::<Dict>().collect();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(
+            targets[0]
+                .get::<Array>(b"Dest")
+                .unwrap()
+                .iter::<Dict>()
+                .next()
+                .unwrap()
+                .obj_id(),
+            pages[1].raw().obj_id()
+        );
+        let external = targets[1].get::<Dict>(b"A").unwrap();
+        assert_eq!(
+            external
+                .get::<hayro_syntax::object::String>(b"URI")
+                .unwrap()
+                .as_bytes(),
+            b"https://example.org/"
+        );
+        let catalog = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+        assert!(!catalog.contains_key(b"AcroForm"));
+        assert_eq!(
+            catalog
+                .get::<Dict>(b"Outlines")
+                .unwrap()
+                .get::<i32>(b"Count"),
+            Some(2)
+        );
+    })
+    .await;
+}
+
+/// Adjacent content streams can split a literal string and share graphics state.
+#[tokio::test]
+async fn pdf_combines_streams_and_resolves_named_links_without_a_layout_runtime() {
+    use hayro_syntax::object::{Array, Dict, Stream};
+    use pdf_writer::{Name, Ref, Str};
+    let mut source = pdf_writer::Pdf::new();
+    let [root, pages, page, a, b, link] = [1, 2, 3, 4, 5, 6].map(Ref::new);
+    {
+        let mut catalog = source.catalog(root);
+        catalog.pages(pages);
+        let mut tree = catalog.insert(Name(b"Names")).dict();
+        let mut dests = tree.insert(Name(b"Dests")).dict();
+        let mut names = dests.insert(Name(b"Names")).array();
+        names.item(Str(b"top"));
+        names
+            .push()
+            .array()
+            .item(page)
+            .item(Name(b"XYZ"))
+            .items([20, 50, 0]);
+    }
+    source.pages(pages).kids([page]).count(1);
+    {
+        let mut p = source.page(page);
+        p.parent(pages)
+            .media_box(pdf_writer::Rect::new(0., 0., 200., 300.))
+            .contents_array([a, b])
+            .annotations([link]);
+        p.resources().fonts().pair(Name(b"F"), Ref::new(7));
+    }
+    source.type1_font(Ref::new(7)).base_font(Name(b"Helvetica"));
+    source.stream(a, b"q BT /F 12 Tf 10 40 Td (Nai");
+    source.stream(b, b"Note) Tj ET Q");
+    {
+        let mut d = source.indirect(link).dict();
+        d.pair(Name(b"Subtype"), Name(b"Link"))
+            .pair(Name(b"Dest"), Str(b"top"));
+        d.insert(Name(b"Rect")).array().items([-20, 10, 50, 45]);
+    }
+    let bytes = source.finish();
+    run_test(|app| async move {
+        let (_, token) = account(&app, "named@example.org").await;
+        let hash = AssetHash::digest(&bytes);
+        app.upload_complete_asset(&token, shared_core::MediaType::Pdf, &bytes)
+            .await;
+        let mut note = NoteDoc::new().unwrap();
+        let src = shared_core::inspect_pdf(hash, &bytes).unwrap().remove(0);
+        note.add_page(shared_core::PageKind::Pdf(src)).unwrap();
+        let pdf = download_pdf(&app, &token, note.replica()).await;
+        let page = pdf.pages()[0].raw();
+        let resources = page.get::<Dict>(b"Resources").unwrap();
+        let forms = resources.get::<Dict>(b"XObject").unwrap();
+        let form = forms.get::<Stream>(forms.keys().next().unwrap()).unwrap();
+        assert_eq!(
+            form.decoded_data().unwrap().trim_ascii(),
+            b"q BT /F 12 Tf 10 40 Td (Nai Note) Tj ET Q"
+        );
+        let link = page
+            .get::<Array>(b"Annots")
+            .unwrap()
+            .iter::<Dict>()
+            .next()
+            .unwrap();
+        assert_eq!(
+            link.get::<Array>(b"Rect")
+                .unwrap()
+                .iter::<f64>()
+                .collect::<Vec<_>>(),
+            [0., 10., 50., 45.]
+        );
+        let dest = link.get::<Array>(b"Dest").unwrap();
+        assert_eq!(dest.filter_iter::<f64>().collect::<Vec<_>>(), [20., 50.]);
     })
     .await;
 }

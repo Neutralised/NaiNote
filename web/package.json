@@ -4,6 +4,7 @@
   "packageManager": "pnpm@10.33.0",
   "type": "module",
   "scripts": {
+    "build:pdf": "node scripts/build-layout.mjs",
     "wasm": "node scripts/wasm.mjs",
     "dev": "pnpm run wasm && vite",
     "build": "pnpm run wasm --release && vue-tsc --noEmit && vite build && node scripts/offline.mjs",
@@ -49,7 +50,9 @@
     "@types/node": "^22.20.8",
     "@types/pdfkit": "^0.17.7",
     "@vitejs/plugin-vue": "^6.1.2",
+    "esbuild": "0.28.2",
     "prettier": "^3.10.3",
+    "svgpath": "2.6.0",
     "typescript": "^5.9.3",
     "vite": "^7.3.8",
     "vue-tsc": "^3.4.4"

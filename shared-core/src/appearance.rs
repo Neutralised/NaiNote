@@ -1,10 +1,7 @@
 //! Saved PDF annotation appearances in source-page order, before page rotation.
 use crate::{Error, Result, media::open_pdf};
+use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, Stream};
 pub use hayro_syntax::{PdfData, object::ObjectIdentifier};
-use hayro_syntax::{
-    object::{Array, Dict, MaybeRef, Name, Object, Stream},
-    xref::XRef,
-};
 use std::collections::BTreeMap;
 
 #[derive(Debug, PartialEq)]
@@ -35,12 +32,15 @@ pub fn page_appearances(
             .ok_or(Error::Invalid("PDF page index"))?;
         result
             .entry(index)
-            .or_insert_with(|| appearances(pdf.xref(), page.raw()));
+            .or_insert_with(|| saved_appearances(page));
     }
     Ok(result)
 }
 
-fn appearances<'a>(xref: &'a XRef, page: &Dict<'a>) -> PageAppearances {
+/// Reuse a parsed original when the caller also needs its resources and links.
+pub fn saved_appearances(page: &hayro_syntax::page::Page<'_>) -> PageAppearances {
+    let xref = page.xref();
+    let page = page.raw();
     let mut result = PageAppearances::default();
     let Some(annots) = page.get::<Array<'_>>(b"Annots") else {
         return result;

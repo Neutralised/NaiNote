@@ -189,6 +189,24 @@ test('a late renewal cannot change the newly opened workspace', async ({ page, c
   await expect(menu(page)).toContainText('已登录')
 })
 
+test('sign-in and registration explain temporary failures without switching workspaces', async ({
+  page,
+}) => {
+  await page.goto('/')
+  for (const [action, status, message] of [
+    ['login', 429, '请求过于频繁，请稍后重试'],
+    ['register', 503, '账号服务暂不可用，请稍后重试'],
+    ['login', 408, '请求超时，请稍后重试'],
+    ['register', 403, '账号服务拒绝了请求'],
+  ] as const) {
+    await page.route(`**/auth/${action}`, (route) => route.fulfill({ status }), { times: 1 })
+    await signIn(page, 'a@example.org', action === 'register')
+    await expect(page.getByRole('alert')).toContainText(message)
+    await page.getByRole('button', { name: '取消', exact: true }).click()
+    await expect(menu(page)).toContainText('本地工作区')
+  }
+})
+
 test('only temporary renewal failures retry on reconnect', async ({ page, context }) => {
   const auth = await service(context)
   await page.goto('/')

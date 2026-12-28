@@ -78,9 +78,12 @@ export async function enter(choice: Choice, previous?: Workspace): Promise<Works
       deviceName: 'Web',
     })
     if (!response) throw Error('无法连接账号服务，请检查网络后重试')
-    if (response.status === 409) throw Error('该邮箱已注册，请直接登录')
-    if (response.status === 401) throw Error('邮箱或密码错误')
     if (response.status === 400) throw Error('请检查邮箱和密码格式')
+    if (response.status === 401) throw Error('邮箱或密码错误')
+    if (response.status === 408) throw Error('请求超时，请稍后重试')
+    if (response.status === 409) throw Error('该邮箱已注册，请直接登录')
+    if (response.status === 429) throw Error('请求过于频繁，请稍后重试')
+    if (response.status >= 500) throw Error('账号服务暂不可用，请稍后重试')
     if (!response.ok) throw Error('账号服务拒绝了请求，请检查配置或稍后重试')
     const result = grant(response.text)
     return { instance, profile: { userId: result.userId, email }, grant: result }

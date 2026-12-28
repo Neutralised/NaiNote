@@ -77,7 +77,7 @@ impl Layout {
             .unwrap_or_else(|| {
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/pdf-layout")
             });
-        let dir = std::path::absolute(dir).map_err(fail)?;
+        let dir = dunce::canonicalize(dir).map_err(fail)?;
         let mut permit = std::ffi::OsString::from("--allow-fs-read=");
         permit.push(&dir);
         // Resolve against the parent's trusted PATH before clearing the child environment.
@@ -97,24 +97,51 @@ impl Layout {
             "SystemRoot",
             std::env::var_os("SystemRoot").ok_or_else(|| fail("missing Windows system root"))?,
         );
-        let child = command
+        let mut child = command
             .current_dir(&dir)
             .args(["--permission", "--max-old-space-size=384"])
             .arg(permit)
             .arg(dir.join("layout.cjs"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(fail)?;
+        let mut errors = child.stderr.take().unwrap();
+        // Drain independently so even a runtime crash cannot block stdout. Never
+        // log the raw stack trace: it can contain note text and local paths.
+        tokio::spawn(async move {
+            let mut prefix = Vec::new();
+            if let Err(error) = (&mut errors).take(8192).read_to_end(&mut prefix).await {
+                tracing::warn!(%error,"reading layout diagnostics failed");
+            }
+            if !prefix.is_empty() {
+                let text = String::from_utf8_lossy(&prefix);
+                let reason = [
+                    "ERR_ACCESS_DENIED",
+                    "ENOENT",
+                    "MODULE_NOT_FOUND",
+                    "bad option",
+                    "heap out of memory",
+                    "layout failed",
+                ]
+                .into_iter()
+                .find(|code| text.contains(code))
+                .unwrap_or("runtime diagnostic");
+                tracing::warn!(reason, "PDF layout subprocess");
+                if let Err(error) = tokio::io::copy(&mut errors, &mut tokio::io::sink()).await {
+                    tracing::warn!(%error,"draining layout diagnostics failed");
+                }
+            }
+        });
         Ok(Self(child))
     }
     pub async fn render(&mut self, data: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>)> {
         tokio::time::timeout(Duration::from_secs(90), async {
             let input = self.0.stdin.as_mut().unwrap();
-            input.write_u32(data.len() as u32).await?;
-            input.write_all(&data).await?;
+            input.write_u32(data.len() as u32).await.map_err(fail)?;
+            input.write_all(&data).await.map_err(fail)?;
             drop(data);
             let output = self.0.stdout.as_mut().unwrap();
             let metadata = frame(output, 16 << 20).await?;
@@ -135,11 +162,11 @@ impl Layout {
     }
 }
 async fn frame(pipe: &mut tokio::process::ChildStdout, max: usize) -> Result<Vec<u8>> {
-    let n = pipe.read_u32().await? as usize;
+    let n = pipe.read_u32().await.map_err(fail)? as usize;
     if n == 0 || n > max {
         return Err(fail("invalid layout frame"));
     }
     let mut bytes = vec![0; n];
-    pipe.read_exact(&mut bytes).await?;
+    pipe.read_exact(&mut bytes).await.map_err(fail)?;
     Ok(bytes)
 }

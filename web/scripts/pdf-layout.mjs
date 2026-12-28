@@ -58,6 +58,7 @@ async function main() {
   }
 }
 main().catch(() => {
+  console.error('layout failed')
   process.exitCode = 1
   process.stdin.destroy()
 })

@@ -111,11 +111,15 @@ export function mathFonts() {
     // Unusual SVG constructs (e.g. fallback text) use the shared SVG renderer.
     if (
       !root ||
-      /<(?!\/?(?:svg|g|path|rect)\b)|\b(?:style|fill|stroke)="(?!currentColor|vertical-align)|transform="(?!translate|scale)/.test(
+      /<(?!\/?(?:svg|g|path|rect)\b)|\b(?:style|fill|stroke)="(?!currentColor|vertical-align)/.test(
         svg,
       )
     )
       return false
+    for (const [, transform] of svg.matchAll(/\btransform="([^"]*)"/g)) {
+      if (transform.replace(/(?:translate|scale)\([^()]*\)/g, '').replace(/[,\s]/g, ''))
+        return false
+    }
     function paint(node) {
       const a = node.attributes
       doc.save()

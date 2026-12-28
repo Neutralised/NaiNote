@@ -2193,7 +2193,8 @@ async fn pdf_combines_streams_and_resolves_named_links_without_a_layout_runtime(
             .array()
             .item(page)
             .item(Name(b"XYZ"))
-            .items([20, 50, 0]);
+            .item(pdf_writer::Null)
+            .items([50, 0]);
     }
     source.pages(pages).kids([page]).count(1);
     {
@@ -2205,7 +2206,16 @@ async fn pdf_combines_streams_and_resolves_named_links_without_a_layout_runtime(
         p.resources().fonts().pair(Name(b"F"), Ref::new(7));
     }
     source.type1_font(Ref::new(7)).base_font(Name(b"Helvetica"));
-    source.stream(a, b"q BT /F 12 Tf 10 40 Td (Nai");
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+    let mut stream = ZlibEncoder::new(Vec::new(), Compression::fast());
+    stream.write_all(b"q BT /F 12 Tf 10 40 Td (Nai").unwrap();
+    source
+        .stream(a, &stream.finish().unwrap())
+        .pair(Name(b"Filter"), Name(b"FlateDecode"))
+        .insert(Name(b"DecodeParms"))
+        .dict()
+        .pair(Name(b"Predictor"), 1);
     source.stream(b, b"Note) Tj ET Q");
     {
         let mut d = source.indirect(link).dict();
@@ -2245,7 +2255,7 @@ async fn pdf_combines_streams_and_resolves_named_links_without_a_layout_runtime(
             [0., 10., 50., 45.]
         );
         let dest = link.get::<Array>(b"Dest").unwrap();
-        assert_eq!(dest.filter_iter::<f64>().collect::<Vec<_>>(), [20., 50.]);
+        assert_eq!(dest.filter_iter::<f64>().collect::<Vec<_>>(), [0., 50.]);
     })
     .await;
 }

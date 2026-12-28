@@ -1,6 +1,7 @@
 use super::*;
+use flate2::{Compression, write::ZlibEncoder};
 use image::{DynamicImage, ImageDecoder, ImageReader, metadata::Orientation};
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 
 #[derive(Clone, Copy)]
 pub struct Picture {
@@ -26,30 +27,58 @@ pub fn embed(out: &mut Output, bytes: &[u8]) -> Result<Picture> {
     let mut decoded = DynamicImage::from_decoder(decoder).map_err(fail)?;
     decoded.apply_orientation(orientation);
     let size = [decoded.width(), decoded.height()];
-    let mask = if decoded.color().has_alpha() {
-        let mut alpha = Vec::with_capacity(w as usize * h as usize);
+    let (rgb, alpha) = channels(decoded)?;
+    let mask = alpha
+        .map(|data| image(out, &data, size, false, true, None).map(|p| p.id))
+        .transpose()?;
+    image(out, &rgb, size, false, false, mask)
+}
+
+// Compress a row at a time so a large RGBA original never needs a second
+// full-size RGB image and a separate uncompressed alpha plane.
+fn channels(decoded: DynamicImage) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    use image::GenericImageView;
+    if let Some(rgb) = decoded.as_rgb8() {
+        return Ok((file::compress(rgb.as_raw())?, None));
+    }
+    let mut rgb = ZlibEncoder::new(Vec::new(), Compression::fast());
+    let mut mask = decoded
+        .color()
+        .has_alpha()
+        .then(|| ZlibEncoder::new(Vec::new(), Compression::fast()));
+    let mut transparent = false;
+    let width = decoded.width() as usize;
+    let mut color = Vec::with_capacity(width * 3);
+    let mut alpha = Vec::with_capacity(width);
+    for y in 0..decoded.height() {
+        color.clear();
+        alpha.clear();
+        let mut append = |[r, g, b, a]: [u8; 4]| {
+            color.extend_from_slice(&[r, g, b]);
+            alpha.push(a);
+            transparent |= a != 255;
+        };
         if let Some(rgba) = decoded.as_rgba8() {
-            alpha.extend(rgba.pixels().map(|p| p[3]));
+            let start = y as usize * width * 4;
+            for &pixel in rgba.as_raw()[start..start + width * 4].as_chunks::<4>().0 {
+                append(pixel)
+            }
         } else {
-            use image::GenericImageView;
-            alpha.extend(decoded.pixels().map(|(_, _, p)| p[3]));
+            for x in 0..decoded.width() {
+                append(decoded.get_pixel(x, y).0)
+            }
         }
-        if alpha.iter().all(|&x| x == 255) {
-            None
-        } else {
-            Some(image(out, &file::compress(&alpha)?, size, false, true, None)?.id)
+        rgb.write_all(&color)?;
+        if let Some(mask) = &mut mask {
+            mask.write_all(&alpha)?;
         }
+    }
+    let mask = if transparent {
+        mask.map(ZlibEncoder::finish).transpose()?
     } else {
         None
     };
-    image(
-        out,
-        &file::compress(&decoded.into_rgb8())?,
-        size,
-        false,
-        false,
-        mask,
-    )
+    Ok((rgb.finish()?, mask))
 }
 fn image(
     out: &mut Output,
@@ -82,4 +111,34 @@ fn image(
     }
     out.put(c)?;
     Ok(Picture { id, size })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::read::ZlibDecoder;
+    use std::io::Read;
+
+    fn unpack(bytes: Vec<u8>) -> Vec<u8> {
+        let mut data = Vec::new();
+        ZlibDecoder::new(bytes.as_slice())
+            .read_to_end(&mut data)
+            .unwrap();
+        data
+    }
+
+    #[test]
+    fn image_planes_preserve_row_order_and_skip_opaque_masks() {
+        let mut pixels = image::RgbaImage::from_raw(1, 2, vec![1, 2, 3, 255, 4, 5, 6, 70]).unwrap();
+        let (color, alpha) = channels(DynamicImage::ImageRgba8(pixels.clone())).unwrap();
+        assert_eq!(unpack(color), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(unpack(alpha.unwrap()), [255, 70]);
+        pixels.get_pixel_mut(0, 1)[3] = 255;
+        assert!(
+            channels(DynamicImage::ImageRgba8(pixels))
+                .unwrap()
+                .1
+                .is_none()
+        );
+    }
 }

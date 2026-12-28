@@ -12,6 +12,7 @@ base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
+dunce = "1"
 flate2 = "1"
 futures-util = "0.3"
 hayro-syntax = "0.10"

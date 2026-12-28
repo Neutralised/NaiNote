@@ -226,23 +226,57 @@ impl Copier<'_> {
         })
     }
 }
+fn has_predictor(s: &Stream) -> bool {
+    [b"DecodeParms".as_slice(), b"DP"].iter().any(|key| {
+        let active = |d: Src| d.get::<u32>(b"Predictor").unwrap_or(1) != 1;
+        match s.dict().get::<Object>(key) {
+            Some(Object::Dict(d)) => active(d),
+            Some(Object::Array(a)) => a.filter_iter::<Src>().any(active),
+            _ => false,
+        }
+    })
+}
+
+fn check_expansion(filters: &[Filter], mut size: u64, budget: u64) -> Result<()> {
+    for filter in filters {
+        let ratio = match filter {
+            Filter::AsciiHexDecode | Filter::Crypt => 1,
+            Filter::Ascii85Decode => 4,    // z represents four zero bytes
+            Filter::RunLengthDecode => 64, // a pair repeats one byte up to 128 times
+            Filter::FlateDecode => 1032,   // up to 258 bytes per two-bit length/distance pair
+            Filter::LzwDecode => 4096,     // dictionary size bounds a single code
+            _ => return Err(RenderError::InvalidOriginal),
+        };
+        size = size
+            .checked_mul(ratio)
+            .filter(|&n| n <= budget)
+            .ok_or_else(|| fail("page filter exceeds decode budget"))?;
+    }
+    Ok(())
+}
+
 // Consecutive streams share graphics state. Match PDFium's space at stream boundaries.
 fn combine(streams: &[Stream]) -> Result<Vec<u8>> {
     let mut left = 128 * 1024 * 1024u64;
     let mut zip = ZlibEncoder::new(Vec::new(), Compression::fast());
     for s in streams {
-        let n = if matches!(s.filters().as_slice(), [Filter::FlateDecode])
-            && !s.dict().contains_key(b"DecodeParms")
-        {
-            std::io::copy(
-                &mut ZlibDecoder::new(s.raw_data().as_ref()).take(left + 1),
-                &mut zip,
-            )?
-        } else {
-            let data = s.decoded_data().map_err(|_| RenderError::InvalidOriginal)?;
-            if data.len() as u64 > left {
+        let filters = s.filters();
+        let raw = s.raw_data();
+        let n = if filters.is_empty() {
+            if raw.len() as u64 > left {
                 return Err(fail("oversized page content"));
             }
+            zip.write_all(&raw)?;
+            raw.len() as u64
+        } else if filters.as_slice() == [Filter::FlateDecode] && !has_predictor(s) {
+            std::io::copy(&mut ZlibDecoder::new(raw.as_ref()).take(left + 1), &mut zip)
+                .map_err(|_| RenderError::InvalidOriginal)?
+        } else {
+            // hayro materializes intermediate results. Check the maximum expansion
+            // of every stage *before* asking it to decode a compound stream.
+            check_expansion(&filters, raw.len() as u64, left)?;
+            drop(raw);
+            let data = s.decoded_data().map_err(|_| RenderError::InvalidOriginal)?;
             zip.write_all(&data)?;
             data.len() as u64
         };
@@ -278,7 +312,7 @@ pub fn import(
         if let Some(a) = p.raw().get::<Array>(b"Annots") {
             form.links = a
                 .filter_iter::<Src>()
-                .filter_map(|a| link(&a, &ids, pdf.xref()))
+                .filter_map(|a| link(&a, &ids, pdf))
                 .collect()
         }
         result.insert(i, form);
@@ -314,7 +348,8 @@ fn named<'a>(xref: &'a XRef, key: &[u8]) -> Option<Object<'a>> {
     }
     None
 }
-fn link(a: &Src, ids: &HashMap<Id, u32>, xref: &XRef) -> Option<Link> {
+fn link(a: &Src, ids: &HashMap<Id, u32>, pdf: &Pdf) -> Option<Link> {
+    let xref = pdf.xref();
     if a.get::<Key>(b"Subtype")?.as_str() != "Link" || a.get::<i32>(b"F").unwrap_or(0) & 35 != 0 {
         return None;
     }
@@ -365,10 +400,15 @@ fn link(a: &Src, ids: &HashMap<Id, u32>, xref: &XRef) -> Option<Link> {
     };
     let i = *ids.get(&p.obj_id()?)?;
     let point = match (it.next(), it.next(), it.next()) {
-        (Some(Object::Name(n)), Some(Object::Number(x)), Some(Object::Number(y)))
-            if n.as_str() == "XYZ" =>
-        {
-            Some([x.as_f64(), y.as_f64()])
+        (Some(Object::Name(n)), Some(x), Some(y)) if n.as_str() == "XYZ" => {
+            let bounds = pdf.pages().get(i as usize)?.intersected_crop_box();
+            let (left, top) = (bounds.x0, bounds.y1);
+            match (x, y) {
+                (Object::Number(x), Object::Number(y)) => Some([x.as_f64(), y.as_f64()]),
+                (Object::Null(_), Object::Number(y)) => Some([left, y.as_f64()]),
+                (Object::Number(x), Object::Null(_)) => Some([x.as_f64(), top]),
+                _ => None,
+            }
         }
         _ => None,
     };
@@ -376,4 +416,28 @@ fn link(a: &Src, ids: &HashMap<Id, u32>, xref: &XRef) -> Option<Link> {
         rect,
         target: Target::Page(i, point),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn multi_stream_decode_limits_intermediate_buffers_and_reports_corruption() {
+        let mut src = pdf_writer::Pdf::new();
+        src.catalog(Ref::new(1)).pages(Ref::new(2));
+        src.pages(Ref::new(2)).count(0).kids([]);
+        src.stream(Ref::new(3), b"invalid data")
+            .pair(Name(b"Filter"), Name(b"FlateDecode"));
+        src.stream(Ref::new(4), &[0; 256])
+            .insert(Name(b"Filter"))
+            .array()
+            .items([Name(b"FlateDecode"), Name(b"FlateDecode")]);
+        let pdf = Pdf::new(src.finish()).unwrap();
+        let stream = |i| pdf.xref().get::<Stream>(Id::new(i, 0)).unwrap();
+        assert!(matches!(
+            combine(&[stream(3)]),
+            Err(RenderError::InvalidOriginal)
+        ));
+        assert!(matches!(combine(&[stream(4)]), Err(RenderError::Render(_))));
+    }
 }

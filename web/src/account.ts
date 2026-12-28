@@ -33,6 +33,7 @@ export function profiles(): Profile[] {
 
 export class Account {
   readonly status = ref('')
+  readonly online = ref(false)
   readonly lifetime = new AbortController()
   private task?: AbortController
   private timer?: number
@@ -87,6 +88,7 @@ export class Account {
   private stop(message: string) {
     this.task?.abort()
     clearTimeout(this.timer)
+    this.online.value = false
     this.grant = undefined
     this.status.value = message
   }
@@ -107,6 +109,7 @@ export class Account {
     const ttl = grant.expiresAt - Date.now()
     if (!Number.isFinite(ttl) || ttl <= 0) return this.suspend('会话已失效，请重新登录')
     this.grant = grant
+    this.online.value = true
     this.status.value = '已登录'
     this.timer = window.setTimeout(
       () => void this.refresh(),

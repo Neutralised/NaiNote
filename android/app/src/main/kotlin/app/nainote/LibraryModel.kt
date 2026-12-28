@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import app.nainote.data.account.ReplicaApi
 import app.nainote.data.core.ReaderSession
 import app.nainote.data.local.LibraryEntry
 import app.nainote.data.local.NoteLibrary
@@ -18,9 +19,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal class OpenNote(val entry: LibraryEntry, file: File?, val reader: ReaderSession,
                         val pdfHash: String?) {
@@ -50,6 +53,61 @@ class LibraryModel(private val library: NoteLibrary) {
         private set
 
     private val initialRefresh: Job? = change { null }
+    private var refreshPending = false
+    private val requests = Channel<Unit>(Channel.CONFLATED)
+    private var replicas: (() -> ReplicaApi?)? = null
+    var syncStatus by mutableStateOf("")
+        private set
+    var candidates by mutableStateOf<List<LibraryEntry>?>(null)
+        private set
+
+    internal fun attach(provider: () -> ReplicaApi?) {
+        replicas = provider
+        syncStatus = "等待登录"
+        scope.launch {
+            initialRefresh?.join()
+            while (isActive) {
+                withTimeoutOrNull(15000) { requests.receive() }
+                val api = provider()
+                if (api == null) {
+                    syncStatus = "目录同步已暂停"
+                    continue
+                }
+                syncStatus = "同步中…"
+                try {
+                    library.synchronize(api) {
+                        val before = entries
+                        val next = library.list()
+                        if (busy) refreshPending = true
+                        else if (before === entries) entries = next
+                        else refresh()
+                    }
+                    syncStatus = "刷新目录"
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    android.util.Log.w("NoteLibrary", "Sync pending", e)
+                    syncStatus = "同步失败，点击重试"
+                }
+            }
+        }
+    }
+
+    fun sync() { if (replicas != null) requests.trySend(Unit) }
+    fun chooseLocal() { operation { candidates = library.localNotes() } }
+    fun dismissLocal() { candidates = null }
+    fun copyLocal(ids: Set<String>) {
+        operation {
+            try {
+                for (id in ids) {
+                    library.copyLocal(id)
+                }
+            } finally {
+                candidates = null
+                entries = library.list()
+                sync()
+            }
+        }
+    }
 
     private fun message(e: Exception): String {
         if (e is CancellationException) throw e
@@ -73,7 +131,13 @@ class LibraryModel(private val library: NoteLibrary) {
             } catch (e: Exception) {
                 error = message(e)
             } finally {
-                if (current == null) busy = false
+                if (current == null) {
+                    busy = false
+                    if (refreshPending) {
+                        refreshPending = false
+                        if (error == null) refresh()
+                    }
+                }
             }
         }
     }
@@ -81,6 +145,7 @@ class LibraryModel(private val library: NoteLibrary) {
     private fun change(markdown: Boolean = false, block: suspend () -> LibraryEntry?): Job? = operation {
         val created = block()
         if (created != null) {
+            sync()
             entries = listOf(created) + entries.filterNot { it.docId == created.docId }
             startEditor(created, markdown)
         } else {
@@ -133,10 +198,15 @@ class LibraryModel(private val library: NoteLibrary) {
         }
     }
 
-    fun rename(id: String, name: String) { change { library.rename(id, name); null } }
-    fun trash(entry: LibraryEntry) { change { library.trash(entry.docId, !entry.trashed); null } }
+    fun rename(id: String, name: String) { change { library.rename(id, name); sync(); null } }
+    fun trash(entry: LibraryEntry) { change { library.trash(entry.docId, !entry.trashed); sync(); null } }
 
-    fun open(entry: LibraryEntry) { operation { startEditor(entry) } }
+    fun open(entry: LibraryEntry) {
+        operation {
+            if (!entry.cached) library.ensureCached(entry.docId, replicas?.invoke())
+            startEditor(entry)
+        }
+    }
 
     private fun startEditor(entry: LibraryEntry, markdown: Boolean = false) {
         val reader = ReaderSession()

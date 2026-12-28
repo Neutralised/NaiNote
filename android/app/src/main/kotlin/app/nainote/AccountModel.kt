@@ -28,6 +28,7 @@ internal class Workspace(
         private set
 
     init {
+        if (profile != null) library.attach { accessToken?.let(api::replicas) }
         if (profile != null) tasks.launch {
             var next = grant
             while (isActive) {
@@ -42,6 +43,7 @@ internal class Workspace(
                     access = result
                     next = null
                     status = "已登录"
+                    library.sync()
                     delay((ttl - minOf(30000L, ttl / 5)).coerceAtLeast(250L))
                     access = null
                 } catch (e: IOException) {
@@ -55,7 +57,7 @@ internal class Workspace(
             }
         }
     }
-    fun connected() { online.trySend(Unit) }
+    fun connected() { online.trySend(Unit); library.sync() }
     fun close(): Job {
         tasks.cancel()
         access = null

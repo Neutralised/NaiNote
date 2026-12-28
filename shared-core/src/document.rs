@@ -114,6 +114,23 @@ impl NoteDoc {
         self.replica.updates_since(version)
     }
 
+    /// Copy the materialized state into a fresh history. Keep internal IDs so
+    /// links, masks and chapter layouts still refer to the same objects within
+    /// the copy. Only the temporary fork sees a rewrite of immutable meta.docId.
+    pub fn duplicate(&self) -> Result<Self> {
+        self.require_idle()?;
+        let source = self.replica.fork_loro();
+        source
+            .get_map("meta")
+            .insert("docId", Uuid::now_v7().to_string())?;
+        source.commit();
+        let state = source.diff(&Default::default(), &source.state_frontiers())?;
+        let target = LoroDoc::new();
+        schema::configure_note_text_styles(&target);
+        target.apply_diff(state)?;
+        Self::from_snapshot(&target.export(loro::ExportMode::Snapshot)?)
+    }
+
     /// Start an independent replica with a fresh writer identity.
     pub fn from_snapshot(snapshot: &[u8]) -> Result<Self> {
         Self::recover(Some(snapshot), [], None)

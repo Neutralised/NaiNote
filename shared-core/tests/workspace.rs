@@ -161,3 +161,88 @@ fn invalid_remote_names_cannot_enter_a_workspace() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn cloud_restart_and_concurrent_renames_keep_the_tree() -> Result<()> {
+    let mut cloud = WorkspaceReplica::new_cloud()?;
+    let folder = cloud.create_folder(None, "课程")?;
+    let id = Uuid::now_v7();
+    cloud.create_note(Some(folder), id, "数学")?;
+    let base = cloud.version();
+    let mut a = WorkspaceDoc::from_snapshot(&cloud.snapshot()?)?;
+    let b = WorkspaceDoc::from_snapshot(&a.snapshot()?)?;
+    assert_eq!(b.writer().1, 0);
+    let mut b = WorkspaceDoc::from_snapshot(&b.snapshot()?)?;
+    assert_eq!(b.version(), base);
+    a.rename(id, "离线 A")?;
+    b.rename(id, "离线 B")?;
+    cloud.merge_client(&a.updates_since(&base)?)?;
+    b.merge_remote(&cloud.updates_since(&b.version())?)?;
+    cloud.merge_client(&b.updates_since(&cloud.version())?)?;
+    let delta = cloud.updates_since(&a.version())?;
+    assert!(a.merge_remote(&delta)?);
+    assert!(!a.merge_remote(&delta)?);
+    assert_eq!(a.entries(), b.entries());
+    assert_eq!(cloud.view().get(id).unwrap().parent_id, Some(folder));
+    assert_eq!(a.version(), cloud.version());
+    Ok(())
+}
+
+#[test]
+fn duplicate_preserves_content_with_a_disjoint_history() -> Result<()> {
+    let mut doc = NoteDoc::from_markdown("# 章节\n\n**粗体**和 $x$ 📝".into())?;
+    let page = doc.add_page(Default::default())?;
+    doc.set_rotation(page, shared_core::Rotation::Deg90)?;
+    let dot = doc.add_stroke(
+        page,
+        shared_core::Points::from_bytes([0; 12])?,
+        Default::default(),
+    )?;
+    doc.erase_strokes(page, &[dot])?;
+    let mut copy = doc.duplicate()?;
+    assert_ne!(copy.id(), doc.id());
+    assert!(
+        copy.version()
+            .keys()
+            .all(|p| !doc.version().contains_key(p))
+    );
+    assert_eq!(copy.view()?.pages, doc.view()?.pages);
+    assert_eq!(
+        serde_json::to_value(copy.replica().markdown()?).unwrap(),
+        serde_json::to_value(doc.replica().markdown()?).unwrap()
+    );
+    assert!(!copy.undo()?);
+    copy.add_page(Default::default())?;
+    assert_eq!(doc.view()?.pages.len(), 1);
+    assert_eq!(
+        shared_core::NoteReplica::from_snapshot(&copy.snapshot()?)?.id(),
+        copy.id()
+    );
+    Ok(())
+}
+
+#[test]
+fn bootstrap_keeps_local_tree_without_importing_a_second_root() -> Result<()> {
+    let mut legacy = WorkspaceReplica::new_cloud()?;
+    let parent = legacy.create_folder(None, "课件")?;
+    let id = Uuid::now_v7();
+    legacy.create_note(Some(parent), id, "函数")?;
+    legacy.trash_entry(parent)?;
+    let mut server = WorkspaceReplica::new_cloud()?;
+    let snapshot = server.snapshot()?;
+    let version = server.version().encode();
+    let mut account = WorkspaceDoc::recover_checkpoint(&snapshot, &version, None, 0)?;
+    assert!(WorkspaceDoc::recover_checkpoint(&snapshot, &version, Some(1), 0).is_err());
+    assert!(WorkspaceDoc::recover_checkpoint(&snapshot, &version, None, 1).is_err());
+    account.adopt_local(&WorkspaceDoc::from_snapshot(&legacy.snapshot()?)?)?;
+    server.merge_client(&account.updates_since(&server.version())?)?;
+    let note = server.view().get(id).unwrap();
+    assert_eq!(note.parent_id, Some(parent));
+    assert!(note.in_trash && !note.trashed);
+    assert!(
+        !server
+            .version()
+            .contains_key(&legacy.writer_state().peer_id())
+    );
+    Ok(())
+}

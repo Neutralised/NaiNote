@@ -42,11 +42,14 @@ class AccountTest {
 
     private fun ServerSocket.respond(action: String, expected: String, reply: String? = null) {
         soTimeout = 15000
-        accept().use { socket ->
+        while (true) accept().use { socket ->
             socket.soTimeout = 10000
             val reader = socket.getInputStream().bufferedReader()
+            // A workspace switch may cancel a background pull before it sends any headers.
+            val request = reader.readLine() ?: return@use
+            if (request.startsWith("GET /api/v1/workspace/")) return@use
+            assertTrue(request.startsWith("POST /api/v1/auth/$action "))
             val headers = generateSequence { reader.readLine() }.takeWhile { it.isNotEmpty() }.toList()
-            assertTrue(headers.first().startsWith("POST /api/v1/auth/$action "))
             val size = headers.first { it.startsWith("content-length:", true) }.substringAfter(':').trim().toInt()
             val body = CharArray(size) { reader.read().toChar() }.concatToString()
             assertTrue(body.contains(expected))
@@ -57,6 +60,7 @@ class AccountTest {
             }
             socket.getOutputStream().write(("HTTP/1.1 $status\r\nContent-Length: ${reply.orEmpty().length}\r\n" +
                 "Connection: close\r\n\r\n${reply.orEmpty()}").toByteArray())
+            return
         }
     }
 

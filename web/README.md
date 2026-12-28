@@ -8,9 +8,15 @@
 | 离线启动测试 | Microsoft Edge | `pnpm test`，或 `pnpm run build` 后运行 `pnpm run preview` |
 | Windows | MSVC、Windows SDK、WebView2 | `pnpm run desktop`，构建可执行文件用 `pnpm run desktop:build` |
 
-Web 和桌面开发服务共用 5173 端口，分别启动。Web 生产构建部署在 HTTPS 站点根目录或 localhost。浏览器按来源隔离 IndexedDB，切换端口会打开另一个本地库。Windows 使用独立的 SQLite 和私有文件目录。点击侧栏底部的工作区即可注册、登录、切换或退出。登录不会自动上传旧笔记。当前联网功能限于账号和会话，笔记仍保存在各自的本机工作区。
+Web 和桌面开发服务共用 5173 端口，分别启动。Web 生产构建部署在 HTTPS 站点根目录或 localhost。浏览器按来源隔离 IndexedDB，切换端口会打开另一个本地库。Windows 使用独立的 SQLite 和私有文件目录。点击侧栏底部的工作区即可注册、登录、切换或退出。登录后可在侧栏选择“复制本地笔记”，只有勾选的本地笔记会复制到账号。
+
+客户端自动同步账号目录和首份正文，也可点击“刷新目录”重试。换设备后，点开标题才下载正文。若创建端尚未上传，等它联网后再点开。未下载正文时，可以直接点侧栏标题旁的铅笔改名，离线修改会在联网后合并。后续正文编辑和附件仍只保存在本机。
 
 浏览器同源访问 `/api/v1`。开发服务器默认代理至 `http://127.0.0.1:3000`。用 `http://localhost:5173` 打开开发页面，确保服务端 `WEB_ORIGIN` 完全一致。生产站点通过 HTTPS 同源转发该路径。Windows 由 Rust 进程直连服务端，构建时用环境变量 `NAINOTE_API_ORIGIN` 指定 HTTPS 来源（不含 `/api/v1`），默认连接 `http://127.0.0.1:3000`。
+
+## 同步验收
+
+在隔离的测试环境启动后端，监听 `127.0.0.1:3000`，设置 `WEB_ORIGIN=http://127.0.0.1:5187` 和 `COOKIE_SECURE=false` 供本地 HTTP 测试使用。设置 `NAINOTE_SYNC_TEST=1` 后运行 `pnpm test`，启用两个浏览器工作区的端到端测试。Windows 在仓库根目录执行 `cargo test -p nainote-desktop -- --include-ignored` 验证两个 SQLite 库之间的首次同步。测试会创建随机账号。
 
 ## 本地保存与导入限制
 

@@ -59,5 +59,6 @@ internal class AccountApi(val origin: String) : AutoCloseable {
     suspend fun logout(profile: Profile, secret: String) {
         post("logout", JSONObject().put("refreshToken", secret).put("expectedUserId", profile.id.toString())) { Unit }
     }
+    fun replicas(token: String): ReplicaApi = RemoteReplicas(http, origin, token)
     override fun close() = http.close()
 }

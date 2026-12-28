@@ -33,6 +33,10 @@ internal class Head(@PrimaryKey val replica: String, val position: Long, val doc
     fun writer() = Writer(docId, peerId.toULong(), nextCounter)
 }
 
+// Only confirmed creators and downloaded bodies have this marker. Edits never remove it.
+@Entity(tableName = "initialized")
+internal class Initialized(@PrimaryKey val replica: String)
+
 @Entity(tableName = "assets")
 internal data class PdfAsset(@PrimaryKey val hash: String, val length: Long, val pageCount: Int)
 
@@ -47,6 +51,7 @@ internal class SnapshotChunk(@Embedded val checkpoint: Checkpoint, val actualSiz
 
 @Dao
 internal interface Journal {
+    @Query("SELECT version FROM checkpoints WHERE replica = :id") fun checkpointVersion(id: String): ByteArray?
     // Read snapshots in slices smaller than Android's SQLite CursorWindow.
     @Query("SELECT replica, position, version, length, digest, length(bytes) AS actualSize, substr(bytes, 1, 1048576) AS bytes FROM checkpoints WHERE replica = :id")
     fun firstChunk(id: String): SnapshotChunk?
@@ -65,6 +70,11 @@ internal interface Journal {
     @Query("SELECT * FROM note_stats WHERE docId = :id") fun stat(id: String): NoteStats?
     @Query("UPDATE note_stats SET modified = :time WHERE docId = :id") fun touch(id: String, time: Long): Int
     @Query("UPDATE note_stats SET modified = :time, pages = :pages WHERE docId = :id") fun updateStats(id: String, time: Long, pages: Int): Int
+    @Insert(onConflict = OnConflictStrategy.IGNORE) fun confirm(row: Initialized)
+    @Query("SELECT EXISTS(SELECT 1 FROM initialized WHERE replica = :id)") fun initialized(id: String): Boolean
+    @Query("SELECT docId FROM note_stats WHERE docId NOT IN (SELECT replica FROM initialized)") fun creators(): List<String>
+    @Query("UPDATE writers SET pendingSync = 0 WHERE replica = :id AND position = :position")
+    fun acknowledge(id: String, position: Long)
     @Insert fun insert(stats: NoteStats)
     @Upsert fun saveDirectory(checkpoint: Checkpoint, head: Head)
     @Insert fun create(checkpoint: Checkpoint, head: Head)
@@ -74,8 +84,8 @@ internal interface Journal {
     @Update fun advance(head: Head): Int
 }
 
-@Database(entities = [Checkpoint::class, UpdateRecord::class, Head::class, PdfAsset::class, PdfRef::class, NoteStats::class],
-    version = 1, exportSchema = false)
+@Database(entities = [Checkpoint::class, UpdateRecord::class, Head::class, PdfAsset::class, PdfRef::class, NoteStats::class, Initialized::class],
+    version = 2, exportSchema = false)
 internal abstract class NoteDatabase : RoomDatabase() {
     abstract fun journal(): Journal
     lateinit var files: java.io.File
@@ -96,6 +106,11 @@ internal abstract class NoteDatabase : RoomDatabase() {
     }
 
     companion object {
+        private val syncMigration = object : androidx.room.migration.Migration(1, 2) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE initialized (replica TEXT NOT NULL PRIMARY KEY)")
+            }
+        }
         private val instances = mutableMapOf<String, NoteDatabase>()
 
         // Activity recreation, the debug reader and the local library can overlap while a writer drains.
@@ -103,7 +118,7 @@ internal abstract class NoteDatabase : RoomDatabase() {
             val path = context.getDatabasePath(name).path
             val db = instances.getOrPut(path) {
                 check(root.isDirectory || root.mkdirs()) { "无法创建工作区目录" }
-                Room.databaseBuilder(context.applicationContext, NoteDatabase::class.java, name).build().apply { files = root }
+                Room.databaseBuilder(context.applicationContext, NoteDatabase::class.java, name).addMigrations(syncMigration).build().apply { files = root }
             }
             check(db.files == root) { "工作区目录不一致" }
             db.owners++
@@ -146,7 +161,8 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
         return dir
     }
     private val journal = db.journal()
-    private var position = 0L
+    var position = 0L
+        private set
     private var checkpointPosition = 0L
     private var logBytes = 0L
     lateinit var version: ByteArray

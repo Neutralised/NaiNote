@@ -1,0 +1,169 @@
+package app.nainote
+
+import android.database.sqlite.SQLiteDatabase
+import android.net.Uri
+import java.io.File
+import androidx.test.platform.app.InstrumentationRegistry
+import app.nainote.core.NoteSession
+import app.nainote.core.WorkspaceSession
+import app.nainote.core.versionAtMost
+import app.nainote.data.account.AccountApi
+import app.nainote.data.account.ReplicaApi
+import app.nainote.data.account.SyncError
+import app.nainote.data.local.NoteLibrary
+import java.io.IOException
+import java.util.UUID
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+
+class WorkspaceSyncTest {
+    private val context = InstrumentationRegistry.getInstrumentation().targetContext
+    private val a = "a-${UUID.randomUUID()}.db"
+    private val b = "b-${UUID.randomUUID()}.db"
+
+    private class Server : ReplicaApi, AutoCloseable {
+        val directory = WorkspaceSession()
+        val notes = mutableMapOf<String, ByteArray>()
+        override suspend fun workspace(have: ByteArray?): ByteArray? = when {
+            have == null -> directory.checkpoint().snapshot
+            versionAtMost(workspaceVersion(), have) -> null
+            else -> directory.updatesSince(have)
+        }
+        override suspend fun workspaceVersion() = directory.checkpoint().version
+        override suspend fun push(path: String, bytes: ByteArray, version: ByteArray) {
+            if (path == "workspace") directory.mergeRemote(bytes)
+            else NoteSession.recover(null, listOf(bytes), null).use { note ->
+                val id = note.writerState().docId
+                check(path == "docs/$id" && directory.entry(id) != null)
+                notes[id] = note.snapshot()
+            }
+        }
+        override suspend fun snapshot(id: String) = notes[id] ?: throw SyncError("等待创建端")
+        override fun close() = directory.close()
+    }
+
+    @Test fun previousRoomSchemaPreservesNotesAndWriter() = runBlocking {
+        try {
+            val entry = NoteLibrary(context, a).use { it.create("升级之前", 2) }
+            // The only addition in v2 is the initialization marker table.
+            SQLiteDatabase.openDatabase(context.getDatabasePath(a).path, null, SQLiteDatabase.OPEN_READWRITE).use {
+                it.execSQL("DROP TABLE initialized")
+                it.version = 1
+            }
+            NoteLibrary(context, a).use { device ->
+                assertEquals(entry, device.list().single())
+                device.rename(entry.docId, "升级之后")
+                Server().use { server ->
+                    device.synchronize(server)
+                    assertEquals("升级之后", server.directory.entry(entry.docId)?.name)
+                    assertEquals(setOf(entry.docId), server.notes.keys)
+                }
+            }
+        } finally { context.deleteDatabase(a) }
+    }
+
+    @Test fun selectedPdfCopyHasAnIndependentFileAndHistory() = runBlocking {
+        val user = UUID.randomUUID()
+        val pdf = File.createTempFile("original", ".pdf", context.cacheDir)
+        try {
+            context.assets.open("reader.pdf").use { input -> pdf.outputStream().use { input.copyTo(it) } }
+            NoteLibrary(context, a).use { source ->
+                source.create("保留在本地")
+                val item = source.importPdf(Uri.fromFile(pdf))
+                NoteLibrary(context, user).use { target ->
+                    target.copyFrom(source, item.docId)
+                    val copy = target.list().single()
+                    assertNotEquals(item.docId, copy.docId)
+                    assertEquals(item.name, copy.name)
+                    target.rename(copy.docId, "另一个标题")
+                    assertTrue(target.verifyPdf(copy.docId).delete())
+                }
+                assertTrue(source.verifyPdf(item.docId).isFile)
+                assertEquals(item, source.list().single { it.docId == item.docId })
+            }
+        } finally {
+            pdf.delete()
+            context.deleteDatabase(a)
+            context.deleteDatabase("account-$user.db")
+            File(context.filesDir, "accounts/$user").deleteRecursively()
+        }
+    }
+
+    @Test fun offlineRestartAndLostAcknowledgement() = runBlocking {
+        Server().use { exercise(it) }
+    }
+
+    @Test fun realServer() = runBlocking {
+        val origin = InstrumentationRegistry.getArguments().getString("syncOrigin")
+        assumeTrue(origin != null)
+        AccountApi(checkNotNull(origin)).use { api ->
+            val grant = api.login("${UUID.randomUUID()}@example.org", "test password", true).grant
+            exercise(api.replicas(grant.accessToken))
+        }
+    }
+
+    private suspend fun exercise(api: ReplicaApi) {
+        var stage = 0
+        val flaky = object : ReplicaApi by api {
+            override suspend fun push(path: String, bytes: ByteArray, version: ByteArray) {
+                if (path == "workspace") return api.push(path, bytes, version)
+                if (stage == 0) throw IOException("offline")
+                api.push(path, bytes, version)
+                if (stage == 1) throw IOException("lost acknowledgement")
+            }
+        }
+        try {
+            val id = NoteLibrary(context, a).use { creator ->
+                val id = creator.create("离线新建").docId
+                try { creator.synchronize(flaky); fail() } catch (_: IOException) { }
+                id
+            }
+            NoteLibrary(context, b).use { device ->
+                device.synchronize(api)
+                assertFalse(device.list().single().cached)
+            }
+            NoteLibrary(context, b).use { device ->
+                assertEquals(id, device.list().single().docId)
+                try { device.ensureCached(id, api); fail() } catch (e: SyncError) {
+                    assertTrue(e.message!!.contains("等待创建端"))
+                }
+                assertFalse(device.list().single().cached)
+                device.rename(id, "离线 B")
+            }
+            stage = 1
+            NoteLibrary(context, a).use { creator ->
+                creator.rename(id, "离线 A")
+                try { creator.synchronize(flaky); fail() } catch (_: IOException) { }
+            }
+            stage = 2
+            NoteLibrary(context, a).use { creator ->
+                creator.synchronize(flaky)
+                NoteLibrary(context, b).use { device ->
+                    device.synchronize(api)
+                    creator.synchronize(api)
+                    assertEquals(creator.list().single().name, device.list().single().name)
+                    device.ensureCached(id, api)
+                }
+            }
+            NoteLibrary(context, b).use { device ->
+                device.ensureCached(id, null)
+                assertTrue(device.list().single().cached)
+                val opened = device.open(id) { false }
+                try {
+                    opened.local.open { fail() }.use { note ->
+                        assertEquals(id, note.view().docId)
+                        assertEquals(1, note.view().pages.size)
+                        note.addBlankPage()
+                        checkNotNull(opened.local.prepare(note, 2)).invoke()
+                    }
+                } finally { opened.release() }
+                assertEquals(2, device.list().single().pages)
+            }
+        } finally {
+            context.deleteDatabase(a)
+            context.deleteDatabase(b)
+        }
+    }
+}

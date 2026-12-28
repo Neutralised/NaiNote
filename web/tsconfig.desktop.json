@@ -1,5 +1,5 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": { "paths": { "@host": ["./src/desktop.ts"] } },
-  "exclude": ["src/browser.ts"]
+  "exclude": ["src/browser.ts", "src/replicas.ts"]
 }

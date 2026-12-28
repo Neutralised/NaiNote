@@ -1,14 +1,18 @@
 package app.nainote.data.local
 
-import app.nainote.core.DirectoryEntry
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
-import app.nainote.core.validNoteTitle
-import app.nainote.core.NoteSession
-import app.nainote.core.WorkspaceSession
 import app.nainote.core.DirectoryCheckpoint
-import java.util.concurrent.Callable
+import app.nainote.core.DirectoryEntry
+import app.nainote.core.NoteSession
+import app.nainote.core.Paper
+import app.nainote.core.WorkspaceSession
+import app.nainote.core.validNoteTitle
+import app.nainote.core.versionAtMost
+import app.nainote.data.account.ReplicaApi
+import app.nainote.data.account.SyncError
+import app.nainote.data.pdf.MAX_PDF_BYTES
 import app.nainote.data.pdf.PDF_CHANGED
 import app.nainote.data.pdf.fingerprint
 import app.nainote.data.pdf.matchesPdfHash
@@ -19,6 +23,7 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.util.concurrent.Callable
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -26,7 +31,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 data class LibraryEntry(val docId: String, val name: String, val modified: Long,
-                        val pages: Int, val pdf: Boolean, val trashed: Boolean)
+                        val pages: Int, val pdf: Boolean, val trashed: Boolean, val cached: Boolean = true)
 
 private fun NoteStats.toEntry(item: DirectoryEntry) =
     LibraryEntry(docId, item.name, modified, pages, pdf, item.trashed)
@@ -72,42 +77,173 @@ class NoteLibrary private constructor(
 
     // Load, edit and checkpoint under the same database transaction. A failed write
     // discards the short-lived workspace, including its uncommitted peer counters.
+    private fun Journal.workspace(): WorkspaceSession {
+        val checkpoint = checkpoint(WORKSPACE)
+        val head = head(WORKSPACE)
+        if (checkpoint == null) {
+            check(head == null && stats().isEmpty() && !initialized(WORKSPACE)) { "工作区快照缺失" }
+            return WorkspaceSession()
+        }
+        check(head != null && head.position == checkpoint.position && head.docId == WORKSPACE) { "工作区记录不完整" }
+        // -1 encodes the reserved Loro peer ID. Only an imported, unwritten checkpoint has no writer.
+        val peer = head.peerId.toULong().takeUnless { it == ULong.MAX_VALUE && initialized(WORKSPACE) }
+        return WorkspaceSession.recover(DirectoryCheckpoint(checkpoint.snapshot.read(), checkpoint.version, peer, head.nextCounter))
+    }
+
+    private fun Journal.persist(session: WorkspaceSession, pending: Boolean) {
+        val saved = session.checkpoint()
+        val position = (head(WORKSPACE)?.position ?: 0) + 1
+        saveDirectory(Checkpoint(WORKSPACE, position, saved.version, Payload.of(saved.snapshot)),
+            Head(WORKSPACE, position, WORKSPACE, saved.peerId?.toLong() ?: -1L, saved.nextCounter, pending))
+    }
+
     private fun <T> NoteDatabase.directory(write: Boolean, block: (WorkspaceSession, Journal) -> T): T =
         runInTransaction(Callable {
             val journal = journal()
-            val checkpoint = journal.checkpoint(WORKSPACE)
-            val head = journal.head(WORKSPACE)
-            val session = if (checkpoint == null) {
-                check(head == null && journal.stats().isEmpty()) { "工作区快照缺失" }
-                WorkspaceSession()
-            } else {
-                check(head != null && head.position == checkpoint.position && head.docId == WORKSPACE) { "工作区记录不完整" }
-                WorkspaceSession.recover(DirectoryCheckpoint(checkpoint.snapshot.read(), checkpoint.version,
-                    head.peerId.toULong(), head.nextCounter))
-            }
-            session.use {
+            journal.workspace().use { session ->
                 val result = block(session, journal)
-                if (write) {
-                    val saved = session.checkpoint()
-                    val position = (head?.position ?: 0) + 1
-                    journal.saveDirectory(Checkpoint(WORKSPACE, position, saved.version, Payload.of(saved.snapshot)),
-                        Head(WORKSPACE, position, WORKSPACE, saved.peerId.toLong(), saved.nextCounter, true))
-                }
+                if (write) journal.persist(session, true)
                 result
             }
         })
 
+    private fun DirectoryEntry.project(stats: NoteStats?) = stats?.toEntry(this)
+        ?: LibraryEntry(docId, name, 0, 0, false, trashed, cached = false)
+
     private fun NoteDatabase.entries() = directory(false) { session, journal ->
-        val directory = session.entries().associateBy { it.docId }
-        val stats = journal.stats()
-        check(directory.size == stats.size) { "目录与本地笔记不一致" }
-        stats.map { it.toEntry(directory.getValue(it.docId)) }
+        val stats = journal.stats().associateBy { it.docId }
+        session.entries().map { it.project(stats[it.docId]) }
+            .sortedWith(compareByDescending<LibraryEntry> { it.modified }.thenByDescending { it.docId })
     }
 
     private fun NoteDatabase.entry(id: String): LibraryEntry? = directory(false) { session, journal ->
-        val item = session.entry(id) ?: return@directory null
-        val stat = checkNotNull(journal.stat(id)) { "目录与本地笔记不一致" }
-        stat.toEntry(item)
+        session.entry(id)?.project(journal.stat(id))
+    }
+
+    private data class Outgoing(val ids: List<String>, val position: Long, val directory: DirectoryCheckpoint?)
+
+    // Network waits never hold a Room transaction. Reread the latest local checkpoint after pulling.
+    internal suspend fun synchronize(api: ReplicaApi, refreshed: suspend () -> Unit = {}) = access { db ->
+        val journal = db.journal()
+        val have = db.runInTransaction(Callable {
+            if (journal.initialized(WORKSPACE)) checkNotNull(journal.checkpointVersion(WORKSPACE)) else null
+        })
+        val remote = api.workspace(have)
+        currentCoroutineContext().ensureActive()
+        val outgoing = db.runInTransaction(Callable {
+            val pending = journal.head(WORKSPACE)?.pendingSync == true
+            if (remote != null) {
+                if (journal.initialized(WORKSPACE)) journal.workspace().use { session ->
+                    if (session.mergeRemote(remote)) journal.persist(session, pending)
+                } else journal.workspace().use { local -> WorkspaceSession.fromSnapshot(remote, local) }.use { session ->
+                    journal.persist(session, pending)
+                    journal.confirm(Initialized(WORKSPACE))
+                }
+            }
+            check(journal.initialized(WORKSPACE))
+            val ids = journal.creators()
+            val head = checkNotNull(journal.head(WORKSPACE))
+            if (!pending && ids.isEmpty()) return@Callable Outgoing(emptyList(), head.position, null)
+            journal.workspace().use { session ->
+                val live = session.entries().mapTo(mutableSetOf()) { it.docId }
+                Outgoing(ids.filter { it in live }, head.position,
+                    if (pending) session.checkpoint() else null)
+            }
+        })
+        if (remote != null) withContext(Dispatchers.Main) { refreshed() }
+        outgoing.directory?.let { sent ->
+            val base = api.workspaceVersion()
+            if (!versionAtMost(sent.version, base)) {
+                val delta = WorkspaceSession.recover(sent).use { it.updatesSince(base) }
+                api.push(WORKSPACE, delta, sent.version)
+            }
+            journal.acknowledge(WORKSPACE, outgoing.position)
+        }
+        var failure: Exception? = null
+        for (id in outgoing.ids) {
+            currentCoroutineContext().ensureActive()
+            try {
+                val local = LocalNote(db, id, journal.asset(id))
+                val update = local.open { error("本地笔记快照缺失") }.use { it.updatesSince(null) }
+                api.push("docs/$id", update, local.version)
+                currentCoroutineContext().ensureActive()
+                db.runInTransaction {
+                    journal.confirm(Initialized(id))
+                    journal.acknowledge(id, local.position)
+                }
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                failure = e // Continue with the other creators, retry failed bodies on the next round.
+            }
+        }
+        failure?.let { throw it }
+        Unit
+    }
+
+    internal suspend fun ensureCached(id: String, api: ReplicaApi?) = access { db ->
+        val entry = checkNotNull(db.entry(id)) { "找不到这篇笔记" }
+        if (entry.cached) return@access
+        if (api == null) throw SyncError("正文尚未下载，请联网并登录后重试")
+        val bytes = try { api.snapshot(id) } catch (e: IOException) {
+            throw SyncError("正文尚未下载，请检查网络后重试")
+        }
+        currentCoroutineContext().ensureActive()
+        NoteSession.fromSnapshot(bytes).use { core ->
+            val view = core.view()
+            check(view.docId == id) { "下载的笔记标识不符" }
+            val pdf = view.pages.mapNotNull { it.paper as? Paper.Pdf }
+            val asset = pdf.firstOrNull()?.let { page ->
+                check(pdf.all { it.hash == page.hash }) { "暂不支持多份 PDF" }
+                PdfAsset(page.hash, 0, pdf.size)
+            }
+            val count = view.pages.count { !it.creationUndone && it.hiddenBy.isEmpty() }
+            db.directory(false) { session, journal ->
+                check(session.entry(id) != null) { "目录条目已移除" }
+                if (journal.stat(id) == null) {
+                    LocalNote(db, id, asset).create(core, NoteStats(id, System.currentTimeMillis(), count, asset != null))
+                    journal.confirm(Initialized(id))
+                    journal.acknowledge(id, 0)
+                }
+            }
+        }
+    }
+
+    internal suspend fun localNotes() = NoteLibrary(app).use { local -> local.list().filterNot { it.trashed } }
+
+    internal suspend fun copyLocal(id: String) = NoteLibrary(app).use { copyFrom(it, id) }
+
+    internal suspend fun copyFrom(source: NoteLibrary, id: String) = access { db ->
+        check(source.files == app.filesDir && files != source.files)
+        source.access { from ->
+            val entry = checkNotNull(from.entry(id)?.takeIf { it.cached && !it.trashed }) { "本地笔记不存在" }
+            val asset = from.journal().asset(id)
+            val local = LocalNote(from, id, asset)
+            val copy = local.open { error("本地笔记快照缺失") }.use { it.duplicate() }
+            copy.use { note ->
+                val target = note.writerState().docId
+                for (hash in note.referencedAssets()) {
+                    val path = if (asset?.hash == hash) "$hash.pdf" else hash
+                    copyFile(File(from.files, path), File(files, path), hash)
+                    copyFile(File(from.files, "layouts/$id/$hash.pdf"), File(files, "layouts/$target/$hash.pdf"), hash)
+                }
+                save(db, note, entry.name, entry.pages, asset)
+            }
+        }
+    }
+
+    private suspend fun copyFile(original: File, output: File, hash: String) {
+        if (!original.isFile || original.length() !in 1L..MAX_PDF_BYTES || output.matchesPdfHash(hash)) return
+        val temp = File.createTempFile("copy-", ".tmp", files)
+        try {
+            original.inputStream().use { input ->
+                temp.outputStream().use { out ->
+                    if (fingerprint(input, out) != hash) return
+                    out.fd.sync()
+                }
+            }
+            output.parentFile!!.mkdirs()
+            Files.move(temp.toPath(), output.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+        } finally { temp.delete() }
     }
 
     suspend fun list() = access { it.entries() }
@@ -118,7 +254,7 @@ class NoteLibrary private constructor(
     private suspend fun edit(id: String, change: (WorkspaceSession) -> Unit) = access { db ->
         db.directory(true) { session, journal ->
             change(session)
-            check(journal.touch(id, System.currentTimeMillis()) == 1)
+            journal.touch(id, System.currentTimeMillis())
         }
     }
 
@@ -231,7 +367,7 @@ class NoteLibrary private constructor(
         return File(files, "$hash.pdf")
     }
 
-    private fun PdfAsset.available(): File? = path().takeIf { it.isFile && it.length() == length }
+    private fun PdfAsset.available(): File? = path().takeIf { it.isFile && (length == 0L || it.length() == length) }
 
     private suspend fun asset(id: String) = access { checkNotNull(it.journal().asset(id)) { "找不到 PDF 原件记录" } }
 
@@ -248,7 +384,7 @@ class NoteLibrary private constructor(
         val target = asset.path()
         stagePdf(uri) { temp, hash ->
             require(hash == asset.hash) { "所选文件与 PDF 原件的 SHA-256 不一致" }
-            check(temp.length() == asset.length) { "PDF 原件记录大小异常" }
+            check(asset.length == 0L || temp.length() == asset.length) { "PDF 原件记录大小异常" }
             val context = currentCoroutineContext()
             synchronized(publication) {
                 context.ensureActive()
@@ -279,7 +415,7 @@ class NoteLibrary private constructor(
         try {
             return access { db ->
                 val journal = db.journal()
-                val entry = checkNotNull(db.entry(id)?.takeIf { !it.trashed }) { "找不到这篇笔记" }
+                val entry = checkNotNull(db.entry(id)?.takeIf { it.cached && !it.trashed }) { "找不到这篇笔记" }
                 val asset = journal.asset(id)
                 check(entry.pdf == (asset != null) && journal.head(id)?.docId == id) { "笔记记录不完整" }
                 val file = asset?.available()

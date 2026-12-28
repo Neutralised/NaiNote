@@ -32,6 +32,27 @@ fn instance(request: &Request<'_>) -> Result<Uuid, String> {
         .ok_or_else(|| "缺少工作区标识".into())
 }
 #[tauri::command]
+async fn sync_workspace(host: Host<'_>, request: Request<'_>) -> Result<(), String> {
+    host.synchronize(instance(&request)?, None).await
+}
+#[tauri::command]
+async fn download_note(
+    host: Host<'_>,
+    request: Request<'_>,
+    id: Uuid,
+    now: f64,
+) -> Result<(), String> {
+    host.synchronize(instance(&request)?, Some((id, now))).await
+}
+#[tauri::command]
+fn local_notes(host: Host<'_>, request: Request<'_>) -> Result<String, String> {
+    host.local(instance(&request)?, None)
+}
+#[tauri::command]
+fn copy_local(host: Host<'_>, request: Request<'_>, id: Uuid, now: f64) -> Result<String, String> {
+    host.local(instance(&request)?, Some((id, now)))
+}
+#[tauri::command]
 fn notes(
     host: Host<'_>,
     request: Request<'_>,
@@ -201,6 +222,10 @@ fn main() {
             enter,
             renew,
             notes,
+            sync_workspace,
+            download_note,
+            local_notes,
+            copy_local,
             open_external,
             store_layout,
             layout_asset,

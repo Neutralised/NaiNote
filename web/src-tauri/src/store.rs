@@ -29,6 +29,7 @@ impl Store {
         db.execute_batch("CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY, entry TEXT NOT NULL, pending INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS records(id TEXT, pos INTEGER, data BLOB NOT NULL, size INTEGER NOT NULL, sha TEXT NOT NULL, PRIMARY KEY(id,pos));
             CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY, data BLOB NOT NULL, pending INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS initialized(id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS assets(hash TEXT PRIMARY KEY,size INTEGER NOT NULL);")?;
         Ok(Self {
             _lock: lock,
@@ -179,7 +180,7 @@ impl Store {
         }
         Ok(bytes)
     }
-    fn load(&self, id: &str) -> Result<(Session, usize)> {
+    fn entry(&self, id: &str) -> Result<Entry> {
         let header: String =
             self.db
                 .query_row("SELECT entry FROM notes WHERE id=?1", [id], |r| r.get(0))?;
@@ -187,6 +188,10 @@ impl Store {
         if entry.id != id {
             return Err("wrong note".into());
         }
+        Ok(entry)
+    }
+    fn load(&self, id: &str) -> Result<(Session, usize)> {
+        let entry = self.entry(id)?;
         let mut stmt = self
             .db
             .prepare("SELECT pos,data,size,sha FROM records WHERE id=?1 ORDER BY pos")?;
@@ -225,11 +230,148 @@ impl Store {
             _ => Err("missing workspace".into()),
         }
     }
+    pub fn have(&self) -> Result<String> {
+        Ok(note_client::directory_version(&Self::directory(&self.db)?)?)
+    }
+    // Read both the outbound directory and eligible creators under one store lock.
+    pub fn reconcile(&mut self, remote: Option<&[u8]>) -> Result<(Option<Vec<u8>>, Vec<String>)> {
+        let tx = self.db.transaction()?;
+        let mut data = Self::directory(&tx)?;
+        let pending: bool = tx
+            .query_row("SELECT pending FROM workspace WHERE id=1", [], |r| r.get(0))
+            .optional()?
+            .unwrap_or(false);
+        if let Some(bytes) = remote {
+            data = note_client::merge_directory(&data, bytes)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO workspace VALUES(1,?1,?2)",
+                params![data, pending],
+            )?;
+        }
+        let creators = tx
+            .prepare("SELECT id FROM notes WHERE id NOT IN (SELECT id FROM initialized)")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<String>>>()?;
+        let mut ids = Vec::new();
+        if !creators.is_empty() {
+            for item in note_client::directory_items(&data)? {
+                if creators.contains(&item.id) {
+                    ids.push(item.id);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok((pending.then_some(data), ids))
+    }
+    pub fn confirm_directory(&self, data: &[u8]) -> Result<()> {
+        self.db.execute(
+            "UPDATE workspace SET pending=0 WHERE id=1 AND data=?1",
+            [data],
+        )?;
+        Ok(())
+    }
+    pub fn initial(&self, id: &str) -> Result<(Vec<u8>, String)> {
+        let (session, _) = self.load(id)?;
+        Ok((session.initial_update()?, session.entry().wire_version()?))
+    }
+    pub fn confirm_initial(&mut self, id: &str, version: &str) -> Result<()> {
+        let unchanged = self.entry(id)?.wire_version()? == version;
+        let tx = self.db.transaction()?;
+        tx.execute("INSERT OR IGNORE INTO initialized VALUES(?1)", [id])?;
+        if unchanged {
+            tx.execute("UPDATE notes SET pending=0 WHERE id=?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn cache(&mut self, id: &str, snapshot: &[u8], now: f64) -> Result<()> {
+        let note = Session::download(id, snapshot, now)?;
+        let tx = self.db.transaction()?;
+        if !note_client::directory_items(&Self::directory(&tx)?)?
+            .iter()
+            .any(|item| item.id == id)
+        {
+            return Err("目录条目已移除".into());
+        }
+        Self::insert_body(&tx, &note, false)?;
+        tx.execute("INSERT INTO initialized VALUES(?1)", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn copy_from(&mut self, local: &Store, id: &str, now: f64) -> Result<()> {
+        let item = note_client::directory_items(&Self::directory(&local.db)?)?
+            .into_iter()
+            .find(|item| item.id == id && !item.trashed)
+            .ok_or("本地笔记不存在")?;
+        let note = local.load(id)?.0.duplicate(&item.title, now)?;
+        for key in note.asset_keys() {
+            for layout in [false, true] {
+                let path = |store: &Store, doc: &str| {
+                    if layout {
+                        store.root.join("layouts").join(doc).join(&key)
+                    } else {
+                        store.root.join(&key)
+                    }
+                };
+                let source = path(local, id);
+                if !source.is_file() || source.metadata()?.len() > MAX_PDF_BYTES as u64 {
+                    continue;
+                }
+                let data = fs::read(source)?;
+                if hash(&data) != key {
+                    continue;
+                }
+                let target = path(self, &note.entry().id);
+                fs::create_dir_all(target.parent().unwrap())?;
+                self.publish_to(target, &key, &data, false)?;
+            }
+        }
+        let tx = self.db.transaction()?;
+        Self::insert_directory(&tx, &note, &self.root)?;
+        Self::insert_body(&tx, &note, true)?;
+        tx.commit()?;
+        Ok(())
+    }
+    fn insert_directory(tx: &Connection, session: &Session, root: &std::path::Path) -> Result<()> {
+        if let Some(key) = &session.entry().asset
+            && root.join(key).is_file()
+        {
+            let size = root.join(key).metadata()?.len();
+            tx.execute(
+                "INSERT OR REPLACE INTO assets VALUES(?1,?2)",
+                params![key, size],
+            )?;
+        }
+        let data = session.add_to(&Self::directory(tx)?)?;
+        tx.execute("INSERT OR REPLACE INTO workspace VALUES(1,?1,1)", [data])?;
+        Ok(())
+    }
+    fn insert_body(tx: &Connection, session: &Session, pending: bool) -> Result<()> {
+        let entry = session.entry();
+        let bytes = session.bytes();
+        tx.execute(
+            "INSERT INTO records VALUES(?1,?2,?3,?4,?5)",
+            params![entry.id, entry.position, bytes, bytes.len(), hash(bytes)],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO notes VALUES(?1,?2,?3)",
+            params![entry.id, serde_json::to_string(entry)?, pending],
+        )?;
+        Ok(())
+    }
     pub fn execute(&mut self, op: &str, arg: &str, now: f64) -> Result<String> {
         if op != "retry" {
             self.ensure_saved()?;
         }
         match op {
+            "cached" => {
+                let cached: bool = self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1)",
+                    [arg],
+                    |r| r.get(0),
+                )?;
+                return Ok(cached.to_string());
+            }
             "list" => {
                 let mut stmt = self.db.prepare("SELECT entry FROM notes")?;
                 let entries = stmt
@@ -316,24 +458,9 @@ impl Store {
         let bytes = session.bytes();
         let tx = self.db.transaction()?;
         if entry.position == 0 {
-            if let Some(key) = &entry.asset {
-                let size = self.root.join(key).metadata()?.len();
-                tx.execute(
-                    "INSERT OR REPLACE INTO assets VALUES(?1,?2)",
-                    params![key, size],
-                )?;
-            }
-            let data = session.add_to(&Self::directory(&tx)?)?;
-            tx.execute("INSERT OR REPLACE INTO workspace VALUES(1,?1,1)", [data])?;
+            Self::insert_directory(&tx, session, &self.root)?;
         }
-        tx.execute(
-            "INSERT INTO records VALUES(?1,?2,?3,?4,?5)",
-            params![entry.id, entry.position, bytes, bytes.len(), hash(bytes)],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO notes VALUES(?1,?2,1)",
-            params![entry.id, serde_json::to_string(entry)?],
-        )?;
+        Self::insert_body(&tx, session, true)?;
         tx.commit()?;
         self.log_bytes = if entry.position == 0 {
             0
@@ -377,6 +504,38 @@ impl Store {
 mod tests {
     use super::Store;
     use serde_json::{Value, json};
+
+    #[test]
+    fn copy_selected_pdf_into_account_keeps_the_source_independent() {
+        let root = tempfile::tempdir().unwrap();
+        let mut source = Store::open(root.path().join("local")).unwrap();
+        let mut target = Store::open(root.path().join("account")).unwrap();
+        source
+            .execute("create", r#"{"title":"留在本地","pages":[]}"#, 1.)
+            .unwrap();
+        let pdf = include_bytes!("../../../docs/assets/pdf_reference.pdf");
+        let seed =
+            json!({"title":"选中的课件","pages":[{"bounds":[0,0,600,800],"unit":1,"rotation":0}]});
+        let original: Value = serde_json::from_str(
+            &source
+                .import_pdf(&[seed.to_string().as_bytes(), b"\n", pdf].concat(), 2.)
+                .unwrap(),
+        )
+        .unwrap();
+        let id = original["entry"]["id"].as_str().unwrap();
+        target.copy_from(&source, id, 3.).unwrap();
+        let list: Value = serde_json::from_str(&target.execute("list", "", 4.).unwrap()).unwrap();
+        assert_eq!(list[1].as_array().unwrap().len(), 1);
+        let copy = list[1][0]["id"].as_str().unwrap();
+        assert_ne!(id, copy);
+        target.execute("open", copy, 5.).unwrap();
+        assert_eq!(target.asset(true).unwrap(), pdf);
+        target.execute("edit", r#"{"type":"add"}"#, 6.).unwrap();
+        let reopened: Value =
+            serde_json::from_str(&source.execute("open", id, 7.).unwrap()).unwrap();
+        assert_eq!(reopened, original);
+        assert_eq!(source.asset(true).unwrap(), pdf);
+    }
 
     #[test]
     fn embedded_image_survives_restart_and_detects_damage() {

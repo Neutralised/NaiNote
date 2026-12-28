@@ -139,19 +139,21 @@ export type Edit =
   | ({ type: 'erase' } & EraseBatch)
 export type PenEdit = Extract<Edit, { type: 'pen' }>
 export type DirectoryItem = { id: string; title: string; trashed: boolean }
-export type Entry = Header & DirectoryItem
+export type Entry = DirectoryItem & {
+  modified: number
+  asset?: string | null
+  pages?: number
+}
 export type Change =
   { type: 'rename'; id: string; title: string } | { type: 'trash'; id: string; trashed: boolean }
 export function catalog(headers: Header[], items: DirectoryItem[]): Entry[] {
-  const byId = new Map(items.map((n) => [n.id, n]))
-  if (headers.length !== items.length) throw Error('工作区与笔记数量不符')
-  return headers.map((head) => {
-    const item = byId.get(head.id)
-    if (!item) throw Error('工作区条目缺失')
-    return { ...head, ...item }
-  })
+  const byId = new Map(headers.map((h) => [h.id, h]))
+  return items.map((item) => ({ modified: 0, ...byId.get(item.id), ...item }))
 }
 export interface Client {
+  sync(): Promise<void>
+  localNotes(): Promise<Entry[]>
+  copyLocal(id: string): Promise<void>
   storeLayout(pdf: ArrayBuffer): Promise<string>
   layoutAsset(key: string): Promise<ArrayBuffer>
   importImage(file: File, expected?: string): Promise<ImageSource>
@@ -172,6 +174,7 @@ export interface Client {
   readonly writable: boolean
 }
 export type Events = {
+  sync: () => void
   refresh: () => void
   restored: (hash: string) => void
   canYield: () => boolean

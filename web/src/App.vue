@@ -30,6 +30,8 @@ import {
   ArrowUp,
   ArrowDown,
 } from 'lucide-vue-next'
+import { useSync } from './sync'
+import CopyLocal from './CopyLocal.vue'
 import { connect } from '@host'
 import type { Account } from './account'
 import AccountMenu from './AccountMenu.vue'
@@ -84,6 +86,7 @@ const sidebar = ref(innerWidth > 850),
   pagePanel = ref(false),
   query = ref(''),
   ready = ref(false)
+const { sync, message: syncMessage } = useSync(account, ready, () => client)
 const page = ref(0),
   zoom = ref(100),
   tool = ref('pen'),
@@ -312,7 +315,9 @@ async function open(id: string) {
   if (id === current.value?.entry.id || !(await chapters.change())) return
   void run(async () => {
     try {
-      await show(await client.open(id))
+      const view = await client.open(id)
+      entries.value = entries.value.map((n) => (n.id === id ? { ...n, ...view.entry } : n))
+      await show(view)
     } catch (e) {
       await home()
       throw e
@@ -401,10 +406,10 @@ function newNote() {
   blankPages.value = 1
   dialog.value?.showModal()
 }
-function rename() {
+function rename(note: Entry) {
   editingSlot.value = null
-  renaming.value = selected.value!.id
-  title.value = selected.value!.title
+  renaming.value = note.id
+  title.value = note.title
   dialog.value?.showModal()
 }
 function submit() {
@@ -737,7 +742,7 @@ async function home() {
   void pdf.value?.loadingTask.destroy()
   pdf.value = undefined
   pdfIssue.value = ''
-  status.value = '仅本机'
+  status.value = account.profile ? '账号工作区' : '仅本机'
   sidebar.value = true
 }
 function key(e: KeyboardEvent) {
@@ -775,6 +780,7 @@ onMounted(async () => {
   window.addEventListener('beforeunload', leave)
   try {
     client = await connect(account, {
+      sync,
       refresh,
       restored,
       canYield: () =>
@@ -795,7 +801,7 @@ onMounted(async () => {
     } else {
       entries.value = await readEntries()
       ready.value = true
-      status.value = '仅本机'
+      status.value = account.profile ? '账号工作区' : '仅本机'
     }
   } catch (e) {
     error.value = String(e)
@@ -835,33 +841,54 @@ onUnmounted(() => {
       </div>
       <label class="search">
         <Search />
-        <input placeholder="搜索本地笔记" v-model="query" />
+        <input :placeholder="account.profile ? '搜索笔记' : '搜索本地笔记'" v-model="query" />
       </label>
       <div class="label">
         {{ trash ? '回收站' : '我的笔记' }}
         <span>{{ filtered.length }}</span>
       </div>
       <nav>
-        <button
-          v-for="n in filtered"
-          :key="n.id"
-          :disabled="navigationLocked"
-          @click="trash ? toggleTrash(n) : open(n.id)"
-          :class="{ selected: n.id === current?.entry.id }"
-        >
-          <component :is="trash ? RotateCcw : n.asset ? FileText : NotebookPen" />
-          <span>
-            {{ n.title }}
-            <small>
-              {{ trash ? '点击恢复 · ' : '' }}{{ n.pages ? `${n.pages} 页` : '笔记' }} ·
-              {{ date.format(n.modified) }}
-            </small>
-          </span>
-        </button>
+        <div v-for="n in filtered" :key="n.id" class="note-row">
+          <button
+            :disabled="navigationLocked"
+            @click="trash ? toggleTrash(n) : open(n.id)"
+            :class="{ selected: n.id === current?.entry.id }"
+          >
+            <component :is="trash ? RotateCcw : n.asset ? FileText : NotebookPen" />
+            <span>
+              {{ n.title }}
+              <small>
+                {{ trash ? '点击恢复 · ' : '' }}
+                <template v-if="n.pages === undefined">正文未下载</template>
+                <template v-else>
+                  {{ n.pages ? `${n.pages} 页` : '笔记' }} · {{ date.format(n.modified) }}
+                </template>
+              </small>
+            </span>
+          </button>
+          <button
+            v-if="!trash && n.pages === undefined"
+            :title="`重命名「${n.title}」`"
+            :disabled="frozen"
+            @click="rename(n)"
+          >
+            <Pencil />
+          </button>
+        </div>
         <p v-if="!filtered.length">
           {{ query ? '没有匹配的笔记' : trash ? '回收站为空' : '新建的笔记会出现在这里' }}
         </p>
       </nav>
+      <template v-if="account.profile && ready">
+        <button :disabled="!account.online.value" @click="sync">
+          <RotateCw />{{ account.online.value ? syncMessage : '目录同步已暂停' }}
+        </button>
+        <CopyLocal
+          :client="client"
+          :email="account.profile.email"
+          :disabled="navigationLocked || chapters.locked"
+        />
+      </template>
       <button class="bin" :disabled="frozen" @click="switchList">
         <Trash2 />
         {{ trash ? '返回笔记列表' : '回收站' }}
@@ -880,7 +907,7 @@ onUnmounted(() => {
         </button>
         <strong>{{ selected?.title || '笔记库' }}</strong>
         <template v-if="selected">
-          <button title="重命名" :disabled="frozen" @click="rename"><Pencil /></button>
+          <button title="重命名" :disabled="frozen" @click="rename(selected)"><Pencil /></button>
           <button
             :title="selected.trashed ? '恢复笔记' : '移入回收站'"
             :disabled="frozen"
@@ -974,13 +1001,16 @@ onUnmounted(() => {
               <component :is="n.asset ? FileText : NotebookPen" />
               <strong>{{ n.title }}</strong>
               <small>{{ n.pages ? `${n.pages} 页` : '笔记' }}</small>
-              <small>{{ date.format(n.modified) }}</small>
+              <small>{{ n.pages === undefined ? '正文未下载' : date.format(n.modified) }}</small>
               <ChevronRight />
             </button>
           </template>
           <p class="hint">
             <HardDrive />
-            内容仅保存在{{ desktop ? '此电脑' : '当前浏览器，清除站点数据将移除本地笔记' }}。
+            <template v-if="account.profile">同步目录和首份正文，后续编辑和附件仅保存在本机。</template>
+            <template v-else>
+              内容仅保存在{{ desktop ? '此电脑' : '当前浏览器，清除站点数据将移除本地笔记' }}。
+            </template>
           </p>
         </section>
       </div>

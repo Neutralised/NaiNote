@@ -1,3 +1,4 @@
+mod sync;
 use crate::{credentials, store::Store};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};

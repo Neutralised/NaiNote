@@ -1,8 +1,9 @@
 //! One local NoteDoc session for both hosts. Only the host owns I/O and the write lock.
 mod directory;
-pub use directory::{change_directory, directory};
+pub use directory::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+pub use shared_core::ContentDigest;
 use shared_core::{
     Canvas, Eraser, InkPoint, InkUpdate, NoteDoc, Page, PageKind, PdfSource, Pen, Points, Rotation,
     Stroke, Uuid, WriterState, parse_id,
@@ -28,6 +29,12 @@ pub struct Entry {
     peer: String,
     next: i32,
     version: Vec<u8>,
+}
+impl Entry {
+    pub fn wire_version(&self) -> Result<String> {
+        let version = shared_core::VersionVector::decode(&self.version)?;
+        Ok(shared_core::WireVersion::from_vv(&version)?.to_json_string()?)
+    }
 }
 #[derive(Deserialize)]
 struct Source {
@@ -255,7 +262,7 @@ impl Session {
         if pages.len() > 2000 || asset.is_some() == pages.is_empty() {
             return Err("invalid note".into());
         }
-        let mut doc = if let Some(text) = markdown {
+        let doc = if let Some(text) = markdown {
             if asset.is_some() || blank_pages.is_some() {
                 return Err("ambiguous note type".into());
             }
@@ -284,6 +291,32 @@ impl Session {
             }
             doc
         };
+        Self::initial(doc, title, now)
+    }
+    pub fn download(id: &str, data: &[u8], now: f64) -> Result<Self> {
+        let doc = NoteDoc::from_snapshot(data)?;
+        if doc.id() != parse_id(id)? {
+            return Err("wrong note".into());
+        }
+        Self::initial(doc, String::new(), now)
+    }
+    pub fn duplicate(&self, title: &str, now: f64) -> Result<Self> {
+        Self::initial(self.doc.duplicate()?, title.into(), now)
+    }
+    pub fn initial_update(&self) -> Result<Vec<u8>> {
+        Ok(self.doc.updates_since(&Default::default())?)
+    }
+    fn initial(mut doc: NoteDoc, title: String, now: f64) -> Result<Self> {
+        let layout = doc.page_layout()?;
+        let mut asset: Option<String> = None;
+        for page in &layout.pages {
+            if let PageKind::Pdf(source) = &page.kind {
+                if asset.as_ref().is_some_and(|key| key != source.hash()) {
+                    return Err("multiple PDFs".into());
+                }
+                asset = Some(source.hash().to_owned());
+            }
+        }
         doc.clear_history();
         let pending = doc.snapshot()?;
         let writer = doc.writer_state();
@@ -292,7 +325,7 @@ impl Session {
             asset,
             position: 0,
             modified: now,
-            pages: doc.page_layout()?.visible_pages().count(),
+            pages: layout.visible_pages().count(),
             peer: writer.peer_id().to_string(),
             next: writer.next_counter(),
             version: doc.version().encode(),
@@ -656,6 +689,25 @@ mod browser {
     }
     #[wasm_bindgen]
     impl Session {
+        pub fn from_cloud(
+            id: &str,
+            snapshot: &[u8],
+            now: f64,
+        ) -> std::result::Result<Self, String> {
+            Self::download(id, snapshot, now).map_err(|e| e.to_string())
+        }
+        pub fn copy_note(&self, title: &str, now: f64) -> std::result::Result<Self, String> {
+            self.duplicate(title, now).map_err(|e| e.to_string())
+        }
+        pub fn export_initial(&self) -> std::result::Result<Vec<u8>, String> {
+            self.initial_update().map_err(|e| e.to_string())
+        }
+        pub fn version_json(&self) -> std::result::Result<String, String> {
+            self.entry().wire_version().map_err(|e| e.to_string())
+        }
+        pub fn header(&self) -> String {
+            serde_json::to_string(self.entry()).unwrap()
+        }
         pub fn new_note(
             seed: &str,
             now: f64,

@@ -1,11 +1,13 @@
 //! The directory is always read and updated under the host's workspace transaction.
 use crate::{Result, hash};
 use serde::{Deserialize, Serialize};
-use shared_core::{VersionVector, WorkspaceDoc, parse_id};
+use shared_core::{WireVersion, WorkspaceDoc, parse_id};
 
 #[derive(Serialize, Deserialize)]
 struct Header {
-    peer: u64,
+    peer: Option<u64>,
+    #[serde(default)]
+    cloud: bool,
     next: i32,
     version: Vec<u8>,
     size: usize,
@@ -19,16 +21,16 @@ enum Change {
     Trash { id: String, trashed: bool },
 }
 #[derive(Serialize)]
-struct Item {
-    id: String,
-    title: String,
-    trashed: bool,
+pub struct Item {
+    pub id: String,
+    pub title: String,
+    pub trashed: bool,
 }
 
 // Keep large Loro payloads binary and never round a u64 through JS numbers.
-fn load(data: &[u8]) -> Result<WorkspaceDoc> {
+fn load(data: &[u8]) -> Result<(WorkspaceDoc, bool)> {
     if data.is_empty() {
-        return Ok(WorkspaceDoc::new()?);
+        return Ok((WorkspaceDoc::new()?, false));
     }
     let split = data
         .iter()
@@ -39,16 +41,20 @@ fn load(data: &[u8]) -> Result<WorkspaceDoc> {
     if bytes.len() != header.size || hash(bytes) != header.sha {
         return Err("workspace integrity check failed".into());
     }
-    let doc = WorkspaceDoc::recover(bytes, header.peer, header.next)?;
-    if VersionVector::decode(&header.version)? != doc.version() {
-        return Err("workspace version mismatch".into());
+    if !header.cloud && header.peer.is_none() {
+        return Err("missing workspace writer".into());
     }
-    Ok(doc)
+    let doc = WorkspaceDoc::recover_checkpoint(bytes, &header.version, header.peer, header.next)?;
+    Ok((doc, header.cloud))
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn directory(data: &[u8]) -> std::result::Result<String, String> {
-    let doc = load(data).map_err(|e| e.to_string())?;
+    serde_json::to_string(&directory_items(data)?).map_err(|e| e.to_string())
+}
+
+pub fn directory_items(data: &[u8]) -> std::result::Result<Vec<Item>, String> {
+    let (doc, _) = load(data).map_err(|e| e.to_string())?;
     let items = doc
         .entries()
         .iter()
@@ -58,14 +64,14 @@ pub fn directory(data: &[u8]) -> std::result::Result<String, String> {
             trashed: n.trashed,
         })
         .collect::<Vec<_>>();
-    serde_json::to_string(&items).map_err(|e| e.to_string())
+    Ok(items)
 }
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn change_directory(data: &[u8], change: &str) -> std::result::Result<Vec<u8>, String> {
     update(data, change).map_err(|e| e.to_string())
 }
 fn update(data: &[u8], change: &str) -> Result<Vec<u8>> {
-    let mut doc = load(data)?;
+    let (mut doc, cloud) = load(data)?;
     match serde_json::from_str(change)? {
         Change::Add { id, title } => {
             doc.add_note(parse_id(&id)?, &title)?;
@@ -73,10 +79,14 @@ fn update(data: &[u8], change: &str) -> Result<Vec<u8>> {
         Change::Rename { id, title } => doc.rename(parse_id(&id)?, &title)?,
         Change::Trash { id, trashed } => doc.set_trashed(parse_id(&id)?, trashed)?,
     }
+    save(&doc, cloud)
+}
+fn save(doc: &WorkspaceDoc, cloud: bool) -> Result<Vec<u8>> {
     let snapshot = doc.snapshot()?;
     let (peer, next) = doc.writer();
     let mut bytes = serde_json::to_vec(&Header {
-        peer,
+        peer: (next != 0).then_some(peer),
+        cloud,
         next,
         version: doc.version().encode(),
         size: snapshot.len(),
@@ -85,4 +95,99 @@ fn update(data: &[u8], change: &str) -> Result<Vec<u8>> {
     bytes.push(b'\n');
     bytes.extend(snapshot);
     Ok(bytes)
+}
+
+/// An empty return value means this account still needs a server snapshot.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn directory_version(data: &[u8]) -> std::result::Result<String, String> {
+    let (doc, cloud) = load(data).map_err(|e| e.to_string())?;
+    if !cloud {
+        return Ok(String::new());
+    }
+    WireVersion::from_vv(&doc.version())
+        .and_then(|v| v.to_json_string())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn merge_directory(data: &[u8], remote: &[u8]) -> std::result::Result<Vec<u8>, String> {
+    fn merge(data: &[u8], remote: &[u8]) -> Result<Vec<u8>> {
+        let (mut doc, cloud) = load(data)?;
+        if cloud {
+            doc.merge_remote(remote)?;
+        } else {
+            let mut server = WorkspaceDoc::from_snapshot(remote)?;
+            server.adopt_local(&doc)?;
+            doc = server;
+        }
+        save(&doc, true)
+    }
+    merge(data, remote).map_err(|e| e.to_string())
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn directory_updates(data: &[u8], version: &str) -> std::result::Result<Vec<u8>, String> {
+    let (doc, cloud) = load(data).map_err(|e| e.to_string())?;
+    if !cloud {
+        return Err("missing cloud workspace".into());
+    }
+    let base = WireVersion::from_json_str(version)
+        .map_err(|e| e.to_string())?
+        .to_vv();
+    if shared_core::version_leq(&doc.version(), &base) {
+        return Ok(vec![]);
+    }
+    doc.updates_since(&base).map_err(|e| e.to_string())
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn covers(version: &str, have: &str) -> std::result::Result<bool, String> {
+    let parse = |s: &str| WireVersion::from_json_str(s).map_err(|e| e.to_string());
+    Ok(parse(have)?.leq(&parse(version)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared_core::{NoteDoc, Uuid, WorkspaceReplica};
+
+    #[test]
+    fn cloud_checkpoint_can_be_reopened_without_a_local_writer() -> Result<()> {
+        let mut server = WorkspaceReplica::new_cloud()?;
+        let folder = server.create_folder(None, "课程")?;
+        let id = Uuid::now_v7();
+        server.create_note(Some(folder), id, "代数")?;
+        let cached = merge_directory(&[], &server.snapshot()?)?;
+        let version = directory_version(&cached)?;
+        assert!(directory_updates(&cached, &version)?.is_empty());
+        assert_eq!(directory_items(&cached)?[0].title, "代数");
+        let changed = change_directory(
+            &cached,
+            &serde_json::json!({"type":"rename","id":id,"title":"线性代数"}).to_string(),
+        )?;
+        let delta = directory_updates(&changed, &version)?;
+        assert!(server.merge_client(&delta)?);
+        assert!(!server.merge_client(&delta)?);
+        assert_eq!(server.view().get(id).unwrap().parent_id, Some(folder));
+        assert_eq!(server.view().note_title(id), Some("线性代数"));
+        let other = WorkspaceReplica::new_cloud()?;
+        assert!(merge_directory(&changed, &other.snapshot()?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn zero_page_body_has_an_identity_and_is_editable() -> Result<()> {
+        let source = NoteDoc::new()?;
+        let id = source.id().to_string();
+        let bytes = source.snapshot()?;
+        assert!(crate::Session::download(&Uuid::now_v7().to_string(), &bytes, 1.).is_err());
+        let note = crate::Session::download(&id, &bytes, 1.)?;
+        assert_eq!(note.entry().pages, 0);
+        let mut restored =
+            crate::Session::recover(note.entry().clone(), vec![note.bytes().to_vec()])?;
+        assert!(restored.edit(r#"{"type":"add"}"#, 2.)?);
+        assert_eq!(restored.entry().id, id);
+        assert_eq!(restored.entry().pages, 1);
+        Ok(())
+    }
 }

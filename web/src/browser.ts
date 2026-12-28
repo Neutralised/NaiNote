@@ -1,10 +1,19 @@
-import { openDB, type DBSchema } from 'idb'
+import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
 import { MAX_PDF_BYTES } from './pdf'
-import init, { inspect_image, Session, directory, change_directory } from '../pkg/note_client'
+import init, {
+  inspect_image,
+  Session,
+  directory,
+  change_directory,
+  merge_directory,
+  directory_updates,
+  directory_version,
+} from '../pkg/note_client'
 import {
   catalog,
   validUserId,
   type Client,
+  type DirectoryItem,
   type EraseBatch,
   type Header,
   type Events,
@@ -12,6 +21,7 @@ import {
   type View,
   type EditResult,
 } from './types'
+import { replicas } from './replicas'
 import type { Account, Choice, Grant, Renewal, Workspace } from './account'
 
 async function auth(action: string, body: object, signal?: AbortSignal) {
@@ -95,7 +105,10 @@ const COMPACT_BYTES = 2 * 1024 * 1024
 
 interface Local extends DBSchema {
   workspace: { key: string; value: { data: Uint8Array; pending: boolean } }
-  notes: { key: string; value: Header & { pending: boolean } }
+  notes: {
+    key: string
+    value: Header & { pending: boolean; initialized?: boolean }
+  }
   records: {
     key: [string, number]
     value: { bytes: Uint8Array<ArrayBuffer>; length: number; sha: string }
@@ -106,13 +119,8 @@ async function hash(data: ArrayBuffer) {
   const digest = await crypto.subtle.digest('SHA-256', data)
   return Array.from(new Uint8Array(digest), (v) => v.toString(16).padStart(2, '0')).join('')
 }
-export async function connect(account: Account, events: Events): Promise<Client> {
-  if (!navigator.locks || !crypto.subtle) throw Error('请通过 HTTPS 或 localhost 使用本地笔记')
-  const { signal } = account.lifetime
-  await init()
-  signal.throwIfAborted()
-  const name = account.profile ? `nainote:user:${account.profile.userId}` : 'nainote:local'
-  const db = await openDB<Local>(name, 1, {
+function openStore(name: string) {
+  return openDB<Local>(name, 1, {
     upgrade(d) {
       d.createObjectStore('workspace')
       d.createObjectStore('notes')
@@ -120,6 +128,26 @@ export async function connect(account: Account, events: Events): Promise<Client>
       d.createObjectStore('assets')
     },
   })
+}
+function items(data: Uint8Array): DirectoryItem[] {
+  return JSON.parse(directory(data))
+}
+async function list(db: IDBPDatabase<Local>) {
+  const tx = db.transaction(['notes', 'workspace'])
+  const [headers, row] = await Promise.all([
+    tx.objectStore('notes').getAll(),
+    tx.objectStore('workspace').get('local'),
+  ])
+  if (!row?.data.length && headers.length) throw Error('工作区快照缺失')
+  return catalog(headers, items(row?.data ?? new Uint8Array()))
+}
+export async function connect(account: Account, events: Events): Promise<Client> {
+  if (!navigator.locks || !crypto.subtle) throw Error('请通过 HTTPS 或 localhost 使用本地笔记')
+  const { signal } = account.lifetime
+  await init()
+  signal.throwIfAborted()
+  const name = account.profile ? `nainote:user:${account.profile.userId}` : 'nainote:local'
+  const db = await openStore(name)
   if (signal.aborted) {
     db.close()
     signal.throwIfAborted()
@@ -176,8 +204,8 @@ export async function connect(account: Account, events: Events): Promise<Client>
     { once: true },
   )
   // Read the writer and the entire log in one consistent IndexedDB transaction.
-  async function read(key: string) {
-    const tx = db.transaction(['notes', 'records'])
+  async function recover(store: IDBPDatabase<Local>, key: string, opening = false) {
+    const tx = store.transaction(['notes', 'records'])
     const range = IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER])
     const [entry, records, keys] = await Promise.all([
       tx.objectStore('notes').get(key),
@@ -194,6 +222,12 @@ export async function connect(account: Account, events: Events): Promise<Client>
       JSON.stringify(entry),
       records.map((r) => r.bytes),
     )
+    if (opening) logBytes = records.reduce((sum, r, pos) => (pos === 0 ? 0 : sum + r.length), 0)
+    return next
+  }
+  async function read(key: string) {
+    if (!(await db.getKey('notes', key))) await download(key)
+    const next = await recover(db, key, true)
     active?.free()
     active = next
     id = key
@@ -207,7 +241,6 @@ export async function connect(account: Account, events: Events): Promise<Client>
         if (!keep.has(name.slice(prefix.length))) await cleanup.store.delete(name)
       await cleanup.done
     }
-    logBytes = records.reduce((sum, r, pos) => (pos === 0 ? 0 : sum + r.length), 0)
     return JSON.parse(next.read()) as View
   }
   function commit(): Promise<View>
@@ -238,9 +271,11 @@ export async function connect(account: Account, events: Events): Promise<Client>
             JSON.stringify({ type: 'add', id, title: newTitle }),
           )
         }
+        const initialized =
+          entry.position > 0 && (await tx.objectStore('notes').get(id))?.initialized
         const operations: Promise<unknown>[] = [
           tx.objectStore('records').add({ bytes, length: bytes.length, sha }, [id, entry.position]),
-          tx.objectStore('notes').put({ ...entry, pending: true }, id),
+          tx.objectStore('notes').put({ ...entry, pending: true, initialized }, id),
           tx.done,
         ]
         if (pending && entry.asset)
@@ -259,7 +294,10 @@ export async function connect(account: Account, events: Events): Promise<Client>
           const snap = new Uint8Array(active.export_snapshot())
           const snapSha = await hash(snap.buffer)
           const compacted = { ...entry, position: 0 }
-          const tx = db.transaction(['notes', 'records'], 'readwrite', { durability: 'strict' })
+          const tx = db.transaction(['notes', 'records'], 'readwrite', {
+            durability: 'strict',
+          })
+          const initialized = (await tx.objectStore('notes').get(id))?.initialized
           await Promise.all([
             tx
               .objectStore('records')
@@ -267,7 +305,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
             tx
               .objectStore('records')
               .add({ bytes: snap, length: snap.length, sha: snapSha }, [id, 0]),
-            tx.objectStore('notes').put({ ...compacted, pending: true }, id),
+            tx.objectStore('notes').put({ ...compacted, pending: true, initialized }, id),
             tx.done,
           ])
           active.finish_compaction()
@@ -278,6 +316,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
         }
       }
       channel.postMessage({ type: 'changed', id })
+      if (!edit) events.sync()
       return view
     } catch (e) {
       throw Error('SAVE: ' + e)
@@ -290,19 +329,172 @@ export async function connect(account: Account, events: Events): Promise<Client>
     if (mode !== 'open' && (await hash(bytes)) !== key) throw Error('PDF 原件校验失败')
     return bytes
   }
+  const api = replicas(account)
+  async function storeInitial(note: Session, title?: string, files = new Map<string, File>()) {
+    const entry: Header = JSON.parse(note.header())
+    const bytes = new Uint8Array(note.update()),
+      sha = await hash(bytes.buffer)
+    const copied = title !== undefined
+    await navigator.locks.request(name + ':workspace', { signal }, async () => {
+      const tx = db.transaction(['workspace', 'notes', 'records', 'assets'], 'readwrite', {
+        durability: 'strict',
+      })
+      const workspace = tx.objectStore('workspace'),
+        notes = tx.objectStore('notes')
+      const row = await workspace.get('local')
+      if (await notes.get(entry.id)) return // Another tab already cached this snapshot.
+      if (copied) {
+        if (!row?.data.length && (await notes.count())) throw Error('工作区快照缺失')
+        const data = change_directory(
+          row?.data ?? new Uint8Array(),
+          JSON.stringify({ type: 'add', id: entry.id, title }),
+        )
+        await workspace.put({ data, pending: true }, 'local')
+      } else if (!row || !items(row.data).some((item) => item.id === entry.id))
+        throw Error('目录条目已移除')
+      await Promise.all([
+        notes.add({ ...entry, pending: copied, initialized: !copied }, entry.id),
+        tx.objectStore('records').add({ bytes, sha, length: bytes.length }, [entry.id, 0]),
+        ...Array.from(files, ([key, file]) => tx.objectStore('assets').put(file, key)),
+        tx.done,
+      ])
+    })
+    channel.postMessage({ type: 'changed', id: entry.id })
+    events.refresh()
+    if (copied) events.sync()
+  }
+  async function download(key: string) {
+    if (!account.profile || !validUserId(key)) throw Error('本机笔记不存在')
+    const bytes = await api.download(`docs/${key}/snapshot`)
+    signal.throwIfAborted()
+    if (!bytes) throw Error('未收到正文快照，请重试')
+    const note = Session.from_cloud(key, bytes, Date.now())
+    try {
+      await storeInitial(note)
+    } finally {
+      note.free()
+    }
+  }
+  async function sync() {
+    if (!account.profile) return
+    await navigator.locks.request(name + ':sync', { signal }, async () => {
+      const before = await db.get('workspace', 'local')
+      const have = before && directory_version(before.data)
+      const remote = have
+        ? await api.download('workspace/pull', have)
+        : await api.download('workspace/snapshot')
+      // No network I/O inside the directory lock. Re-read after pull to retain concurrent edits.
+      const { row, pending } = await navigator.locks.request(
+        name + ':workspace',
+        { signal },
+        async () => {
+          const tx = db.transaction(['workspace', 'notes'], 'readwrite', {
+            durability: 'strict',
+          })
+          const store = tx.objectStore('workspace')
+          let row = await store.get('local')
+          const notes = await tx.objectStore('notes').getAll()
+          if (!row?.data.length && notes.length) throw Error('工作区快照缺失')
+          if (remote) {
+            row = {
+              data: merge_directory(row?.data ?? new Uint8Array(), remote),
+              pending: row?.pending ?? false,
+            }
+            await store.put(row, 'local')
+          }
+          if (!row) throw Error('工作区快照缺失')
+          await tx.done
+          const creators = notes.filter((n) => !n.initialized)
+          if (!creators.length) return { row, pending: [] }
+          const ids = new Set(items(row.data).map((item) => item.id))
+          return { row, pending: creators.filter((n) => ids.has(n.id)) }
+        },
+      )
+      if (remote) {
+        events.refresh()
+        channel.postMessage({ type: 'changed', id: 'workspace' })
+      }
+      if (row.pending) {
+        const version = directory_version(row.data)
+        const delta = directory_updates(row.data, await api.version())
+        if (delta.length) await api.push('workspace', delta, version)
+        const tx = db.transaction('workspace', 'readwrite')
+        const current = await tx.store.get('local')
+        if (current && directory_version(current.data) === version)
+          await tx.store.put({ ...current, pending: false }, 'local')
+        await tx.done
+      }
+      // Only bodies from the same committed directory cut are eligible for initialization.
+      let failure: unknown
+      for (const { id } of pending) {
+        signal.throwIfAborted()
+        try {
+          const note = await recover(db, id)
+          try {
+            const version = note.version_json()
+            await api.push(`docs/${id}`, note.export_initial(), version)
+            const tx = db.transaction('notes', 'readwrite')
+            const current = await tx.store.get(id)
+            if (current) {
+              const sent: Header = JSON.parse(note.header())
+              const changed = String(current.version) !== String(sent.version)
+              await tx.store.put({ ...current, initialized: true, pending: changed }, id)
+            }
+            await tx.done
+          } finally {
+            note.free()
+          }
+        } catch (error) {
+          failure = error
+        }
+      }
+      if (failure) throw failure
+    })
+  }
+  async function withLocal<T>(work: (local: IDBPDatabase<Local>) => Promise<T>) {
+    if (!account.profile) throw Error('请选择目标账号')
+    const local = await openStore('nainote:local')
+    try {
+      return await work(local)
+    } finally {
+      local.close()
+    }
+  }
+  async function copyLocal(key: string) {
+    await withLocal(async (local) => {
+      const item = (await list(local)).find((n) => n.id === key && !n.trashed)
+      if (!item) throw Error('本地笔记不存在')
+      const source = await recover(local, key)
+      try {
+        const copy = source.copy_note(item.title, Date.now())
+        try {
+          const target = JSON.parse(copy.header()).id
+          const files = new Map<string, File>()
+          for (const hashKey of copy.referenced_assets()) {
+            for (const prefix of ['', `layout:${key}:`]) {
+              const file = await local.get('assets', prefix + hashKey)
+              if (file && (await hash(await file.arrayBuffer())) === hashKey)
+                files.set((prefix ? `layout:${target}:` : '') + hashKey, file)
+            }
+          }
+          await storeInitial(copy, item.title, files)
+        } finally {
+          copy.free()
+        }
+      } finally {
+        source.free()
+      }
+    })
+  }
   return {
     close,
     get writable() {
       return !!release
     },
-    async list() {
-      const tx = db.transaction(['notes', 'workspace'])
-      const [headers, row] = await Promise.all([
-        tx.objectStore('notes').getAll(),
-        tx.objectStore('workspace').get('local'),
-      ])
-      return catalog(headers, JSON.parse(directory(row?.data ?? new Uint8Array())))
-    },
+    list: () => list(db),
+    sync,
+    localNotes: () => withLocal(list),
+    copyLocal,
     async change(action) {
       await navigator.locks.request(name + ':workspace', { signal }, async () => {
         const tx = db.transaction('workspace', 'readwrite', { durability: 'strict' })
@@ -312,6 +504,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
         await Promise.all([tx.store.put({ data, pending: true }, 'local'), tx.done])
       })
       channel.postMessage({ type: 'changed', id: 'workspace' })
+      events.sync()
     },
     async create(seed, file) {
       const asset = file && (await hash(await file.arrayBuffer()))

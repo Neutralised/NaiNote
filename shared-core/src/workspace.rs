@@ -395,35 +395,56 @@ impl WorkspaceReplica {
     // ---------------- Client Directory Editing Intentions ----------------
 
     pub fn create_folder(&mut self, parent_id: Option<Uuid>, name: &str) -> Result<Uuid> {
-        let name = parse_entry_name(name)?;
-        let parent_tree = self.resolve_live_folder_parent(parent_id)?;
-        let folder_id = Uuid::now_v7();
-        self.edit(|doc| {
-            let tree = doc.get_tree("entries");
-            tree.enable_fractional_index(0);
-            let node = tree.create(parent_tree)?;
-            let meta = tree.get_meta(node)?;
-            meta.insert("kind", "folder")?;
-            meta.insert("folderId", folder_id.to_string())?;
-            meta.insert("name", name)?;
-            meta.insert("trashed", false)?;
-            Ok(folder_id)
-        })
+        let id = Uuid::now_v7();
+        self.create_entry(parent_id, WorkspaceEntryKind::Folder, id, name)?;
+        Ok(id)
     }
 
     pub fn create_note(&mut self, parent_id: Option<Uuid>, doc_id: Uuid, name: &str) -> Result<()> {
         schema::require_v7(doc_id)?;
+        self.create_entry(parent_id, WorkspaceEntryKind::Note, doc_id, name)
+    }
+
+    fn create_entry(
+        &mut self,
+        parent: Option<Uuid>,
+        kind: WorkspaceEntryKind,
+        id: Uuid,
+        name: &str,
+    ) -> Result<()> {
         let name = parse_entry_name(name)?;
-        let parent_tree = self.resolve_live_folder_parent(parent_id)?;
+        let parent = self.resolve_live_folder_parent(parent)?;
         self.edit(|doc| {
-            let tree = doc.get_tree("entries");
-            tree.enable_fractional_index(0);
-            let node = tree.create(parent_tree)?;
-            let meta = tree.get_meta(node)?;
-            meta.insert("kind", "note")?;
-            meta.insert("docId", doc_id.to_string())?;
-            meta.insert("name", name)?;
-            meta.insert("trashed", false)?;
+            insert_entry(doc, parent, kind, id, name, false)?;
+            Ok(())
+        })
+    }
+
+    /// A pre-sync workspace has an unrelated schema root. Import its projected
+    /// entries in tree order, retaining business IDs and direct trash flags.
+    pub(crate) fn adopt_entries(&mut self, local: &WorkspaceView) -> Result<()> {
+        if local.entries.is_empty() {
+            return Ok(());
+        }
+        self.edit(|doc| {
+            let mut nodes = HashMap::new();
+            for entry in &local.entries {
+                let parent = match entry.parent_id {
+                    Some(id) => {
+                        TreeParentId::Node(*nodes.get(&id).ok_or(Error::Invalid("missing folder"))?)
+                    }
+                    None => TreeParentId::Root,
+                };
+                let node = insert_entry(
+                    doc,
+                    parent,
+                    entry.kind,
+                    entry.id,
+                    &entry.name,
+                    entry.trashed,
+                )?;
+                nodes.insert(entry.id, node);
+            }
             Ok(())
         })
     }
@@ -613,6 +634,29 @@ impl WorkspaceReplica {
         self.view = view;
         Ok(res)
     }
+}
+
+fn insert_entry(
+    doc: &LoroDoc,
+    parent: TreeParentId,
+    kind: WorkspaceEntryKind,
+    id: Uuid,
+    name: &str,
+    trashed: bool,
+) -> Result<TreeID> {
+    let tree = doc.get_tree("entries");
+    tree.enable_fractional_index(0);
+    let node = tree.create(parent)?;
+    let meta = tree.get_meta(node)?;
+    let (label, key) = match kind {
+        WorkspaceEntryKind::Folder => ("folder", "folderId"),
+        WorkspaceEntryKind::Note => ("note", "docId"),
+    };
+    meta.insert("kind", label)?;
+    meta.insert(key, id.to_string())?;
+    meta.insert("name", name)?;
+    meta.insert("trashed", trashed)?;
+    Ok(node)
 }
 
 fn apply_workspace_writer(doc: &LoroDoc, writer: Option<WorkspaceWriter>) -> Result<()> {

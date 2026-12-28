@@ -276,6 +276,37 @@ async fn registration_initializes_one_workspace_and_signs_in_in_the_requested_mo
 }
 
 async fn check_registration(app: std::sync::Arc<TestApp>) {
+    let endpoint = format!("{}/auth/register", app.base_url);
+    for (content_type, payload, status) in [
+        (
+            "text/plain",
+            "{}".into(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        (
+            "application/json",
+            " ".repeat(16385),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        ("application/json", "{".into(), StatusCode::BAD_REQUEST),
+        ("application/json", "{}".into(), StatusCode::BAD_REQUEST),
+    ] {
+        let response = app
+            .client
+            .post(&endpoint)
+            .header("Content-Type", content_type)
+            .body(payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        if status == StatusCode::BAD_REQUEST {
+            assert_eq!(
+                response.json::<JsonValue>().await.unwrap()["code"],
+                "INVALID_DATA"
+            );
+        }
+    }
     let register = |email: &str, password: &str, delivery: &str| {
         let body = json!({
             "email": email,
@@ -284,9 +315,7 @@ async fn check_registration(app: std::sync::Arc<TestApp>) {
             "credentialDelivery": delivery,
             "quotaBytes": 123
         });
-        app.client
-            .post(format!("{}/auth/register", app.base_url))
-            .json(&body)
+        app.client.post(&endpoint).json(&body)
     };
     let email = "new@example.com";
     let password = "valid password";

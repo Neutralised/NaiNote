@@ -238,8 +238,13 @@ async fn register_handler(
     headers: HeaderMap,
     body: Result<Json<LoginRequest>, JsonRejection>,
 ) -> ApiResult<Response> {
-    let Json(req) =
-        body.map_err(|_| ApiError::InvalidData("invalid registration request".into()))?;
+    let req = match body {
+        Ok(Json(req)) => req,
+        Err(JsonRejection::JsonSyntaxError(_) | JsonRejection::JsonDataError(_)) => {
+            return Err(ApiError::InvalidData("invalid registration request".into()));
+        }
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
     let delivery = login_fields(&state, &headers, &req)?;
     let email = req.email.trim();
     if email.len() > 254

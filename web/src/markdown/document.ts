@@ -118,10 +118,28 @@ export function splice(
   const from = locate(doc, start),
     to = locate(doc, old.length - tail)
   const text = next.slice(start, next.length - tail)
-  if (start === old.length && atomic(doc.parts[from.block].block) && text.startsWith('\n'))
+  // A shared opening delimiter can push a whole-line insertion into the next block.
+  // Shift it back only when the original block still starts on its own line.
+  const part = doc.parts[from.block]
+  if (
+    start + tail === old.length &&
+    from.offset > 0 &&
+    start < part.end &&
+    (part.block.kind === 'codeBlock' || part.block.kind === 'mathBlock') &&
+    next.endsWith('\n' + old.slice(part.start, start), next.length - tail)
+  ) {
+    const point = { block: from.block, offset: 0 }
+    return {
+      op: 'replace',
+      from: point,
+      to: point,
+      text: next.slice(part.start, part.start + text.length),
+    }
+  }
+  if (start === old.length && atomic(part.block) && text.startsWith('\n'))
     return { op: 'replace', from, to, text }
   if (
-    atomic(doc.parts[from.block].block) ||
+    atomic(part.block) ||
     atomic(doc.parts[to.block].block) ||
     (text.includes('\ufffc') &&
       doc.parts.slice(from.block, to.block + 1).some((p) => atomic(p.block)))

@@ -40,7 +40,7 @@ internal suspend fun OpenPdf.linkAt(page: Page, x: Float, y: Float): PdfLink? = 
 }
 
 internal fun externalUri(value: String): Uri? {
-    if (value.any { it.isWhitespace() || it.isISOControl() || it == '\\' } ||
+    if (value.any { it.isWhitespace() || it.isISOControl() || it in "\"\\<>`" } ||
         value.contains("%0a", true) || value.contains("%0d", true)) return null
     val uri = value.toUri().normalizeScheme()
     return when (uri.scheme) {

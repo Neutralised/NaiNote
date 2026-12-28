@@ -5,7 +5,6 @@ export type Chapter = {
   sourceHash: string
   sheets: Sheet[]
   id: string
-  after: string | null
   deleted: boolean
   blocks: Paragraph[]
 }

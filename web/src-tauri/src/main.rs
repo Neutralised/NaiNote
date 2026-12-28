@@ -92,20 +92,24 @@ fn asset(host: Host<'_>, verify: bool, check_only: bool) -> Result<Response, Str
         .map_err(|e| e.to_string())
 }
 #[test]
-fn rejects_non_web_and_non_mail_targets_before_launch() {
+fn external_links_require_valid_web_or_mail_targets() {
     for invalid in [
         "file:///note",
         "javascript:void(0)",
         "https://user:pass@example.org",
         "mailto:a@b.test%0D%0Abcc:foo",
     ] {
-        assert!(open_external(invalid.into()).is_err());
+        assert!(external_url(invalid).is_err());
     }
+    for c in [' ', '\t', '"', '\\', '<', '>', '`'] {
+        assert!(external_url(&format!("mailto:a{c}b@example.org")).is_err());
+    }
+    let mail = "mailto:a@example.org?subject=hello%20world";
+    assert_eq!(external_url(mail).unwrap().as_str(), mail);
 }
 
-#[tauri::command]
-fn open_external(url: String) -> Result<(), String> {
-    let parsed = tauri::Url::parse(&url).map_err(|_| "链接无效")?;
+fn external_url(url: &str) -> Result<tauri::Url, String> {
+    let parsed = tauri::Url::parse(url).map_err(|_| "链接无效")?;
     let allowed = match parsed.scheme() {
         "http" | "https" => {
             parsed.has_host() && parsed.username().is_empty() && parsed.password().is_none()
@@ -113,13 +117,22 @@ fn open_external(url: String) -> Result<(), String> {
         "mailto" => !parsed.path().is_empty(),
         _ => false,
     };
+    let lower = url.to_ascii_lowercase();
     if !allowed
-        || url.contains(char::is_control)
-        || url.to_ascii_lowercase().contains("%0a")
-        || url.to_ascii_lowercase().contains("%0d")
+        || url.contains(|c: char| {
+            c.is_control() || c.is_whitespace() || matches!(c, '"' | '\\' | '<' | '>' | '`')
+        })
+        || lower.contains("%0a")
+        || lower.contains("%0d")
     {
         return Err("链接无效".into());
     }
+    Ok(parsed)
+}
+
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    let parsed = external_url(&url)?;
     #[cfg(windows)]
     {
         use std::ptr::{null, null_mut};

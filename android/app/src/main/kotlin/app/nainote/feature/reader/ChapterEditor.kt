@@ -2,6 +2,7 @@ package app.nainote.feature.reader
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.net.Uri
 import android.view.MotionEvent
 import android.widget.FrameLayout
 import android.os.Handler
@@ -9,12 +10,12 @@ import android.os.Looper
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebView
-import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.result.ActivityResultRegistry
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.core.view.doOnDetach
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -23,10 +24,14 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 // The note owns the WebView. Lazy list rows own only its temporary container.
 @SuppressLint("SetJavaScriptEnabled")
-internal class ChapterEditor(context: Context, private val actions: Chapters, initial: MarkdownSection) {
+internal class ChapterEditor(
+    context: Context, private val actions: Chapters, initial: MarkdownSection,
+    private val results: ActivityResultRegistry,
+) {
     var id = initial.unitId
         private set
     private val reader = actions.reader
@@ -39,10 +44,8 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
     private var onFlush: ((Boolean) -> Unit)? = null
     private var history: Pair<Boolean, Boolean>? = null
     private var brush: BlockBrush? = null
-    var expectedImage: String? = null
-        private set
+    private var imagePick: Job? = null
     private var authorizedImage: JSONObject? = null
-    private var choose: (() -> Unit)? = null
     private var sentVersion: ByteArray? = null
     val view = object : WebView(context) {
         override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -75,8 +78,7 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
     }
     fun bind(section: MarkdownSection) {
         if (section.unitId == id) return
-        choose = null
-        expectedImage = null
+        imagePick?.cancel()
         authorizedImage = null
         id = section.unitId
         focusWhenReady = true
@@ -90,8 +92,7 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
         js("flush()")
     }
     fun resume() { js("document.body.inert = false") }
-    fun update(tools: BlockBrush, pick: () -> Unit) {
-        choose = pick
+    fun update(tools: BlockBrush) {
         if (!ready) return
         val current = reader.ink.canUndo to reader.ink.canRedo
         if (history != current) {
@@ -124,10 +125,26 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
         val draft = if (focus) reader.chapterDraft?.let { "JSON.parse(${JSONObject.quote(it)})" } else null
         js("chapter(${JSONObject.quote(id)},${reader.version.contentToString()},${JSONObject.quote(section.sourceHash)},$reload,$ack,$focus,$delta,$draft)")
     }
-    fun picked(source: JSONObject?) {
-        authorizedImage = source.takeIf { expectedImage == null }
-        expectedImage = null
-        js("imagePicked($source)")
+    private suspend fun pickImage(expected: String?) {
+        // A result belongs to this request, even if the row scrolls away. A recreated
+        // WebView must never receive a previous editor's selection as a new image.
+        val selection = CompletableDeferred<Uri?>()
+        val picker = results.register(UUID.randomUUID().toString(), ActivityResultContracts.OpenDocument()) {
+            selection.complete(it)
+        }
+        val image = try {
+            picker.launch(arrayOf("image/png", "image/jpeg", "image/webp"))
+            selection.await()?.let { uri ->
+                val app = view.context.applicationContext
+                withContext(Dispatchers.IO) { importImage(app, uri, expected) }
+            }
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            actions.report(e.message ?: "图片无法导入")
+            null
+        } finally { picker.unregister() }
+        authorizedImage = image.takeIf { expected == null }
+        js("imagePicked($image)")
     }
     private inner class Bridge {
         private fun ui(block: () -> Unit) { main.post { if (!closed) block() } }
@@ -146,10 +163,7 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
             done?.invoke(saved)
         }
         @JavascriptInterface fun pick(owner: String, expected: String) = ui {
-            if (owner == id) {
-                expectedImage = expected.ifEmpty { null }
-                choose?.invoke() ?: picked(null)
-            }
+            if (owner == id) imagePick = scope.launch { pickImage(expected.ifEmpty { null }) }
         }
         @JavascriptInterface fun launch(owner: String, url: String) = ui {
             if (owner == id && view.isAttachedToWindow) externalUri(url)?.let { openExternal(view.context, it) }
@@ -195,20 +209,7 @@ internal class ChapterEditor(context: Context, private val actions: Chapters, in
 
 @Composable
 internal fun EditorSurface(actions: Chapters, section: MarkdownSection) {
-    val context = LocalContext.current
-    val id = section.unitId
-    val scope = rememberCoroutineScope()
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val editor = actions.editor?.takeIf { it.id == id } ?: return@rememberLauncherForActivityResult
-        if (uri == null) editor.picked(null) else scope.launch {
-            try {
-                val expected = editor.expectedImage
-                val image = withContext(Dispatchers.IO) { importImage(context.applicationContext, uri, expected) }
-                if (editor.id == id) editor.picked(image)
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { if (editor.id == id) { editor.picked(null); actions.report(e.message ?: "图片无法导入") } }
-        }
-    }
+    val results = checkNotNull(LocalActivityResultRegistryOwner.current).activityResultRegistry
     val brush = LocalBlockBrush.current
     AndroidView(
         factory = { FrameLayout(it) },
@@ -216,13 +217,13 @@ internal fun EditorSurface(actions: Chapters, section: MarkdownSection) {
         onRelease = { it.removeAllViews() },
         update = { host ->
             if (!actions.fixed(section) && (actions.editor != null || !actions.reader.pageBusy)) {
-                val editor = actions.editor ?: ChapterEditor(host.context, actions, section).also { actions.editor = it }
+                val editor = actions.editor ?: ChapterEditor(host.context, actions, section, results).also { actions.editor = it }
                 if (editor.view.parent !== host) {
                     (editor.view.parent as? FrameLayout)?.removeView(editor.view)
                     host.addView(editor.view)
                 }
                 editor.bind(section)
-                editor.update(brush) { picker.launch(arrayOf("image/png", "image/jpeg", "image/webp")) }
+                editor.update(brush)
             }
         },
     )

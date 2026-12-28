@@ -1513,7 +1513,7 @@ test('Markdown table cells keep source, links, formatting and edits across PDF p
   const source=['# 资料索引','','| 用途 | 文件 | 阅读提示 |','|:---|:---:|---:|',
     '| Android | [开发计划](./android/plan.md) | 从**本地**起步 |',
     '| 🚀 | `x|y` | a\\|b<br>下一行 |','| 公式 | $x^2$ | [资料][site] |','',
-    'H~2~O X^2^ <u>下划线</u> [^fn]','[^fn]: 正文','[site]: https://example.org'].join('\n')
+    'H~2~O X^2^ <u>下划线</u> [^fn]','[^fn]: 正文 还有文字','[^fn] 参见 [注]: 内容','[site]: https://example.org'].join('\n')
   await page.locator('input[type=file]').setInputFiles({name:'资料.md',mimeType:'text/markdown',buffer:Buffer.from(source)})
   const rows=page.locator('.table-row')
   await expect(rows).toHaveCount(4)
@@ -1525,7 +1525,8 @@ test('Markdown table cells keep source, links, formatting and edits across PDF p
   await expect(rows.nth(3).locator('img')).toHaveAttribute('alt','x^2')
   await expect(rows.nth(3).locator('.link')).toHaveAttribute('title','https://example.org')
   await expect(page.locator('.md .sub')).toHaveText('2')
-  await expect(page.locator('.md .sup')).toHaveText(['2','fn','fn'])
+  await expect(page.locator('.md .sup')).toHaveText(['2','fn','fn','fn'])
+  await expect(page.locator('.md .sup + .syntax')).toHaveText(['^', ']', ']:', ']'])
   await expect(page.locator('.md .underline')).toHaveText('下划线')
   await rows.nth(1).locator(':scope>span').last().click()
   await expect(page.locator('.table-source')).toContainText('从**本地**')
@@ -1679,7 +1680,7 @@ test('IME beforeinput continues one item and non-save errors can be dismissed',a
   expect(await page.locator('.cm-line').allTextContents()).toEqual(['- A','- 中文'])
   await page.getByRole('button',{name:'插入',exact:true}).click()
   await page.getByText('链接',{exact:true}).click()
-  await page.getByPlaceholder('https://、mailto: 或内部目标').fill('bad')
+  await page.getByPlaceholder('https://、mailto: 或内部目标').fill('mailto:a"b@example.org')
   await page.getByText('确定',{exact:true}).click()
   await expect(page.getByText('重试保存原稿')).toHaveCount(0)
   await page.getByText('关闭提示').click()
@@ -1737,6 +1738,28 @@ test('caption follows an image after a move and closes when the image is removed
   await page.getByText('编辑内容').click()
   await page.getByText('移除块').click()
   await expect(page.getByLabel('图片说明')).toHaveCount(0)
+})
+
+test('changing the language twice during a save preserves each code fence', async ({ page }) => {
+  const area = await openDraft(page, '```cpp\nabc\n```\n~~~js\nxyz\n~~~')
+  const language = area.getByLabel('代码语言')
+  await expect(language).toHaveCount(2)
+  const resume = await pauseSave(page, false)
+  await language.first().fill('py')
+  await language.first().press('Enter')
+  await expect(page.getByText('保存中…', { exact: true })).toBeVisible()
+  await language.first().fill('~js')
+  await language.first().press('Enter')
+  await language.last().fill('~js')
+  await language.last().press('Enter')
+  await expect(language.last()).toHaveValue('js')
+  await resume()
+  await expect(area.locator('.fenced').first()).toHaveAttribute('data-language', '~js')
+  await page.reload()
+  await page.locator('button.recent').first().click()
+  await page.getByText('编辑 Markdown', { exact: true }).click()
+  await expect(area.locator('.fenced')).toHaveText(['abc', 'xyz'])
+  await expect(language.first()).toHaveValue('~js')
 })
 
 test('typing inside an empty fence during autosave keeps the code block', async ({ page }) => {

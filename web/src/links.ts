@@ -3,7 +3,7 @@ export function externalLink(value: unknown): string | undefined {
   if (
     typeof value !== 'string' ||
     !/^(https?:\/\/|mailto:)/i.test(value) ||
-    /[\s\x00-\x1f\\]|%0[ad]/i.test(value)
+    /[\s\x00-\x1f\x7f-\x9f"\\<>`]|%0[ad]/i.test(value)
   )
     return
   try {

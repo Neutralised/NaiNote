@@ -104,11 +104,8 @@ pub(super) fn derive(rows: &mut [Projected]) {
         {
             continue;
         }
-        if let Some((name, _)) = b.text.strip_prefix("[^").and_then(|s| s.split_once("]:")) {
-            if !name.is_empty() {
-                refs.entry(format!("^{name}").to_lowercase())
-                    .or_insert(String::new());
-            }
+        if let Some(name) = footnote_label(&b.text) {
+            refs.entry(format!("^{name}").to_lowercase()).or_default();
         } else {
             let parser = pulldown_cmark::Parser::new(&b.text);
             for (key, def) in parser.reference_definitions().iter() {
@@ -120,6 +117,12 @@ pub(super) fn derive(rows: &mut [Projected]) {
     for row in rows {
         extensions(&mut row.block, &refs);
     }
+}
+
+fn footnote_label(text: &str) -> Option<&str> {
+    let (label, _) = text.strip_prefix("[^")?.split_once("]:")?;
+    (!label.is_empty() && !label.contains(['[', ']']) && !label.contains(char::is_whitespace))
+        .then_some(label)
 }
 
 // Parse presentation-only markup on the remaining literal text. Mask existing
@@ -171,12 +174,15 @@ fn extensions(b: &mut Block, refs: &std::collections::HashMap<String, String>) {
         add(2, masked.len() - 1, "bold", true.into());
         add(masked.len() - 1, masked.len(), "hidden", true.into());
     }
-    if let Some((label, _)) = masked.strip_prefix("[^").and_then(|s| s.split_once("]:"))
+    if let Some(label) = footnote_label(&masked)
         && refs.contains_key(&format!("^{label}").to_lowercase())
     {
         add(0, 2, "hidden", true.into());
         add(2, label.len() + 2, "sup", true.into());
-        add(label.len() + 2, label.len() + 4, "hidden", true.into());
+        let end = label.len() + 4;
+        add(end - 2, end, "hidden", true.into());
+        // A definition is not also a shortcut reference. Keep the body offsets intact.
+        masked.replace_range(..end, &"x".repeat(end));
     }
     let mut underline = None;
     // Bound expansion of a long destination repeated via many short labels.

@@ -1,5 +1,4 @@
 //! Shared, ordered Markdown projection and editing intents. Blocks stay in one LoroText.
-//! `after` is derived from the visible page order; it is never stored on the section.
 use crate::{Error, NoteDoc, NoteReplica, Result, Uuid, WireVersion, schema};
 use loro::{Container, LoroMap, LoroText, LoroValue, ToJson, ValueOrContainer, loro_value};
 use serde::{Deserialize, Serialize};
@@ -11,7 +10,6 @@ use unicode_segmentation::UnicodeSegmentation;
 pub struct Section {
     pub standalone: bool,
     pub id: Uuid,
-    pub after: Option<Uuid>,
     pub deleted: bool,
     pub blocks: Vec<Block>,
     #[serde(rename = "sourceHash")]
@@ -86,10 +84,6 @@ pub enum Edit {
         id: Uuid,
         block: usize,
     },
-    RestoreBlock {
-        id: Uuid,
-        target: Uuid,
-    },
     Resize {
         id: Uuid,
         block: usize,
@@ -117,28 +111,10 @@ pub enum Edit {
         block: usize,
         text: String,
     },
-    Style {
-        id: Uuid,
-        block: usize,
-        style: String,
-    },
     Check {
         id: Uuid,
         block: usize,
         checked: bool,
-    },
-    Mark {
-        id: Uuid,
-        block: usize,
-        start: usize,
-        end: usize,
-        mark: String,
-        #[serde(default)]
-        value: Option<String>,
-    },
-    Join {
-        id: Uuid,
-        block: usize,
     },
 }
 
@@ -224,12 +200,9 @@ fn embed_marker(
     flow.mark(pos..pos + 1, "blockId", id)?;
     Ok((hidden, m))
 }
-fn paragraph() -> LoroValue {
-    loro_value!({"type":"paragraph","quoteDepth":0})
-}
 fn style(name: &str, depth: i64) -> Result<LoroValue> {
     Ok(match name {
-        "paragraph" => paragraph(),
+        "paragraph" => loro_value!({"type":"paragraph","quoteDepth":0}),
         "quote" => loro_value!({"type":"paragraph","quoteDepth":1}),
         "bullet" | "ordered" | "task" => {
             loro_value!({"type":"listItem","listKind":name,"depth":depth,"start":1})
@@ -643,7 +616,6 @@ impl NoteReplica {
     }
     fn project_sections(&self, only: Option<Uuid>) -> Result<Vec<Section>> {
         let mut sections = vec![];
-        let mut after = None;
         for unit in schema::maps(&self.raw_doc().get_movable_list("units")) {
             let unit = unit?;
             let masks = schema::child_map(&unit, "hiddenBy")?;
@@ -662,12 +634,9 @@ impl NoteReplica {
                     source_hash: fingerprint(&blocks)?,
                     layout: crate::layout::publication(&unit)?,
                     id,
-                    after,
                     deleted,
                     blocks,
                 });
-            } else if !deleted {
-                after = Some(id)
             }
         }
         Ok(sections)
@@ -709,6 +678,17 @@ fn diff<'a>(old: &str, new: &'a str) -> (usize, usize, &'a str) {
     )
 }
 
+fn replace_text(field: &LoroText, old: &str, new: &str) -> Result<()> {
+    let (a, b, part) = diff(old, new);
+    if b > a {
+        field.delete(a, b - a)?;
+    }
+    if !part.is_empty() {
+        field.insert(a, part)?;
+    }
+    Ok(())
+}
+
 fn section(unit: &LoroMap) -> Result<LoroMap> {
     if schema::string(&unit.get_value()["kind"])? != "markdownSection" {
         return Err(Error::Invalid("expected a section"));
@@ -744,20 +724,6 @@ fn insertion(doc: &loro::LoroDoc, after: Option<Uuid>) -> Result<usize> {
         }
     }
     Ok(units.len())
-}
-fn attribute(mark: &str, value: Option<String>) -> Result<Option<LoroValue>> {
-    Ok(match mark {
-        "bold" | "italic" | "strikethrough" | "code" | "math" => {
-            value.map(|_| LoroValue::Bool(true))
-        }
-        "highlight" => value.map(|_| 0xffffdf80u32.into()),
-        "link" => match value {
-            Some(v) if schema::is_valid_link_target(&v) => Some(v.into()),
-            None => None,
-            _ => return Err(Error::Invalid("link")),
-        },
-        _ => return Err(Error::Invalid("inline mark")),
-    })
 }
 /// Applying the splice to the host's existing projection avoids sending unrelated
 /// chapters, PDF pages or their ink through the language bridge on every edit.
@@ -889,25 +855,6 @@ impl NoteDoc {
                     Ok(())
                 });
             }
-            RestoreBlock { id, target } => {
-                let unit = self.unit(*id)?;
-                if !section(&unit)?.is_empty() {
-                    return Err(Error::HiddenPage(*id));
-                }
-                let block = record(&schema::child_map(&unit, "blocks")?, *target)?;
-                let hidden = schema::child_map(&block, "hiddenBy")?;
-                if hidden.get("init").is_some()
-                    || schema::string(&block.get_value()["kind"])? == "textBlock"
-                {
-                    return Err(Error::Invalid("hidden embed"));
-                }
-                return self.edit(true, |_| {
-                    for key in hidden.keys() {
-                        hidden.delete(&key)?;
-                    }
-                    Ok(())
-                });
-            }
             Replace { .. } => unreachable!(),
             Draw { id, block, .. }
             | MoveBlock { id, block, .. }
@@ -915,10 +862,7 @@ impl NoteDoc {
             | Resize { id, block, .. }
             | Embed { id, block, .. }
             | Caption { id, block, .. }
-            | Mark { id, block, .. }
-            | Style { id, block, .. }
-            | Check { id, block, .. }
-            | Join { id, block } => (*id, *block),
+            | Check { id, block, .. } => (*id, *block),
         };
         let unit = self.unit(id)?;
         if !section(&unit)?.is_empty() {
@@ -996,14 +940,7 @@ impl NoteDoc {
                     }
                     ("imageBlock", Caption { text, .. }) => {
                         let field = schema::child_text(&m, "alt")?;
-                        let (a, b, part) = diff(&p.block.text, &text);
-                        if b > a {
-                            field.delete(a, b - a)?;
-                        }
-                        if !part.is_empty() {
-                            field.insert(a, part)?;
-                        }
-                        Ok(())
+                        replace_text(&field, &p.block.text, &text)
                     }
                     _ => Err(Error::Invalid("embed operation")),
                 }
@@ -1022,73 +959,19 @@ impl NoteDoc {
                 insert_embed(doc, &flow, &blocks, pos, content)
             });
         }
-        let current = || {
-            record(
-                &blocks,
-                p.block.id.ok_or(Error::Invalid("implicit paragraph"))?,
-            )
+        let Check { checked, .. } = edit else {
+            return Err(Error::Invalid("paragraph operation"));
         };
-        self.edit(false, |doc| match edit {
-            Style { style: name, .. } => {
-                let value = style(&name, 0)?;
-                if p.block.id.is_none() {
-                    return schema::reveal(doc, marker(&flow, &blocks, p.marker, &name, false, 0)?);
-                }
-                current()?.insert("style", value)?;
-                Ok(())
-            }
-            Check { checked, .. } => {
-                if p.block.style["listKind"] != "task" {
-                    return Err(Error::Invalid("task"));
-                }
-                current()?.insert("checked", checked)?;
-                Ok(())
-            }
-            Mark {
-                start,
-                end,
-                mark,
-                value,
-                ..
-            } => {
-                if start >= end {
-                    return Err(Error::Invalid("selection"));
-                }
-                let value = attribute(&mark, value)?;
-                for r in p.selected(
-                    boundary(&p.block.text, start)?,
-                    boundary(&p.block.text, end)?,
-                ) {
-                    if let Some(v) = &value {
-                        flow.mark(r, &mark, v.clone())?
-                    } else {
-                        flow.unmark(r, &mark)?
-                    }
-                }
-                Ok(())
-            }
-            Join { .. } => {
-                if p.block.style["type"] == "listItem"
-                    || (p.block.style["type"] == "heading" && p.block.delimiters.first().is_some_and(|(i, token)| *i == 0 && token.starts_with('#')))
-                    || p.block.style["quoteDepth"].as_i64().unwrap_or(0) > 0
-                {
-                    if let Some(depth) = p.block.style["depth"].as_i64().filter(|d| *d > 0) {
-                        let kind = p.block.style["listKind"].as_str().unwrap();
-                        let start = p.block.style["start"].as_i64().unwrap_or(1);
-                        current()?.insert("style", loro_value!({"type":"listItem", "listKind":kind,"depth":(depth-1),"start":start}))?;
-                    } else {
-                        current()?.insert("style", paragraph())?;
-                    }
-                } else {
-                    if index == 0 || projected[index - 1].block.kind != "textBlock" {
-                        return Err(Error::Invalid("previous paragraph"));
-                    }
-                    schema::child_map(&current()?, "hiddenBy")?
-                        .insert(&Uuid::now_v7().to_string(), true)?;
-                }
-                Ok(())
-            }
-            _ => Err(Error::Invalid("paragraph operation")),
+        if p.block.style["listKind"] != "task" {
+            return Err(Error::Invalid("task"));
+        }
+        let task = record(
+            &blocks,
+            p.block.id.ok_or(Error::Invalid("implicit paragraph"))?,
+        )?;
+        self.edit(false, |_| {
+            task.insert("checked", checked)?;
+            Ok(())
         })
     }
 }

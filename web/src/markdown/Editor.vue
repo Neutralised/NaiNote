@@ -343,7 +343,7 @@ async function editField(index: number | 'link') {
 function confirmField() {
   if (target.value === 'link') {
     const url = draft.value.trim()
-    if (!/^(?:https?:\/\/|mailto:|#(?:unit|block):)\S+$/.test(url)) {
+    if (!externalLink(url) && !/^#(?:unit|block):\S+$/.test(url)) {
       issue.value = '请输入有效的链接地址'
       return
     }

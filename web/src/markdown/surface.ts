@@ -824,7 +824,8 @@ export function instant(o: Options): Surface {
         // Include the closing line break so even an empty block owns a real caret stop.
         const from = p.syntax[0][1],
           to = p.syntax[1][0] + 1
-        const language = b.style.language ?? ''
+        const tilde = projection.text.slice(start, from).trimStart().startsWith('~')
+        let language = b.style.language ?? ''
         inline(start, from, 'syntax fence')
         inline(to, end, 'syntax fence')
         items.push(
@@ -849,7 +850,7 @@ export function instant(o: Options): Surface {
         }
         label.onchange = () => {
           if (!o.writable || label.value === language) return
-          if (label.value.includes('`')) {
+          if (label.value.includes('`') || (tilde && label.value.startsWith('~'))) {
             label.value = language
             return
           }
@@ -858,12 +859,14 @@ export function instant(o: Options): Surface {
             Array.prototype.indexOf.call(label.parentNode!.childNodes, label),
           )
           const code = decorations.find(pos - (end - to), pos, (s) => s.code)[0]
-          if (code)
-            view.dispatch(
-              view.state.tr.insertText(label.value, code.from - 1 - language.length, code.from - 1),
-            )
+          if (!code) return
+          view.dispatch(
+            view.state.tr.insertText(label.value, code.from - 1 - language.length, code.from - 1),
+          )
+          // The widget can receive another change before the save refreshes decorations.
+          language = label.value
         }
-        widget(end, label, `language:${b.id}:${language}:${end - to}`)
+        widget(end, label, `language:${b.id}:${tilde}:${language}:${end - to}`)
         return
       }
       for (const [a, z] of p.syntax) {

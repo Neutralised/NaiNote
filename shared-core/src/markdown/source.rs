@@ -295,6 +295,55 @@ pub(super) enum Line<'a> {
     Code(&'a str, &'a str, Option<String>),
 }
 impl Line<'_> {
+    fn matches(&self, block: &Block) -> bool {
+        matches!(
+            (self, block.kind.as_str()),
+            (Self::Code(..), "codeBlock")
+                | (Self::Math(..), "mathBlock")
+                | (Self::Text(_), "textBlock")
+        )
+    }
+
+    fn same_body(&self, block: &Block) -> bool {
+        match self {
+            Self::Code(_, body, _) | Self::Math(body, _) => {
+                self.matches(block) && *body == block.text
+            }
+            Self::Text(_) => false,
+        }
+    }
+
+    fn update(&self, blocks: &LoroMap, old: &Block) -> Result<()> {
+        let m = record(blocks, old.id.unwrap())?;
+        let (field, body) = match self {
+            Self::Math(body, brackets) => {
+                if *brackets != old.syntax.is_some() {
+                    if *brackets {
+                        m.insert("delimiter", "brackets")?;
+                    } else {
+                        m.delete("delimiter")?;
+                    }
+                }
+                (schema::child_text(&m, "latex")?, body)
+            }
+            Self::Code(lang, body, syntax) => {
+                if syntax != &old.syntax {
+                    if let Some(s) = syntax {
+                        m.insert("fence", s.as_str())?;
+                    } else {
+                        m.delete("fence")?;
+                    }
+                }
+                if old.style["language"] != *lang {
+                    m.insert("language", *lang)?;
+                }
+                (schema::child_text(&m, "code")?, body)
+            }
+            Self::Text(_) => unreachable!(),
+        };
+        replace_text(&field, &old.text, body)
+    }
+
     pub fn insert(&self, flow: &LoroText, blocks: &LoroMap, pos: usize) -> Result<LoroMap> {
         match *self {
             Self::Text(line) => {
@@ -334,6 +383,26 @@ impl Line<'_> {
     }
 }
 
+// A single save can edit a block and add neighbours. An unchanged code or
+// formula at the insertion boundary identifies which end kept the old run.
+fn aligned_start(old: &[Projected], lines: &[Line<'_>]) -> Option<usize> {
+    let shift = lines.len().checked_sub(old.len())?;
+    let last = old.len() - 1;
+    let fits = |start: usize| {
+        lines[start..]
+            .iter()
+            .zip(old)
+            .all(|(line, p)| line.matches(&p.block))
+    };
+    if (shift == 0 || lines[last].same_body(&old[last].block)) && fits(0) {
+        Some(0)
+    } else if lines[shift].same_body(&old[0].block) && fits(shift) {
+        Some(shift)
+    } else {
+        None
+    }
+}
+
 fn opening(line: &str) -> Option<(&str, &str)> {
     let trimmed = line.trim_start_matches([' ', '\t']);
     let marker @ (b'`' | b'~') = *trimmed.as_bytes().first()? else {
@@ -343,6 +412,15 @@ fn opening(line: &str) -> Option<(&str, &str)> {
     (ticks >= 3 && !trimmed[ticks..].contains('`'))
         .then(|| line.split_at(line.len() - trimmed.len() + ticks))
 }
+fn closing_width(line: &str, marker: u8) -> usize {
+    let ticks = line.trim_matches([' ', '\t']);
+    if ticks.bytes().all(|c| c == marker) {
+        ticks.len()
+    } else {
+        0
+    }
+}
+
 pub(crate) fn valid_fence(s: &str) -> bool {
     let Some((a, b)) = s.split_once('\n') else {
         return false;
@@ -350,8 +428,8 @@ pub(crate) fn valid_fence(s: &str) -> bool {
     let Some((_, "")) = opening(a) else {
         return false;
     };
-    let end = b.trim_matches([' ', '\t']);
-    end.len() >= a.trim_start().len() && end.bytes().all(|c| c == a.trim_start().as_bytes()[0])
+    let start = a.trim_start();
+    closing_width(b, start.as_bytes()[0]) >= start.len()
 }
 
 pub(super) fn lines(mut text: &str) -> Vec<Line<'_>> {
@@ -386,10 +464,7 @@ pub(super) fn lines(mut text: &str) -> Vec<Line<'_>> {
             let mut longest = 0;
             let mut offset = 0;
             for closing in code.split('\n') {
-                let ticks = closing.trim_matches([' ', '\t']);
-                if ticks.bytes().all(|c| c == marker) {
-                    longest = longest.max(ticks.len());
-                }
+                longest = longest.max(closing_width(closing, marker));
                 if longest >= needed {
                     let syntax =
                         (open != "```" || closing != "```").then(|| format!("{open}\n{closing}"));
@@ -459,35 +534,34 @@ impl Block {
                 return tokens;
             }
             "codeBlock" => {
-                if let Some((open, close)) = self.syntax.as_deref().and_then(|s| s.split_once('\n'))
-                {
-                    push(
-                        0,
-                        &format!(
-                            "{open}{}\n",
-                            self.style["language"].as_str().unwrap_or_default()
-                        ),
-                    );
-                    push(self.text.encode_utf16().count(), &format!("\n{close}"));
-                    return tokens;
-                }
-                let fence = "`".repeat(
-                    3.max(
-                        self.text
-                            .lines()
-                            .map(|s| s.bytes().take_while(|b| *b == b'`').count() + 1)
-                            .max()
-                            .unwrap_or_default(),
-                    ),
-                );
+                let (open, close) = self
+                    .syntax
+                    .as_deref()
+                    .and_then(|s| s.split_once('\n'))
+                    .unwrap_or(("```", "```"));
+                // Two individually valid edits can merge into a closing line in the body.
+                // Grow only the delimiters that would no longer round-trip.
+                let ticks = open.trim_start();
+                let marker = ticks.as_bytes()[0];
+                let width = self
+                    .text
+                    .lines()
+                    .map(|s| closing_width(s, marker) + 1)
+                    .max()
+                    .unwrap_or(0)
+                    .max(ticks.len());
+                let extra = |n: usize| ticks[..1].repeat(width.saturating_sub(n));
+                let language = self.style["language"].as_str().unwrap_or_default();
+                push(0, &format!("{open}{}{language}\n", extra(ticks.len())));
+                let close_ticks = close.trim_start();
+                let indent = &close[..close.len() - close_ticks.len()];
                 push(
-                    0,
+                    self.text.encode_utf16().count(),
                     &format!(
-                        "{fence}{}\n",
-                        self.style["language"].as_str().unwrap_or_default()
+                        "\n{indent}{}{close_ticks}",
+                        extra(close_ticks.trim_end().len())
                     ),
                 );
-                push(self.text.encode_utf16().count(), &format!("\n{fence}"));
                 return tokens;
             }
             "textBlock" => {}
@@ -635,10 +709,10 @@ impl NoteDoc {
         {
             let atomic = matches!(p.block.kind.as_str(), "imageBlock" | "inkBlock");
             let structured = matches!(p.block.kind.as_str(), "codeBlock" | "mathBlock");
-            let gap = if from.offset == 0 && (structured || (atomic && from.block == 0)) {
+            let gap = if from.offset == 0 && (structured || atomic) {
                 text.strip_suffix('\n')
                     .map(|body| (from.block, p.marker, body))
-            } else if (atomic && from.block + 1 == projected.len() && from.offset == 1)
+            } else if (atomic && from.offset == 1)
                 || (structured
                     && text.starts_with('\n')
                     && from.offset == p.block.markdown_source().unwrap().encode_utf16().count())
@@ -719,72 +793,39 @@ impl NoteDoc {
             if unchanged {
                 return Ok(());
             }
-            // Retain the original TeX/code text container, including its concurrent edits.
-            if let [line] = lines.as_slice()
-                && old.len() == 1
-            {
-                let field = match (line, first.kind.as_str()) {
-                    (Line::Math(body, brackets), "mathBlock") => {
-                        let m = record(&blocks, first.id.unwrap())?;
-                        if *brackets != first.syntax.is_some() {
-                            if *brackets {
-                                m.insert("delimiter", "brackets")?;
-                            } else {
-                                m.delete("delimiter")?;
-                            }
-                        }
-                        Some((schema::child_text(&m, "latex")?, body))
-                    }
-                    (Line::Code(lang, body, syntax), "codeBlock") => {
-                        let m = record(&blocks, first.id.unwrap())?;
-                        if syntax != &first.syntax {
-                            if let Some(s) = syntax {
-                                m.insert("fence", s.as_str())?;
-                            } else {
-                                m.delete("fence")?;
-                            }
-                        }
-                        if first.style["language"] != *lang {
-                            m.insert("language", *lang)?;
-                        }
-                        Some((schema::child_text(&m, "code")?, body))
-                    }
-                    _ => None,
-                };
-                if let Some((field, body)) = field {
-                    let (a, b, part) = diff(&first.text, body);
-                    if b > a {
-                        field.delete(a, b - a)?;
-                    }
-                    if !part.is_empty() {
-                        field.insert(a, part)?;
-                    }
-                    return Ok(());
-                }
-            }
+            let aligned = aligned_start(old, &lines);
+            // Otherwise retain the two outside blocks, at most once each.
+            let keep_first =
+                lines[0].matches(first) && (lines.len() > 1 || !lines[0].same_body(last));
+            let mut updates = vec![];
             let mut created = vec![];
             let mut paragraphs = vec![];
-            let mut keep = vec![];
+            let mut keep = vec![false; old.len()];
             // Put new markers before the surviving suffix. Splitting a paragraph leaves
             // the suffix's original Loro characters on the right side of the marker.
             let mut pos = old[old.len() - 1].end;
             for (i, line) in lines.iter().enumerate().rev() {
+                let index = if let Some(start) = aligned {
+                    i.checked_sub(start).filter(|&j| j < old.len())
+                } else if i == 0 && keep_first {
+                    Some(0)
+                } else if i + 1 == lines.len() && (old.len() > 1 || !keep_first) {
+                    Some(old.len() - 1)
+                } else {
+                    None
+                };
+                let retain =
+                    index.filter(|&j| old[j].block.id.is_some() && line.matches(&old[j].block));
+                if let Some(j) = retain {
+                    keep[j] = true;
+                    if i > 0 {
+                        pos = old[j].marker;
+                    }
+                }
                 if let Line::Text(raw) = line {
                     let (kind, plain, checked, depth) = prefix(raw);
                     let parsed = parse(plain);
-                    let retain = if i == 0 && first.kind == "textBlock" {
-                        first.id
-                    } else if i + 1 == lines.len() && old.len() > 1 && last.kind == "textBlock" {
-                        last.id
-                    } else {
-                        None
-                    };
-                    if let Some(key) = retain {
-                        keep.push(key);
-                        if i > 0 {
-                            pos = old.last().unwrap().marker;
-                        }
-                    } else {
+                    if retain.is_none() {
                         if i + 1 == lines.len() && last.kind == "textBlock" {
                             let suffix = last
                                 .text
@@ -806,6 +847,8 @@ impl NoteDoc {
                         created.push(marker(&flow, &blocks, pos, kind, checked, depth)?);
                     }
                     paragraphs.push((i, kind, checked, depth, parsed));
+                } else if let Some(j) = retain {
+                    updates.push((line, &old[j].block));
                 } else {
                     created.push(line.insert(&flow, &blocks, pos)?);
                 }
@@ -817,13 +860,17 @@ impl NoteDoc {
                     mask.delete("init")?;
                 }
             }
+            // Only visibility and edits to existing containers belong to the undo step.
+            for (line, block) in updates {
+                line.update(&blocks, block)?;
+            }
             // Non-text replacements consume any ordinary flow characters as well.
             if !matches!(lines.first(), Some(Line::Text(_)))
                 || first.kind != "textBlock"
                 || first.id.is_none()
             {
-                for p in old.iter().rev() {
-                    if p.block.id.is_some_and(|key| keep.contains(&key)) {
+                for (p, retained) in old.iter().zip(&keep).rev() {
+                    if *retained {
                         continue;
                     }
                     for range in p.ranges.iter().rev() {
@@ -834,16 +881,16 @@ impl NoteDoc {
                     }
                 }
             }
-            for p in old {
+            for (p, retained) in old.iter().zip(&keep) {
                 if let Some(key) = p.block.id
-                    && !keep.contains(&key)
+                    && !retained
                 {
                     schema::child_map(&record(&blocks, key)?, "hiddenBy")?
                         .insert(&Uuid::now_v7().to_string(), true)?;
                 }
             }
-            let changed_structure = old.len() != 1 || lines.len() != 1 || keep.is_empty();
-            let revised = if changed_structure {
+            let changed_structure = old.len() != 1 || lines.len() != 1 || !keep[0];
+            let revised = if changed_structure && !paragraphs.is_empty() {
                 Some(project(&unit, false)?)
             } else {
                 None

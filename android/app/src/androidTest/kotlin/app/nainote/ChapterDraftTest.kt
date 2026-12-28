@@ -1,18 +1,31 @@
 package app.nainote
 
+import android.graphics.Bitmap
+import android.net.Uri
 import android.view.MotionEvent
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.webkit.WebView
+import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.compose.setContent
+import androidx.activity.result.ActivityResultRegistry
+import androidx.activity.result.ActivityResultRegistryOwner
+import androidx.activity.result.contract.ActivityResultContract
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.core.app.ActivityOptionsCompat
 import androidx.core.view.descendants
+import app.nainote.core.imageSource
 import app.nainote.data.local.NoteLibrary
 import app.nainote.feature.ink.InkView
 import app.nainote.feature.ink.PenRouter
+import app.nainote.feature.reader.MarkdownSection
+import java.io.File
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -44,11 +57,13 @@ class ChapterDraftTest {
 
     private val model by lazy { ui.runOnIdle { LibraryModel(ui.activity.application, NoteLibrary(storage.context, storage.name)) } }
 
-    private fun show() {
+    private fun show(results: ActivityResultRegistryOwner = ui.activity) {
         val library = model
         ui.runOnIdle {
             val router = PenRouter()
-            ui.activity.setContent { LibraryScreen(library, router) }
+            ui.activity.setContent {
+                CompositionLocalProvider(LocalActivityResultRegistryOwner provides results) { LibraryScreen(library, router) }
+            }
         }
     }
 
@@ -64,6 +79,57 @@ class ChapterDraftTest {
               inputType: 'insertText', data: '$text', bubbles: true, cancelable: true
             }))
         """))
+    }
+
+    @Test fun imageSelectionSurvivesScrollingTheChapterOffScreen() {
+        val requests = LinkedBlockingQueue<Int>()
+        val registry = object : ActivityResultRegistry() {
+            override fun <I, O> onLaunch(requestCode: Int, contract: ActivityResultContract<I, O>, input: I, options: ActivityOptionsCompat?) {
+                requests.add(requestCode)
+            }
+        }
+        val results = object : ActivityResultRegistryOwner { override val activityResultRegistry = registry }
+        fun choose(): Int {
+            ui.waitUntil(20_000) { editor() == "\"\"" }
+            editor("""document.querySelector('button[aria-label="插入"]').click()""")
+            editor("""Array.from(document.querySelectorAll('button')).find(b => b.textContent === '图片').click()""")
+            return requireNotNull(requests.poll(5, TimeUnit.SECONDS))
+        }
+        show(results)
+        ui.waitUntil(10_000) { !model.busy }
+        ui.runOnIdle { model.create("插图", 5) }
+        ui.waitUntil(10_000) { model.editor != null }
+        ui.onNodeWithText("篇首批注").performClick()
+        val old = choose()
+        ui.activityRule.scenario.recreate()
+        show(results)
+        val current = choose()
+        // A late cancellation of the old picker must not consume the new request.
+        ui.runOnIdle { registry.dispatchResult<Uri?>(old, null) }
+        ui.runOnIdle { webView()!!.clearFocus() }
+        val list = ui.onNode(hasScrollToIndexAction())
+        list.performScrollToIndex(5)
+        ui.waitUntil(5_000) { ui.runOnUiThread { webView() == null } }
+        val image = File.createTempFile("pick", ".png", storage.context.cacheDir)
+        image.outputStream().use {
+            Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888).compress(Bitmap.CompressFormat.PNG, 100, it)
+        }
+        val hash = JSONObject(imageSource(image.readBytes())).getString("hash")
+        val stored = File(storage.context.filesDir, hash)
+        val existed = stored.exists()
+        try {
+            ui.runOnIdle { registry.dispatchResult(current, Uri.fromFile(image)) }
+            ui.waitUntil(10_000) {
+                val chapter = model.editor!!.reader.document!!.visible.first() as MarkdownSection
+                chapter.content!!.toString().contains(hash)
+            }
+            list.performScrollToIndex(0)
+            ui.waitUntil(10_000) { editor("return area.querySelectorAll('figure img').length") == "1" }
+            leave()
+        } finally {
+            image.delete()
+            if (!existed) stored.delete()
+        }
     }
 
     @Test fun autosaveWaitsForPenUpOnAnotherPage() {

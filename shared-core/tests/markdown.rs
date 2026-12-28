@@ -1,6 +1,15 @@
-use shared_core::markdown::SourcePoint;
+use shared_core::markdown::{Edit, SourcePoint};
 use shared_core::{Error, NoteDoc, NoteReplica, PageKind, Result, WireVersion, markdown::Edit::*};
-fn apply(n: &mut NoteDoc, e: shared_core::markdown::Edit) -> Result<()> {
+fn splice(id: shared_core::Uuid, from: (usize, usize), to: (usize, usize), text: &str) -> Edit {
+    let point = |(block, offset)| SourcePoint { block, offset };
+    Replace {
+        id,
+        from: point(from),
+        to: point(to),
+        text: text.into(),
+    }
+}
+fn apply(n: &mut NoteDoc, e: Edit) -> Result<()> {
     n.edit_markdown(&WireVersion::from_vv(&n.version())?, e)
 }
 #[test]
@@ -57,7 +66,10 @@ fn chapter_history_order_and_roundtrip() -> Result<()> {
     )?;
     let s = n.replica().markdown()?.remove(0);
     let id = s.id;
-    assert_eq!(s.after, Some(a));
+    assert_eq!(
+        n.reading_order()?.iter().map(|u| u.id).collect::<Vec<_>>(),
+        [a, id, b]
+    );
     assert_eq!(s.blocks[0].style["level"], 2);
     assert!(n.undo()?);
     assert!(n.replica().markdown()?.is_empty());
@@ -73,7 +85,10 @@ fn chapter_history_order_and_roundtrip() -> Result<()> {
     n.move_unit(b, 0)?;
     assert_eq!(n.view()?.pages[0].unit_id, b);
     n.move_unit(id, 2)?;
-    assert_eq!(n.replica().markdown()?[0].after, Some(a));
+    assert_eq!(
+        n.reading_order()?.iter().map(|u| u.id).collect::<Vec<_>>(),
+        [b, a, id]
+    );
     assert!(n.set_rotation(id, shared_core::Rotation::Deg90).is_err());
     apply(&mut n, Delete { id })?;
     assert!(n.replica().markdown()?[0].deleted);
@@ -107,36 +122,8 @@ fn split_preserves_concurrent_characters_and_undo_retains_markers() -> Result<()
     let id = n.replica().markdown()?[0].id;
     let mut other = NoteDoc::from_snapshot(&n.snapshot()?)?;
     let base = n.version();
-    apply(
-        &mut n,
-        Replace {
-            id,
-            from: SourcePoint {
-                block: 0,
-                offset: 1,
-            },
-            to: SourcePoint {
-                block: 0,
-                offset: 1,
-            },
-            text: "\n".into(),
-        },
-    )?;
-    apply(
-        &mut other,
-        Replace {
-            id,
-            from: SourcePoint {
-                block: 0,
-                offset: 2,
-            },
-            to: SourcePoint {
-                block: 0,
-                offset: 2,
-            },
-            text: "X".into(),
-        },
-    )?;
+    apply(&mut n, splice(id, (0, 1), (0, 1), "\n"))?;
+    apply(&mut other, splice(id, (0, 2), (0, 2), "X"))?;
     let update = n.updates_since(&base)?;
     n.merge(&other.updates_since(&base)?)?;
     other.merge(&update)?;
@@ -146,22 +133,8 @@ fn split_preserves_concurrent_characters_and_undo_retains_markers() -> Result<()
     assert!(n.undo()?);
     assert_eq!(n.replica().markdown()?[0].blocks[0].text, "甲乙X丙");
     assert!(n.redo()?);
-    apply(&mut n, Join { id, block: 1 })?;
-    apply(
-        &mut n,
-        Replace {
-            id,
-            from: SourcePoint {
-                block: 0,
-                offset: 0,
-            },
-            to: SourcePoint {
-                block: 0,
-                offset: 3,
-            },
-            text: "".into(),
-        },
-    )?;
+    apply(&mut n, splice(id, (0, 1), (1, 0), ""))?;
+    apply(&mut n, splice(id, (0, 0), (0, 3), ""))?;
     assert_eq!(
         NoteDoc::from_snapshot(&n.snapshot()?)?
             .replica()
@@ -184,33 +157,11 @@ fn unicode_marks_and_stale_edits() -> Result<()> {
     )?;
     let id = n.replica().markdown()?[0].id;
     let v = WireVersion::from_vv(&n.version())?;
+    let bold = |end| splice(id, (0, 0), (0, end), "**😀e\u{301}**");
     for end in [1, 3] {
-        assert!(
-            apply(
-                &mut n,
-                Mark {
-                    id,
-                    block: 0,
-                    start: 0,
-                    end,
-                    mark: "bold".into(),
-                    value: Some("on".into())
-                }
-            )
-            .is_err()
-        );
+        assert!(apply(&mut n, bold(end)).is_err());
     }
-    apply(
-        &mut n,
-        Mark {
-            id,
-            block: 0,
-            start: 0,
-            end: 4,
-            mark: "bold".into(),
-            value: Some("on".into()),
-        },
-    )?;
+    apply(&mut n, bold(4))?;
     assert!(matches!(
         n.edit_markdown(&v, Delete { id }),
         Err(Error::VersionChanged)
@@ -219,21 +170,7 @@ fn unicode_marks_and_stale_edits() -> Result<()> {
         .replica()
         .markdown()?;
     assert_eq!(s[0].blocks[0].spans[0].end, 4);
-    apply(
-        &mut n,
-        Replace {
-            id,
-            from: SourcePoint {
-                block: 0,
-                offset: 0,
-            },
-            to: SourcePoint {
-                block: 0,
-                offset: 9,
-            },
-            text: "A\nB\nC".into(),
-        },
-    )?;
+    apply(&mut n, splice(id, (0, 0), (0, 9), "A\nB\nC"))?;
     assert_eq!(n.replica().markdown()?[0].blocks.len(), 4);
     n.undo()?;
     assert_eq!(n.replica().markdown()?, s);
@@ -362,7 +299,6 @@ fn embedded_blocks_keep_assets_and_ink_through_history() -> Result<()> {
     assert_eq!(blocks[1].ink[0].paths[0].len(), 2);
     assert_eq!(blocks[8].text, "乙");
     assert_eq!(blocks[7].text, "one\ntwo");
-    let image = blocks[3].id.unwrap();
     assert!(
         apply(
             &mut n,
@@ -387,7 +323,7 @@ fn embedded_blocks_keep_assets_and_ink_through_history() -> Result<()> {
     assert!(n.replica().assets()[&hash].required);
     apply(&mut n, RemoveBlock { id, block: 3 })?;
     assert!(!n.replica().assets()[&hash].required);
-    apply(&mut n, RestoreBlock { id, target: image })?;
+    assert!(n.undo()?);
     assert!(n.replica().assets()[&hash].required);
     assert_eq!(
         NoteDoc::from_snapshot(&n.snapshot()?)?
@@ -458,8 +394,18 @@ fn hidden_ink_merges_and_image_limits_apply_before_mutation() -> Result<()> {
             color: 0xff000000,
         },
     )?;
+    apply(&mut right, RemoveBlock { id, block: 1 })?;
     left.merge(&right.updates_since(&base)?)?;
-    apply(&mut left, RestoreBlock { id, target })?;
+    assert!(left.undo()?);
+    assert!(
+        left.replica().markdown()?[0]
+            .blocks
+            .iter()
+            .all(|b| b.id != Some(target))
+    );
+    assert!(right.undo()?);
+    left.merge(&right.updates_since(&left.version())?)?;
+    assert_eq!(left.replica().markdown()?[0].blocks[1].id, Some(target));
     assert_eq!(left.replica().markdown()?[0].blocks[1].ink.len(), 1);
     Ok(())
 }
@@ -664,14 +610,7 @@ fn layout_digest_tracks_content_across_reopen_and_undo() -> Result<()> {
     assert_ne!(sections[0].blocks[0].id, sections[1].blocks[0].id);
     let digest = sections[0].source_hash;
     assert_eq!(sections[1].source_hash, digest);
-    apply(
-        &mut note,
-        Style {
-            id: sections[0].id,
-            block: 0,
-            style: "paragraph".into(),
-        },
-    )?;
+    apply(&mut note, splice(sections[0].id, (0, 0), (0, 2), ""))?;
     assert_ne!(note.replica().markdown()?[0].source_hash, digest);
     assert!(note.undo()?);
     assert_eq!(
@@ -1375,19 +1314,7 @@ fn list_prefixes_survive_source_edits_undo_and_snapshot() -> Result<()> {
     assert_eq!(b[1].continuation.as_deref(), Some("    - [ ] "));
     assert_eq!(b[2].continuation.as_deref(), Some("  - "));
     assert_eq!(b[3].continuation, None);
-    let point = SourcePoint {
-        block: 0,
-        offset: 7,
-    };
-    apply(
-        &mut n,
-        Replace {
-            id,
-            from: point,
-            to: point,
-            text: "\n  10. 下题".into(),
-        },
-    )?;
+    apply(&mut n, splice(id, (0, 7), (0, 7), "\n  10. 下题"))?;
     let reopened = NoteDoc::from_snapshot(&n.snapshot()?)?;
     let model = reopened.replica().markdown()?.remove(0);
     assert_eq!(model.blocks[1].style["depth"], 1);
@@ -1395,7 +1322,7 @@ fn list_prefixes_survive_source_edits_undo_and_snapshot() -> Result<()> {
     assert!(n.undo()?);
     assert_eq!(n.replica().markdown()?[0].blocks, *b);
     assert!(n.redo()?);
-    apply(&mut n, Join { id, block: 2 })?;
+    apply(&mut n, splice(id, (2, 0), (2, 2), ""))?;
     assert_eq!(
         n.replica().markdown()?[0].blocks[2]
             .markdown_source()
@@ -1404,45 +1331,141 @@ fn list_prefixes_survive_source_edits_undo_and_snapshot() -> Result<()> {
     );
     Ok(())
 }
+
 #[test]
-fn inserting_adjacent_paragraphs_preserves_concurrent_code_and_math() -> Result<()> {
-    for (source, offset) in [("```rs\nabc\n```", 9), ("$$abc$$", 5)] {
-        for (edge, text) in [
-            (0, "before\n"),
-            (source.len(), "\n"),
-            (source.len(), "\nafter"),
-        ] {
-            let mut a = NoteDoc::new()?;
-            apply(
-                &mut a,
-                Insert {
-                    after: None,
-                    text: source.into(),
-                },
-            )?;
-            let original = a.replica().markdown()?.remove(0);
-            let mut b = NoteDoc::from_snapshot(&a.snapshot()?)?;
-            let version = a.version();
-            let insert = |offset, text: &str| Replace {
-                id: original.id,
-                from: SourcePoint { block: 0, offset },
-                to: SourcePoint { block: 0, offset },
-                text: text.into(),
-            };
-            apply(&mut a, insert(edge, text))?;
-            apply(&mut b, insert(offset, "-peer"))?;
-            let update = a.updates_since(&version)?;
-            a.merge(&b.updates_since(&version)?)?;
-            b.merge(&update)?;
-            let merged = a.replica().markdown()?.remove(0);
-            assert_eq!(merged, b.replica().markdown()?[0]);
-            assert_eq!(merged.blocks.len(), 2);
-            let block = &merged.blocks[usize::from(edge == 0)];
-            assert_eq!(block.text, "abc-peer");
-            assert_eq!(block.id, original.blocks[0].id);
-            assert!(a.undo()?);
-            assert_eq!(a.replica().markdown()?[0].blocks[0].text, "abc-peer");
+fn a_merged_closing_fence_in_the_body_survives_the_next_edit() -> Result<()> {
+    for (open, close, marker) in [("```", "```", "`"), ("  ~~~", " ~~~  ", "~")] {
+        let source = format!("{open}rs\nabc\n  {marker}\t\nnext\n{close}");
+        let mut a = NoteDoc::from_markdown(source)?;
+        let mut b = NoteDoc::from_snapshot(&a.snapshot()?)?;
+        let base = a.version();
+        let original = a.replica().markdown()?.remove(0);
+        let insert = |offset, text: &str| splice(original.id, (0, offset), (0, offset), text);
+        // Neither replica has a matching closer inside the body until the merge.
+        for note in [&mut a, &mut b] {
+            apply(note, insert(open.len() + 9, marker))?;
         }
+        a.merge(&b.updates_since(&base)?)?;
+        let merged = a.replica().markdown()?.remove(0);
+        let source = merged.blocks[0].markdown_source().unwrap();
+        apply(&mut a, insert(source.find("abc").unwrap() + 3, "!"))?;
+        let blocks = &a.replica().markdown()?[0].blocks;
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].id, original.blocks[0].id);
+        assert_eq!(
+            blocks[0].text,
+            format!("abc!\n  {}\t\nnext", marker.repeat(3))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn adjacent_edits_preserve_the_code_or_math_block_and_its_concurrent_text() -> Result<()> {
+    // Source splices can include part of a shared delimiter, or edit the body in the same save.
+    for (source, start, end, text, index, expected) in [
+        ("```rs\nabc\n```", 0, 0, "before\n", 1, "abc-peer"),
+        ("```rs\nabc\n```", 13, 13, "\n", 0, "abc-peer"),
+        ("```rs\nabc\n```", 13, 13, "\n`x`", 0, "abc-peer"),
+        ("$$abc$$", 0, 0, "before\n", 1, "abc-peer"),
+        ("$$abc$$", 7, 7, "\n", 0, "abc-peer"),
+        ("$$abc$$", 7, 7, "\n$x$", 0, "abc-peer"),
+        ("```\nabc\n```", 4, 11, "zbc\n```\nplain", 0, "zbc-peer"),
+        ("$$abc$$", 2, 6, "zbc$$\n$x", 0, "zbc-peer"),
+        ("$$abc$$", 2, 5, "zbc$$\n$$x", 0, "zbc-peer"),
+        ("abc", 0, 0, "\\[x\\]\n", 1, "abc-peer"),
+        ("$$abc$$", 1, 1, "x$\n$", 1, "abc-peer"),
+        ("\\[abc\\]", 2, 2, "x\\]\n\\[", 1, "abc-peer"),
+        ("~~~\nabc\n~~~", 2, 2, "x~~\n~~", 1, "abc-peer"),
+        ("```\nabc\n```", 1, 1, "x`\n`", 1, "abc-peer"),
+    ] {
+        let mut a = NoteDoc::from_markdown(source.into())?;
+        let mut b = NoteDoc::from_snapshot(&a.snapshot()?)?;
+        let base = a.version();
+        let original = a.replica().markdown()?.remove(0);
+        apply(&mut a, splice(original.id, (0, start), (0, end), text))?;
+        let peer = (0, source.find("abc").unwrap() + 3);
+        apply(&mut b, splice(original.id, peer, peer, "-peer"))?;
+        let changes = a.updates_since(&base)?;
+        a.merge(&b.updates_since(&base)?)?;
+        b.merge(&changes)?;
+        let s = a.replica().markdown()?.remove(0);
+        assert_eq!(s, b.replica().markdown()?[0]);
+        assert_eq!(s.blocks.len(), 2, "{source}");
+        assert_eq!(s.blocks[index].text, expected, "{source}");
+        assert_eq!(s.blocks[index].id, original.blocks[0].id);
+        assert!(a.undo()?);
+        let undone = a.replica().markdown()?.remove(0);
+        assert_eq!(undone.blocks.len(), 1);
+        assert_eq!(undone.blocks[0].text, "abc-peer");
+    }
+    Ok(())
+}
+
+#[test]
+fn concurrent_text_stays_on_the_unchanged_formula_when_its_neighbours_change() -> Result<()> {
+    for (text, peer, expected) in [
+        ("z$$\n$$b$$\n$$c", 1, ["z", "b-peer", "c"]),
+        ("x$$\n$$a$$\n$$z", 0, ["x", "a-peer", "z"]),
+    ] {
+        let mut a = NoteDoc::from_markdown("$$a$$\n$$b$$".into())?;
+        let mut b = NoteDoc::from_snapshot(&a.snapshot()?)?;
+        let section = a.replica().markdown()?.remove(0);
+        let id = section.id;
+        apply(&mut a, splice(id, (0, 2), (1, 3), text))?;
+        apply(&mut b, splice(id, (peer, 3), (peer, 3), "-peer"))?;
+        a.merge(&b.updates_since(&a.version())?)?;
+        let blocks = &a.replica().markdown()?[0].blocks;
+        assert_eq!(
+            blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(blocks[1].id, section.blocks[peer].id);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_insert_between_adjacent_ink_blocks_is_one_undoable_patch() -> Result<()> {
+    let mut n = NoteDoc::from_markdown("end".into())?;
+    let id = n.replica().markdown()?[0].id;
+    for block in [0, 2] {
+        apply(
+            &mut n,
+            Embed {
+                id,
+                block,
+                offset: 0,
+                content: shared_core::markdown::EmbedContent::InkBlock,
+            },
+        )?;
+    }
+    apply(
+        &mut n,
+        MoveBlock {
+            id,
+            block: 3,
+            before: 2,
+        },
+    )?;
+    let original = n.replica().markdown()?.remove(0);
+    for (block, offset, text) in [(1, 1, "\n中间"), (2, 0, "中间\n")] {
+        let point = (block, offset);
+        let patch = n
+            .edit_markdown_with_patch(
+                &WireVersion::from_vv(&n.version())?,
+                splice(id, point, point, text),
+            )?
+            .unwrap();
+        let mut expected = original.blocks.clone();
+        expected.splice(patch.start..patch.start + patch.delete_count, patch.blocks);
+        let updated = n.replica().markdown()?.remove(0);
+        assert_eq!(expected, updated.blocks);
+        assert_eq!(updated.blocks[2].text, "中间");
+        assert_eq!(updated.blocks[1], original.blocks[1]);
+        assert_eq!(updated.blocks[3], original.blocks[2]);
+        assert!(n.undo()?);
+        assert_eq!(n.replica().markdown()?[0], original);
     }
     Ok(())
 }

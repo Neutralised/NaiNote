@@ -189,6 +189,30 @@ test('a late renewal cannot change the newly opened workspace', async ({ page, c
   await expect(menu(page)).toContainText('已登录')
 })
 
+test('only temporary renewal failures retry on reconnect', async ({ page, context }) => {
+  const auth = await service(context)
+  await page.goto('/')
+  await signIn(page, 'a@example.org')
+  await expect(menu(page)).toContainText('已登录')
+  await blank(page, '保留本地修改')
+  const reconnect = () => page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await page.route('**/auth/refresh', (route) => route.fulfill({ status: 503 }), { times: 1 })
+  await reconnect()
+  await expect(menu(page)).toContainText('离线')
+  await reconnect()
+  await expect(menu(page)).toContainText('已登录')
+  for (const failure of [{ status: 403 }, { status: 200, body: '{' }]) {
+    await page.route('**/auth/refresh', (route) => route.fulfill(failure), { times: 1 })
+    await page.reload()
+    await expect(menu(page)).toContainText('无法续期，请重新登录')
+    const before = auth.refreshed
+    await reconnect()
+    await expect(page.locator('nav button')).toHaveText([/保留本地修改/])
+    await expect(menu(page)).toContainText('无法续期，请重新登录')
+    expect(auth.refreshed).toBe(before)
+  }
+})
+
 test('opening a cached account offline releases the previous tab writer and keeps both catalogs', async ({
   page,
   context,
@@ -234,7 +258,7 @@ test('a full preference store cannot strand the editor in the previous workspace
   await page.evaluate(() => {
     const setItem = Storage.prototype.setItem
     Storage.prototype.setItem = function (key, value) {
-      if (key.startsWith('nainote:profile:')) throw new DOMException('full', 'QuotaExceededError')
+      if (key.startsWith('nainote:')) throw new DOMException('full', 'QuotaExceededError')
       setItem.call(this, key, value)
     }
   })
@@ -243,5 +267,6 @@ test('a full preference store cannot strand the editor in the previous workspace
   await blank(page, '账号工作区')
   await menu(page).click()
   await page.getByText('退出登录').click()
+  await expect(menu(page)).toContainText('无法记住工作区')
   await expect(page.locator('nav button')).toHaveText([/仍在本地/])
 })

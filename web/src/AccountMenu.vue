@@ -37,12 +37,7 @@ async function choose(choice: Choice) {
   try {
     await switchAccount(choice)
   } catch (e) {
-    error.value =
-      e instanceof TypeError || e instanceof DOMException
-        ? '无法连接账号服务，请检查网络后重试'
-        : e instanceof Error
-          ? e.message
-          : String(e)
+    error.value = e instanceof Error ? e.message : String(e)
   } finally {
     busy.value = false
   }

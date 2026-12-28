@@ -39,6 +39,9 @@ impl Store {
             log_bytes: 0,
         })
     }
+    pub fn has_pending(&self) -> bool {
+        self.pending
+    }
     pub fn ensure_saved(&self) -> Result<()> {
         if self.pending {
             return Err("retry save first".into());

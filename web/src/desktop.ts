@@ -11,13 +11,13 @@ import {
   type EditResult,
   type Events,
 } from './types'
-import type { Account, Choice, Grant, Workspace } from './account'
+import type { Account, Choice, Renewal, Workspace } from './account'
 
 export function enter(choice: Choice, previous?: Workspace) {
   return invoke<Workspace>('enter', { choice, previous: previous?.instance })
 }
 export async function renew(instance: string, _signal: AbortSignal) {
-  return invoke<Grant | null>('renew', { instance })
+  return invoke<Renewal>('renew', { instance })
 }
 export async function connect(account: Account, _events: Events): Promise<Client> {
   function request<T>(command: string, args: Record<string, unknown> | ArrayBuffer, key?: string) {

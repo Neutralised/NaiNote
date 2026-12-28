@@ -12,11 +12,11 @@ import {
   type View,
   type EditResult,
 } from './types'
-import type { Account, Choice, Grant, Workspace } from './account'
+import type { Account, Choice, Grant, Renewal, Workspace } from './account'
 
 async function auth(action: string, body: object, signal?: AbortSignal) {
   const timeout = AbortSignal.timeout(15000)
-  return fetch(`/api/v1/auth/${action}`, {
+  const request = new Request(`/api/v1/auth/${action}`, {
     method: 'POST',
     credentials: 'same-origin',
     redirect: 'error',
@@ -25,23 +25,40 @@ async function auth(action: string, body: object, signal?: AbortSignal) {
     body: JSON.stringify(body),
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   })
+  try {
+    const response = await fetch(request)
+    return { status: response.status, ok: response.ok, text: await response.text() }
+  } catch (e) {
+    if (signal?.aborted) throw e
+    if (e instanceof TypeError || timeout.aborted) return undefined
+    throw e
+  }
 }
-async function grant(response: Response): Promise<Grant> {
-  if (!response.ok) throw Error('无法连接账号服务，请稍后重试')
-  const { userId, expiresAt, accessToken } = await response.json()
+function grant(text: string): Grant {
+  let data
+  try {
+    data = JSON.parse(text)
+  } catch {
+    throw Error('账号服务返回的会话无效')
+  }
+  const { userId, expiresAt, accessToken } = data ?? {}
   if (
     typeof userId !== 'string' ||
     !validUserId(userId) ||
     !Number.isSafeInteger(expiresAt) ||
     typeof accessToken !== 'string' ||
-    !accessToken
+    !accessToken.trim()
   )
     throw Error('账号服务返回的会话无效')
   return { userId, expiresAt, accessToken }
 }
-export async function renew(_instance: string, signal: AbortSignal) {
+export async function renew(_instance: string, signal: AbortSignal): Promise<Renewal> {
   const response = await auth('refresh', {}, signal)
-  return response.status === 401 ? undefined : grant(response)
+  if (!response || response.status >= 500 || [408, 429].includes(response.status))
+    return { status: 'offline' }
+  if (response.status === 401) return { status: 'expired' }
+  if (!response.ok) throw Error('账号服务拒绝了请求')
+  return { status: 'granted', grant: grant(response.text) }
 }
 export async function enter(choice: Choice, previous?: Workspace): Promise<Workspace> {
   const instance = crypto.randomUUID()
@@ -49,11 +66,9 @@ export async function enter(choice: Choice, previous?: Workspace): Promise<Works
   // Serialize cookie-changing operations across tabs. A refresh never sets a cookie.
   return navigator.locks.request('nainote:auth', async () => {
     if (choice.action === 'logout') {
-      const response = await auth('logout', { expectedUserId: previous!.profile!.userId }).catch(
-        () => null,
-      )
+      const response = await auth('logout', { expectedUserId: previous!.profile!.userId })
       const confirmed = response?.ok || response?.status === 401
-      return { instance, warning: confirmed ? '' : '已在本机退出，未能撤销服务器会话' }
+      return { instance, warning: confirmed ? undefined : '已在本机退出，未能撤销服务器会话' }
     }
     const { action, email, password } = choice
     const response = await auth(action, {
@@ -62,10 +77,12 @@ export async function enter(choice: Choice, previous?: Workspace): Promise<Works
       credentialDelivery: 'cookie',
       deviceName: 'Web',
     })
+    if (!response) throw Error('无法连接账号服务，请检查网络后重试')
     if (response.status === 409) throw Error('该邮箱已注册，请直接登录')
     if (response.status === 401) throw Error('邮箱或密码错误')
     if (response.status === 400) throw Error('请检查邮箱和密码格式')
-    const result = await grant(response)
+    if (!response.ok) throw Error('账号服务拒绝了请求，请检查配置或稍后重试')
+    const result = grant(response.text)
     return { instance, profile: { userId: result.userId, email }, grant: result }
   })
 }
@@ -88,9 +105,10 @@ async function hash(data: ArrayBuffer) {
 }
 export async function connect(account: Account, events: Events): Promise<Client> {
   if (!navigator.locks || !crypto.subtle) throw Error('请通过 HTTPS 或 localhost 使用本地笔记')
-  await init()
-  const name = account.profile ? `nainote:user:${account.profile.userId}` : 'nainote:local'
   const { signal } = account.lifetime
+  await init()
+  signal.throwIfAborted()
+  const name = account.profile ? `nainote:user:${account.profile.userId}` : 'nainote:local'
   const db = await openDB<Local>(name, 1, {
     upgrade(d) {
       d.createObjectStore('workspace')
@@ -99,6 +117,10 @@ export async function connect(account: Account, events: Events): Promise<Client>
       d.createObjectStore('assets')
     },
   })
+  if (signal.aborted) {
+    db.close()
+    signal.throwIfAborted()
+  }
   const channel = new BroadcastChannel(name)
   let active: Session | undefined,
     id = '',
@@ -131,19 +153,22 @@ export async function connect(account: Account, events: Events): Promise<Client>
     } else if (data.type === 'restored') events.restored(data.hash)
     else if (data.type === 'changed' && (!release || id !== data.id)) events.refresh()
   }
-  function close() {
-    if (unsaved) throw Error('请先重试保存')
+  function releaseSession() {
     unlock()
     active?.free()
     active = undefined
     id = ''
   }
+  function close() {
+    if (unsaved) throw Error('请先重试保存')
+    releaseSession()
+  }
   signal.addEventListener(
     'abort',
     () => {
       channel.close()
-      close()
       db.close()
+      releaseSession()
     },
     { once: true },
   )
@@ -161,6 +186,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
     for (const row of records)
       if (row.bytes.length !== row.length || (await hash(row.bytes.buffer)) !== row.sha)
         throw Error('笔记校验失败，已保留本机数据')
+    signal.throwIfAborted()
     const next = Session.open(
       JSON.stringify(entry),
       records.map((r) => r.bytes),
@@ -286,6 +312,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
     },
     async create(seed, file) {
       const asset = file && (await hash(await file.arrayBuffer()))
+      signal.throwIfAborted()
       const next = Session.new_note(JSON.stringify(seed), Date.now(), asset)
       close()
       active = next

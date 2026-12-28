@@ -3,7 +3,7 @@
 mod account;
 mod credentials;
 mod store;
-use account::{Accounts, Choice, Grant, Workspace};
+use account::{Accounts, Choice, Renewal, Workspace};
 use tauri::{
     Manager, State,
     ipc::{InvokeBody, Request, Response},
@@ -20,7 +20,7 @@ async fn enter(
     host.enter(previous, choice).await
 }
 #[tauri::command]
-async fn renew(host: Host<'_>, instance: Uuid) -> Result<Option<Grant>, String> {
+async fn renew(host: Host<'_>, instance: Uuid) -> Result<Renewal, String> {
     host.renew(instance).await
 }
 fn instance(request: &Request<'_>) -> Result<Uuid, String> {

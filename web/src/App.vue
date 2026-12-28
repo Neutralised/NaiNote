@@ -75,6 +75,7 @@ const {
   async () => {
     await show(await client.retry())
     entries.value = await readEntries()
+    ready.value = true
   },
 )
 // Showing or clearing an inline error moves the paper and cancels pointer capture.
@@ -786,9 +787,16 @@ onMounted(async () => {
         status.value = '当前标签页只读'
       },
     })
-    entries.value = await readEntries()
-    ready.value = true
-    status.value = '仅本机'
+    if (account.workspace.recover) {
+      // The Windows host retained a failed write across a WebView reload.
+      busy.value = false
+      retry.value = true
+      await saveAgain()
+    } else {
+      entries.value = await readEntries()
+      ready.value = true
+      status.value = '仅本机'
+    }
   } catch (e) {
     error.value = String(e)
     status.value = '本地存储不可用'

@@ -8,11 +8,14 @@ export type Choice =
   | { action: 'login' | 'register'; email: string; password: string }
   | { action: 'logout' }
 export type Grant = { userId: string; expiresAt: number; accessToken?: string }
+export type Renewal =
+  { status: 'granted'; grant: Grant } | { status: 'expired' | 'changed' | 'offline' }
 export type Workspace = {
   instance: string
   profile?: Profile
   grant?: Grant
   warning?: string
+  recover?: boolean
 }
 const browser = import.meta.env.MODE !== 'desktop'
 const prefix = 'nainote:profile:'
@@ -113,12 +116,14 @@ export class Account {
     const task = new AbortController()
     this.task = task
     try {
-      const grant = await renew(this.instance, task.signal)
+      const result = await renew(this.instance, task.signal)
       if (task.signal.aborted) return
-      if (grant) this.accept(grant)
+      if (result.status === 'granted') this.accept(result.grant)
+      else if (result.status === 'offline') this.offline()
+      else if (result.status === 'changed') this.suspend('账号已变化，请重新登录')
       else this.suspend('会话已失效，请重新登录')
     } catch {
-      if (!task.signal.aborted) this.offline()
+      if (!task.signal.aborted) this.suspend('无法续期，请重新登录')
     }
   }
   dispose() {

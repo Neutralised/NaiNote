@@ -317,7 +317,7 @@ async fn check_registration(app: std::sync::Arc<TestApp>) {
         });
         app.client.post(&endpoint).json(&body)
     };
-    let email = "new@example.com";
+    let email = "用户@example.org";
     let password = "valid password";
     for (address, secret) in [
         ("bad", password),
@@ -371,7 +371,7 @@ async fn check_registration(app: std::sync::Arc<TestApp>) {
         &workspace.updates_since(&before).unwrap(),
     )
     .await;
-    let conflict = register(" new@example.com ", "a new password", "token")
+    let conflict = register(&format!(" {email} "), "a new password", "token")
         .send()
         .await
         .unwrap();

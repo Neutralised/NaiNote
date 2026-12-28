@@ -47,6 +47,11 @@ function toggleRegister() {
   error.value = ''
 }
 function submit() {
+  const address = email.value.trim()
+  if (!address) {
+    error.value = '请输入邮箱'
+    return
+  }
   if (
     register.value &&
     ([...password.value].length < 8 || [...password.value].length > 128 || !password.value.trim())
@@ -56,7 +61,7 @@ function submit() {
   }
   void choose({
     action: register.value ? 'register' : 'login',
-    email: email.value.trim(),
+    email: address,
     password: password.value,
   })
 }
@@ -81,7 +86,15 @@ function submit() {
     <form @submit.prevent="submit">
       <label>
         邮箱
-        <input type="email" v-model="email" autocomplete="username" required :disabled="busy" />
+        <input
+          v-model="email"
+          inputmode="email"
+          autocomplete="username"
+          autocapitalize="none"
+          spellcheck="false"
+          required
+          :disabled="busy"
+        />
       </label>
       <label>
         密码

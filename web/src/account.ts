@@ -99,8 +99,11 @@ export class Account {
     this.stop('离线 · 可继续编辑')
     this.timer = window.setTimeout(() => void this.refresh(), 30000)
   }
+  accountChanged() {
+    this.suspend('账号已变化，请重新登录')
+  }
   private accept(grant: Grant) {
-    if (grant.userId !== this.profile?.userId) return this.suspend('账号已变化，请重新登录')
+    if (grant.userId !== this.profile?.userId) return this.accountChanged()
     const ttl = grant.expiresAt - Date.now()
     if (!Number.isFinite(ttl) || ttl <= 0) return this.suspend('会话已失效，请重新登录')
     this.grant = grant
@@ -120,7 +123,7 @@ export class Account {
       if (task.signal.aborted) return
       if (result.status === 'granted') this.accept(result.grant)
       else if (result.status === 'offline') this.offline()
-      else if (result.status === 'changed') this.suspend('账号已变化，请重新登录')
+      else if (result.status === 'changed') this.accountChanged()
       else this.suspend('会话已失效，请重新登录')
     } catch {
       if (!task.signal.aborted) this.suspend('无法续期，请重新登录')
@@ -136,11 +139,18 @@ export const currentAccount = shallowRef<Account>()
 export async function switchAccount(choice: Choice) {
   const old = currentAccount.value
   const workspace = await enter(choice, old?.workspace)
+  if (changes && workspace.grant) {
+    // Set-Cookie has already taken effect, even if this clock rejects the access token.
+    changes.postMessage({ action: 'login' })
+    if (workspace.grant.expiresAt <= Date.now()) {
+      if (old?.profile && old.profile.userId !== workspace.grant.userId) old.accountChanged()
+      throw Error('访问令牌已过期，请检查系统时间')
+    }
+  }
   old?.dispose()
   const { profile } = workspace
   if (choice.action === 'logout' && old?.profile)
     changes?.postMessage({ action: 'logout', userId: old.profile.userId })
-  if (profile && choice.action !== 'open') changes?.postMessage({ action: 'login' })
   try {
     if (choice.action === 'logout' && old?.profile)
       localStorage.removeItem(prefix + old.profile.userId)

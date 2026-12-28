@@ -50,7 +50,9 @@ internal class AccountApi(val origin: String) : AutoCloseable {
     suspend fun login(email: String, password: String, register: Boolean): SignIn {
         return post(if (register) "register" else "login", JSONObject()
             .put("email", email).put("password", password).put("deviceName", "Android").put("credentialDelivery", "token")) {
-            SignIn(grant(), getString("refreshToken").also { require(it.isNotBlank()) })
+            val grant = grant()
+            if (grant.expiresAt <= System.currentTimeMillis()) throw AccountError("访问令牌已过期，请检查系统时间")
+            SignIn(grant, getString("refreshToken").also { require(it.isNotBlank()) })
         } ?: throw AccountError("邮箱或密码错误")
     }
     suspend fun renew(secret: String) = post("refresh", JSONObject().put("refreshToken", secret)) { grant() }

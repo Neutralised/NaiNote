@@ -50,9 +50,60 @@ class AccountTest {
             val size = headers.first { it.startsWith("content-length:", true) }.substringAfter(':').trim().toInt()
             val body = CharArray(size) { reader.read().toChar() }.concatToString()
             assertTrue(body.contains(expected))
-            val status = if (reply == null) "401 Unauthorized" else "200 OK"
+            val status = when {
+                reply == null -> "401 Unauthorized"
+                action == "register" -> "201 Created"
+                else -> "200 OK"
+            }
             socket.getOutputStream().write(("HTTP/1.1 $status\r\nContent-Length: ${reply.orEmpty().length}\r\n" +
                 "Connection: close\r\n\r\n${reply.orEmpty()}").toByteArray())
+        }
+    }
+
+    @Test fun expiredLoginAndRegistrationKeepTheSelectedAccountAndItsCredentials() = runBlocking {
+        val a = Profile(user(), "a@example.com")
+        val b = Profile(user(), "b@example.com")
+        val server = ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
+        val api = AccountApi("http://127.0.0.1:${server.localPort}")
+        val accounts = AccountStore(app, api.origin)
+        fun expired(profile: Profile) = """{"userId":"${profile.id}","accessToken":"expired","expiresAt":1,"refreshToken":"new-secret"}"""
+        try {
+            accounts.select(a, "original-secret")
+            val replies = async(Dispatchers.IO) {
+                server.respond("refresh", "original-secret")
+                server.respond("login", a.email, expired(a))
+                server.respond("register", b.email, expired(b))
+            }
+            withContext(Dispatchers.Main) {
+                val owner = ViewModelStore()
+                val factory = viewModelFactory { initializer { AccountModel(app, api) } }
+                val model = ViewModelProvider(owner, factory)[AccountModel::class.java]
+                try {
+                    val original = model.active
+                    withTimeout(10000) {
+                        while (original.library.busy || !original.status.contains("重新登录")) delay(10)
+                    }
+                    for (profile in listOf(a, b)) {
+                        model.login(profile.email, "password", register = profile == b)
+                        withTimeout(10000) { while (model.busy) delay(10) }
+                        assertEquals("访问令牌已过期，请检查系统时间", model.error)
+                        assertSame(original, model.active)
+                    }
+                } finally {
+                    owner.clear()
+                    model.active.close().join()
+                }
+            }
+            replies.await()
+            assertEquals(a, accounts.selected)
+            assertEquals("original-secret", accounts.secret(a.id))
+            assertNull(accounts.secret(b.id))
+        } finally {
+            server.close()
+            accounts.logout(a.id)
+            accounts.logout(b.id)
+            remove(a.id)
+            remove(b.id)
         }
     }
 

@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 const users = {
   'a@example.org': '01946770-c000-7000-8000-000000000001',
   'b@example.org': '01946770-c000-7000-8000-000000000002',
+  '用户@example.org': '01946770-c000-7000-8000-000000000003',
 }
 async function service(context: BrowserContext) {
   const state = {
@@ -187,6 +188,62 @@ test('a late renewal cannot change the newly opened workspace', async ({ page, c
   release.resolve()
   await blank(page, '属于 B')
   await expect(menu(page)).toContainText('已登录')
+})
+
+test('registration and sign-in accept the same Unicode email as the server', async ({
+  page,
+  context,
+}) => {
+  await service(context)
+  await page.goto('/')
+  const email = '用户@example.org'
+  await signIn(page, email)
+  await expect(menu(page)).toContainText(email)
+  await blank(page, '原账号笔记')
+  await menu(page).click()
+  await page.getByText('退出登录').click()
+  await expect(menu(page)).toContainText('本地工作区')
+  await signIn(page, email, false)
+  await expect(menu(page)).toContainText('已登录')
+  await expect(page.locator('nav button')).toContainText('原账号笔记')
+})
+
+test('an expired sign-in or registration grant leaves the selected workspace intact', async ({
+  page,
+  context,
+}) => {
+  const auth = await service(context)
+  await page.goto('/')
+  await signIn(page, 'a@example.org')
+  await expect(menu(page)).toContainText('已登录')
+  await blank(page, 'A 的本地笔记')
+  const other = await context.newPage()
+  await other.goto('/')
+  await expect(menu(other)).toContainText('已登录')
+  for (const action of ['login', 'register']) {
+    await page.route(`**/auth/${action}`, (route) => {
+      // The browser has already applied Set-Cookie when the client reads expiresAt.
+      auth.user = users['b@example.org']
+      return route.fulfill({
+        status: action === 'login' ? 200 : 201,
+        json: { userId: auth.user, accessToken: 'expired', expiresAt: 1 },
+      })
+    })
+    await signIn(page, 'b@example.org', action === 'register')
+    await expect(page.getByRole('alert')).toContainText('访问令牌已过期，请检查系统时间')
+    await page.getByRole('button', { name: '取消', exact: true }).click()
+    for (const tab of [page, other]) {
+      await expect(menu(tab)).toContainText('a@example.org')
+      await expect(menu(tab)).toContainText('账号已变化，请重新登录')
+      await expect(tab.locator('nav button')).toContainText('A 的本地笔记')
+    }
+  }
+  auth.offline = true
+  await page.reload()
+  await expect(menu(page)).toContainText('离线')
+  await expect(page.locator('nav button')).toContainText('A 的本地笔记')
+  await menu(page).click()
+  await expect(page.getByRole('button', { name: 'b@example.org' })).toHaveCount(0)
 })
 
 test('sign-in and registration explain temporary failures without switching workspaces', async ({

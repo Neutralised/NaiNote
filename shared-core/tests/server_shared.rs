@@ -759,3 +759,43 @@ fn export_outline_preserves_visible_order_and_groups_only_surviving_descendants(
     );
     Ok(())
 }
+
+#[test]
+fn export_appearances_select_states_and_place_rotated_forms() -> Result<()> {
+    use shared_core::appearance::{Placement, page_appearances};
+    let sample = include_bytes!("../../docs/assets/pdf_reference.pdf");
+    let pages = page_appearances(sample.to_vec(), [0, 1])?;
+    assert!(pages[&0].paints.is_empty() && !pages[&0].missing);
+    assert_eq!(
+        pages[&1].paints.iter().map(|p| p.id).collect::<Vec<_>>(),
+        [(10, 0), (12, 0)]
+    );
+    assert!(pages[&1].missing);
+    let fixture = |state: &str| {
+        assemble_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots 4 0 R >>".into(),
+        format!("[<< /Subtype /Widget /AS /{state} /Rect [45 37 5 7] /AP << /N 5 0 R >> >>
+            << /Subtype /Widget /Rect [0 0 0 10] /AP << /N 6 0 R >> >>
+            << /Subtype /Link >> << /Subtype /Popup >> << /F 1 >> << /F 2 >> << /F 32 >>]"),
+        "<< /Yes 6 0 R /Off 7 0 R >>".into(),
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 10 20] /Matrix [0 1 -1 0 0 0] /Length 3 >>\nstream\nq Q\nendstream".into(),
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 0 0] /Length 0 >>\nstream\n\nendstream".into(),
+    ], "")
+    };
+    let checked = page_appearances(fixture("Yes"), [0])?;
+    assert_eq!(
+        checked[&0].paints,
+        [Placement {
+            id: (6, 0),
+            transform: [2., 0., 0., 3., 45., 7.]
+        }]
+    );
+    assert!(!checked[&0].missing);
+    let off = page_appearances(fixture("Off"), [0])?;
+    assert!(off[&0].paints.is_empty() && !off[&0].missing);
+    let unknown = page_appearances(fixture("Unknown"), [0])?;
+    assert!(unknown[&0].paints.is_empty() && unknown[&0].missing);
+    Ok(())
+}

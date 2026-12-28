@@ -36,6 +36,8 @@ pub struct Block {
     pub continuation: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ink: Vec<Trace>,
+    #[serde(skip)]
+    pub ink_layout: Option<(f64, crate::Paper)>,
 }
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Trace {
@@ -335,6 +337,7 @@ impl Projected {
                 continuation: None,
                 spans: vec![],
                 ink: vec![],
+                ink_layout: None,
             },
             marker: pos,
             ranges: vec![],
@@ -447,6 +450,10 @@ fn project(unit: &LoroMap, include_ink: bool) -> Result<Vec<Projected>> {
                             b.style = json!({"source":fields["source"].to_json_value(),"widthRatio":fields["widthRatio"].to_json_value()});
                         }
                         "inkBlock" => {
+                            b.ink_layout = Some((
+                                schema::number(&fields["height"])?,
+                                crate::Paper::parse(&fields["template"])?,
+                            ));
                             if include_ink {
                                 b.ink = schema::block_strokes(&m)?
                                     .into_iter()

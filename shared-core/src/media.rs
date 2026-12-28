@@ -370,23 +370,7 @@ pub fn inspect_pdf(hash: AssetHash, bytes: &[u8]) -> Result<Vec<PdfSource>> {
 /// zero-area `MediaBox`/`CropBox`, strict `0/90/180/270` `Rotate`, positive `UserUnit`,
 /// cycle-free `/Pages` tree, and rejection of password-locked encrypted PDFs).
 pub fn inspect_pdf_data(hash: AssetHash, data: impl Into<PdfData>) -> Result<Vec<PdfSource>> {
-    let pdf_data: PdfData = data.into();
-    let total_size = pdf_data.as_ref().len() as u64;
-    if total_size == 0 {
-        return Err(Error::Invalid("empty PDF"));
-    }
-    if total_size > MAX_PDF_BYTES {
-        return Err(Error::FileTooLarge {
-            size: total_size,
-            limit: MAX_PDF_BYTES,
-        });
-    }
-
-    let pdf = Pdf::new(pdf_data).map_err(|err| match err {
-        LoadPdfError::Decryption(_) => Error::Invalid("encrypted PDF"),
-        LoadPdfError::Invalid => Error::Invalid("PDF syntax"),
-    })?;
-
+    let pdf = open_pdf(data.into())?;
     let xref = pdf.xref();
     let root_id = xref.root_id();
     let catalog = xref
@@ -575,4 +559,22 @@ fn parse_optional_user_unit(dict: &Dict<'_>) -> Result<Option<f64>> {
         return Err(Error::Invalid("PDF /UserUnit must be positive"));
     }
     Ok(Some(unit))
+}
+
+pub(crate) fn open_pdf(pdf_data: PdfData) -> Result<Pdf> {
+    let total_size = pdf_data.as_ref().len() as u64;
+    if total_size == 0 {
+        return Err(Error::Invalid("empty PDF"));
+    }
+    if total_size > MAX_PDF_BYTES {
+        return Err(Error::FileTooLarge {
+            size: total_size,
+            limit: MAX_PDF_BYTES,
+        });
+    }
+
+    Pdf::new(pdf_data).map_err(|err| match err {
+        LoadPdfError::Decryption(_) => Error::Invalid("encrypted PDF"),
+        LoadPdfError::Invalid => Error::Invalid("PDF syntax"),
+    })
 }

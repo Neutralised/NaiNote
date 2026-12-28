@@ -370,7 +370,7 @@ pub enum Pattern {
     Cornell,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Paper {
     pub pattern: Pattern,
     pub paper_color: u32,
@@ -380,7 +380,7 @@ pub struct Paper {
 }
 
 impl Paper {
-    fn parse(template: &LoroValue) -> Result<Self> {
+    pub(crate) fn parse(template: &LoroValue) -> Result<Self> {
         exact_fields(
             template,
             &["pattern", "paperColor", "lineColor", "spacing", "topMargin"],

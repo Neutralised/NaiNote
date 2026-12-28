@@ -1,6 +1,4 @@
-use server::service::exports::drawing::{
-    Annotation, Appearance, Command, Frame, appearance, draw, quadratic,
-};
+use shared_core::drawing::{Command, Frame, draw, draw_block, quadratic};
 use shared_core::{
     ExportUnit, InkPoint, NoteDoc, PageKind, Pattern, PdfSource, Pen, Points, Rotation,
 };
@@ -107,9 +105,28 @@ fn rotated_paper_and_pdf_share_the_same_clip_and_ink() {
             Pattern::Blank => assert!(tiles.is_empty()),
             Pattern::Cornell => {
                 assert_eq!(tiles, [Pattern::Lined]);
+                let bottom = 0.75 * 0.8;
+                let summary = Command::Rule {
+                    from: [0., bottom],
+                    to: [1., bottom],
+                    color: paper.line_color,
+                };
+                assert!(cmds.contains(&summary));
                 assert!(
-                    matches!(cmds[3],Command::Rule{from,to,..} if from==to && from[1]==0.75*0.8)
+                    !cmds
+                        .iter()
+                        .any(|c| matches!(c,Command::Rule{from,to,..} if from==to))
                 );
+                let mut standard = vec![];
+                draw(&sheet, Some(shared_core::Paper { pattern, ..paper }), |c| {
+                    standard.push(c)
+                });
+                assert!(standard.contains(&summary));
+                assert!(standard.contains(&Command::Rule {
+                    from: [0.25, 0.08],
+                    to: [0.25, bottom],
+                    color: paper.line_color
+                }));
             }
             _ => assert_eq!(tiles, [pattern]),
         }
@@ -158,32 +175,50 @@ fn rotated_paper_and_pdf_share_the_same_clip_and_ink() {
 }
 
 #[test]
-fn static_appearances_are_painted_once_and_missing_visible_ones_are_reported() {
-    assert_eq!(
-        appearance(Annotation::Other, 4, Some("42"), false),
-        Appearance::Paint("42")
-    );
-    assert_eq!(
-        appearance(Annotation::Other, 4, Some("42"), true),
-        Appearance::Skip
-    );
-    for kind in [Annotation::Link, Annotation::Popup] {
-        assert_eq!(appearance::<()>(kind, 0, None, false), Appearance::Skip);
-        assert_eq!(
-            appearance(kind, 0, Some("saved"), false),
-            Appearance::Paint("saved")
-        );
+fn ink_block_uses_the_page_template_and_path_without_changing_source_style() {
+    use shared_core::{
+        WireVersion,
+        markdown::{Edit, EmbedContent},
+    };
+    let mut doc = NoteDoc::from_markdown("A".into()).unwrap();
+    let id = doc.replica().markdown().unwrap()[0].id;
+    for op in [
+        Edit::Embed {
+            id,
+            block: 0,
+            offset: 1,
+            content: EmbedContent::InkBlock,
+        },
+        Edit::Draw {
+            id,
+            block: 1,
+            samples: vec![[0.25, 0.15, 0.5], [0.5, 0.2, 0.5]],
+            color: 0x80776655,
+            width: 0.01,
+        },
+    ] {
+        doc.edit_markdown(&WireVersion::from_vv(&doc.version()).unwrap(), op)
+            .unwrap();
     }
-    for flags in [1, 2, 32] {
-        assert_eq!(
-            appearance::<()>(Annotation::Other, flags, None, false),
-            Appearance::Skip
-        )
-    }
+    let section = doc.replica().markdown().unwrap().remove(0);
+    let block = &section.blocks[1];
+    let (height, paper) = block.ink_layout.unwrap();
+    let json = serde_json::to_value(block).unwrap();
+    assert!(json.get("ink_layout").is_none());
+    assert_eq!(json["style"]["height"], height);
+    assert_eq!(json["style"]["template"]["paperColor"], paper.paper_color);
+    assert_eq!(Frame::block_svg(height).size(), [1000., 500.]);
     assert_eq!(
-        appearance::<()>(Annotation::Other, 0, None, true),
-        Appearance::WarnMissing
+        Frame::block_pdf(height, 600.).map([0.25, 0.15]),
+        [150., 210.]
     );
+    let mut cmds = vec![];
+    draw_block(block, |c| cmds.push(c));
+    assert_eq!(cmds[0], Command::Clip { width: 1., height });
+    assert_eq!(cmds[1], Command::Background(paper.paper_color));
+    assert_eq!(cmds[2], Command::BeginInk(0x80776655));
+    assert!(cmds.iter().any(|c| matches!(c, Command::Cubic(..))));
+    assert!(cmds.ends_with(&[Command::Fill, Command::Restore]));
 }
 
 #[test]
@@ -222,9 +257,22 @@ fn straight_ink_collapses_but_pressure_peaks_and_reversals_survive() {
         pressure: 1.,
         ..line[5000]
     };
-    for samples in [[a, b, a], [a, peak, b]] {
-        assert!(commands(&page_for(&samples)).len() > expected.len());
-    }
+    let reversal = page_for(&[a, b, a]);
+    let reversed = commands(&reversal);
+    assert!(
+        reversed
+            .iter()
+            .any(|c| matches!(c, Command::Move([x,_]) if *x>0.99))
+    );
+    assert!(
+        reversed
+            .iter()
+            .any(|c| matches!(c, Command::Line([x,_]) if *x<0.01))
+    );
+    let raised = page_for(&[a, peak, b]);
+    let at_peak = |c: &Command<'_>| matches!(c, Command::Line([x,y]) | Command::Move([x,y]) if (x-0.5).abs()<0.001 && (y-0.4).abs()>0.009);
+    assert!(!expected.iter().any(at_peak));
+    assert!(commands(&raised).iter().any(at_peak));
     for samples in [[line[5000], peak], [peak, line[5000]]] {
         assert_eq!(commands(&page_for(&samples)), commands(&page_for(&[peak])));
     }

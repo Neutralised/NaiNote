@@ -156,6 +156,5 @@ pub(crate) async fn download(
     })
 }
 
-pub mod drawing;
 mod worker;
 pub use worker::{Exporter, FrozenNote, RenderError, run_export_once, run_export_worker};

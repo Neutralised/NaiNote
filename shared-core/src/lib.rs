@@ -17,7 +17,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod appearance;
 mod document;
+pub mod drawing;
 mod history;
 mod ink;
 pub mod layout;

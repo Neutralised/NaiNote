@@ -1,6 +1,6 @@
 //! Format-independent drawing in intrinsic page widths. A sink installs the
 //! supplied page transform and clip once, then paints in command order.
-use shared_core::{Page, PageKind, Paper, Pattern, PdfSource, Rotation};
+use crate::{Page, PageKind, Paper, Pattern, PdfSource, Rotation};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 pub type Point = [f64; 2];
@@ -35,6 +35,22 @@ impl Frame {
         let mut frame = Self::new(page, false);
         frame.scale = 1000. / frame.size()[0];
         frame
+    }
+    pub fn block_pdf(height: f64, width: f64) -> Self {
+        Self {
+            height,
+            rotation: Rotation::Deg0,
+            scale: width,
+            flip_y: true,
+        }
+    }
+    pub fn block_svg(height: f64) -> Self {
+        Self {
+            height,
+            rotation: Rotation::Deg0,
+            scale: 1000.,
+            flip_y: false,
+        }
     }
     fn new(page: &Page, flip_y: bool) -> Self {
         Self {
@@ -77,39 +93,6 @@ fn source_width(src: &PdfSource) -> f64 {
     }
 }
 
-/// Both annotations and widget controls use the normal appearance selected by
-/// /AS (or a single /AP/N stream). Never synthesize an icon for a missing stream.
-#[derive(Debug, PartialEq)]
-pub enum Appearance<T> {
-    Skip,
-    Paint(T),
-    WarnMissing,
-}
-#[derive(Clone, Copy)]
-pub enum Annotation {
-    Link,
-    Popup,
-    Other,
-}
-
-pub fn appearance<T>(
-    kind: Annotation,
-    flags: u32,
-    normal: Option<T>,
-    already_painted: bool,
-) -> Appearance<T> {
-    const INVISIBLE_OR_HIDDEN_OR_NO_VIEW: u32 = 1 | 2 | 32;
-    if flags & INVISIBLE_OR_HIDDEN_OR_NO_VIEW != 0 {
-        return Appearance::Skip;
-    }
-    match normal {
-        None if matches!(kind, Annotation::Link | Annotation::Popup) => Appearance::Skip,
-        None => Appearance::WarnMissing,
-        Some(_) if already_painted => Appearance::Skip,
-        Some(stream) => Appearance::Paint(stream),
-    }
-}
-
 #[derive(Debug, PartialEq)]
 pub enum Command<'a> {
     Clip {
@@ -149,36 +132,7 @@ pub fn draw<'a>(page: &'a Page, paper: Option<Paper>, mut emit: impl FnMut(Comma
     match &page.kind {
         PageKind::Pdf(src) => emit(Original(src)),
         PageKind::Canvas(_) => {
-            if let Some(p) = paper {
-                emit(Background(p.paper_color));
-                let color = p.line_color;
-                if p.pattern != Pattern::Blank {
-                    let pattern = if p.pattern == Pattern::Cornell {
-                        Pattern::Lined
-                    } else {
-                        p.pattern
-                    };
-                    emit(Tile {
-                        pattern,
-                        color,
-                        step: [p.spacing; 2],
-                        origin: [0., p.top_margin],
-                    });
-                    if p.pattern == Pattern::Cornell {
-                        let bottom = height * 0.8;
-                        emit(Rule {
-                            from: [0.25, p.top_margin.min(bottom)],
-                            to: [0.25, bottom],
-                            color,
-                        });
-                        emit(Rule {
-                            from: [0., bottom],
-                            to: [1., bottom],
-                            color,
-                        });
-                    }
-                }
-            }
+            background(height, paper, &mut emit);
         }
     }
     for stroke in page.visible_strokes() {
@@ -189,6 +143,59 @@ pub fn draw<'a>(page: &'a Page, paper: Option<Paper>, mut emit: impl FnMut(Comma
         emit(Fill);
     }
     emit(Restore);
+}
+
+pub fn draw_block<'a>(block: &crate::markdown::Block, mut emit: impl FnMut(Command<'a>)) {
+    let Some((height, paper)) = block.ink_layout else {
+        return;
+    };
+    use Command::*;
+    emit(Clip { width: 1., height });
+    background(height, Some(paper), &mut emit);
+    for trace in &block.ink {
+        emit(BeginInk(trace.color));
+        for path in &trace.paths {
+            draw_path(path, &mut emit);
+        }
+        emit(Fill);
+    }
+    emit(Restore);
+}
+
+fn background<'a>(height: f64, paper: Option<Paper>, emit: &mut impl FnMut(Command<'a>)) {
+    use Command::*;
+    if let Some(p) = paper {
+        emit(Background(p.paper_color));
+        let color = p.line_color;
+        if p.pattern != Pattern::Blank {
+            let pattern = if p.pattern == Pattern::Cornell {
+                Pattern::Lined
+            } else {
+                p.pattern
+            };
+            emit(Tile {
+                pattern,
+                color,
+                step: [p.spacing; 2],
+                origin: [0., p.top_margin],
+            });
+            if p.pattern == Pattern::Cornell {
+                let bottom = height * 0.8;
+                if p.top_margin < bottom {
+                    emit(Rule {
+                        from: [0.25, p.top_margin],
+                        to: [0.25, bottom],
+                        color,
+                    });
+                }
+                emit(Rule {
+                    from: [0., bottom],
+                    to: [1., bottom],
+                    color,
+                });
+            }
+        }
+    }
 }
 
 /// Removing an intermediate tip preserves the convex hull only when it is

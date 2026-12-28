@@ -10,6 +10,7 @@ import app.nainote.core.Paper
 import app.nainote.core.WorkspaceSession
 import app.nainote.core.validNoteTitle
 import app.nainote.core.versionAtMost
+import app.nainote.data.account.AuthorizationRequired
 import app.nainote.data.account.ReplicaApi
 import app.nainote.data.account.SyncError
 import app.nainote.data.pdf.MAX_PDF_BYTES
@@ -173,6 +174,7 @@ class NoteLibrary private constructor(
                 }
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
+                if (e is AuthorizationRequired) throw e
                 failure = e // Continue with the other creators, retry failed bodies on the next round.
             }
         }
@@ -194,7 +196,8 @@ class NoteLibrary private constructor(
             val pdf = view.pages.mapNotNull { it.paper as? Paper.Pdf }
             val asset = pdf.firstOrNull()?.let { page ->
                 check(pdf.all { it.hash == page.hash }) { "暂不支持多份 PDF" }
-                PdfAsset(page.hash, 0, pdf.size)
+                // Referenced sheets can be a subset of the original. Only PDFium can supply its page count.
+                PdfAsset(page.hash, 0, 0)
             }
             val count = view.pages.count { !it.creationUndone && it.hiddenBy.isEmpty() }
             db.directory(false) { session, journal ->
@@ -210,23 +213,27 @@ class NoteLibrary private constructor(
 
     internal suspend fun localNotes() = NoteLibrary(app).use { local -> local.list().filterNot { it.trashed } }
 
-    internal suspend fun copyLocal(id: String) = NoteLibrary(app).use { copyFrom(it, id) }
+    internal suspend fun copyLocal(ids: Set<String>) = NoteLibrary(app).use { copyFrom(it, ids) }
 
-    internal suspend fun copyFrom(source: NoteLibrary, id: String) = access { db ->
+    internal suspend fun copyFrom(source: NoteLibrary, ids: Set<String>) = access { db ->
         check(source.files == app.filesDir && files != source.files)
         source.access { from ->
-            val entry = checkNotNull(from.entry(id)?.takeIf { it.cached && !it.trashed }) { "本地笔记不存在" }
-            val asset = from.journal().asset(id)
-            val local = LocalNote(from, id, asset)
-            val copy = local.open { error("本地笔记快照缺失") }.use { it.duplicate() }
-            copy.use { note ->
-                val target = note.writerState().docId
-                for (hash in note.referencedAssets()) {
-                    val path = if (asset?.hash == hash) "$hash.pdf" else hash
-                    copyFile(File(from.files, path), File(files, path), hash)
-                    copyFile(File(from.files, "layouts/$id/$hash.pdf"), File(files, "layouts/$target/$hash.pdf"), hash)
+            val entries = from.entries().filter { it.cached && !it.trashed }.associateBy { it.docId }
+            for (id in ids) {
+                currentCoroutineContext().ensureActive()
+                val entry = checkNotNull(entries[id]) { "本地笔记不存在" }
+                val asset = from.journal().asset(id)
+                val local = LocalNote(from, id, asset)
+                val copy = local.open { error("本地笔记快照缺失") }.use { it.duplicate() }
+                copy.use { note ->
+                    val target = note.writerState().docId
+                    for (hash in note.referencedAssets()) {
+                        val path = if (asset?.hash == hash) "$hash.pdf" else hash
+                        copyFile(File(from.files, path), File(files, path), hash)
+                        copyFile(File(from.files, "layouts/$id/$hash.pdf"), File(files, "layouts/$target/$hash.pdf"), hash)
+                    }
+                    save(db, note, entry.name, entry.pages, asset)
                 }
-                save(db, note, entry.name, entry.pages, asset)
             }
         }
     }
@@ -367,7 +374,7 @@ class NoteLibrary private constructor(
         return File(files, "$hash.pdf")
     }
 
-    private fun PdfAsset.available(): File? = path().takeIf { it.isFile && (length == 0L || it.length() == length) }
+    private fun PdfAsset.available(): File? = path().takeIf { length > 0 && it.isFile && it.length() == length }
 
     private suspend fun asset(id: String) = access { checkNotNull(it.journal().asset(id)) { "找不到 PDF 原件记录" } }
 
@@ -379,16 +386,19 @@ class NoteLibrary private constructor(
     }
 
     /** Restore only the immutable resource shared by notes. Never edit a replica or its history. */
-    suspend fun restorePdf(id: String, uri: Uri): File = withContext(Dispatchers.IO) {
-        val asset = asset(id)
+    suspend fun restorePdf(id: String, uri: Uri): File = access { db ->
+        val asset = checkNotNull(db.journal().asset(id)) { "找不到 PDF 原件记录" }
         val target = asset.path()
         stagePdf(uri) { temp, hash ->
             require(hash == asset.hash) { "所选文件与 PDF 原件的 SHA-256 不一致" }
-            check(asset.length == 0L || temp.length() == asset.length) { "PDF 原件记录大小异常" }
+            val length = temp.length()
+            check(asset.length == 0L || length == asset.length) { "PDF 原件记录大小异常" }
+            val pages = if (asset.length == 0L) temp.withPdf { it.count } else asset.pageCount
             val context = currentCoroutineContext()
             synchronized(publication) {
                 context.ensureActive()
                 Files.move(temp.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+                db.journal().completeAsset(hash, length, pages)
             }
             target
         }

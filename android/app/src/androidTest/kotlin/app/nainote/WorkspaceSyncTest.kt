@@ -10,7 +10,9 @@ import app.nainote.core.versionAtMost
 import app.nainote.data.account.AccountApi
 import app.nainote.data.account.ReplicaApi
 import app.nainote.data.account.SyncError
+import app.nainote.data.core.ReaderSession
 import app.nainote.data.local.NoteLibrary
+import app.nainote.feature.reader.MarkdownSection
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
@@ -73,7 +75,7 @@ class WorkspaceSyncTest {
                 source.create("保留在本地")
                 val item = source.importPdf(Uri.fromFile(pdf))
                 NoteLibrary(context, user).use { target ->
-                    target.copyFrom(source, item.docId)
+                    target.copyFrom(source, setOf(item.docId))
                     val copy = target.list().single()
                     assertNotEquals(item.docId, copy.docId)
                     assertEquals(item.name, copy.name)
@@ -91,6 +93,69 @@ class WorkspaceSyncTest {
         }
     }
 
+    @Test fun restoredDownloadRejectsATruncatedOriginalOnOpen() = runBlocking {
+        val user = UUID.randomUUID()
+        val pdf = File.createTempFile("download", ".pdf", context.cacheDir)
+        try {
+            context.assets.open("reader.pdf").use { input -> pdf.outputStream().use { input.copyTo(it) } }
+            val uri = Uri.fromFile(pdf)
+            Server().use { server ->
+                val id = NoteLibrary(context, a).use { source ->
+                    val item = source.importPdf(uri)
+                    source.synchronize(server)
+                    item.docId
+                }
+                NoteLibrary(context, user).use { device ->
+                    device.synchronize(server)
+                    device.ensureCached(id, server)
+                    val file = device.restorePdf(id, uri)
+                    assertEquals(file, device.verifyPdf(id))
+                    file.writeBytes(byteArrayOf(1))
+                }
+                NoteLibrary(context, user).use { device ->
+                    val opened = device.open(id) { false }
+                    try { assertNull(opened.file) } finally { opened.release() }
+                }
+            }
+        } finally {
+            pdf.delete()
+            context.deleteDatabase(a)
+            context.deleteDatabase("account-$user.db")
+            File(context.filesDir, "accounts/$user").deleteRecursively()
+        }
+    }
+
+    @Test fun downloadedPageCountMatchesTheEditorWithAPaginatedChapter() = runBlocking {
+        try {
+            Server().use { server ->
+                val id = NoteSession.fromMarkdown("# 标题").use { note ->
+                    val section = org.json.JSONArray(note.markdown()).getJSONObject(0)
+                    val publish = org.json.JSONObject().put("op", "publish").put("id", section.getString("id"))
+                        .put("sourceHash", section.getString("sourceHash")).put("hash", "ab".repeat(32)).put("count", 2)
+                    note.editMarkdown(note.version(), publish.toString())
+                    val id = note.writerState().docId
+                    server.directory.addNote(id, "章节")
+                    server.notes[id] = note.snapshot()
+                    id
+                }
+                NoteLibrary(context, b).use { device ->
+                    device.synchronize(server)
+                    device.ensureCached(id, server)
+                    val entry = device.list().single()
+                    val opened = device.open(id) { false }
+                    try {
+                        val reader = ReaderSession()
+                        reader.run(opened.local) { view ->
+                            assertEquals(2, (view.visible.single() as MarkdownSection).sheets.size)
+                            assertEquals(view.sheets.size, entry.pages)
+                            reader.close()
+                        }
+                    } finally { opened.release() }
+                }
+            }
+        } finally { context.deleteDatabase(b) }
+    }
+
     @Test fun offlineRestartAndLostAcknowledgement() = runBlocking {
         Server().use { exercise(it) }
     }
@@ -100,7 +165,7 @@ class WorkspaceSyncTest {
         assumeTrue(origin != null)
         AccountApi(checkNotNull(origin)).use { api ->
             val grant = api.login("${UUID.randomUUID()}@example.org", "test password", true).grant
-            exercise(api.replicas(grant.accessToken))
+            exercise(api.replicas(grant) { _, _ -> null })
         }
     }
 

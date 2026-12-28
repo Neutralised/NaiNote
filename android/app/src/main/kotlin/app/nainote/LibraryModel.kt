@@ -98,9 +98,7 @@ class LibraryModel(private val library: NoteLibrary) {
     fun copyLocal(ids: Set<String>) {
         operation {
             try {
-                for (id in ids) {
-                    library.copyLocal(id)
-                }
+                library.copyLocal(ids)
             } finally {
                 candidates = null
                 entries = library.list()

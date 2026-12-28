@@ -80,6 +80,8 @@ internal interface Journal {
     @Insert fun create(checkpoint: Checkpoint, head: Head)
     @Insert fun reference(ref: PdfRef)
     @Insert(onConflict = OnConflictStrategy.IGNORE) fun register(asset: PdfAsset)
+    @Query("UPDATE assets SET length = :length, pageCount = :pages WHERE hash = :hash AND length = 0")
+    fun completeAsset(hash: String, length: Long, pages: Int)
     @Insert fun append(record: UpdateRecord)
     @Update fun advance(head: Head): Int
 }
@@ -175,6 +177,7 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
         db.runInTransaction {
             if (asset != null) {
                 journal.register(asset)
+                if (asset.length > 0) journal.completeAsset(asset.hash, asset.length, asset.pageCount)
                 journal.reference(PdfRef(id, asset.hash))
             }
             journal.create(initial, first)

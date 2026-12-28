@@ -2,13 +2,13 @@
 use crate::{Error, Result, media::open_pdf};
 use hayro_syntax::{
     PdfData,
-    object::{Array, Dict, Name, Object, Stream},
+    object::{Array, Dict, Name, Object, ObjectIdentifier, Stream},
 };
 use std::collections::BTreeMap;
 
 #[derive(Debug, PartialEq)]
 pub struct Placement {
-    pub id: (u32, u16),
+    pub id: ObjectIdentifier,
     /// Outer transform only. Invoking the Form XObject applies its own Matrix.
     pub transform: [f64; 6],
 }
@@ -117,8 +117,5 @@ fn placement(annot: &Dict<'_>) -> Option<Option<Placement>> {
     if !transform.iter().all(|n| n.is_finite()) || sx == 0. || sy == 0. {
         return None;
     }
-    Some(Some(Placement {
-        id: (id.obj_number, id.gen_number.try_into().ok()?),
-        transform,
-    }))
+    Some(Some(Placement { id, transform }))
 }

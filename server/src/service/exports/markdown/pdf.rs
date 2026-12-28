@@ -1,0 +1,164 @@
+//! Flatten saved normal appearances before rasterizing. PDFium must not add
+//! annotations or synthesize a second copy of a form field on top of this page.
+use super::{Result, error};
+use crate::service::exports::RenderError;
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
+use memmap2::Mmap;
+use pdfium_render::prelude::*;
+use shared_core::appearance::{Placement, page_appearances};
+use shared_core::{Page, PageKind};
+use std::{
+    collections::HashSet,
+    io::{BufWriter, Seek},
+    sync::{Arc, Mutex, Weak},
+};
+
+fn resources(doc: &Document, mut id: ObjectId) -> lopdf::Result<Dictionary> {
+    let mut seen = HashSet::new();
+    loop {
+        if !seen.insert(id) {
+            return Err(lopdf::Error::ReferenceCycle(id));
+        }
+        let page = doc.get_dictionary(id)?;
+        if page.has(b"Resources") {
+            return page.get_deref(b"Resources", doc)?.as_dict().cloned();
+        }
+        let Ok(parent) = page.get(b"Parent") else {
+            return Ok(Dictionary::new());
+        };
+        id = parent.as_reference()?;
+    }
+}
+fn flatten(doc: &mut Document, id: ObjectId, paints: &[Placement]) -> lopdf::Result<()> {
+    if !paints.is_empty() {
+        let mut res = resources(doc, id)?;
+        let mut xobjects = if res.has(b"XObject") {
+            res.get_deref(b"XObject", doc)?.as_dict()?.clone()
+        } else {
+            Dictionary::new()
+        };
+        let mut commands = String::from("\nQ\n");
+        let mut n = 0;
+        for Placement {
+            id: form,
+            transform: [a, _, _, d, e, f],
+        } in paints
+        {
+            while xobjects.has(format!("NaiNote{n}").as_bytes()) {
+                n += 1;
+            }
+            xobjects.set(format!("NaiNote{n}"), *form);
+            commands.push_str(&format!("q {a} 0 0 {d} {e} {f} cm /NaiNote{n} Do Q\n"));
+            n += 1;
+        }
+        res.set("XObject", xobjects);
+        let mut contents = doc.get_page_contents(id);
+        contents.insert(
+            0,
+            doc.add_object(Stream::new(Dictionary::new(), b"q\n".to_vec())),
+        );
+        contents.push(doc.add_object(Stream::new(Dictionary::new(), commands.into_bytes())));
+        let page = doc.get_object_mut(id)?.as_dict_mut()?;
+        page.set(
+            "Contents",
+            contents
+                .into_iter()
+                .map(Object::Reference)
+                .collect::<Vec<_>>(),
+        );
+        page.set("Resources", res);
+    }
+    doc.get_object_mut(id)?.as_dict_mut()?.remove(b"Annots");
+    Ok(())
+}
+
+// PDFium init/destroy are process-wide, including during cancelled exports.
+static PDFIUM: Mutex<()> = Mutex::new(());
+pub(super) fn render(
+    bytes: Arc<Mmap>,
+    pages: &[Page],
+    lease: Weak<()>,
+    mut emit: impl FnMut(&Page, &[u8], bool) -> Result<()>,
+) -> Result<()> {
+    let indices = pages.iter().filter_map(|page| match &page.kind {
+        PageKind::Pdf(src) => Some(src.page_index),
+        _ => None,
+    });
+    let appearances = page_appearances(bytes.clone(), indices).map_err(error)?;
+    // With automatic annotation and widget drawing disabled, pages without
+    // saved appearances can use the original mapping directly.
+    let flattened = if appearances.values().any(|page| !page.paints.is_empty()) {
+        let mut doc = Document::load_mem(&bytes).map_err(error)?;
+        let ids = doc.get_pages();
+        for (&index, page) in &appearances {
+            if page.paints.is_empty() {
+                continue;
+            }
+            let id = *ids.get(&(index + 1)).ok_or(RenderError::InvalidOriginal)?;
+            flatten(&mut doc, id, &page.paints).map_err(error)?;
+        }
+        let mut file = tempfile::tempfile()?;
+        let mut writer = BufWriter::new(&mut file);
+        doc.save_to(&mut writer)?;
+        writer.rewind()?;
+        drop(writer);
+        Some(file)
+    } else {
+        None
+    };
+    let _guard = PDFIUM.lock().map_err(error)?;
+    let bindings = match std::env::var_os("PDFIUM_LIBRARY_PATH") {
+        Some(path) => Pdfium::bind_to_library(path),
+        None => Pdfium::bind_to_system_library(),
+    }
+    .map_err(error)?;
+    let pdfium = Pdfium::new(bindings);
+    let pdf = match flattened {
+        Some(file) => pdfium.load_pdf_from_reader(file, None),
+        None => pdfium.load_pdf_from_byte_slice(&bytes, None),
+    }
+    .map_err(error)?;
+    for page in pages {
+        if lease.upgrade().is_none() {
+            return Err(error("export cancelled"));
+        }
+        let PageKind::Pdf(src) = &page.kind else {
+            return Err(RenderError::InvalidOriginal);
+        };
+        let mut original = pdf
+            .pages()
+            .get(src.page_index.try_into().map_err(error)?)
+            .map_err(error)?;
+        use PdfPageRenderRotation::*;
+        original.set_rotation(
+            match (src.rotation as u16 + page.extra_rotation as u16) % 360 {
+                90 => Degrees90,
+                180 => Degrees180,
+                270 => Degrees270,
+                _ => None,
+            },
+        );
+        let longest = original.width().value.max(original.height().value);
+        if !longest.is_finite() || longest <= 0. {
+            return Err(RenderError::InvalidOriginal);
+        }
+        let config = PdfRenderConfig::new()
+            .scale_page_by_factor(2000. / longest)
+            .render_annotations(false)
+            .render_form_data(false);
+        let bitmap = original.render_with_config(&config).map_err(error)?;
+        let mut png = vec![];
+        let mut encoder =
+            png::Encoder::new(&mut png, bitmap.width() as u32, bitmap.height() as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        encoder
+            .write_header()
+            .map_err(error)?
+            .write_image_data(&bitmap.as_rgba_bytes())
+            .map_err(error)?;
+        emit(page, &png, appearances[&src.page_index].missing)?;
+    }
+    Ok(())
+}

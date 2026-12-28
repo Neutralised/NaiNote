@@ -7,6 +7,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use server::http::build_router;
 use server::object_store::{DEFAULT_S3_OPERATION_TIMEOUT_SECS, S3Config, S3ObjectStore};
+use server::service::exports::{MarkdownZip, run_export_worker};
 use server::service::workers::spawn_background_workers;
 use server::service::{AppState, ServerConfig};
 use server::store::PgStore;
@@ -170,7 +171,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let s3 = S3ObjectStore::new(s3_args.into_config());
             bind_storage(&pg_store, &s3, false).await?;
             let state = AppState::new(config, pg_store, Arc::new(s3));
-            let workers = spawn_background_workers(Arc::clone(&state));
+            let mut workers = spawn_background_workers(Arc::clone(&state));
+            workers.push(tokio::spawn(run_export_worker(
+                Arc::clone(&state),
+                MarkdownZip,
+            )));
             let app = build_router(state);
 
             let listener = tokio::net::TcpListener::bind(listen).await?;

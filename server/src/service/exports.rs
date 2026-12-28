@@ -156,5 +156,7 @@ pub(crate) async fn download(
     })
 }
 
+mod markdown;
 mod worker;
+pub use markdown::MarkdownZip;
 pub use worker::{Exporter, FrozenNote, RenderError, run_export_once, run_export_worker};

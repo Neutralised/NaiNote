@@ -48,11 +48,19 @@ pub struct FrozenNote {
 
 impl FrozenNote {
     /// After fetching originals, render the frozen input on the bounded blocking pool.
-    pub async fn render_blocking(
+    pub async fn render_blocking<T: Send + 'static>(
         self,
-        render: impl FnOnce(Self) -> Result<File, RenderError> + Send + 'static,
-    ) -> Result<File, RenderError> {
+        render: impl FnOnce(Self) -> Result<T, RenderError> + Send + 'static,
+    ) -> Result<T, RenderError> {
         run_cpu(self.cpu_permits.clone(), move || render(self)).await
+    }
+
+    /// Process one resource at a time without keeping all original files open.
+    pub(super) async fn compute<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, RenderError> + Send + 'static,
+    ) -> Result<T, RenderError> {
+        run_cpu(self.cpu_permits.clone(), work).await
     }
 
     /// Only read the exact objects pinned when this version was submitted.

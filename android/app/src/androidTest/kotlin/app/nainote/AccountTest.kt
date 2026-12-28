@@ -2,10 +2,15 @@ package app.nainote
 
 import android.app.Application
 import android.net.Uri
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.test.platform.app.InstrumentationRegistry
 import app.nainote.data.account.AccountApi
 import app.nainote.data.account.AccountStore
 import app.nainote.data.account.Profile
+import app.nainote.data.local.NoteDatabase
 import app.nainote.data.local.NoteLibrary
 import java.io.File
 import java.net.ServerSocket
@@ -20,6 +25,88 @@ class AccountTest {
     private fun remove(id: UUID) {
         app.deleteDatabase("account-$id.db")
         File(app.filesDir, "accounts/$id").deleteRecursively()
+    }
+
+    @Test fun readersOfTheSameDatabaseShareItUntilTheLastOwnerCloses() {
+        val name = "test-${user()}.db"
+        try {
+            val db = NoteDatabase.acquire(app, name).use { first ->
+                first.db.openHelper.writableDatabase
+                NoteDatabase.acquire(app, name).use { second -> assertSame(first.db, second.db) }
+                assertTrue(first.db.isOpen)
+                first.db
+            }
+            assertFalse(db.isOpen)
+        } finally { app.deleteDatabase(name) }
+    }
+
+    private fun ServerSocket.respond(action: String, expected: String, reply: String? = null) {
+        soTimeout = 15000
+        accept().use { socket ->
+            socket.soTimeout = 10000
+            val reader = socket.getInputStream().bufferedReader()
+            val headers = generateSequence { reader.readLine() }.takeWhile { it.isNotEmpty() }.toList()
+            assertTrue(headers.first().startsWith("POST /api/v1/auth/$action "))
+            val size = headers.first { it.startsWith("content-length:", true) }.substringAfter(':').trim().toInt()
+            val body = CharArray(size) { reader.read().toChar() }.concatToString()
+            assertTrue(body.contains(expected))
+            val status = if (reply == null) "401 Unauthorized" else "200 OK"
+            socket.getOutputStream().write(("HTTP/1.1 $status\r\nContent-Length: ${reply.orEmpty().length}\r\n" +
+                "Connection: close\r\n\r\n${reply.orEmpty()}").toByteArray())
+        }
+    }
+
+    @Test fun reauthenticationAndRapidSwitchesPreserveEachLibraryAndRejectOldActions() = runBlocking {
+        val a = Profile(user(), "a@example.com")
+        val b = Profile(user(), "b@example.com")
+        val server = ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
+        val api = AccountApi("http://127.0.0.1:${server.localPort}")
+        val accounts = AccountStore(app, api.origin)
+        fun grant(profile: Profile) = """{"userId":"${profile.id}","accessToken":"access","expiresAt":4102444800000,"refreshToken":"new-secret"}"""
+        try {
+            accounts.select(b, "b-secret")
+            accounts.select(a, "expired-secret")
+            NoteLibrary(app, a.id).use { it.create("A offline") }
+            NoteLibrary(app, b.id).use { it.create("B offline") }
+            val replies = async(Dispatchers.IO) {
+                server.respond("refresh", "expired-secret")
+                server.respond("login", a.email, grant(a))
+                server.respond("refresh", "b-secret", grant(b))
+                server.respond("refresh", "new-secret", grant(a))
+            }
+            withContext(Dispatchers.Main) {
+                val owner = ViewModelStore()
+                val factory = viewModelFactory { initializer { AccountModel(app, api) } }
+                val model = ViewModelProvider(owner, factory)[AccountModel::class.java]
+                suspend fun ready(label: String, status: String = "已登录") = withTimeout(10000) {
+                    while (model.busy || model.active.library.busy || model.active.status != status) delay(10)
+                    assertNull(model.error)
+                    assertEquals(listOf(label), model.active.library.entries.map { it.name })
+                }
+                try {
+                    ready("A offline", "会话已失效，请重新登录")
+                    val stale = model.active.library
+                    model.login(a.email, "password", false)
+                    ready("A offline")
+                    model.open(b)
+                    ready("B offline")
+                    stale.rename(stale.entries.single().docId, "late edit")
+                    model.open(a)
+                    ready("A offline")
+                    assertEquals(a, model.active.profile)
+                } finally {
+                    owner.clear()
+                    model.active.close().join()
+                }
+            }
+            replies.await()
+        } finally {
+            server.close()
+            accounts.logout(a.id)
+            accounts.logout(b.id)
+            remove(a.id)
+            remove(b.id)
+        }
     }
 
     @Test fun accountsKeepIndependentCopiesEvenWhenThePdfDigestIsIdentical() = runBlocking {
@@ -68,19 +155,7 @@ class AccountTest {
             assertEquals(a, reopened.selected)
             assertEquals("first-secret", reopened.secret(a.id))
             val response = async(Dispatchers.IO) {
-                server.soTimeout = 10000
-                server.accept().use { socket ->
-                    socket.soTimeout = 10000
-                    val reader = socket.getInputStream().bufferedReader()
-                    val headers = generateSequence { reader.readLine() }.takeWhile { it.isNotEmpty() }.toList()
-                    assertTrue(headers.first().startsWith("POST /api/v1/auth/refresh "))
-                    val size = headers.first { it.startsWith("content-length:", true) }.substringAfter(':').trim().toInt()
-                    val body = CharArray(size) { reader.read().toChar() }.concatToString()
-                    assertTrue(body.contains("first-secret"))
-                    val reply = """{"userId":"${b.id}","accessToken":"wrong","expiresAt":4102444800000}"""
-                    socket.getOutputStream().write(("HTTP/1.1 200 OK\r\nContent-Length: ${reply.length}\r\n" +
-                        "Connection: close\r\n\r\n$reply").toByteArray())
-                }
+                server.respond("refresh", "first-secret", """{"userId":"${b.id}","accessToken":"wrong","expiresAt":4102444800000}""")
             }
             withContext(Dispatchers.Main) {
                 val session = Workspace(app, a, reopened, api)
@@ -88,7 +163,7 @@ class AccountTest {
                     withTimeout(15000) { while (session.library.busy || !session.status.contains("重新登录")) delay(20) }
                     assertNull(session.accessToken)
                     assertEquals(a, session.profile)
-                } finally { session.close() }
+                } finally { session.close().join() }
             }
             response.await()
             accounts.logout(a.id)

@@ -80,19 +80,35 @@ internal abstract class NoteDatabase : RoomDatabase() {
     abstract fun journal(): Journal
     lateinit var files: java.io.File
         private set
+    private var owners = 0
+
+    class Handle internal constructor(val db: NoteDatabase, private val path: String) : AutoCloseable {
+        private var released = false
+        override fun close() = synchronized(instances) {
+            if (!released) {
+                released = true
+                if (--db.owners == 0) {
+                    instances.remove(path)
+                    db.close()
+                }
+            }
+        }
+    }
 
     companion object {
         private val instances = mutableMapOf<String, NoteDatabase>()
 
-        @Synchronized fun shared(context: Context, name: String): NoteDatabase =
-            instances.getOrPut(context.getDatabasePath(name).path) { open(context.applicationContext, name) }
-
-        @Synchronized fun release(context: Context, name: String) {
-            instances.remove(context.getDatabasePath(name).path)?.close()
+        // Activity recreation, the debug reader and the local library can overlap while a writer drains.
+        fun acquire(context: Context, name: String, root: java.io.File = context.filesDir) = synchronized(instances) {
+            val path = context.getDatabasePath(name).path
+            val db = instances.getOrPut(path) {
+                check(root.isDirectory || root.mkdirs()) { "无法创建工作区目录" }
+                Room.databaseBuilder(context.applicationContext, NoteDatabase::class.java, name).build().apply { files = root }
+            }
+            check(db.files == root) { "工作区目录不一致" }
+            db.owners++
+            Handle(db, path)
         }
-
-        fun open(context: Context, name: String, root: java.io.File = context.filesDir) =
-            Room.databaseBuilder(context, NoteDatabase::class.java, name).build().apply { files = root }
     }
 }
 

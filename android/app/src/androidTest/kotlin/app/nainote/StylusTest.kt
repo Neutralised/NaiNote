@@ -3,7 +3,6 @@ package app.nainote
 import android.database.sqlite.SQLiteDatabase
 import android.os.SystemClock
 import androidx.activity.compose.setContent
-import app.nainote.data.local.NoteLibrary
 import app.nainote.feature.ink.PenRouter
 import androidx.compose.ui.semantics.SemanticsActions
 import android.view.InputDevice
@@ -72,12 +71,12 @@ class StylusTest {
     }
 
     @Test fun writingWithoutThePdfSurvivesRestorationUndoAndReopen() {
-        val library = NoteLibrary(storage.context, storage.name)
+        val library = storage.library()
         val source = java.io.File.createTempFile("missing", ".pdf", storage.context.cacheDir)
         val uri = android.net.Uri.fromFile(source)
         val router = PenRouter()
         val model = ui.runOnIdle {
-            LibraryModel(ui.activity.application, library).also { model ->
+            LibraryModel(library).also { model ->
                 ui.activity.setContent { LibraryScreen(model, router) }
             }
         }
@@ -122,7 +121,7 @@ class StylusTest {
     }
 
     @Test fun failedSaveRequiresConfirmationAndReleasesTheNoteForReopen() {
-        val library = NoteLibrary(storage.context, storage.name)
+        val library = storage.library()
         val source = java.io.File.createTempFile("lesson", ".pdf", storage.context.cacheDir)
         val entry = try {
             storage.context.assets.open("reader.pdf").use { input -> source.outputStream().use { input.copyTo(it) } }
@@ -130,7 +129,7 @@ class StylusTest {
         } finally { source.delete() }
         val router = PenRouter()
         val model = ui.runOnIdle {
-            val model = LibraryModel(ui.activity.application, library)
+            val model = LibraryModel(library)
             ui.activity.setContent { LibraryScreen(model, router) }
             model
         }

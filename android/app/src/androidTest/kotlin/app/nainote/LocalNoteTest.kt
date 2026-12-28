@@ -28,8 +28,7 @@ class LocalNoteTest {
     private val stroke = Stroke(listOf(InkPoint(.25f, .5f, .8f)))
 
     private fun database(block: (NoteDatabase) -> Unit) {
-        val db = NoteDatabase.open(storage.context, storage.name)
-        try { block(db) } finally { db.close() }
+        NoteDatabase.acquire(storage.context, storage.name).use { block(it.db) }
     }
 
     @Test fun repeatedPdfReferencesKeepTheirOwnAnnotations() = runBlocking {
@@ -37,7 +36,7 @@ class LocalNoteTest {
         val page = fixture.note.pages.first()
         val section = fixture.note.visible.filterIsInstance<MarkdownSection>().first()
         val template = NoteView(listOf(page, section, page.copy(unitId = "copy")))
-        val db = NoteDatabase.shared(storage.context, storage.name)
+        val db = storage.database()
         val pdf = PdfAsset(page.source.hash, fixture.file.length(), fixture.note.pages.size)
         val reader = ReaderSession()
         withTimeout(10_000) {

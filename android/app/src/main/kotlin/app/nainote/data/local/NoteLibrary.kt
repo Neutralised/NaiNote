@@ -45,28 +45,29 @@ private const val WORKSPACE = "workspace"
 
 /** One local catalog. The title belongs to the directory, never to the Loro body. */
 class NoteLibrary private constructor(
-    context: Context, private val database: String, private val files: File, private val owned: Boolean
+    context: Context, private val database: String, private val files: File
 ) : AutoCloseable {
-    constructor(context: Context, database: String = "preview.db") : this(context, database, context.filesDir, false)
+    constructor(context: Context, database: String = "preview.db") : this(context, database, context.filesDir)
     internal constructor(context: Context, user: java.util.UUID?) : this(context,
         if (user == null) "preview.db" else "account-$user.db",
-        if (user == null) context.filesDir else File(context.filesDir, "accounts/$user"), true)
+        if (user == null) context.filesDir else File(context.filesDir, "accounts/$user"))
 
     private val app = context.applicationContext
     private val resolver = app.contentResolver
 
-    private val handle = lazy {
-        if (owned) {
-            check(files.isDirectory || files.mkdirs()) { "无法创建工作区目录" }
-            NoteDatabase.open(app, database, files)
-        } else NoteDatabase.shared(app, database)
-    }
-    override fun close() {
-        if (owned && handle.isInitialized()) handle.value.close()
+    private val handle = lazy { NoteDatabase.acquire(app, database, files) }
+    private var closed = false
+    override fun close() = synchronized(handle) {
+        closed = true
+        if (handle.isInitialized()) handle.value.close()
     }
 
     private suspend fun <T> access(block: suspend (NoteDatabase) -> T): T = withContext(Dispatchers.IO) {
-        block(handle.value)
+        val db = synchronized(handle) {
+            check(!closed) { "工作区已关闭" }
+            handle.value.db
+        }
+        block(db)
     }
 
     // Load, edit and checkpoint under the same database transaction. A failed write

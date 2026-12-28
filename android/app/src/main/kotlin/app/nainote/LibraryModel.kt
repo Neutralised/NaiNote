@@ -1,13 +1,10 @@
 package app.nainote
 
-import android.app.Application
 import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
 import app.nainote.data.core.ReaderSession
 import app.nainote.data.local.LibraryEntry
 import app.nainote.data.local.NoteLibrary
@@ -19,6 +16,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.isActive
 
@@ -32,9 +32,8 @@ internal class OpenNote(val entry: LibraryEntry, file: File?, val reader: Reader
     var status by mutableStateOf("手写笔书写 · 手指滚动")
 }
 
-class LibraryModel @JvmOverloads constructor(
-    app: Application, private val library: NoteLibrary = NoteLibrary(app)
-) : AndroidViewModel(app) {
+class LibraryModel(private val library: NoteLibrary) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var writer: Job? = null
     private var current: ReaderSession? = null
     internal var editor by mutableStateOf<OpenNote?>(null)
@@ -64,11 +63,11 @@ class LibraryModel @JvmOverloads constructor(
     }
 
     private fun operation(block: suspend () -> Unit): Job? {
-        if (!viewModelScope.isActive || busy || current != null) return null
+        if (!scope.isActive || busy || current != null) return null
         busy = true
         error = null
         verifiedName = null
-        return viewModelScope.launch {
+        return scope.launch {
             try {
                 block()
             } catch (e: Exception) {
@@ -101,7 +100,7 @@ class LibraryModel @JvmOverloads constructor(
         val note = editor ?: return
         if (id != note.entry.docId || !note.entry.pdf || note.checkingPdf) return
         note.checkingPdf = true
-        viewModelScope.launch {
+        scope.launch {
             try {
                 note.file = if (uri == null) library.verifyPdf(id) else library.restorePdf(id, uri)
                 note.pdfRevision++ // Replacement can keep the same path but change the open file descriptor.
@@ -121,14 +120,14 @@ class LibraryModel @JvmOverloads constructor(
     fun create(name: String, pages: Int) { change { library.create(name, pages) } }
 
     fun createMarkdown(name: String) { change(markdown = true) { library.createMarkdown(name) } }
-    fun importMarkdown(uri: Uri) { viewModelScope.launch {
+    fun importMarkdown(uri: Uri) { scope.launch {
         initialRefresh?.join()
         change(markdown = true) { library.importMarkdown(uri) }
     } }
 
     fun importPdf(uri: Uri) {
-        if (!viewModelScope.isActive) return
-        viewModelScope.launch {
+        if (!scope.isActive) return
+        scope.launch {
             initialRefresh?.join()
             change { library.importPdf(uri) }
         }
@@ -142,7 +141,7 @@ class LibraryModel @JvmOverloads constructor(
     private fun startEditor(entry: LibraryEntry, markdown: Boolean = false) {
         val reader = ReaderSession()
         current = reader
-        // Appending already accepted edits must survive the ViewModel being cleared.
+        // Appending already accepted edits must survive workspace shutdown.
         writer = CoroutineScope(Dispatchers.Main.immediate).launch {
             var opened: OpenedNote? = null
             try {
@@ -156,7 +155,7 @@ class LibraryModel @JvmOverloads constructor(
                         if (handle.pdfHash == null) note.allPages.isEmpty()
                         else note.allPages.all { it.source.hash == handle.pdfHash }
                     ) { "笔记页面与目录不符" }
-                    if (!viewModelScope.isActive) return@run
+                    if (!scope.isActive) return@run
                     editor = OpenNote(handle.entry.copy(pages = note.sheets.size), handle.file, reader, handle.pdfHash).also { it.editOnOpen = markdown }
                     busy = false
                 }
@@ -167,7 +166,7 @@ class LibraryModel @JvmOverloads constructor(
                 editor = null
                 current = null
                 busy = false
-                if (viewModelScope.isActive && error == null) refresh()
+                if (scope.isActive && error == null) refresh()
             }
         }
     }
@@ -182,14 +181,15 @@ class LibraryModel @JvmOverloads constructor(
         note.reader.close()
     }
 
-    override fun onCleared() {
+    // Shutdown can race Activity destruction. Both callers wait on the same drain.
+    private val drain by lazy {
+        scope.cancel()
         current?.close()
-        // The writer can outlive cancellation while it drains accepted pen-up events.
-        val operations = viewModelScope.coroutineContext[Job]
         CoroutineScope(Dispatchers.IO).launch {
-            operations?.join()
+            scope.coroutineContext.job.join()
             writer?.join()
             library.close()
         }
     }
+    internal fun shutdown(): Job = drain
 }

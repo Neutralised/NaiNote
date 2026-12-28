@@ -4,13 +4,18 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import java.io.IOException
+import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.ProviderException
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 internal data class Profile(val id: UUID, val email: String)
 
@@ -23,6 +28,16 @@ internal class AccountStore(context: Context, origin: String) {
         if (key.startsWith("email/")) Profile(UUID.fromString(key.substringAfter('/')), value as String) else null
     }
     val selected get() = prefs.getString("active", null)?.let { id -> profiles.find { it.id.toString() == id } }
+
+    suspend fun <T> onDisk(block: AccountStore.() -> T): T = withContext(Dispatchers.IO) {
+        try {
+            block(this@AccountStore)
+        } catch (e: Exception) {
+            if (e !is GeneralSecurityException && e !is ProviderException && e !is SecurityException &&
+                e !is IOException && e !is IllegalArgumentException) throw e
+            throw AccountError("无法访问系统凭据存储")
+        }
+    }
 
     private fun key(id: UUID): SecretKey {
         val alias = "$namespace/$id"
@@ -44,7 +59,7 @@ internal class AccountStore(context: Context, origin: String) {
             edit.putString("secret/$id", Base64.encodeToString(blob, Base64.NO_WRAP))
                 .putString("email/$id", profile.email)
         }
-        check(edit.commit()) { "无法保存账号" }
+        if (!edit.commit()) throw AccountError("无法保存账号")
     }
 
     fun secret(id: UUID): String? {
@@ -57,7 +72,7 @@ internal class AccountStore(context: Context, origin: String) {
     }
 
     fun logout(id: UUID) {
-        check(prefs.edit().remove("active").remove("email/$id").remove("secret/$id").commit()) { "无法清除账号" }
+        if (!prefs.edit().remove("active").remove("email/$id").remove("secret/$id").commit()) throw AccountError("无法清除账号")
         keys.deleteEntry("$namespace/$id")
     }
 }

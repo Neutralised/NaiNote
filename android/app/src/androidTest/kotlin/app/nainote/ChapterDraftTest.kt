@@ -17,7 +17,6 @@ import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.core.app.ActivityOptionsCompat
 import androidx.core.view.descendants
 import app.nainote.core.imageSource
-import app.nainote.data.local.NoteLibrary
 import app.nainote.feature.ink.InkView
 import app.nainote.feature.ink.PenRouter
 import app.nainote.feature.reader.MarkdownSection
@@ -55,7 +54,7 @@ class ChapterDraftTest {
         return result
     }
 
-    private val model by lazy { ui.runOnIdle { LibraryModel(ui.activity.application, NoteLibrary(storage.context, storage.name)) } }
+    private val model by lazy { ui.runOnIdle { LibraryModel(storage.library()) } }
 
     private fun show(results: ActivityResultRegistryOwner = ui.activity) {
         val library = model

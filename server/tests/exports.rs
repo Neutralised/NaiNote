@@ -1902,6 +1902,11 @@ async fn stale_chapter_uses_frozen_text_and_retains_only_inked_overflow() {
                 .unwrap()
                 .is_empty()
         );
+        let updated = concat!(
+            "更新后的标题😀<br><u>下篇</u>\n===\n正文 [网站](https://example.org) ",
+            "[保留文字](https://user@example.org) [相对](file.md) ",
+            "[缺失](#unit:018f3120-2c78-7a21-befe-a30219ba0001)"
+        );
         edit(
             &mut note,
             Edit::Replace {
@@ -1914,12 +1919,7 @@ async fn stale_chapter_uses_frozen_text_and_retains_only_inked_overflow() {
                     block: 0,
                     offset: 3,
                 },
-                text: concat!(
-                    "更新后的标题😀<br><u>下篇</u>\n===\n正文 [网站](https://example.org) ",
-                    "[保留文字](https://user@example.org) [相对](file.md) ",
-                    "[缺失](#unit:018f3120-2c78-7a21-befe-a30219ba0001)"
-                )
-                .into(),
+                text: updated.into(),
             },
         );
         let raw = note.replica().fork_loro();
@@ -1946,12 +1946,7 @@ async fn stale_chapter_uses_frozen_text_and_retains_only_inked_overflow() {
         assert_eq!(outline["title"], "自定义书签");
         assert_eq!(outline["parentId"], Value::Null);
         assert_eq!(outline["target"]["unitId"], json!(id));
-        assert!(
-            index.contains("更新后的标题")
-                && index
-                    .contains("[网站](https://example.org) [保留文字](https://user@example.org) [相对](file.md) 缺失"),
-            "{index}"
-        );
+        assert!(index.contains(updated), "{index}");
         assert!(
             manifest["units"][0]["blocks"][2]["spans"]
                 .as_array()

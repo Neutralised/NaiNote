@@ -33,6 +33,7 @@ export function useSync(
   async function drain(rotate = false) {
     clearTimeout(timer)
     timer = undefined
+    if (!all && !rotate && !requested.size) return
     if (running || !account.profile || !ready.value || signal.aborted || !account.online.value)
       return
     // Poll every cached note on startup and recovery. Edits and notifications
@@ -52,21 +53,34 @@ export function useSync(
         const background = cached.filter((key) => key !== id)
         if (background.length) targets.add(background[cursor++ % background.length])
       }
-      const ids = targets ? cached.filter((key) => targets.has(key)) : cached
+      const eligible = new Set(cached)
+      const queue = new Set(targets ? [...targets].filter((key) => eligible.has(key)) : cached)
+      if (checking && !queue.has(id) && current() === id) state.value = '云端待同步'
       let failure: unknown
-      const active = id ? ids.indexOf(id) : -1
-      if (active > 0) ids.unshift(...ids.splice(active, 1))
-      if (checking && active < 0 && current() === id) state.value = '云端待同步'
-      for (const key of ids) {
+      let last: string | undefined
+      const background = queue.values()
+      while (queue.size) {
         signal.throwIfAborted()
         if (!account.online.value) break
+        // Recheck focus between requests. Give a busy writer the next turn,
+        // but still let background notes advance between successive edits.
+        const active = current()
+        const priority =
+          active &&
+          (queue.has(active) || (active !== last && requested.has(active) && eligible.has(active)))
+        const key = priority ? active : background.next().value!
+        queue.delete(key)
+        // This comparison covers requests made before it starts. Keep later ones.
+        requested.delete(key)
+        last = key
+        if (key === active) state.value = '云端同步中…'
         try {
           const result = await client().syncNote(key)
           if (result === 'updated') updated = true
-          if (key === id && current() === id && !requested.has(id))
+          if (current() === key && !requested.has(key))
             state.value = result === 'deferred' ? '云端待同步' : '云端已同步'
         } catch (error) {
-          if (key === id && current() === id) state.value = '云端同步失败'
+          if (current() === key && !requested.has(key)) state.value = '云端同步失败'
           failure = error
         }
       }

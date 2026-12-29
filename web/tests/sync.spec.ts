@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page, type Route } from '@playwright/test'
 import { resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
@@ -35,6 +35,11 @@ async function refresh(page: Page) {
   await page.getByText('刷新目录', { exact: true }).click()
   await done
   await expect(page.getByText('刷新目录', { exact: true })).toBeVisible()
+}
+async function pauseNextVersionCheck(page: Page) {
+  const blocked = Promise.withResolvers<Route>()
+  await page.route('**/docs/*/version', blocked.resolve, { times: 1 })
+  return { resume: async () => (await blocked.promise).continue(), started: blocked.promise }
 }
 test('directory survives offline restart, only the creator retries initialization, and cached bodies remain editable', async ({
   browser,
@@ -541,4 +546,125 @@ test('periodic recovery checks the open note and rotates through the background 
     expect(checked.slice(i * 2)).toContain(ids.at(-1))
   }
   expect(new Set(checked)).toEqual(new Set(ids))
+})
+
+test('opening a note during its background commit reads the new pages and stays writable', async ({
+  page,
+  browser,
+}) => {
+  const email = `${randomUUID()}@example.org`
+  await login(page, email, true)
+  await blank(page, '提交中打开')
+  await expect(page.getByText('云端已同步')).toBeVisible()
+  await page.locator('button.brand').click()
+  await expect(page.locator('header strong')).toHaveText('笔记库')
+  const remote = await browser.newPage()
+  await login(remote, email)
+  await nav(remote, '提交中打开').click()
+  await expect(remote.getByText('云端已同步')).toBeVisible()
+
+  // Keep the real IndexedDB write transaction alive until open has started.
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put
+    IDBObjectStore.prototype.put = function (...args) {
+      const request = put.apply(this, args)
+      if (this.name === 'notes' && args[0].pages === 2) {
+        IDBObjectStore.prototype.put = put
+        const { dataset } = document.documentElement
+        dataset.committing = 'true'
+        const keepAlive = () => {
+          if (dataset.committing) this.get(args[0].id).onsuccess = keepAlive
+        }
+        keepAlive()
+      }
+      return request
+    }
+  })
+  await addPage(remote, 2)
+  await page.waitForFunction(() => document.documentElement.dataset.committing)
+  const item = nav(page, '提交中打开')
+  await item.click()
+  await expect(item).toBeDisabled()
+  await page.evaluate(() => delete document.documentElement.dataset.committing)
+  await expect(page.locator('.pager')).toContainText('/ 2')
+  await expect(page.getByText('已保存到本机')).toBeVisible()
+  await addPage(page, 3)
+  await expect(remote.locator('.pager')).toContainText('/ 3')
+  await remote.close()
+})
+
+test('a newly edited note moves ahead of the background queue without a second check', async ({
+  page,
+}) => {
+  await page.clock.install()
+  await page.routeWebSocket('**/ws/v1', () => {})
+  await login(page, `${randomUUID()}@example.org`, true)
+  const titles = new Map<string, string>()
+  for (const title of ['第一篇', '第二篇', '第三篇']) {
+    const pushed = page.waitForRequest('**/docs/*/push')
+    await blank(page, title)
+    titles.set((await pushed).url().split('/').at(-2)!, title)
+    await expect(page.getByText('云端已同步')).toBeVisible()
+  }
+  const checked: string[] = []
+  page.on('request', (request) => {
+    if (request.url().endsWith('/version')) checked.push(request.url().split('/').at(-2)!)
+  })
+  await refresh(page)
+  const last = checked.at(-1)!
+  checked.length = 0
+  const check = await pauseNextVersionCheck(page)
+  await page.getByText('刷新目录', { exact: true }).click()
+  await check.started
+  await nav(page, titles.get(last)!).click()
+  await expect(page.locator('header strong')).toHaveText(titles.get(last)!)
+  await addPage(page, 2)
+  await expect(page.getByText('已保存到本机')).toBeVisible()
+  await page.clock.fastForward(1000) // Let the edit request sync while the first check is blocked.
+  const pushed = page.waitForResponse(`**/docs/${last}/push`)
+  await check.resume()
+  expect((await pushed).ok()).toBeTruthy()
+  await expect(page.getByText('云端已同步')).toBeVisible()
+  await expect(page.getByText('刷新目录', { exact: true })).toBeVisible()
+  expect(checked[1]).toBe(last)
+  expect(checked.sort()).toEqual([...titles.keys()].sort())
+})
+
+test('an upload during a failed save only sends the last committed edit until retry', async ({
+  page: a,
+  browser,
+}) => {
+  const email = `${randomUUID()}@example.org`
+  await a.routeWebSocket('**/ws/v1', () => {})
+  await login(a, email, true)
+  await blank(a, '保存重试')
+  await expect(a.getByText('云端已同步')).toBeVisible()
+  const b = await browser.newPage()
+  await login(b, email)
+  await nav(b, '保存重试').click()
+  await expect(b.getByText('云端已同步')).toBeVisible()
+
+  const check = await pauseNextVersionCheck(a)
+  await addPage(a, 2)
+  await check.started
+  await a.evaluate(() => {
+    const put = IDBObjectStore.prototype.put
+    IDBObjectStore.prototype.put = function (...args) {
+      const request = put.apply(this, args)
+      if (this.name === 'notes') {
+        IDBObjectStore.prototype.put = put
+        this.transaction.abort()
+      }
+      return request
+    }
+  })
+  await a.getByTitle('添加页面').click()
+  await a.getByRole('button', { name: '纯手写页' }).click()
+  const retry = a.getByRole('button', { name: '重试保存' })
+  await expect(retry).toBeVisible()
+  await check.resume()
+  await expect(b.locator('.pager')).toContainText('/ 2')
+  await retry.click()
+  await expect(b.locator('.pager')).toContainText('/ 3')
+  await b.close()
 })

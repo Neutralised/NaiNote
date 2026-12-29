@@ -166,18 +166,26 @@ export async function connect(account: Account, events: Events): Promise<Client>
     release?.()
     release = undefined
   }
-  async function lock(key: string) {
-    const acquired = Promise.withResolvers<void>()
-    void navigator.locks
-      .request(name + ':' + key, { ifAvailable: true }, async (token) => {
-        const hold = Promise.withResolvers<void>()
-        if (signal.aborted) return acquired.reject(signal.reason)
-        if (token) release = hold.resolve
-        acquired.resolve()
-        if (token) await hold.promise
-      })
-      .catch(acquired.reject)
-    await acquired.promise
+  // Opening waits for a short background commit, never another editor or HTTP.
+  // Release this lock as soon as the long-lived writer has been claimed.
+  async function withCommit<T>(key: string, work: () => Promise<T>) {
+    return await navigator.locks.request(name + ':commit:' + key, { signal }, work)
+  }
+  function lock(key: string) {
+    return withCommit(key, () => {
+      const acquired = Promise.withResolvers<void>()
+      void navigator.locks
+        .request(name + ':' + key, { ifAvailable: true }, async (token) => {
+          if (signal.aborted) return acquired.reject(signal.reason)
+          if (!token) return acquired.resolve()
+          const hold = Promise.withResolvers<void>()
+          release = hold.resolve
+          acquired.resolve()
+          await hold.promise
+        })
+        .catch(acquired.reject)
+      return acquired.promise
+    })
   }
   channel.onmessage = ({ data }) => {
     if (data.type === 'take' && data.id === id && release && !unsaved && events.canYield()) {
@@ -444,14 +452,21 @@ export async function connect(account: Account, events: Events): Promise<Client>
     if (!header) throw Error('本地快照缺失')
     let have = note_version(JSON.stringify(header))
     if (!covers(remote, have)) {
-      const { note } = await recover(db, key)
-      try {
-        have = note.version_json()
-        const delta = note.updates_since(remote)
-        if (delta.length) remote = await api.push(path, delta, have)
-      } finally {
-        note.free()
+      // Export synchronously from a matching, saved writer. A save in progress
+      // or awaiting retry must only expose the last committed log to the server.
+      let delta: Uint8Array
+      if (id === key && release && !unsaved && active?.version_json() === have) {
+        delta = active.updates_since(remote)
+      } else {
+        const { note } = await recover(db, key)
+        try {
+          have = note.version_json()
+          delta = note.updates_since(remote)
+        } finally {
+          note.free()
+        }
       }
+      if (delta.length) remote = await api.push(path, delta, have)
     }
     // Acknowledging a push must not clear a later edit or move the receive cursor.
     if (header.pending || !header.initialized) {
@@ -516,11 +531,13 @@ export async function connect(account: Account, events: Events): Promise<Client>
         }
       }
       if (id === key && release) return events.merge(key, commitRemote)
-      return navigator.locks.request(name + ':' + key, { ifAvailable: true }, async (lock) => {
-        if (!lock) return false // The other tab owns the live writer and receives its own hints.
-        await commitRemote()
-        return true
-      })
+      return withCommit(key, () =>
+        navigator.locks.request(name + ':' + key, { ifAvailable: true }, async (lock) => {
+          if (!lock) return false // A live writer receives its own hints.
+          await commitRemote()
+          return true
+        }),
+      )
     } finally {
       note.free()
     }

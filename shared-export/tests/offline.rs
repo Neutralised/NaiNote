@@ -123,7 +123,7 @@ fn anchored_indented_row_keeps_all_cells() {
         }
     }
     assert_eq!(cells, ["a", "b", "c", "d"], "{md}");
-    assert!(md.contains(&format!("  |<a id=\"block-{id}\"></a>c|d|")));
+    assert!(md.contains(&format!("  |<a id=\"block:{id}\"></a>c|d|")));
 }
 
 #[test]
@@ -144,14 +144,6 @@ fn cancellation_stops_between_canvases() {
             .filter(|name| name.starts_with("assets/pages/"))
             .count(),
         1
-    );
-}
-#[test]
-fn inline_math_is_not_html() {
-    let note = NoteDoc::from_markdown(r"$<x>$ 和 \(f<T>(x)\) <script>bad</script>".into()).unwrap();
-    assert_eq!(
-        offline(&note).0,
-        "$<x>$ 和 \\(f<T>(x)\\) &lt;script&gt;bad&lt;/script&gt;\n\n"
     );
 }
 #[test]
@@ -213,20 +205,33 @@ fn anchored_fence_ends_table_and_link_pipe_stays_escaped() {
 }
 
 #[test]
-fn indented_html_and_literal_anchor_tags_are_text() {
-    let src = "- a\n  - b\n    - <script>bad</script>\n\n正文\n    Result<T>\n<a href=\"x\">字</a> `</a>`";
+fn zip_body_matches_editor_source() {
+    let src = r#"- a
+  - b
+    - <script>bad</script>
+
+正文
+    Result<T>
+<a href="x">字</a> `</a>` 和 $<x>$ 与 \(f<T>(x)\)
+
+|a|b|
+|---|---|
+|$|x|$|`a|b`|
+|$\|x\|$|`a\|b`|
+|**甲|乙**|
+|[x\|y](https://example.org/a|b)|\||"#;
     let note = NoteDoc::from_markdown(src.into()).unwrap();
-    let (md, _) = offline(&note);
-    assert!(
-        md.contains("&lt;script&gt;bad&lt;/script&gt;")
-            && md.contains("Result&lt;T&gt;")
-            && md.contains("字&lt;/a&gt; `</a>`"),
-        "{md}"
-    );
+    let editor = note.replica().markdown().unwrap()[0]
+        .blocks
+        .iter()
+        .map(|b| b.markdown_source().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(offline(&note).0, format!("{editor}\n\n"));
 }
 
 #[test]
-fn internal_references_preserve_visible_links_and_drop_missing_targets() {
+fn internal_references_keep_missing_targets_and_anchor_definitions() {
     use shared_core::markdown::Edit;
     let mut note = NoteDoc::from_markdown("# target".into()).unwrap();
     let target = note.replica().markdown().unwrap()[0].id;
@@ -250,19 +255,11 @@ fn internal_references_preserve_visible_links_and_drop_missing_targets() {
         },
     )
     .unwrap();
-    let (md, manifest) = offline(&note);
-    assert!(!manifest.to_string().contains(&missing.to_string()));
-    assert!(
-        !md.contains(&missing.to_string()) && md.contains("[正文][a] 失效"),
-        "{md}"
-    );
-    assert!(
-        md.contains(&format!(
-            "<a id=\"block-{def}\"></a>\n\n[a]: #unit-{target}"
-        )),
-        "{md}"
-    );
-    assert!(Parser::new(&md).any(|ev|matches!(ev,Event::Start(Tag::Link{dest_url,..}) if *dest_url==format!("#unit-{target}"))),"{md}");
+    let (md, _) = offline(&note);
+    assert!(md.contains(&format!("<a id=\"unit:{target}\"></a>")));
+    assert!(!md.contains(&format!("<a id=\"unit:{missing}\"></a>")));
+    assert!(md.contains(&format!("[正文][a] [失效][b]\n\n<a id=\"block:{def}\"></a>\n\n[a]: #unit:{target}\n[b]: #unit:{missing}")),"{md}");
+    assert!(md.contains(&format!("[definition](#block:{def})")));
 }
 
 #[test]
@@ -282,8 +279,31 @@ fn anchored_setext_keeps_inline_delimiters() {
         .unwrap();
         let (md, _) = offline(&note);
         assert!(
-            md.starts_with(&format!("<a id=\"block-{id}\"></a>{src}")),
+            md.starts_with(&format!("<a id=\"block:{id}\"></a>{src}")),
             "{md}"
         );
+    }
+}
+
+#[test]
+fn generated_anchors_match_titled_and_angle_destinations() {
+    use shared_core::markdown::Edit;
+    let mut note = NoteDoc::from_markdown("# target".into()).unwrap();
+    let section = note.replica().markdown().unwrap().remove(0);
+    let unit = section.id;
+    let block = section.blocks[0].id.unwrap();
+    let text = format!(r#"[标题](#unit:{unit} "title") [尖括号](<#block:{block}>)"#);
+    note.edit_markdown(
+        &WireVersion::from_vv(&note.version()).unwrap(),
+        Edit::Insert {
+            after: Some(unit),
+            text: text.clone(),
+        },
+    )
+    .unwrap();
+    let (md, _) = offline(&note);
+    assert!(md.contains(&text), "{md}");
+    for target in [format!("unit:{unit}"), format!("block:{block}")] {
+        assert!(md.contains(&format!(r#"<a id="{target}"></a>"#)), "{md}");
     }
 }

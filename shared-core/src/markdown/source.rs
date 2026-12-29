@@ -743,75 +743,7 @@ impl Block {
         }
         tokens
     }
-    /// GFM parses each cell separately. Keep the editor projection intact and
-    /// close cross-cell styles only on the disposable export view.
-    pub(super) fn prepare_table_source(&mut self) {
-        let Some(cells) = self.style["cells"].as_array() else {
-            return;
-        };
-        let mut cells = cells
-            .iter()
-            .filter_map(|c| Some((c[0].as_u64()? as usize, c[1].as_u64()? as usize)))
-            .peekable();
-        let mut fragments = Vec::new();
-        for span in &self.spans {
-            while let Some(&(start, end)) = cells.peek() {
-                if start >= span.end {
-                    break;
-                }
-                let a = start.max(span.start);
-                let z = end.min(span.end);
-                if a < z {
-                    fragments.push(Span {
-                        start: a,
-                        end: z,
-                        ..span.clone()
-                    });
-                }
-                if end >= span.end {
-                    break;
-                }
-                cells.next();
-            }
-        }
-        if fragments != self.spans {
-            self.spans = fragments;
-            self.delimiters = self.delimiters();
-        }
-        let mut spans = self.spans.iter().peekable();
-        let mut pos = 0;
-        let mut escaped = false;
-        let mut extra = vec![];
-        for c in self.text.chars() {
-            if c == '|' && !escaped {
-                while spans.peek().is_some_and(|s| s.end <= pos) {
-                    spans.next();
-                }
-                if spans.peek().is_some_and(|s| {
-                    s.start <= pos
-                        && s.syntax.as_deref() != Some("escape")
-                        && (s.attrs["code"] == true
-                            || s.attrs["math"] == true
-                            || s.attrs["link"].is_string())
-                }) {
-                    extra.push((pos, "\\".to_owned()));
-                }
-            }
-            escaped = c == '\\' && !escaped;
-            pos += c.len_utf16();
-        }
-        if !extra.is_empty() {
-            self.delimiters.extend(extra);
-            self.delimiters.sort_by_key(|t| t.0);
-        }
-    }
     pub fn markdown_source(&self) -> Option<String> {
-        self.render_source(|_, ch, out| out.push(ch))
-    }
-    pub(super) fn render_source(
-        &self,
-        mut emit: impl FnMut(usize, char, &mut String),
-    ) -> Option<String> {
         if matches!(self.kind.as_str(), "inkBlock" | "imageBlock") {
             return None;
         }
@@ -821,15 +753,12 @@ impl Block {
         for (at, delimiter) in &self.delimiters {
             while pos < *at {
                 let ch = chars.next()?;
-                emit(pos, ch, &mut out);
+                out.push(ch);
                 pos += ch.len_utf16();
             }
             out.push_str(delimiter);
         }
-        for ch in chars {
-            emit(pos, ch, &mut out);
-            pos += ch.len_utf16();
-        }
+        out.extend(chars);
         Some(out)
     }
 }

@@ -1484,8 +1484,6 @@ async fn markdown_package(
         let path = dest_url.as_ref();
         if path.starts_with("assets/") {
             assert!(archive.by_name(path).is_ok(), "missing {path}");
-        } else if let Some(anchor) = path.strip_prefix('#') {
-            assert!(index.contains(&format!(r#"<a id="{anchor}"></a>"#)));
         }
     }
     assert_eq!(manifest["docId"], json!(note.id()));
@@ -1579,15 +1577,20 @@ async fn markdown_zip_preserves_rich_text_assets_and_visible_order() {
         let (mut archive, index, manifest, _) =
             markdown_package(&app, &token, note.replica()).await;
         assert_eq!(manifest["units"].as_array().unwrap().len(), 3);
-        assert!(index.contains(&format!("[推导](#block-{block})")));
-        assert!(index.contains(&format!("<a id=\"block-{block}\"></a>")));
+        assert!(index.contains(&format!("[推导](#block:{block})")));
+        assert!(index.contains(&format!("<a id=\"block:{block}\"></a>")));
         assert_eq!(manifest["units"][0]["unitId"], json!(page));
         assert_eq!(manifest["units"][1]["unitId"], json!(id));
-        assert!(!index.contains(&hidden.to_string()));
-        assert!(index.contains(&format!("<a id=\"unit-{page}\"></a>")));
+        assert!(!index.contains(&format!(r#"<a id="unit:{hidden}">"#)));
+        assert!(
+            archive
+                .by_name(&format!("assets/pages/{hidden}.svg"))
+                .is_err()
+        );
+        assert!(index.contains(&format!("<a id=\"unit:{page}\"></a>")));
         assert!(
             index.contains(&format!(
-                "[首页](#unit-{page}) 删除 [官网](https://example.org)"
+                "[首页](#unit:{page}) [删除](#unit:{hidden}) [官网](https://example.org)"
             )),
             "{index}"
         );
@@ -1597,12 +1600,13 @@ async fn markdown_zip_preserves_rich_text_assets_and_visible_order() {
             "> 引用",
             "😀==重点== $x+1$ ``a`b``",
             "|a|b|\n|---|---|\n|1|2|",
+            "|$|x|$|`a|b`|",
             r"|$\|x\|$|`a\|b`|",
             r"|\||**加粗**|",
-            "|**甲**|**乙**|",
+            "|**甲|乙**|",
             "~~~~cpp\n```\n~~~~",
             r"\[a^2+b^2\]",
-            "&lt;script&gt;",
+            "<script>bad</script>",
         ] {
             assert!(index.contains(fragment), "{fragment} missing in {index}");
         }

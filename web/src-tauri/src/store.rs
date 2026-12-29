@@ -20,18 +20,26 @@ pub struct CopyResult {
     pub error: Option<String>,
 }
 
-// The original may be missing or unreadable. Only publish a complete, verified file.
-// Disk errors at the destination must still fail the copy.
-fn transfer(source: &Path, mut output: impl Write, key: &str) -> io::Result<bool> {
-    let Ok(file) = File::open(source) else {
-        return Ok(false);
+// Batch copies skip unreadable originals. Migration must retry them before
+// marking a note indexed. Destination errors always abort the operation.
+enum Source {
+    Optional,
+    Legacy,
+}
+fn transfer(source: &Path, mut output: impl Write, key: &str, mode: Source) -> io::Result<bool> {
+    let file = match File::open(source) {
+        Ok(file) => file,
+        Err(_) if matches!(mode, Source::Optional) => return Ok(false),
+        Err(error) => return Err(error),
     };
     let mut reader = file.take(MAX_PDF_BYTES as u64 + 1);
     let mut hash = Sha256::new();
     let mut buf = [0; 64 * 1024];
     loop {
-        let Ok(len) = reader.read(&mut buf) else {
-            return Ok(false);
+        let len = match reader.read(&mut buf) {
+            Ok(len) => len,
+            Err(_) if matches!(mode, Source::Optional) => return Ok(false),
+            Err(error) => return Err(error),
         };
         if reader.limit() == 0 {
             return Ok(false);
@@ -137,7 +145,7 @@ impl Store {
             return Ok(());
         }
         let dir = self.root.join("layouts").join(id);
-        if dir.is_dir() {
+        if dir.try_exists()? {
             for entry in fs::read_dir(&dir)? {
                 let entry = entry?;
                 let key = entry.file_name();
@@ -146,9 +154,9 @@ impl Store {
                     continue;
                 }
                 let target = self.root.join(key);
-                if transfer(&target, io::sink(), key)? {
+                if transfer(&target, io::sink(), key, Source::Optional)? {
                     fs::remove_file(entry.path())?;
-                } else if transfer(&entry.path(), io::sink(), key)? {
+                } else if transfer(&entry.path(), io::sink(), key, Source::Legacy)? {
                     fs::rename(entry.path(), target)?;
                 }
             }
@@ -503,12 +511,12 @@ impl Store {
         for key in &keys {
             let source = local.root.join(key);
             let target = self.root.join(key);
-            if !transfer(&target, io::sink(), key)? {
+            if !transfer(&target, io::sink(), key, Source::Optional)? {
                 if !source.is_file() {
                     continue;
                 }
                 let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
-                if !transfer(&source, &mut temp, key)? {
+                if !transfer(&source, &mut temp, key, Source::Optional)? {
                     continue;
                 }
                 temp.as_file().sync_all()?;
@@ -787,6 +795,16 @@ mod tests {
         host.db
             .execute_batch("DELETE FROM asset_refs; UPDATE notes SET assets_indexed=0;")
             .unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(legacy.join(&hash))
+                .unwrap();
+            assert!(host.pending_assets(id).is_err());
+        }
         assert_eq!(host.pending_assets(id).unwrap(), [hash.clone()]);
         assert!(!legacy.join(&hash).exists());
         host.db

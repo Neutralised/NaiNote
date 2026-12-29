@@ -1364,6 +1364,25 @@ test('missing image repair rejects different bytes and retains the original bloc
   await expect(page.locator('figure')).toHaveCount(1)
 })
 
+test('a v1 tab blocking the upgrade explains how to resume', async ({ page, context }) => {
+  const old = await context.newPage()
+  await old.route('**/legacy', route => route.fulfill({ contentType: 'text/html', body: 'v1' }))
+  await old.goto('/legacy')
+  await old.evaluate(async () => {
+    const request = indexedDB.open('nainote:local', 1)
+    request.onupgradeneeded = () => {
+      for (const name of ['workspace', 'notes', 'records', 'assets']) request.result.createObjectStore(name)
+    }
+    await new Promise<void>(resolve => { request.onsuccess = () => resolve() })
+    Object.assign(window, { legacyDatabase: request.result })
+  })
+  await page.goto('/')
+  await expect(page.getByRole('alert')).toContainText('保存并关闭其他旧版')
+  await old.close()
+  await page.reload()
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+})
+
 test('legacy layout keys migrate on reopen without resetting a shared upload', async ({page}) => {
   await page.goto('/')
   await expect(page.getByText('新建空白笔记')).toBeEnabled()

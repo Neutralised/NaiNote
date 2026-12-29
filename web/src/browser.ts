@@ -133,7 +133,13 @@ async function hash(data: ArrayBuffer) {
   return Array.from(new Uint8Array(digest), (v) => v.toString(16).padStart(2, '0')).join('')
 }
 function openStore(name: string) {
-  return openDB<Local>(name, 2, {
+  const opened = Promise.withResolvers<IDBPDatabase<Local>>()
+  let blocked = false
+  openDB<Local>(name, 2, {
+    blocked() {
+      blocked = true
+      opened.reject(Error('请保存并关闭其他旧版 NaiNote 标签页，再刷新此页完成本地存储升级'))
+    },
     upgrade(d, old) {
       if (!old) {
         d.createObjectStore('workspace')
@@ -144,7 +150,12 @@ function openStore(name: string) {
       d.createObjectStore('asset_refs')
       d.createObjectStore('asset_uploads')
     },
-  })
+  }).then((db) => {
+    // IndexedDB cannot cancel an upgrade request after the blocked event.
+    if (blocked) db.close()
+    else opened.resolve(db)
+  }, opened.reject)
+  return opened.promise
 }
 
 async function indexAssets(

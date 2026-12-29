@@ -12,11 +12,16 @@ internal const val MAX_PDF_BYTES = 200L * 1024 * 1024
 internal const val PDF_CHANGED = "PDF 原件与导入时不一致，请打开笔记补回原件。"
 
 internal suspend fun fingerprint(input: InputStream, output: OutputStream? = null): String {
+    val context = currentCoroutineContext()
+    return pdfDigest(input, output) { context.ensureActive() }
+}
+
+internal fun pdfDigest(input: InputStream, output: OutputStream? = null, checkActive: () -> Unit = {}): String {
     val digest = MessageDigest.getInstance("SHA-256")
     val buffer = ByteArray(65536)
     var total = 0L
     while (true) {
-        currentCoroutineContext().ensureActive()
+        checkActive()
         val read = input.read(buffer)
         if (read < 0) break
         total += read

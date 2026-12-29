@@ -182,10 +182,16 @@ class WorkspaceSyncTest {
                 id
             }
             val legacy = File(context.filesDir, "layouts/$id/$key.pdf")
-            legacy.parentFile!!.mkdirs()
-            legacy.writeBytes(layout)
+            val directory = legacy.parentFile!!
+            directory.parentFile!!.mkdirs()
+            directory.writeText("unavailable")
             useLegacySchema(3)
             NoteLibrary(context, a).use { device ->
+                try { device.pendingAssets(id); fail("inaccessible directory must not complete migration") }
+                catch (_: IOException) { }
+                assertTrue(directory.delete())
+                assertTrue(directory.mkdir())
+                legacy.writeBytes(layout)
                 val pending = device.pendingAssets(id)
                 assertTrue(key in pending)
                 assertFalse(legacy.exists())

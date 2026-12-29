@@ -7,6 +7,8 @@ import app.nainote.core.Writer
 import app.nainote.core.RemoteCommit
 import app.nainote.core.CoreException
 import app.nainote.core.versionsEqual
+import app.nainote.data.pdf.MAX_PDF_BYTES
+import app.nainote.data.pdf.pdfDigest
 import java.security.MessageDigest
 import java.io.File
 import java.nio.file.Files
@@ -195,21 +197,16 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
     }
 
     private fun migrateLayouts(docId: String) {
-        val old = File(files, "layouts/$docId")
-        for (file in old.listFiles().orEmpty()) {
-            val hash = file.nameWithoutExtension
-            if (file.extension != "pdf" || !hash.matches(Regex("[0-9a-f]{64}"))) continue
-            val digest = MessageDigest.getInstance("SHA-256")
-            file.inputStream().use { input ->
-                val buffer = ByteArray(65536)
-                while (true) {
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    digest.update(buffer, 0, count)
-                }
+        val old = File(files, "layouts/$docId").toPath()
+        if (Files.notExists(old)) return
+        // An unreadable directory must not be recorded as an empty, completed migration.
+        Files.newDirectoryStream(old, "*.pdf").use { entries ->
+            for (path in entries) {
+                val hash = path.toFile().nameWithoutExtension
+                if (!hash.matches(Regex("[0-9a-f]{64}")) || Files.size(path) !in 1L..MAX_PDF_BYTES) continue
+                if (Files.newInputStream(path).use { pdfDigest(it) } == hash)
+                    Files.move(path, files.toPath().resolve(path.fileName), ATOMIC_MOVE, REPLACE_EXISTING)
             }
-            if (digest.digest().toHexString() == hash)
-                Files.move(file.toPath(), File(files, file.name).toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
         }
     }
 

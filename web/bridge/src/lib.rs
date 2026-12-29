@@ -326,17 +326,20 @@ impl Session {
         &mut self,
         update: &[u8],
         now: f64,
-        persist: impl FnOnce(&Entry) -> Result<()>,
+        persist: impl FnOnce(&Entry, &shared_core::NoteAssets) -> Result<()>,
     ) -> Result<bool> {
         let mut entry = self.entry.clone();
         let mut hidden = None;
-        self.doc
-            .merge_with(update, |view, version, writer| -> Result<()> {
+        self.doc.merge_with_checkpoint(
+            update,
+            false,
+            |view, version, writer, _, assets| -> Result<()> {
                 hidden = Some(Self::hidden(view, &entry)?);
                 entry.pages = view.visible_pages().count();
                 entry.advance(now, writer, version);
-                persist(&entry)
-            })?;
+                persist(&entry, assets)
+            },
+        )?;
         let Some(hidden) = hidden else {
             return Ok(false);
         };
@@ -598,6 +601,9 @@ impl Session {
         let add = serde_json::json!({"type":"add","id":self.entry.id,"title":self.title,"parent":self.parent});
         directory::update(data, &add.to_string(), retry)
     }
+    pub fn asset_revision(&self) -> u64 {
+        self.doc.asset_revision()
+    }
     pub fn asset_keys(&self) -> Vec<String> {
         self.doc
             .replica()
@@ -761,7 +767,7 @@ mod browser {
             update: &[u8],
             now: f64,
         ) -> std::result::Result<bool, String> {
-            self.merge_with(update, now, |_| Ok(()))
+            self.merge_with(update, now, |_, _| Ok(()))
                 .map_err(|e| e.to_string())
         }
         pub fn version_json(&self) -> std::result::Result<String, String> {
@@ -800,6 +806,9 @@ mod browser {
         }
         pub fn read_deleted_ink(&self, id: &str) -> std::result::Result<String, String> {
             self.deleted_ink(id).map_err(|e| e.to_string())
+        }
+        pub fn reference_revision(&self) -> u64 {
+            self.asset_revision()
         }
         pub fn referenced_assets(&self) -> Vec<String> {
             self.asset_keys()

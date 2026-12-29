@@ -51,6 +51,7 @@ pub struct Store {
     session: Option<Session>,
     pending: bool,
     log_bytes: usize,
+    indexed_revision: u64,
 }
 impl Store {
     pub fn open(root: PathBuf) -> Result<Self> {
@@ -62,7 +63,12 @@ impl Store {
             CREATE TABLE IF NOT EXISTS records(id TEXT, pos INTEGER, data BLOB NOT NULL, size INTEGER NOT NULL, sha TEXT NOT NULL, PRIMARY KEY(id,pos));
             CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY, data BLOB NOT NULL, pending INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS initialized(id TEXT PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS assets(hash TEXT PRIMARY KEY,size INTEGER NOT NULL);")?;
+            CREATE TABLE IF NOT EXISTS assets(hash TEXT PRIMARY KEY,size INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS asset_refs(id TEXT NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(id,hash));
+            CREATE TABLE IF NOT EXISTS asset_uploads(hash TEXT PRIMARY KEY,confirmed INTEGER NOT NULL DEFAULT 0,upload_id TEXT);")?;
+        if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 0 {
+            db.execute_batch("BEGIN; ALTER TABLE notes ADD COLUMN assets_indexed INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=1; COMMIT;")?;
+        }
         Ok(Self {
             _lock: lock,
             root,
@@ -70,6 +76,7 @@ impl Store {
             session: None,
             pending: false,
             log_bytes: 0,
+            indexed_revision: 0,
         })
     }
     pub fn has_pending(&self) -> bool {
@@ -103,20 +110,84 @@ impl Store {
         self.pending = true;
         self.finish(false, Some(directory))
     }
-    fn layout_dir(&self) -> Result<PathBuf> {
-        let id = &self.session.as_ref().ok_or("no note")?.entry().id;
-        Ok(self.root.join("layouts").join(id))
+    fn index_assets(
+        tx: &Connection,
+        id: &str,
+        keys: impl IntoIterator<Item = String>,
+    ) -> Result<()> {
+        tx.execute("DELETE FROM asset_refs WHERE id=?1", [id])?;
+        let mut link = tx.prepare("INSERT INTO asset_refs VALUES(?1,?2)")?;
+        let mut register = tx.prepare("INSERT OR IGNORE INTO asset_uploads(hash) VALUES(?1)")?;
+        for key in keys {
+            link.execute(params![id, key])?;
+            register.execute([key])?;
+        }
+        Ok(())
+    }
+
+    // Only reindex legacy notes when their validated log is already in memory.
+    fn migrate_assets(&self, note: &Session) -> Result<()> {
+        let id = &note.entry().id;
+        if self
+            .db
+            .query_row("SELECT assets_indexed FROM notes WHERE id=?1", [id], |r| {
+                r.get::<_, bool>(0)
+            })?
+        {
+            return Ok(());
+        }
+        let dir = self.root.join("layouts").join(id);
+        if dir.is_dir() {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let key = entry.file_name();
+                let Some(key) = key.to_str() else { continue };
+                if note_client::AssetHash::parse(key).is_err() || !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let target = self.root.join(key);
+                if transfer(&target, io::sink(), key)? {
+                    fs::remove_file(entry.path())?;
+                } else if transfer(&entry.path(), io::sink(), key)? {
+                    fs::rename(entry.path(), target)?;
+                }
+            }
+        }
+        let tx = self.db.unchecked_transaction()?;
+        Self::index_assets(&tx, id, note.asset_keys())?;
+        tx.execute("UPDATE notes SET assets_indexed=1 WHERE id=?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn pending_assets(&self, id: &str) -> Result<Vec<String>> {
+        if !self
+            .db
+            .query_row("SELECT assets_indexed FROM notes WHERE id=?1", [id], |r| {
+                r.get::<_, bool>(0)
+            })?
+        {
+            self.load(id)?;
+        }
+        let mut query = self.db.prepare("SELECT hash FROM asset_refs JOIN asset_uploads USING(hash) WHERE id=?1 AND confirmed=0")?;
+        let mut pending = Vec::new();
+        for row in query.query_map([id], |r| r.get::<_, String>(0))? {
+            let hash = row?;
+            if self.root.join(&hash).try_exists()? {
+                pending.push(hash);
+            }
+        }
+        Ok(pending)
     }
     pub fn store_layout(&self, data: &[u8]) -> Result<String> {
         let key = Self::pdf_hash(data)?;
-        let dir = self.layout_dir()?;
-        fs::create_dir_all(&dir)?;
-        self.publish_to(dir.join(&key), &key, data, false)?;
+        self.session.as_ref().ok_or("no note")?;
+        self.publish(&key, data, false)?;
         Ok(key)
     }
     pub fn layout_asset(&self, key: &str) -> Result<Vec<u8>> {
         note_client::AssetHash::parse(key)?;
-        let path = self.layout_dir()?.join(key);
+        let path = self.root.join(key);
         if path.metadata()?.len() > MAX_PDF_BYTES as u64 {
             return Err("PDF too large".into());
         }
@@ -171,9 +242,7 @@ impl Store {
         Ok(hash(data))
     }
     fn publish(&self, key: &str, data: &[u8], repair: bool) -> Result<()> {
-        self.publish_to(self.root.join(key), key, data, repair)
-    }
-    fn publish_to(&self, target: PathBuf, key: &str, data: &[u8], repair: bool) -> Result<()> {
+        let target = self.root.join(key);
         // Repair must work even when the old file cannot be read.
         if repair
             || !target.exists()
@@ -250,7 +319,9 @@ impl Store {
             }
             logs.push(data);
         }
-        Ok((Session::recover(entry, logs)?, total))
+        let note = Session::recover(entry, logs)?;
+        self.migrate_assets(&note)?;
+        Ok((note, total))
     }
     fn directory(db: &Connection) -> Result<Vec<u8>> {
         match db
@@ -351,16 +422,20 @@ impl Store {
             closed = self.load(id)?;
             (&mut closed.0, &mut closed.1)
         };
-        let changed = session.merge_with(update, now, |entry| {
+        let changed = session.merge_with(update, now, |entry, assets| {
             let tx = self.db.transaction()?;
             let pending =
                 tx.query_row("SELECT pending FROM notes WHERE id=?1", [id], |r| r.get(0))?;
             Self::insert_body(&tx, entry, update, pending)?;
+            Self::index_assets(&tx, id, assets.keys().map(|hash| hash.to_hex()))?;
             tx.commit()?;
             Ok(())
         })?;
         if !changed {
             return Ok(None);
+        }
+        if live {
+            self.indexed_revision = session.asset_revision();
         }
         *total += update.len();
         // Compaction is optional once the update and version are durable.
@@ -391,6 +466,7 @@ impl Store {
             return Err("目录条目已移除".into());
         }
         Self::insert_body(&tx, note.entry(), note.bytes(), false)?;
+        Self::index_assets(&tx, id, note.asset_keys())?;
         tx.execute("INSERT INTO initialized VALUES(?1)", [id])?;
         tx.commit()?;
         Ok(())
@@ -423,35 +499,27 @@ impl Store {
     fn copy_one(&mut self, local: &Store, id: &str, title: &str, now: f64) -> Result<()> {
         let note = local.load(id)?.0.duplicate(title, now)?;
         let mut asset_size = None;
-        for key in note.asset_keys() {
-            for layout in [false, true] {
-                let path = |store: &Store, doc: &str| {
-                    if layout {
-                        store.root.join("layouts").join(doc).join(&key)
-                    } else {
-                        store.root.join(&key)
-                    }
-                };
-                let source = path(local, id);
-                let target = path(self, &note.entry().id);
-                if !transfer(&target, io::sink(), &key)? {
-                    if !source.is_file() {
-                        continue;
-                    }
-                    let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
-                    if !transfer(&source, &mut temp, &key)? {
-                        continue;
-                    }
-                    temp.as_file().sync_all()?;
-                    fs::create_dir_all(target.parent().unwrap())?;
-                    temp.persist(&target)?;
+        let keys = note.asset_keys();
+        for key in &keys {
+            let source = local.root.join(key);
+            let target = self.root.join(key);
+            if !transfer(&target, io::sink(), key)? {
+                if !source.is_file() {
+                    continue;
                 }
-                if !layout && note.entry().asset.as_ref() == Some(&key) {
-                    asset_size = Some(target.metadata()?.len());
+                let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
+                if !transfer(&source, &mut temp, key)? {
+                    continue;
                 }
+                temp.as_file().sync_all()?;
+                temp.persist(&target)?;
+            }
+            if note.entry().asset.as_ref() == Some(key) {
+                asset_size = Some(target.metadata()?.len());
             }
         }
         let tx = self.db.transaction()?;
+        Self::index_assets(&tx, &note.entry().id, keys)?;
         Self::insert_directory(&tx, &note, asset_size, None)?;
         Self::insert_body(&tx, note.entry(), note.bytes(), true)?;
         tx.commit()?;
@@ -482,7 +550,7 @@ impl Store {
             params![entry.id, entry.position, bytes, bytes.len(), hash(bytes)],
         )?;
         tx.execute(
-            "INSERT OR REPLACE INTO notes VALUES(?1,?2,?3)",
+            "INSERT OR REPLACE INTO notes VALUES(?1,?2,?3,1)",
             params![entry.id, serde_json::to_string(entry)?, pending],
         )?;
         Ok(())
@@ -492,6 +560,7 @@ impl Store {
             self.ensure_saved()?;
         }
         match op {
+            "pending_assets" => return Ok(serde_json::to_string(&self.pending_assets(arg)?)?),
             "list" => {
                 let mut stmt = self.db.prepare("SELECT entry FROM notes")?;
                 let entries = stmt
@@ -515,25 +584,8 @@ impl Store {
             }
             "open" => {
                 let (session, total) = self.load(arg)?;
+                self.indexed_revision = session.asset_revision();
                 self.session = Some(session);
-                if let Ok(files) = fs::read_dir(self.layout_dir()?) {
-                    let keep: std::collections::HashSet<_> = self
-                        .session
-                        .as_ref()
-                        .unwrap()
-                        .asset_keys()
-                        .into_iter()
-                        .collect();
-                    for file in files.flatten() {
-                        let name = file.file_name();
-                        let key = name.to_string_lossy();
-                        if note_client::AssetHash::parse(&key).is_ok()
-                            && !keep.contains(key.as_ref())
-                        {
-                            let _ = fs::remove_file(file.path());
-                        }
-                    }
-                }
                 self.log_bytes = total;
             }
             "deleted_ink" => {
@@ -583,7 +635,11 @@ impl Store {
             Self::insert_directory(&tx, session, size, prepared)?;
         }
         Self::insert_body(&tx, entry, bytes, true)?;
+        if entry.position == 0 || session.asset_revision() != self.indexed_revision {
+            Self::index_assets(&tx, &entry.id, session.asset_keys())?;
+        }
         tx.commit()?;
+        self.indexed_revision = session.asset_revision();
         self.log_bytes = if entry.position == 0 {
             0
         } else {
@@ -629,7 +685,7 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use super::Store;
+    use super::{Store, fs};
     use serde_json::{Value, json};
 
     #[test]
@@ -720,13 +776,36 @@ mod tests {
             serde_json::from_str(&host.execute("edit", &insert.to_string(), 2.).unwrap()).unwrap();
         let section = &view["sections"][0];
         let unused = host.store_layout(b"obsolete").unwrap();
-        host.publish(&unused, b"obsolete", false).unwrap();
+
         let hash = host.store_layout(b"current").unwrap();
         let publish = json!({"type":"markdown", "version":view["entry"]["version"],"edit":{"op":"publish","id":section["id"],"sourceHash":section["sourceHash"],"hash":hash,"count":1}});
         host.execute("edit", &publish.to_string(), 3.).unwrap();
+        assert_eq!(host.pending_assets(id).unwrap(), [hash.clone()]);
+        let legacy = folder.path().join("layouts").join(id);
+        fs::create_dir_all(&legacy).unwrap();
+        fs::rename(folder.path().join(&hash), legacy.join(&hash)).unwrap();
+        host.db
+            .execute_batch("DELETE FROM asset_refs; UPDATE notes SET assets_indexed=0;")
+            .unwrap();
+        assert_eq!(host.pending_assets(id).unwrap(), [hash.clone()]);
+        assert!(!legacy.join(&hash).exists());
+        host.db
+            .execute(
+                "UPDATE asset_uploads SET confirmed=1 WHERE hash=?1",
+                [&hash],
+            )
+            .unwrap();
+        assert!(host.pending_assets(id).unwrap().is_empty());
         host.execute("open", id, 4.).unwrap();
         assert_eq!(host.layout_asset(&hash).unwrap(), b"current");
-        assert!(host.layout_asset(&unused).is_err());
+        assert_eq!(host.layout_asset(&unused).unwrap(), b"obsolete");
+        assert_eq!(
+            host.db
+                .query_row("SELECT hash FROM asset_refs WHERE id=?1", [id], |r| r
+                    .get::<_, String>(0))
+                .unwrap(),
+            hash
+        );
         assert!(folder.path().join(unused).is_file());
 
         let mut target = Store::open(folder.path().join("account")).unwrap();
@@ -737,6 +816,7 @@ mod tests {
         let list: Value = serde_json::from_str(&target.execute("list", "", 6.).unwrap()).unwrap();
         let copy = list[1][0]["id"].as_str().unwrap();
         assert_ne!(copy, id);
+        assert_eq!(target.pending_assets(copy).unwrap(), [hash.clone()]);
         target.execute("open", copy, 7.).unwrap();
         assert_eq!(target.layout_asset(&hash).unwrap(), b"current");
     }

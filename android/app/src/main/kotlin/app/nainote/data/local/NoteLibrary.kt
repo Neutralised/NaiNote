@@ -77,6 +77,15 @@ class NoteLibrary private constructor(
         block(db)
     }
 
+    internal suspend fun pendingAssets(id: String): List<String> = access { db ->
+        val journal = db.journal()
+        val head = checkNotNull(journal.head(id)) { "本地正文缺失" }
+        if (!head.assetsIndexed) {
+            LocalNote(db, id, journal.asset(id)).open { error("本地快照缺失") }.close()
+        }
+        journal.unconfirmed(id).filter { File(files, it).isFile || File(files, "$it.pdf").isFile }
+    }
+
     // Load, edit and checkpoint under the same database transaction. A failed write
     // discards the short-lived workspace, including its uncommitted peer counters.
     private fun Journal.workspace(): WorkspaceSession {
@@ -278,11 +287,9 @@ class NoteLibrary private constructor(
                 val local = LocalNote(from, id, asset)
                 val copy = local.open { error("本地笔记快照缺失") }.use { it.duplicate() }
                 copy.use { note ->
-                    val target = note.writerState().docId
                     for (hash in note.referencedAssets()) {
-                        val path = if (asset?.hash == hash) "$hash.pdf" else hash
+                        val path = if (File(from.files, "$hash.pdf").isFile) "$hash.pdf" else hash
                         copyFile(File(from.files, path), File(files, path), hash)
-                        copyFile(File(from.files, "layouts/$id/$hash.pdf"), File(files, "layouts/$target/$hash.pdf"), hash)
                     }
                     save(db, note, entry.name, entry.pages, asset)
                     copied(id)

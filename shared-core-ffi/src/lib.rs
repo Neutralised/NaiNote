@@ -95,8 +95,14 @@ impl From<WriterState> for Writer {
 /// before returning and must not re-enter the session from this callback.
 #[uniffi::export(callback_interface)]
 pub trait RemoteCommit: Send + Sync {
-    fn save(&self, version: Vec<u8>, writer: Writer, pages: u32, snapshot: Option<Vec<u8>>)
-    -> bool;
+    fn save(
+        &self,
+        version: Vec<u8>,
+        writer: Writer,
+        pages: u32,
+        snapshot: Option<Vec<u8>>,
+        assets: Vec<String>,
+    ) -> bool;
 }
 
 #[derive(uniffi::Enum)]
@@ -331,6 +337,9 @@ impl NoteSession {
         Ok(self.doc()?.snapshot()?)
     }
 
+    pub fn asset_revision(&self) -> Result<u64> {
+        Ok(self.doc()?.asset_revision())
+    }
     pub fn referenced_assets(&self) -> Result<Vec<String>> {
         Ok(self
             .doc()?
@@ -377,8 +386,10 @@ impl NoteSession {
         checkpoint: bool,
         commit: Box<dyn RemoteCommit>,
     ) -> Result<()> {
-        self.doc()?
-            .merge_with_checkpoint(&update, checkpoint, |view, version, writer, snapshot| {
+        self.doc()?.merge_with_checkpoint(
+            &update,
+            checkpoint,
+            |view, version, writer, snapshot, assets| {
                 for page in &view.pages {
                     if let PageKind::Pdf(source) = &page.kind
                         && pdf.as_deref() != Some(source.hash())
@@ -391,13 +402,15 @@ impl NoteSession {
                     writer.into(),
                     view.visible_pages().count() as u32,
                     snapshot,
+                    assets.keys().map(|key| key.to_hex()).collect(),
                 ) {
                     return Err(CoreError::Failure {
                         reason: "remote commit failed".into(),
                     });
                 }
                 Ok(())
-            })
+            },
+        )
     }
 
     /// Import without a backing store.

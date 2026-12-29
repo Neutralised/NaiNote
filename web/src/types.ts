@@ -172,6 +172,7 @@ export interface Client {
   syncNote(id: string): Promise<'synced' | 'updated' | 'deferred'>
   listen(signal: AbortSignal, reconnecting: boolean, notify: (id?: string) => void): Promise<void>
   localNotes(): Promise<Entry[]>
+  pendingAssets(id: string): Promise<string[]>
   copyLocal(ids: string[]): Promise<CopyResult>
   storeLayout(pdf: ArrayBuffer): Promise<string>
   layoutAsset(key: string): Promise<ArrayBuffer>

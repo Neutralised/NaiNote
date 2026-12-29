@@ -63,8 +63,6 @@ internal class ReaderSession(private val saved: () -> Unit = {}) {
         private set
     lateinit var files: java.io.File
         private set
-    lateinit var layoutDirectory: java.io.File
-        private set
     private var opened = false
     val closing get() = ink.closed
     var document by mutableStateOf<NoteView?>(null)
@@ -137,7 +135,6 @@ internal class ReaderSession(private val saved: () -> Unit = {}) {
         try {
             local.open { importPages(checkNotNull(template) { "本地快照缺失" }) }.use { core ->
                 files = local.files
-                layoutDirectory = local.layoutDirectory(core)
                 val projection = core.project(template, loadInk = true)
                 val initialVersion = local.version
                 val initialUndo = core.canUndo()

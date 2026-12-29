@@ -62,6 +62,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
       catalog(
         ...(JSON.parse(await request<string>('local_notes', {})) as [Header[], DirectoryItem[]]),
       ),
+    pendingAssets: (id) => call<string[]>('pending_assets', id),
     copyLocal: (ids) => request<CopyResult>('copy_local', { ids, now: Date.now() }),
     list: async () => catalog(...(await call<[Header[], DirectoryItem[]]>('list'))),
     async change(action) {

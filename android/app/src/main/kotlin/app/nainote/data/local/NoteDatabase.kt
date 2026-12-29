@@ -8,6 +8,10 @@ import app.nainote.core.RemoteCommit
 import app.nainote.core.CoreException
 import app.nainote.core.versionsEqual
 import java.security.MessageDigest
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.concurrent.Callable
 
 internal class Payload(val bytes: ByteArray, val length: Int, val digest: ByteArray) {
@@ -33,7 +37,8 @@ internal class UpdateRecord(val replica: String, val position: Long, @Embedded v
 @Entity(tableName = "writers")
 internal class Head(@PrimaryKey val replica: String, val position: Long, val docId: String,
                     val peerId: Long, val nextCounter: Int, val pendingSync: Boolean,
-                    val version: ByteArray? = null) {
+                    val version: ByteArray? = null,
+                    @ColumnInfo(defaultValue = "0") val assetsIndexed: Boolean = true) {
     fun writer() = Writer(docId, peerId.toULong(), nextCounter)
 }
 
@@ -47,9 +52,11 @@ internal data class PdfAsset(@PrimaryKey val hash: String, val length: Long, val
 @Entity(tableName = "note_stats")
 internal data class NoteStats(@PrimaryKey val docId: String, val modified: Long, val pages: Int, val pdf: Boolean)
 
-// An imported note references one immutable PDF. Blank notes have no reference.
-@Entity(tableName = "asset_refs")
-internal class PdfRef(@PrimaryKey val replica: String, val hash: String)
+@Entity(tableName = "asset_refs", primaryKeys = ["replica", "hash"])
+internal class AssetRef(val replica: String, val hash: String, val course: Boolean)
+
+@Entity(tableName = "asset_uploads")
+internal class AssetUpload(@PrimaryKey val hash: String, val confirmed: Boolean = false, val uploadId: String? = null)
 
 internal class SnapshotChunk(@Embedded val checkpoint: Checkpoint, val actualSize: Int)
 
@@ -68,7 +75,7 @@ internal interface Journal {
     fun prune(id: String, position: Long)
     @Query("SELECT EXISTS(SELECT 1 FROM asset_refs WHERE hash = :hash)") fun referenced(hash: String): Boolean
     @Update fun replaceCheckpoint(checkpoint: Checkpoint): Int
-    @Query("SELECT assets.* FROM assets JOIN asset_refs USING(hash) WHERE replica = :id") fun asset(id: String): PdfAsset?
+    @Query("SELECT assets.* FROM assets JOIN asset_refs USING(hash) WHERE replica = :id AND course = 1") fun asset(id: String): PdfAsset?
 
     @Query("SELECT * FROM note_stats ORDER BY modified DESC, docId DESC") fun stats(): List<NoteStats>
     @Query("SELECT * FROM note_stats WHERE docId = :id") fun stat(id: String): NoteStats?
@@ -76,14 +83,18 @@ internal interface Journal {
     @Query("UPDATE note_stats SET modified = :time, pages = :pages WHERE docId = :id") fun updateStats(id: String, time: Long, pages: Int): Int
     @Insert(onConflict = OnConflictStrategy.IGNORE) fun confirm(row: Initialized)
     @Query("SELECT EXISTS(SELECT 1 FROM initialized WHERE replica = :id)") fun initialized(id: String): Boolean
-    @Query("UPDATE writers SET version = :version WHERE replica = :id AND position = :position AND version IS NULL")
-    fun indexVersion(id: String, position: Long, version: ByteArray)
+    @Query("UPDATE writers SET version = :version, assetsIndexed = 1 WHERE replica = :id AND position = :position")
+    fun indexRecovered(id: String, position: Long, version: ByteArray)
     @Query("UPDATE writers SET pendingSync = 0 WHERE replica = :id AND position = :position")
     fun acknowledge(id: String, position: Long)
     @Insert fun insert(stats: NoteStats)
     @Upsert fun saveDirectory(checkpoint: Checkpoint, head: Head)
     @Insert fun create(checkpoint: Checkpoint, head: Head)
-    @Insert fun reference(ref: PdfRef)
+    @Query("DELETE FROM asset_refs WHERE replica = :id") fun clearRefs(id: String)
+    @Insert fun reference(refs: List<AssetRef>)
+    @Insert(onConflict = OnConflictStrategy.IGNORE) fun track(rows: List<AssetUpload>)
+    @Query("SELECT hash FROM asset_refs JOIN asset_uploads USING(hash) WHERE replica = :id AND confirmed = 0")
+    fun unconfirmed(id: String): List<String>
     @Insert(onConflict = OnConflictStrategy.IGNORE) fun register(asset: PdfAsset)
     @Query("UPDATE assets SET length = :length, pageCount = :pages WHERE hash = :hash AND length = 0")
     fun completeAsset(hash: String, length: Long, pages: Int)
@@ -91,8 +102,8 @@ internal interface Journal {
     @Update fun advance(head: Head): Int
 }
 
-@Database(entities = [Checkpoint::class, UpdateRecord::class, Head::class, PdfAsset::class, PdfRef::class, NoteStats::class, Initialized::class],
-    version = 3, exportSchema = false)
+@Database(entities = [Checkpoint::class, UpdateRecord::class, Head::class, PdfAsset::class, AssetRef::class, AssetUpload::class, NoteStats::class, Initialized::class],
+    version = 4, exportSchema = false)
 internal abstract class NoteDatabase : RoomDatabase() {
     abstract fun journal(): Journal
     lateinit var files: java.io.File
@@ -123,6 +134,17 @@ internal abstract class NoteDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE writers ADD COLUMN version BLOB")
             }
         }
+        private val assetMigration = object : androidx.room.migration.Migration(3, 4) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE asset_refs RENAME TO course_refs")
+                db.execSQL("CREATE TABLE asset_refs (replica TEXT NOT NULL, hash TEXT NOT NULL, course INTEGER NOT NULL, PRIMARY KEY(replica,hash))")
+                db.execSQL("INSERT INTO asset_refs SELECT replica,hash,1 FROM course_refs")
+                db.execSQL("DROP TABLE course_refs")
+                db.execSQL("CREATE TABLE asset_uploads (hash TEXT NOT NULL PRIMARY KEY, confirmed INTEGER NOT NULL, uploadId TEXT)")
+                db.execSQL("INSERT INTO asset_uploads SELECT hash,0,NULL FROM assets")
+                db.execSQL("ALTER TABLE writers ADD COLUMN assetsIndexed INTEGER NOT NULL DEFAULT 0")
+            }
+        }
         private val instances = mutableMapOf<String, NoteDatabase>()
 
         // Activity recreation, the debug reader and the local library can overlap while a writer drains.
@@ -130,7 +152,7 @@ internal abstract class NoteDatabase : RoomDatabase() {
             val path = context.getDatabasePath(name).path
             val db = instances.getOrPut(path) {
                 check(root.isDirectory || root.mkdirs()) { "无法创建工作区目录" }
-                Room.databaseBuilder(context.applicationContext, NoteDatabase::class.java, name).addMigrations(syncMigration, writerMigration).build().apply { files = root }
+                Room.databaseBuilder(context.applicationContext, NoteDatabase::class.java, name).addMigrations(syncMigration, writerMigration, assetMigration).build().apply { files = root }
             }
             check(db.files == root) { "工作区目录不一致" }
             db.owners++
@@ -163,15 +185,34 @@ internal fun Journal.checkpoint(id: String): Checkpoint? {
 /** Used only by the serial worker holding the replica's write lock. */
 internal class LocalNote(private val db: NoteDatabase, private val id: String, private val asset: PdfAsset?) {
     val files get() = db.files
-    fun layoutDirectory(core: NoteSession): java.io.File {
-        val dir = java.io.File(files, "layouts/${core.writerState().docId}")
-        val files = dir.listFiles() ?: return dir
-        val keep = core.referencedAssets().toSet()
-        for (file in files) {
-            if (file.extension == "tmp" || (file.extension == "pdf" && file.nameWithoutExtension !in keep)) file.delete()
-        }
-        return dir
+    private var indexedRevision = 0uL
+
+    private fun indexAssets(hashes: List<String>) {
+        journal.clearRefs(id)
+        val refs = hashes.map { AssetRef(id, it, it == asset?.hash) }
+        journal.reference(refs)
+        journal.track(hashes.map { AssetUpload(it) })
     }
+
+    private fun migrateLayouts(docId: String) {
+        val old = File(files, "layouts/$docId")
+        for (file in old.listFiles().orEmpty()) {
+            val hash = file.nameWithoutExtension
+            if (file.extension != "pdf" || !hash.matches(Regex("[0-9a-f]{64}"))) continue
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(65536)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    digest.update(buffer, 0, count)
+                }
+            }
+            if (digest.digest().toHexString() == hash)
+                Files.move(file.toPath(), File(files, file.name).toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+        }
+    }
+
     private val journal = db.journal()
     var position = 0L
         private set
@@ -188,11 +229,12 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
             if (asset != null) {
                 journal.register(asset)
                 if (asset.length > 0) journal.completeAsset(asset.hash, asset.length, asset.pageCount)
-                journal.reference(PdfRef(id, asset.hash))
             }
+            indexAssets(core.referencedAssets())
             journal.create(initial, first)
             if (stats != null) journal.insert(stats)
         }
+        indexedRevision = core.assetRevision()
     }
 
     fun open(initialize: NoteSession.() -> Unit): NoteSession {
@@ -227,9 +269,21 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
                 check(core.writerState() == checkNotNull(head).writer()) { "本地写入历史不一致" }
                 version = core.version()
                 if (updates.isEmpty()) check(versionsEqual(version, checkpoint.version)) { "快照版本不一致" }
-                if (head.version == null) journal.indexVersion(id, position, version)
-                else check(versionsEqual(version, head.version)) { "笔记版本不一致" }
+                if (head.version != null) check(versionsEqual(version, head.version)) { "笔记版本不一致" }
+                if (!head.assetsIndexed || head.version == null) {
+                    synchronized(db) {
+                        migrateLayouts(head.docId)
+                        val refs = core.referencedAssets()
+                        db.runInTransaction {
+                            if (journal.head(id)?.position == position) {
+                                indexAssets(refs)
+                                journal.indexRecovered(id, position, version)
+                            }
+                        }
+                    }
+                }
             }
+            indexedRevision = core.assetRevision()
             core.clearHistory()
             return core
         } catch (error: Throwable) {
@@ -251,11 +305,16 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
         val writer = core.writerState()
         val delta = if (compact(0)) null else core.updatesSince(version).takeUnless { compact(it.size) }
         val payload = Payload.of(delta ?: core.snapshot())
-        return { commit(at, writer, next, visiblePages, payload, delta == null, remote = false) }
+        val revision = core.assetRevision()
+        val assets = if (revision != indexedRevision) core.referencedAssets() else null
+        return {
+            commit(at, writer, next, visiblePages, payload, delta == null, remote = false, assets)
+            indexedRevision = revision
+        }
     }
 
     private fun commit(at: Long, writer: Writer, next: ByteArray, pages: Int?, payload: Payload,
-                       checkpoint: Boolean, remote: Boolean) {
+                       checkpoint: Boolean, remote: Boolean, assets: List<String>?) {
         db.runInTransaction {
             val previous = checkNotNull(journal.head(id))
             check(previous.position == at - 1) { "笔记版本已变化" }
@@ -268,6 +327,7 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
                 if (pages != null) journal.updateStats(id, System.currentTimeMillis(), pages)
                 else journal.touch(id, System.currentTimeMillis())
             }
+            if (assets != null) indexAssets(assets)
             check(journal.advance(head) == 1) { "本地写入者记录缺失" }
         }
         if (checkpoint) {
@@ -285,9 +345,9 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
         var failure: Exception? = null
         try {
             core.mergeRemote(update, asset?.hash, compact(update.size), object : RemoteCommit {
-                override fun save(version: ByteArray, writer: Writer, pages: UInt, snapshot: ByteArray?): Boolean = try {
+                override fun save(version: ByteArray, writer: Writer, pages: UInt, snapshot: ByteArray?, assets: List<String>): Boolean = try {
                     commit(before + 1, writer, version, pages.toInt(), Payload.of(snapshot ?: update),
-                        checkpoint = snapshot != null, remote = true)
+                        checkpoint = snapshot != null, remote = true, assets)
                     true
                 } catch (e: Exception) {
                     failure = e
@@ -297,6 +357,7 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
         } catch (e: CoreException) {
             throw failure ?: e
         }
+        if (position != before) indexedRevision = core.assetRevision()
         return position != before
     }
 }

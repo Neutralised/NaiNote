@@ -115,7 +115,7 @@ private class PdfSink(private val root: File, private val done: (String, Int, In
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-internal fun ChapterLayout(root: File, files: File, blocks: JSONArray, done: (String, Int, Int) -> Unit, error: (String) -> Unit,
+internal fun ChapterLayout(root: File, blocks: JSONArray, done: (String, Int, Int) -> Unit, error: (String) -> Unit,
                            cancel: (() -> Unit)?) {
     val onDone by rememberUpdatedState(done)
     val onError by rememberUpdatedState(error)
@@ -129,7 +129,7 @@ internal fun ChapterLayout(root: File, files: File, blocks: JSONArray, done: (St
             settings.allowContentAccess = false
             settings.blockNetworkLoads = true
             settings.javaScriptEnabled = true
-            webViewClient = LayoutClient(context.applicationContext, files, blocks)
+            webViewClient = LayoutClient(context.applicationContext, root, blocks)
             addJavascriptInterface(sink, "NativeLayout")
             loadUrl("$origin/layout.html")
         }

@@ -69,10 +69,17 @@ class WorkspaceSyncTest {
 
     private fun useLegacySchema(version: Int) {
         SQLiteDatabase.openDatabase(context.getDatabasePath(a).path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+            db.execSQL("DROP TABLE asset_uploads")
+            db.execSQL("ALTER TABLE asset_refs RENAME TO refs")
+            db.execSQL("CREATE TABLE asset_refs (replica TEXT NOT NULL PRIMARY KEY, hash TEXT NOT NULL)")
+            db.execSQL("INSERT INTO asset_refs SELECT replica,hash FROM refs WHERE course=1")
+            db.execSQL("DROP TABLE refs")
             if (version == 1) db.execSQL("DROP TABLE initialized")
             db.execSQL("ALTER TABLE writers RENAME TO legacy")
-            db.execSQL("CREATE TABLE writers (replica TEXT NOT NULL PRIMARY KEY, position INTEGER NOT NULL, docId TEXT NOT NULL, peerId INTEGER NOT NULL, nextCounter INTEGER NOT NULL, pendingSync INTEGER NOT NULL)")
-            db.execSQL("INSERT INTO writers SELECT replica,position,docId,peerId,nextCounter,pendingSync FROM legacy")
+            val column = if (version == 3) ", version BLOB" else ""
+            val fields = if (version == 3) ",version" else ""
+            db.execSQL("CREATE TABLE writers (replica TEXT NOT NULL PRIMARY KEY, position INTEGER NOT NULL, docId TEXT NOT NULL, peerId INTEGER NOT NULL, nextCounter INTEGER NOT NULL, pendingSync INTEGER NOT NULL$column)")
+            db.execSQL("INSERT INTO writers SELECT replica,position,docId,peerId,nextCounter,pendingSync$fields FROM legacy")
             db.execSQL("DROP TABLE legacy")
             db.version = version
         }
@@ -156,6 +163,50 @@ class WorkspaceSyncTest {
         } finally { context.deleteDatabase(a) }
     }
 
+    @Test fun v3IndexesSharedOriginalsBeforeOpeningAndPreservesConfirmation() = runBlocking {
+        val pdf = File.createTempFile("legacy", ".pdf", context.cacheDir)
+        try {
+            context.assets.open("reader.pdf").use { input -> pdf.outputStream().use { input.copyTo(it) } }
+            val uri = Uri.fromFile(pdf)
+            val layout = UUID.randomUUID().toString().toByteArray()
+            val key = java.security.MessageDigest.getInstance("SHA-256").digest(layout).toHexString()
+            val id = NoteLibrary(context, a).use { device ->
+                val id = device.importPdf(uri).docId
+                device.editBody(id) { note ->
+                    note.editMarkdown(note.version(), """{"op":"insert","after":null,"text":"排版"}""")
+                    val section = org.json.JSONArray(note.markdown()).getJSONObject(0)
+                    val publish = org.json.JSONObject().put("op", "publish").put("id", section.getString("id"))
+                        .put("sourceHash", section.getString("sourceHash")).put("hash", key).put("count", 1)
+                    note.editMarkdown(note.version(), publish.toString())
+                }
+                id
+            }
+            val legacy = File(context.filesDir, "layouts/$id/$key.pdf")
+            legacy.parentFile!!.mkdirs()
+            legacy.writeBytes(layout)
+            useLegacySchema(3)
+            NoteLibrary(context, a).use { device ->
+                val pending = device.pendingAssets(id)
+                assertTrue(key in pending)
+                assertFalse(legacy.exists())
+                val migrated = File(context.filesDir, "$key.pdf")
+                assertArrayEquals(layout, migrated.readBytes())
+                migrated.delete()
+                val hash = pending.single { it != key }
+                val other = device.importPdf(uri).docId
+                assertEquals(listOf(hash), device.pendingAssets(other))
+                NoteDatabase.acquire(context, a).use { handle ->
+                    handle.db.openHelper.writableDatabase.execSQL("UPDATE asset_uploads SET confirmed=1")
+                }
+                assertTrue(device.pendingAssets(device.importPdf(uri).docId).isEmpty())
+                assertTrue(device.pendingAssets(id).isEmpty())
+            }
+        } finally {
+            pdf.delete()
+            context.deleteDatabase(a)
+        }
+    }
+
     @Test fun selectedPdfCopyHasAnIndependentFileAndHistory() = runBlocking {
         val user = UUID.randomUUID()
         val pdf = File.createTempFile("original", ".pdf", context.cacheDir)
@@ -170,7 +221,10 @@ class WorkspaceSyncTest {
                     assertNotEquals(item.docId, copy.docId)
                     assertEquals(item.name, copy.name)
                     target.rename(copy.docId, "另一个标题")
+                    assertEquals(source.pendingAssets(item.docId), target.pendingAssets(copy.docId))
                     assertTrue(target.verifyPdf(copy.docId).delete())
+                    assertTrue(target.pendingAssets(copy.docId).isEmpty())
+                    assertEquals(1, source.pendingAssets(item.docId).size)
                 }
                 assertTrue(source.verifyPdf(item.docId).isFile)
                 assertEquals(item, source.list().single { it.docId == item.docId })

@@ -173,7 +173,7 @@ private fun Library(model: LibraryModel, samples: (() -> Unit)?, account: @Compo
             }
             Text("同步目录和首份正文，后续编辑和附件仅保存在本机。", style = MaterialTheme.typography.bodySmall)
         }
-        model.candidates?.let { CopyLocal(model, it) }
+        model.selection?.let { CopyLocal(model, it) }
         if (!trash) Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button({ dialog = "" }, Modifier.weight(1f), enabled = !model.busy) { Text("新建笔记") }
             Box(Modifier.weight(1f)) {
@@ -188,7 +188,7 @@ private fun Library(model: LibraryModel, samples: (() -> Unit)?, account: @Compo
         Spacer(Modifier.height(12.dp))
         if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         model.verifiedName?.let { Text("《$it》的 PDF 原件与导入时一致") }
-        model.error?.let {
+        if (model.selection == null) model.error?.let {
             Text(it, color = MaterialTheme.colorScheme.error)
             TextButton(onClick = model::refresh) { Text("刷新笔记库") }
         }
@@ -219,20 +219,19 @@ private fun Library(model: LibraryModel, samples: (() -> Unit)?, account: @Compo
 }
 
 @Composable
-private fun CopyLocal(model: LibraryModel, notes: List<LibraryEntry>) {
-    var selected by remember { mutableStateOf(emptySet<String>()) }
-    AlertDialog(onDismissRequest = { if (!model.busy) model.dismissLocal() },
+private fun CopyLocal(model: LibraryModel, choice: CopySelection) {
+    val (notes, selected) = choice
+    AlertDialog(onDismissRequest = model::dismissLocal,
         title = { Text("复制本地笔记") },
         text = {
             Column {
                 Text(if (notes.isEmpty()) "本地没有可复制的笔记" else "将所选笔记和可用附件复制到当前账号。本地原件会保留。")
+                model.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 LazyColumn(Modifier.heightIn(max = 340.dp)) {
                     items(notes, key = { it.docId }) { note ->
-                        val checked = note.docId in selected
-                        Row(Modifier.fillMaxWidth().clickable(!model.busy) {
-                            selected = if (checked) selected - note.docId else selected + note.docId
-                        }, verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = checked, onCheckedChange = null, modifier = Modifier.padding(12.dp))
+                        Row(Modifier.fillMaxWidth().clickable(!model.busy) { model.toggleLocal(note.docId) },
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = note.docId in selected, onCheckedChange = null, modifier = Modifier.padding(12.dp))
                             Column {
                                 Text(note.name)
                                 Text(DateFormat.getDateTimeInstance().format(Date(note.modified)), style = MaterialTheme.typography.bodySmall)
@@ -242,7 +241,7 @@ private fun CopyLocal(model: LibraryModel, notes: List<LibraryEntry>) {
                 }
             }
         }, confirmButton = {
-            TextButton({ model.copyLocal(selected) }, enabled = !model.busy && selected.isNotEmpty()) { Text("复制所选 (${selected.size})") }
+            TextButton(model::copyLocal, enabled = !model.busy && selected.isNotEmpty()) { Text("复制所选 (${selected.size})") }
         }, dismissButton = {
             TextButton(model::dismissLocal, enabled = !model.busy) { Text("取消") }
         })

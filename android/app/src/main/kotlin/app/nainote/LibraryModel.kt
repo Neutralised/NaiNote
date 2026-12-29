@@ -35,7 +35,12 @@ internal class OpenNote(val entry: LibraryEntry, file: File?, val reader: Reader
     var status by mutableStateOf("手写笔书写 · 手指滚动")
 }
 
-class LibraryModel(private val library: NoteLibrary) {
+internal data class CopySelection(val notes: List<LibraryEntry>, val selected: Set<String> = emptySet())
+
+class LibraryModel(
+    private val library: NoteLibrary,
+    private val openLocal: () -> NoteLibrary = library::openLocal,
+) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var writer: Job? = null
     private var current: ReaderSession? = null
@@ -58,7 +63,7 @@ class LibraryModel(private val library: NoteLibrary) {
     private var replicas: (() -> ReplicaApi?)? = null
     var syncStatus by mutableStateOf("")
         private set
-    var candidates by mutableStateOf<List<LibraryEntry>?>(null)
+    internal var selection by mutableStateOf<CopySelection?>(null)
         private set
 
     internal fun attach(provider: () -> ReplicaApi?) {
@@ -96,16 +101,41 @@ class LibraryModel(private val library: NoteLibrary) {
     }
 
     fun sync() { if (replicas != null) requests.trySend(Unit) }
-    fun chooseLocal() { operation { candidates = library.localNotes() } }
-    fun dismissLocal() { candidates = null }
-    fun copyLocal(ids: Set<String>) {
+
+    fun chooseLocal() {
         operation {
+            val notes = openLocal().use { it.list() }
+            selection = CopySelection(notes.filterNot { it.trashed })
+        }
+    }
+
+    fun dismissLocal() {
+        if (busy) return
+        selection = null
+        error = null
+    }
+
+    fun toggleLocal(id: String) {
+        val choice = selection ?: return
+        if (busy) return
+        val ids = choice.selected
+        selection = choice.copy(selected = if (id in ids) ids - id else ids + id)
+    }
+
+    fun copyLocal() {
+        val choice = selection ?: return
+        operation {
+            val copied = mutableSetOf<String>()
             try {
-                library.copyLocal(ids)
+                openLocal().use { local -> library.copyFrom(local, choice.selected) { copied.add(it) } }
             } finally {
-                candidates = null
-                entries = library.list()
-                sync()
+                if (copied.isNotEmpty()) {
+                    val remaining = choice.selected - copied
+                    selection = if (remaining.isEmpty()) null
+                        else CopySelection(choice.notes.filterNot { it.docId in copied }, remaining)
+                    refreshPending = true
+                    sync()
+                }
             }
         }
     }

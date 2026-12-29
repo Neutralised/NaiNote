@@ -1,0 +1,67 @@
+package app.nainote
+
+import androidx.activity.compose.setContent
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import app.nainote.data.local.NoteLibrary
+import app.nainote.feature.ink.PenRouter
+import java.io.File
+import java.util.UUID
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+
+class CopyLocalTest {
+    @get:Rule(order = 0) val storage = PreviewStorage()
+    @get:Rule(order = 1) val ui = createAndroidComposeRule<ReaderPreviewActivity>()
+
+    @Test fun retryOnlyCopiesTheFailedAndRemainingSelections() {
+        val local = storage.library()
+        val middle = runBlocking {
+            local.create("甲")
+            val middle = local.create("乙")
+            local.create("丙")
+            middle.docId
+        }
+        val user = UUID.randomUUID()
+        val target = NoteLibrary(storage.context, user)
+        val model = ui.runOnIdle {
+            val model = LibraryModel(target) { NoteLibrary(storage.context, storage.name) }
+            model.attach { null }
+            val router = PenRouter()
+            ui.activity.setContent { LibraryScreen(model, router) }
+            model
+        }
+        fun idle() = ui.waitUntil(10000) { !model.busy }
+        try {
+            idle()
+            ui.onNodeWithText("复制本地笔记").performClick()
+            idle()
+            for (title in listOf("甲", "乙", "丙")) ui.onNodeWithText(title).performClick()
+            // Another window trashes the second selection while the dialog is open.
+            runBlocking { local.trash(middle, true) }
+            ui.onNodeWithText("复制所选 (3)").performClick()
+            idle()
+            assertEquals(listOf("甲"), model.entries.map { it.name })
+            val inDialog = hasAnyAncestor(isDialog())
+            ui.onNode(hasText("本地笔记不存在") and inDialog).assertIsDisplayed()
+            ui.onNode(hasText("甲") and inDialog).assertDoesNotExist()
+            ui.onNodeWithText("复制所选 (2)").assertIsEnabled().performClick()
+            idle()
+            ui.onNode(hasText("本地笔记不存在") and inDialog).assertIsDisplayed()
+            runBlocking { local.trash(middle, false) }
+            ui.onNodeWithText("复制所选 (2)").assertIsEnabled().performClick()
+            idle()
+            ui.onNode(isDialog()).assertDoesNotExist()
+            val names = runBlocking { target.list() }.map { it.name }
+            assertEquals(3, names.size)
+            assertEquals(setOf("甲", "乙", "丙"), names.toSet())
+        } finally {
+            val shutdown = ui.runOnIdle { model.shutdown() }
+            runBlocking { shutdown.join() }
+            storage.context.deleteDatabase("account-$user.db")
+            File(storage.context.filesDir, "accounts/$user").deleteRecursively()
+        }
+    }
+}

@@ -101,7 +101,7 @@ NoteSession.fromSnapshot(snapshot).use { copy ->
 - 点击“导入 PDF”，通过系统文件选择器授权单个文件。导入时按流复制和计算 SHA-256，单个文件最多 200 MiB，单次最多 2000 页。PDFium 逐页读取有效页框和源旋转，核心校验页面并分配 ID。当前 PDFium 桥没有单独读取自定义 `/UserUnit`，使用默认值 1。原件写入并同步后原子移入应用私有目录。导入完成后不再依赖原 URI。相同字节复用同一个私有文件路径，每次导入都会创建独立的正文和目录条目。数据库事务失败时可能留下未引用的私有原件。
 - 按最近修改时间展示本地笔记，支持按标题筛选、重命名、移入回收站和恢复。允许同名，使用 `docId` 区分。退出阅读器后当前会话的撤销栈清空。旋屏沿用原会话。
 - `WorkspaceDoc` 以 Loro `entries` 树管理笔记的 `kind`、`docId`、`name` 和 `trashed`，通过 UniFFI `WorkspaceSession` 读写。`NoteDoc` 管理正文。新建时在同一 Room 事务内写入工作区、正文初始快照、写入者、待同步标记、本地列表信息和可选 PDF 引用。工作区每次目录修改保存完整快照，笔迹编辑仅追加正文增量和更新时间。`note_stats` 只保留文档 ID、时间、页数和是否为 PDF。
-- 账号从云端快照开始同步目录，保留树结构并平铺显示笔记。登录后点“复制本地笔记”勾选要复制的笔记，原件留在本地工作区。创建端先同步目录再上传首份正文。接收端首次打开时下载，若创建端尚未上传，请稍后重新点开。已缓存笔记可离线编辑。后续正文编辑和附件仍只保存在本机。
+- 账号从云端快照开始同步目录，保留树结构并平铺显示笔记。登录后点“复制本地笔记”勾选要复制的笔记，原件留在本地工作区。若中途失败，弹窗会移除已复制的笔记，保留失败及尚未处理的勾选项。排除故障后可直接重试。创建端先同步目录再上传首份正文。接收端首次打开时下载，若创建端尚未上传，请稍后重新点开。已缓存笔记可离线编辑。后续正文编辑和附件仍只保存在本机。
 
 ## 本地保存
 
@@ -112,7 +112,7 @@ NoteSession.fromSnapshot(snapshot).use { copy ->
 - 显示“已保存到本机”表示事务成功。保存失败时暂停新手势，在当前会话中释放空间后点击重试。重试复用原更新。强制停止进程或关闭失败的会话会丢失尚未提交的编辑。
 - 再次打开时检查记录长度、摘要与日志连续性，调用 `NoteSession.recover`，校验写入者、文档和页面后重建绘制缓存。记录损坏时停止打开，保留原记录。距上次快照达到 128 次提交，或累计增量达到 2 MiB 时，自动重写完整快照并清理已覆盖的更新日志；超过 SQLite `CursorWindow` 上限的大快照按 1 MiB 分片读取。
 
-`WorkspaceSyncTest` 覆盖目录离线重开、确认丢失、并发改名、复制 PDF 和 Room 迁移。连接本地测试服务端时先运行 `adb reverse tcp:3018 tcp:3000`，再执行 `./gradlew :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.syncOrigin=http://127.0.0.1:3018`，额外用随机测试账号验证真实接口。
+`WorkspaceSyncTest` 覆盖目录离线重开、确认丢失、并发改名、打开失败时的目录刷新、复制 PDF 和 Room 迁移。`CopyLocalTest` 在复制过程中模拟部分失败，验证重试后每篇笔记只有一份副本。连接本地测试服务端时先运行 `adb reverse tcp:3018 tcp:3000`，再执行 `./gradlew :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.syncOrigin=http://127.0.0.1:3018`，额外用随机测试账号验证真实接口。
 
 `NoteLibraryTest` 覆盖同名笔记、回收恢复、重复导入、错误 PDF、目录写入失败回滚与初始化刷新期间的 PDF 导入排队。`LocalNoteTest` 覆盖关闭重开、继续写入、副本隔离、大快照分片读取、事务回滚重试与损坏日志。`StylusTest` 使用 SQLite 触发器验证事务回滚和重试，并检查排队中的重做在重开后保留局部擦除。`InkFrameTest` 为帧耗时性能基准，需显式传入 `-Pandroid.testInstrumentationRunnerArguments.benchmark=true` 运行。
 

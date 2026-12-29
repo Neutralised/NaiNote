@@ -211,11 +211,12 @@ class NoteLibrary private constructor(
         }
     }
 
-    internal suspend fun localNotes() = NoteLibrary(app).use { local -> local.list().filterNot { it.trashed } }
+    internal fun openLocal() = NoteLibrary(app)
 
-    internal suspend fun copyLocal(ids: Set<String>) = NoteLibrary(app).use { copyFrom(it, ids) }
-
-    internal suspend fun copyFrom(source: NoteLibrary, ids: Set<String>) = access { db ->
+    // Report the source ID only after the copy and its directory entry commit together.
+    internal suspend fun copyFrom(
+        source: NoteLibrary, ids: Set<String>, copied: (String) -> Unit = {},
+    ) = access { db ->
         check(source.files == app.filesDir && files != source.files)
         source.access { from ->
             val entries = from.entries().filter { it.cached && !it.trashed }.associateBy { it.docId }
@@ -233,6 +234,7 @@ class NoteLibrary private constructor(
                         copyFile(File(from.files, "layouts/$id/$hash.pdf"), File(files, "layouts/$target/$hash.pdf"), hash)
                     }
                     save(db, note, entry.name, entry.pages, asset)
+                    copied(id)
                 }
             }
         }

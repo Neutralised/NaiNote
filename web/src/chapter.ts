@@ -143,9 +143,11 @@ export async function layout(
     const script = attrs.sup || attrs.sub
     const em = script ? size * 0.75 : size
     doc.font('body').fontSize(em)
-    const link = externalLink(attrs.link)
-    const internal =
-      typeof attrs.link === 'string' && attrs.link.startsWith('#') ? attrs.link : undefined
+    // The export position table carries original targets. Only the client
+    // PDF preview uses the reader's launch policy.
+    const target = typeof attrs.link === 'string' ? attrs.link : undefined
+    const internal = target?.startsWith('#') ? target : undefined
+    const link = options.size ? (internal ? undefined : target) : externalLink(target)
     const destination = link ?? (internal && options.targets?.has(internal) ? internal : undefined)
     const linked = !!(destination || (!options.size && (internal || attrs.relative)))
     let face = 'body'

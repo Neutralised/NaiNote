@@ -7,7 +7,6 @@ mod picture;
 mod sheet;
 mod source;
 
-use super::projection::{self, Projection};
 use super::{Exporter, FrozenNote, RenderError};
 use crate::store::ExportFormat;
 use file::Output;
@@ -18,6 +17,7 @@ use shared_core::{
     drawing::{self, Frame, Point},
     markdown::Section,
 };
+use shared_export::{self as projection, Projection};
 use sheet::{Matrix, Sheet};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -196,8 +196,8 @@ impl Book {
             while let Some((_, target, x, y, width, height)) = links.next_if(|p| p.0 == i) {
                 let dest = if let Some(slot) = self.targets.get_mut(&target) {
                     sheet::Destination::Forward(*slot.get_or_insert_with(|| self.out.alloc()))
-                } else if let Some(url) = projection::external_link(&target) {
-                    sheet::Destination::Uri(url)
+                } else if shared_core::is_external_link(&target) {
+                    sheet::Destination::Uri(target)
                 } else {
                     continue;
                 };

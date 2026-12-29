@@ -1136,10 +1136,13 @@ pub(crate) fn is_valid_link_target(target: &str) -> bool {
     } else if let Some(id_str) = target.strip_prefix("#block:") {
         parse_id(id_str).is_ok()
     } else {
-        target.starts_with("https://")
-            || target.starts_with("http://")
-            || target.starts_with("mailto:")
+        is_external_link(target)
     }
+}
+
+/// Supported document link schemes, independent of a reader's launch policy.
+pub fn is_external_link(target: &str) -> bool {
+    target.starts_with("https://") || target.starts_with("http://") || target.starts_with("mailto:")
 }
 
 fn validate_text_block_style(style: &LoroValue) -> Result<()> {

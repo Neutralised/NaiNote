@@ -1917,7 +1917,7 @@ async fn stale_chapter_uses_frozen_text_and_retains_only_inked_overflow() {
                 text: concat!(
                     "更新后的标题😀<br><u>下篇</u>\n===\n正文 [网站](https://example.org) ",
                     "[保留文字](https://user@example.org) [相对](file.md) ",
-                    "[缺失](#unit:00000000-0000-0000-0000-000000000001)"
+                    "[缺失](#unit:018f3120-2c78-7a21-befe-a30219ba0001)"
                 )
                 .into(),
             },
@@ -1949,7 +1949,7 @@ async fn stale_chapter_uses_frozen_text_and_retains_only_inked_overflow() {
         assert!(
             index.contains("更新后的标题")
                 && index
-                    .contains("[网站](https://example.org) [保留文字](https://user@example.org)"),
+                    .contains("[网站](https://example.org) [保留文字](https://user@example.org) [相对](file.md) 缺失"),
             "{index}"
         );
         assert!(
@@ -1975,14 +1975,26 @@ async fn stale_chapter_uses_frozen_text_and_retains_only_inked_overflow() {
         )
         .await;
         let pdf = hayro_syntax::Pdf::new(bytes.to_vec()).unwrap();
+        let uris: Vec<_> = pdf.pages()[0]
+            .raw()
+            .get::<Array>(b"Annots")
+            .unwrap()
+            .iter::<Dict>()
+            .map(|a| {
+                a.get::<Dict>(b"A")
+                    .unwrap()
+                    .get::<hayro_syntax::object::String>(b"URI")
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec()
+            })
+            .collect();
         assert_eq!(
-            pdf.pages()[0]
-                .raw()
-                .get::<Array>(b"Annots")
-                .unwrap()
-                .iter::<Dict>()
-                .count(),
-            1
+            uris,
+            [
+                b"https://example.org".to_vec(),
+                b"https://user@example.org".to_vec()
+            ]
         );
         let pages = pdf.pages();
         assert_eq!(pages.len(), 2);
@@ -2160,7 +2172,7 @@ async fn mixed_pdf_preserves_order_links_and_static_appearances() {
                 .get::<hayro_syntax::object::String>(b"URI")
                 .unwrap()
                 .as_bytes(),
-            b"https://example.org/"
+            b"https://example.org"
         );
         let catalog = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
         assert!(!catalog.contains_key(b"AcroForm"));

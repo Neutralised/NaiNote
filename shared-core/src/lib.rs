@@ -48,8 +48,8 @@ pub use protocol::{
 };
 pub use replica::{AssetUsage, HiddenRef, NoteAssets, NoteReplica, VALIDATOR_VERSION};
 pub use schema::{
-    Bookmark, BookmarkTarget, ExportFormat, ExportUnit, ExportView, Paper, Pattern, parse_id,
-    require_v7,
+    Bookmark, BookmarkTarget, ExportFormat, ExportUnit, ExportView, Paper, Pattern,
+    is_external_link, parse_id, require_v7,
 };
 pub use uuid::Uuid;
 pub use workspace::{

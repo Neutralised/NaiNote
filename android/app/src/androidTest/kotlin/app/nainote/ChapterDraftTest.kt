@@ -146,8 +146,10 @@ class ChapterDraftTest {
                 layout(0, 0, 1000, 1000)
             }
         }
-        typeText("文字")
+        // WebView can take longer to return the input result than the draft debounce.
+        // Hold the pen before typing so autosave always encounters an active stroke.
         ui.runOnUiThread { paper.send(MotionEvent.ACTION_DOWN, 100f, 100f, .5f) }
+        typeText("文字")
         Thread.sleep(350) // Keep the pen down through the draft debounce.
         ui.runOnUiThread { paper.send(MotionEvent.ACTION_UP, 150f, 150f, .5f) }
         ui.waitUntil(5_000) { ui.onAllNodesWithText("已保存到本机").fetchSemanticsNodes().isNotEmpty() }

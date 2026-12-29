@@ -3,6 +3,7 @@ import { MAX_PDF_BYTES } from './pdf'
 import {
   catalog,
   type Client,
+  type CopyResult,
   type Header,
   type DirectoryItem,
   type Ink,
@@ -19,9 +20,11 @@ export function enter(choice: Choice, previous?: Workspace) {
 export async function renew(instance: string, _signal: AbortSignal) {
   return invoke<Renewal>('renew', { instance })
 }
-export async function connect(account: Account, _events: Events): Promise<Client> {
+export async function connect(account: Account, events: Events): Promise<Client> {
   function request<T>(command: string, args: Record<string, unknown> | ArrayBuffer, key?: string) {
-    const headers: Record<string, string> = { 'x-nainote-instance': account.instance }
+    const headers: Record<string, string> = {
+      'x-nainote-instance': account.instance,
+    }
     if (key) headers['x-nainote-asset'] = key
     return invoke<T>(command, args, { headers })
   }
@@ -30,14 +33,41 @@ export async function connect(account: Account, _events: Events): Promise<Client
   }
   return {
     writable: true,
+    async sync() {
+      try {
+        await account.authorized(() => request('sync_workspace', {}))
+      } finally {
+        events.refresh()
+      }
+    },
+    localNotes: async () =>
+      catalog(
+        ...(JSON.parse(await request<string>('local_notes', {})) as [Header[], DirectoryItem[]]),
+      ),
+    copyLocal: (ids) => request<CopyResult>('copy_local', { ids, now: Date.now() }),
     list: async () => catalog(...(await call<[Header[], DirectoryItem[]]>('list'))),
-    change: (action) => call<void>('directory', JSON.stringify(action)),
-    open: (id) => call('open', id),
+    async change(action) {
+      await call('directory', JSON.stringify(action))
+      events.sync()
+    },
+    async open(id) {
+      if (!account.profile) return call('open', id)
+      const view = await account.authorized(() =>
+        request<string>('open_note', { id, now: Date.now() }),
+      )
+      return JSON.parse(view)
+    },
     async create(seed, file) {
-      if (!file) return call('create', JSON.stringify(seed))
+      if (!file) {
+        const view = await call('create', JSON.stringify(seed))
+        events.sync()
+        return view
+      }
       // Keep the original binary. JSON.stringify escapes newlines inside the seed.
       const body = new Blob([JSON.stringify(seed), '\n', file])
-      return JSON.parse(await request<string>('import_pdf', await body.arrayBuffer()))
+      const view = JSON.parse(await request<string>('import_pdf', await body.arrayBuffer()))
+      events.sync()
+      return view
     },
     edit: (action) => call<EditResult>('edit', JSON.stringify(action)),
     deletedInk: (page) => call<Ink[]>('deleted_ink', page),
@@ -45,7 +75,10 @@ export async function connect(account: Account, _events: Events): Promise<Client
     cancelErase: () => call<InkDelta[]>('cancel_erase'),
     retry: () => call('retry'),
     asset: (_, mode = 'open') =>
-      request<ArrayBuffer>('asset', { verify: mode !== 'open', checkOnly: mode === 'check' }),
+      request<ArrayBuffer>('asset', {
+        verify: mode !== 'open',
+        checkOnly: mode === 'check',
+      }),
     storeLayout: (pdf) => request<string>('store_layout', pdf),
     layoutAsset: (key) => request<ArrayBuffer>('layout_asset', { key }),
     async importImage(file, expected) {

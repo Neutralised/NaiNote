@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import app.nainote.data.account.ReplicaApi
 import app.nainote.data.core.ReaderSession
 import app.nainote.data.local.LibraryEntry
 import app.nainote.data.local.NoteLibrary
@@ -18,9 +19,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal class OpenNote(val entry: LibraryEntry, file: File?, val reader: ReaderSession,
                         val pdfHash: String?) {
@@ -32,7 +35,12 @@ internal class OpenNote(val entry: LibraryEntry, file: File?, val reader: Reader
     var status by mutableStateOf("手写笔书写 · 手指滚动")
 }
 
-class LibraryModel(private val library: NoteLibrary) {
+internal data class CopySelection(val notes: List<LibraryEntry>, val selected: Set<String> = emptySet())
+
+class LibraryModel(
+    private val library: NoteLibrary,
+    private val openLocal: () -> NoteLibrary = library::openLocal,
+) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var writer: Job? = null
     private var current: ReaderSession? = null
@@ -50,6 +58,87 @@ class LibraryModel(private val library: NoteLibrary) {
         private set
 
     private val initialRefresh: Job? = change { null }
+    private var refreshPending = false
+    private val requests = Channel<Unit>(Channel.CONFLATED)
+    private var replicas: (() -> ReplicaApi?)? = null
+    var syncStatus by mutableStateOf("")
+        private set
+    internal var selection by mutableStateOf<CopySelection?>(null)
+        private set
+
+    internal fun attach(provider: () -> ReplicaApi?) {
+        replicas = provider
+        syncStatus = "等待登录"
+        scope.launch {
+            initialRefresh?.join()
+            while (isActive) {
+                withTimeoutOrNull(15000) { requests.receive() }
+                val api = provider()
+                if (api == null) {
+                    syncStatus = "目录同步已暂停"
+                    continue
+                }
+                syncStatus = "同步中…"
+                try {
+                    library.synchronize(api) {
+                        // A background read must not disable local actions or replace a newer list.
+                        if (busy) {
+                            refreshPending = true
+                            return@synchronize
+                        }
+                        val before = entries
+                        val next = library.list()
+                        if (busy || before !== entries) reloadWhenIdle() else entries = next
+                    }
+                    syncStatus = "刷新目录"
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    android.util.Log.w("NoteLibrary", "Sync pending", e)
+                    syncStatus = "同步失败，点击重试"
+                }
+            }
+        }
+    }
+
+    fun sync() { if (replicas != null) requests.trySend(Unit) }
+
+    fun chooseLocal() {
+        operation {
+            val notes = openLocal().use { it.list() }
+            selection = CopySelection(notes.filterNot { it.trashed })
+        }
+    }
+
+    fun dismissLocal() {
+        if (busy) return
+        selection = null
+        error = null
+    }
+
+    fun toggleLocal(id: String) {
+        val choice = selection ?: return
+        if (busy) return
+        val ids = choice.selected
+        selection = choice.copy(selected = if (id in ids) ids - id else ids + id)
+    }
+
+    fun copyLocal() {
+        val choice = selection ?: return
+        operation {
+            val copied = mutableSetOf<String>()
+            try {
+                openLocal().use { local -> library.copyFrom(local, choice.selected) { copied.add(it) } }
+            } finally {
+                if (copied.isNotEmpty()) {
+                    val remaining = choice.selected - copied
+                    selection = if (remaining.isEmpty()) null
+                        else CopySelection(choice.notes.filterNot { it.docId in copied }, remaining)
+                    refreshPending = true
+                    sync()
+                }
+            }
+        }
+    }
 
     private fun message(e: Exception): String {
         if (e is CancellationException) throw e
@@ -62,18 +151,30 @@ class LibraryModel(private val library: NoteLibrary) {
         }
     }
 
-    private fun operation(block: suspend () -> Unit): Job? {
+    // The merge is already on disk. A later pull may have no changes to deliver.
+    private fun reloadWhenIdle() {
+        refreshPending = busy || current != null
+        if (!refreshPending) operation(keepFeedback = true) { entries = library.list() }
+    }
+
+    private fun operation(keepFeedback: Boolean = false, block: suspend () -> Unit): Job? {
         if (!scope.isActive || busy || current != null) return null
         busy = true
-        error = null
-        verifiedName = null
+        if (!keepFeedback) {
+            error = null
+            verifiedName = null
+        }
         return scope.launch {
             try {
                 block()
             } catch (e: Exception) {
-                error = message(e)
+                val failure = message(e)
+                error = error?.let { "$it\n$failure" } ?: failure
             } finally {
-                if (current == null) busy = false
+                if (current == null) {
+                    busy = false
+                    if (refreshPending) reloadWhenIdle()
+                }
             }
         }
     }
@@ -81,6 +182,7 @@ class LibraryModel(private val library: NoteLibrary) {
     private fun change(markdown: Boolean = false, block: suspend () -> LibraryEntry?): Job? = operation {
         val created = block()
         if (created != null) {
+            sync()
             entries = listOf(created) + entries.filterNot { it.docId == created.docId }
             startEditor(created, markdown)
         } else {
@@ -133,10 +235,15 @@ class LibraryModel(private val library: NoteLibrary) {
         }
     }
 
-    fun rename(id: String, name: String) { change { library.rename(id, name); null } }
-    fun trash(entry: LibraryEntry) { change { library.trash(entry.docId, !entry.trashed); null } }
+    fun rename(id: String, name: String) { change { library.rename(id, name); sync(); null } }
+    fun trash(entry: LibraryEntry) { change { library.trash(entry.docId, !entry.trashed); sync(); null } }
 
-    fun open(entry: LibraryEntry) { operation { startEditor(entry) } }
+    fun open(entry: LibraryEntry) {
+        operation {
+            if (!entry.cached) library.ensureCached(entry.docId, replicas?.invoke())
+            startEditor(entry)
+        }
+    }
 
     private fun startEditor(entry: LibraryEntry, markdown: Boolean = false) {
         val reader = ReaderSession()
@@ -166,7 +273,7 @@ class LibraryModel(private val library: NoteLibrary) {
                 editor = null
                 current = null
                 busy = false
-                if (scope.isActive && error == null) refresh()
+                reloadWhenIdle()
             }
         }
     }

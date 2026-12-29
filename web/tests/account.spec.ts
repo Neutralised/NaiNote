@@ -15,7 +15,8 @@ async function service(context: BrowserContext) {
     short: false,
   }
   const registered = new Set<string>()
-  await context.route('**/api/v1/**', async (route) => {
+  await context.route('**/api/v1/workspace/**', (route) => route.fulfill({ status: 503 }))
+  await context.route('**/api/v1/auth/**', async (route) => {
     const request = route.request()
     const body = request.postDataJSON()
     const action = request.url().split('/').pop()

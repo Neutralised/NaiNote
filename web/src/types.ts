@@ -1,4 +1,5 @@
-export const validUserId = (id: string) =>
+export const UNAUTHORIZED = 'REPLICA_UNAUTHORIZED'
+export const validId = (id: string) =>
   /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)
 
 export type ImageSource = { hash: string; width: number; height: number }
@@ -139,19 +140,22 @@ export type Edit =
   | ({ type: 'erase' } & EraseBatch)
 export type PenEdit = Extract<Edit, { type: 'pen' }>
 export type DirectoryItem = { id: string; title: string; trashed: boolean }
-export type Entry = Header & DirectoryItem
+export type Entry = DirectoryItem & {
+  modified: number
+  asset?: string | null
+  pages?: number
+}
 export type Change =
   { type: 'rename'; id: string; title: string } | { type: 'trash'; id: string; trashed: boolean }
 export function catalog(headers: Header[], items: DirectoryItem[]): Entry[] {
-  const byId = new Map(items.map((n) => [n.id, n]))
-  if (headers.length !== items.length) throw Error('工作区与笔记数量不符')
-  return headers.map((head) => {
-    const item = byId.get(head.id)
-    if (!item) throw Error('工作区条目缺失')
-    return { ...head, ...item }
-  })
+  const byId = new Map(headers.map((h) => [h.id, h]))
+  return items.map((item) => ({ modified: 0, ...byId.get(item.id), ...item }))
 }
+export type CopyResult = { copied: number; error?: string }
 export interface Client {
+  sync(): Promise<void>
+  localNotes(): Promise<Entry[]>
+  copyLocal(ids: string[]): Promise<CopyResult>
   storeLayout(pdf: ArrayBuffer): Promise<string>
   layoutAsset(key: string): Promise<ArrayBuffer>
   importImage(file: File, expected?: string): Promise<ImageSource>
@@ -172,6 +176,7 @@ export interface Client {
   readonly writable: boolean
 }
 export type Events = {
+  sync: () => void
   refresh: () => void
   restored: (hash: string) => void
   canYield: () => boolean

@@ -301,6 +301,10 @@ impl NoteSession {
         )?))
     }
 
+    pub fn duplicate(&self) -> Result<Arc<Self>> {
+        Ok(Self::wrap(self.doc()?.duplicate()?))
+    }
+
     pub fn writer_state(&self) -> Result<Writer> {
         let w = self.doc()?.writer_state();
         Ok(Writer {
@@ -561,7 +565,7 @@ pub struct DirectoryEntry {
 pub struct DirectoryCheckpoint {
     pub snapshot: Vec<u8>,
     pub version: Vec<u8>,
-    pub peer_id: u64,
+    pub peer_id: Option<u64>,
     pub next_counter: i32,
 }
 
@@ -591,18 +595,32 @@ impl WorkspaceSession {
     }
 
     #[uniffi::constructor]
+    pub fn from_snapshot(snapshot: Vec<u8>, local: Option<Arc<Self>>) -> Result<Arc<Self>> {
+        let mut doc = shared_core::WorkspaceDoc::from_snapshot(&snapshot)?;
+        if let Some(local) = local {
+            doc.adopt_local(&*local.doc()?)?;
+        }
+        Ok(Arc::new(Self(Mutex::new(doc))))
+    }
+
+    pub fn merge_remote(&self, update: Vec<u8>) -> Result<bool> {
+        Ok(self.doc()?.merge_remote(&update)?)
+    }
+
+    pub fn updates_since(&self, version: Vec<u8>) -> Result<Vec<u8>> {
+        let vv =
+            VersionVector::decode(&version).map_err(|_| Error::Invalid("workspace version"))?;
+        Ok(self.doc()?.updates_since(&vv)?)
+    }
+
+    #[uniffi::constructor]
     pub fn recover(checkpoint: DirectoryCheckpoint) -> Result<Arc<Self>> {
-        let doc = shared_core::WorkspaceDoc::recover(
+        let doc = shared_core::WorkspaceDoc::recover_checkpoint(
             &checkpoint.snapshot,
+            &checkpoint.version,
             checkpoint.peer_id,
             checkpoint.next_counter,
         )?;
-        if VersionVector::decode(&checkpoint.version)
-            .map_err(|_| Error::Invalid("workspace version"))?
-            != doc.version()
-        {
-            return Err(Error::Invalid("workspace version").into());
-        }
         Ok(Arc::new(Self(Mutex::new(doc))))
     }
 
@@ -612,7 +630,7 @@ impl WorkspaceSession {
         Ok(DirectoryCheckpoint {
             snapshot: doc.snapshot()?,
             version: doc.version().encode(),
-            peer_id,
+            peer_id: (next_counter != 0).then_some(peer_id),
             next_counter,
         })
     }

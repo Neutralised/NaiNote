@@ -80,7 +80,7 @@ fn legacy_blank_paper_e0() -> LoroValue {
 /// Configure Loro rich-text style expansion rules (`docs/data_model.md` §各类块的内容):
 /// `bold`, `italic`, `strikethrough`, and `highlight` expand at the end (`After`),
 /// whereas `blockId`, `link`, `code`, and `math` do not expand at either boundary (`None`).
-pub fn configure_note_text_styles(doc: &LoroDoc) {
+pub fn configure_note(doc: &LoroDoc) {
     let mut styles = StyleConfigMap::new();
     for non_expanding in ["blockId", "link", "code", "math", "mdSyntax", "moveId"] {
         styles.insert(
@@ -99,16 +99,16 @@ pub fn configure_note_text_styles(doc: &LoroDoc) {
         );
     }
     doc.config_text_style(styles);
+    doc.get_tree("outline").enable_fractional_index(0);
 }
 
 pub fn initialize(doc: &LoroDoc, id: Uuid) -> Result<()> {
-    configure_note_text_styles(doc);
+    configure_note(doc);
     let meta = doc.get_map("meta");
     meta.insert("docId", id.to_string())?;
     meta.insert("schemaVersion", SCHEMA_VERSION)?;
     meta.insert("defaultPageHeight", Canvas::A4.height())?;
     meta.insert("defaultTemplate", blank_paper())?;
-    doc.get_tree("outline").enable_fractional_index(0);
     doc.commit();
     Ok(())
 }

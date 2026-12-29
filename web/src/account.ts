@@ -1,6 +1,6 @@
 import { ref, shallowRef } from 'vue'
 import { enter, renew } from '@host'
-import { validUserId } from './types'
+import { UNAUTHORIZED, validId } from './types'
 
 export type Profile = { userId: string; email: string }
 export type Choice =
@@ -24,7 +24,7 @@ const changes = browser ? new BroadcastChannel('nainote:auth') : undefined
 // Only account labels and the last selection are persisted in the UI.
 export function profiles(): Profile[] {
   return Object.keys(localStorage)
-    .filter((k) => k.startsWith(prefix) && validUserId(k.slice(prefix.length)))
+    .filter((k) => k.startsWith(prefix) && validId(k.slice(prefix.length)))
     .map((k) => ({
       userId: k.slice(prefix.length),
       email: localStorage.getItem(k)!,
@@ -33,8 +33,10 @@ export function profiles(): Profile[] {
 
 export class Account {
   readonly status = ref('')
+  readonly online = ref(false)
   readonly lifetime = new AbortController()
   private task?: AbortController
+  private renewal?: Promise<void>
   private timer?: number
   private suspended = false
   private grant?: Grant
@@ -47,6 +49,27 @@ export class Account {
   }
   get accessToken() {
     if (this.grant && this.grant.expiresAt > Date.now()) return this.grant.accessToken
+  }
+  // Web and Tauri share one renewal per rejected grant. A late 401 must not
+  // invalidate a newer grant or resume an instance that has been closed.
+  async authorized<T>(send: () => Promise<T>): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      this.lifetime.signal.throwIfAborted()
+      const sent = this.grant
+      try {
+        return await send()
+      } catch (error) {
+        if (error !== UNAUTHORIZED) throw error
+        this.lifetime.signal.throwIfAborted()
+        if (attempt) {
+          if (sent === this.grant) this.suspend('会话已失效，请重新登录')
+          throw Error('授权失败，请重试或重新登录')
+        }
+        if (sent && sent === this.grant) await this.refresh()
+        else await this.renewal
+        if (!this.grant) throw Error(this.status.value)
+      }
+    }
   }
   start() {
     if (!this.profile) {
@@ -87,6 +110,7 @@ export class Account {
   private stop(message: string) {
     this.task?.abort()
     clearTimeout(this.timer)
+    this.online.value = false
     this.grant = undefined
     this.status.value = message
   }
@@ -107,13 +131,17 @@ export class Account {
     const ttl = grant.expiresAt - Date.now()
     if (!Number.isFinite(ttl) || ttl <= 0) return this.suspend('会话已失效，请重新登录')
     this.grant = grant
+    this.online.value = true
     this.status.value = '已登录'
     this.timer = window.setTimeout(
       () => void this.refresh(),
       Math.max(250, ttl - Math.min(30000, ttl / 5)),
     )
   }
-  private async refresh() {
+  private refresh() {
+    return (this.renewal = this.refreshGrant())
+  }
+  private async refreshGrant() {
     if (this.suspended || this.lifetime.signal.aborted) return
     this.stop('正在续期…')
     const task = new AbortController()

@@ -9,6 +9,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.test.platform.app.InstrumentationRegistry
 import app.nainote.data.account.AccountApi
 import app.nainote.data.account.AccountStore
+import app.nainote.data.account.Grant
 import app.nainote.data.account.Profile
 import app.nainote.data.local.NoteDatabase
 import app.nainote.data.local.NoteLibrary
@@ -42,11 +43,14 @@ class AccountTest {
 
     private fun ServerSocket.respond(action: String, expected: String, reply: String? = null) {
         soTimeout = 15000
-        accept().use { socket ->
+        while (true) accept().use { socket ->
             socket.soTimeout = 10000
             val reader = socket.getInputStream().bufferedReader()
+            // A workspace switch may cancel a background pull before it sends any headers.
+            val request = reader.readLine() ?: return@use
+            if (request.startsWith("GET /api/v1/workspace/")) return@use
+            assertTrue(request.startsWith("POST /api/v1/auth/$action "))
             val headers = generateSequence { reader.readLine() }.takeWhile { it.isNotEmpty() }.toList()
-            assertTrue(headers.first().startsWith("POST /api/v1/auth/$action "))
             val size = headers.first { it.startsWith("content-length:", true) }.substringAfter(':').trim().toInt()
             val body = CharArray(size) { reader.read().toChar() }.concatToString()
             assertTrue(body.contains(expected))
@@ -57,6 +61,47 @@ class AccountTest {
             }
             socket.getOutputStream().write(("HTTP/1.1 $status\r\nContent-Length: ${reply.orEmpty().length}\r\n" +
                 "Connection: close\r\n\r\n${reply.orEmpty()}").toByteArray())
+            return
+        }
+    }
+
+    @Test fun rejectedReplicaRenewsOnceThenSuspendsOnAnotherRejection() = runBlocking {
+        val a = Profile(user(), "a@example.com")
+        val server = ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
+        val api = AccountApi("http://127.0.0.1:${server.localPort}")
+        val accounts = AccountStore(app, api.origin)
+        fun rejectSnapshot(token: String) {
+            server.soTimeout = 10000
+            server.accept().use { socket ->
+                socket.soTimeout = 10000
+                val reader = socket.getInputStream().bufferedReader()
+                assertTrue(reader.readLine().startsWith("GET /api/v1/workspace/snapshot "))
+                val headers = generateSequence { reader.readLine() }.takeWhile { it.isNotEmpty() }.toList()
+                assertTrue(headers.any { it.equals("Authorization: Bearer $token", true) })
+                socket.getOutputStream().write("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+            }
+        }
+        try {
+            accounts.select(a, "test-refresh")
+            val responses = async(Dispatchers.IO) {
+                rejectSnapshot("first")
+                server.respond("refresh", "test-refresh", """{"userId":"${a.id}","accessToken":"second","expiresAt":4102444800000}""")
+                rejectSnapshot("second")
+            }
+            withContext(Dispatchers.Main) {
+                val session = Workspace(app, a, accounts, api, Grant(a.id, "first", 4102444800000))
+                try {
+                    withTimeout(10000) { while (session.library.syncStatus != "目录同步已暂停") delay(10) }
+                    assertEquals("会话已失效，请重新登录", session.status)
+                    assertNull(session.accessToken)
+                } finally { session.close().join() }
+            }
+            responses.await()
+        } finally {
+            api.close()
+            server.close()
+            accounts.logout(a.id)
+            remove(a.id)
         }
     }
 

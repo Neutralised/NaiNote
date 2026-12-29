@@ -12,7 +12,6 @@ import app.nainote.data.account.*
 import app.nainote.data.local.NoteLibrary
 import java.io.IOException
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
 
 /** Even reopening the same user creates a new owner, with its own writer and child jobs. */
 internal class Workspace(
@@ -21,41 +20,79 @@ internal class Workspace(
 ) {
     val library = LibraryModel(NoteLibrary(app, profile?.id))
     private val tasks = MainScope()
-    private val online = Channel<Unit>(Channel.RENDEZVOUS)
+    private var timer: Job? = null
+    private var renewal: Job? = null
+    private var offline = false
     private var access: Grant? = null
-    val accessToken get() = access?.takeIf { it.expiresAt > System.currentTimeMillis() }?.accessToken
+    private val currentGrant get() = access?.takeIf { it.expiresAt > System.currentTimeMillis() }
+    val accessToken get() = currentGrant?.accessToken
     var status by mutableStateOf(warning ?: if (profile == null) "登录或注册" else "正在续期…")
         private set
 
     init {
-        if (profile != null) tasks.launch {
-            var next = grant
-            while (isActive) {
-                try {
-                    val result = next ?: accounts.onDisk { secret(profile.id) }?.let { api.renew(it) }
-                    ensureActive()
-                    val ttl = (result?.expiresAt ?: 0) - System.currentTimeMillis()
-                    if (result == null || result.userId != profile.id || ttl <= 0) {
-                        status = if (result != null && result.userId != profile.id) "账号已变化，请重新登录" else "会话已失效，请重新登录"
-                        return@launch
-                    }
-                    access = result
-                    next = null
-                    status = "已登录"
-                    delay((ttl - minOf(30000L, ttl / 5)).coerceAtLeast(250L))
-                    access = null
-                } catch (e: IOException) {
-                    ensureActive()
-                    status = "离线 · 可继续编辑"
-                    withTimeoutOrNull(30000) { online.receive() }
-                } catch (e: AccountError) {
-                    status = "${e.message}，请重新登录"
-                    return@launch
-                }
-            }
+        if (profile != null) {
+            library.attach { currentGrant?.let { api.replicas(it, ::rejected) } }
+            refresh(grant)
         }
     }
-    fun connected() { online.trySend(Unit) }
+
+    private fun schedule(delayMillis: Long) {
+        timer = tasks.launch {
+            delay(delayMillis)
+            refresh()
+        }
+    }
+
+    // All grant transitions run on Main. Concurrent pulls and opens join the same renewal.
+    private fun refresh(initial: Grant? = null): Job {
+        renewal?.takeIf { it.isActive }?.let { return it }
+        timer?.cancel()
+        access = null
+        offline = false
+        status = "正在续期…"
+        return tasks.launch {
+            try {
+                val user = checkNotNull(profile).id
+                val result = initial ?: accounts.onDisk { secret(user) }?.let { api.renew(it) }
+                ensureActive()
+                val ttl = (result?.expiresAt ?: 0) - System.currentTimeMillis()
+                if (result == null || result.userId != user || ttl <= 0) {
+                    status = if (result != null && result.userId != user) "账号已变化，请重新登录" else "会话已失效，请重新登录"
+                } else {
+                    access = result
+                    status = "已登录"
+                    schedule((ttl - minOf(30000L, ttl / 5)).coerceAtLeast(250L))
+                }
+            } catch (e: IOException) {
+                ensureActive()
+                status = "离线 · 可继续编辑"
+                offline = true
+                schedule(30000)
+            } catch (e: AccountError) {
+                status = "${e.message}，请重新登录"
+            }
+            library.sync()
+        }.also { renewal = it }
+    }
+
+    private suspend fun rejected(sent: Grant, retried: Boolean): Grant? = withContext(Dispatchers.Main.immediate) {
+        if (!tasks.isActive) return@withContext null
+        if (sent !== access) {
+            renewal?.join()
+        } else if (!retried) {
+            refresh().join()
+        } else {
+            timer?.cancel()
+            access = null
+            status = "会话已失效，请重新登录"
+            library.sync()
+        }
+        currentGrant
+    }
+
+    fun connected() {
+        if (offline) refresh() else library.sync()
+    }
     fun close(): Job {
         tasks.cancel()
         access = null

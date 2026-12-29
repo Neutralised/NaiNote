@@ -63,6 +63,22 @@ impl NoteReplica {
         })
     }
 
+    pub(crate) fn duplicate(&self) -> Result<Self> {
+        let source = self.fork_loro();
+        source
+            .get_map("meta")
+            .insert("docId", Uuid::now_v7().to_string())?;
+        source.commit();
+        let state = source.diff(&Default::default(), &source.state_frontiers())?;
+        let doc = LoroDoc::new();
+        schema::configure_note(&doc);
+        doc.apply_diff(state)?;
+        doc.commit();
+        history::check(&doc, None)?;
+        let (id, assets) = schema::validate_replica(&doc)?;
+        Ok(Self { doc, id, assets })
+    }
+
     /// Create an independent writable fork of this replica without mutating `self`.
     pub fn fork(&self) -> Self {
         Self {
@@ -77,7 +93,7 @@ impl NoteReplica {
     /// validation before they can affect this replica.
     pub fn fork_loro(&self) -> LoroDoc {
         let doc = self.doc.fork();
-        schema::configure_note_text_styles(&doc);
+        schema::configure_note(&doc);
         doc
     }
 
@@ -150,7 +166,7 @@ impl NoteReplica {
         updates: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<(LoroDoc, schema::InspectedNote)> {
         let doc = LoroDoc::new();
-        schema::configure_note_text_styles(&doc);
+        schema::configure_note(&doc);
         if let Some(snapshot) = snapshot {
             import_complete(&doc, snapshot)?;
         }
@@ -171,7 +187,7 @@ impl NoteReplica {
         writer: Option<WriterState>,
     ) -> Result<Self> {
         let baseline = LoroDoc::new();
-        schema::configure_note_text_styles(&baseline);
+        schema::configure_note(&baseline);
         import_complete(&baseline, trusted_snapshot)?;
         if baseline.is_shallow() {
             return Err(Error::Invalid("incomplete note history"));
@@ -192,7 +208,7 @@ impl NoteReplica {
         }
 
         let doc = baseline.fork();
-        schema::configure_note_text_styles(&doc);
+        schema::configure_note(&doc);
         for update in iter {
             import_complete(&doc, update)?;
         }
@@ -345,7 +361,7 @@ impl NoteReplica {
                 self.doc.commit();
                 if self.doc.oplog_frontiers() != before {
                     let restored = self.doc.fork_at(&before)?;
-                    schema::configure_note_text_styles(&restored);
+                    schema::configure_note(&restored);
                     restored.set_peer_id(self.doc.peer_id())?;
                     on_rollback(&restored);
                     self.doc = restored;

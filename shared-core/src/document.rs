@@ -62,14 +62,16 @@ pub struct NoteDoc {
 
 impl NoteDoc {
     pub fn new() -> Result<Self> {
-        let replica = NoteReplica::new()?;
-        let history = local_history(replica.raw_doc());
-        Ok(Self {
-            history,
+        Ok(Self::from_replica(NoteReplica::new()?))
+    }
+
+    fn from_replica(replica: NoteReplica) -> Self {
+        Self {
+            history: local_history(replica.raw_doc()),
             gesture: None,
             replica,
             imported_view: None,
-        })
+        }
     }
 
     pub fn replica(&self) -> &NoteReplica {
@@ -112,6 +114,14 @@ impl NoteDoc {
     /// Use an empty version vector for the first upload of a new note.
     pub fn updates_since(&self, version: &VersionVector) -> Result<Vec<u8>> {
         self.replica.updates_since(version)
+    }
+
+    /// Copy the materialized state into a fresh history. Keep internal IDs so
+    /// links, masks and chapter layouts still refer to the same objects within
+    /// the copy. Only the temporary fork sees a rewrite of immutable meta.docId.
+    pub fn duplicate(&self) -> Result<Self> {
+        self.require_idle()?;
+        Ok(Self::from_replica(self.replica.duplicate()?))
     }
 
     /// Start an independent replica with a fresh writer identity.

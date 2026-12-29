@@ -1915,8 +1915,9 @@ async fn stale_chapter_uses_frozen_text_and_retains_only_inked_overflow() {
                     offset: 3,
                 },
                 text: concat!(
-                    "更新后的标题\n===\n正文 [网站](https://example.org) ",
-                    "[保留文字](https://user@example.org)"
+                    "更新后的标题😀<br><u>下篇</u>\n===\n正文 [网站](https://example.org) ",
+                    "[保留文字](https://user@example.org) [相对](file.md) ",
+                    "[缺失](#unit:00000000-0000-0000-0000-000000000001)"
                 )
                 .into(),
             },
@@ -1995,7 +1996,7 @@ async fn stale_chapter_uses_frozen_text_and_retains_only_inked_overflow() {
             .unwrap();
         assert_eq!(
             &title.as_bytes()[2..],
-            "更新后的标题"
+            "更新后的标题😀 下篇"
                 .encode_utf16()
                 .flat_map(u16::to_be_bytes)
                 .collect::<Vec<_>>()

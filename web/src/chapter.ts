@@ -6,9 +6,24 @@ import { codeStyle as code, highlightCode } from './markdown/code'
 import { typeset } from './math'
 import type { Paragraph } from './types'
 
+// Match the pixel rounding of the published canvas when placing vector ink and images.
+export function inkSize(height: number) {
+  const width = Math.min(1200, Math.floor(4096 / height))
+  return { width, height: Math.round(width * height) }
+}
+
+export function imageSize(width: number, height: number) {
+  const scale = Math.min(1, 1800 / Math.max(width, height))
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  }
+}
+
 type LayoutOptions = {
   size?: [number, number]
   reflow?: boolean
+  targets?: ReadonlySet<string>
   picture: (
     block: Paragraph,
   ) => Promise<{ canvas: OffscreenCanvas; jpeg: boolean } | { width: number; height: number }>
@@ -38,6 +53,7 @@ export async function layout(
     bottom = page[1] - margin
   const anchors: [number, number, number][] = [],
     pictures: [number, number, number, number, number, number][] = []
+  const headings: string[] = []
   const links: [number, string, number, number, number, number][] = []
   let index = 0
   function anchor() {
@@ -128,9 +144,10 @@ export async function layout(
     const em = script ? size * 0.75 : size
     doc.font('body').fontSize(em)
     const link = externalLink(attrs.link)
-    const destination =
-      link ?? (typeof attrs.link === 'string' && attrs.link.startsWith('#') ? attrs.link : undefined)
-    const linked = !!(destination || attrs.relative)
+    const internal =
+      typeof attrs.link === 'string' && attrs.link.startsWith('#') ? attrs.link : undefined
+    const destination = link ?? (internal && options.targets?.has(internal) ? internal : undefined)
+    const linked = !!(destination || (!options.size && (internal || attrs.relative)))
     let face = 'body'
     let run = '',
       length = 0
@@ -488,12 +505,19 @@ export async function layout(
               : '• ',
         )
       let start = 0
+      let title = ''
+      const collectTitle = options.size && heading
+      const visible = (value: string, attrs: Attributes = {}) => {
+        if (collectTitle) title += attrs.lineBreak ? ' ' : value
+        prose(value, attrs)
+      }
       for (const span of runs(block)) {
-        prose(block.text.slice(start, span.start))
-        if (!span.attrs.hidden) prose(block.text.slice(span.start, span.end), span.attrs)
+        visible(block.text.slice(start, span.start))
+        if (!span.attrs.hidden) visible(block.text.slice(span.start, span.end), span.attrs)
         start = span.end
       }
-      prose(block.text.slice(start))
+      visible(block.text.slice(start))
+      if (collectTitle) headings.push(title)
       if (!block.text) y += size
     } else {
       const picture = await options.picture(block)
@@ -528,5 +552,6 @@ export async function layout(
   options.finalize?.()
   doc.end()
   await end
-  return { anchors, pictures, links, pdf: await new Blob(chunks).arrayBuffer(), warnings, count }
+  const pdf = await new Blob(chunks).arrayBuffer()
+  return { anchors, pictures, links, headings, pdf, warnings, count }
 }

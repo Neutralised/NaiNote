@@ -11,6 +11,7 @@ use tokio::{
 pub struct Layout(Child);
 #[derive(Deserialize)]
 pub struct Positions {
+    pub headings: Vec<String>,
     pub links: Vec<(usize, String, f64, f64, f64, f64)>,
     pub anchors: Vec<(usize, f64, f64)>,
     pub pictures: Vec<(usize, usize, f64, f64, f64, f64)>,
@@ -18,6 +19,7 @@ pub struct Positions {
 #[derive(Serialize)]
 struct Request<'a> {
     blocks: Vec<Paragraph<'a>>,
+    targets: HashSet<&'a str>,
     images: HashMap<AssetHash, [u32; 2]>,
     size: Point,
     reflow: bool,
@@ -34,11 +36,15 @@ struct Paragraph<'a> {
 pub fn request(
     blocks: &[Block],
     pictures: &HashMap<AssetHash, picture::Picture>,
+    destinations: &HashMap<String, Option<Ref>>,
     size: Point,
     reflow: bool,
 ) -> Result<Vec<u8>> {
+    // Send only the visible destinations referenced by this chapter.
+    let mut targets = HashSet::new();
     let mut images = HashMap::new();
     for b in blocks {
+        targets.extend(projection::internal_links(b).filter(|key| destinations.contains_key(*key)));
         // Ink geometry is rendered by Rust. Avoid duplicating it in the child heap.
         if b.kind == "imageBlock" {
             let hash = projection::hash(b)?;
@@ -63,6 +69,7 @@ pub fn request(
         })
         .collect();
     let data = serde_json::to_vec(&Request {
+        targets,
         blocks,
         images,
         size,

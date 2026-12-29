@@ -1,29 +1,28 @@
 import { readFileSync } from 'node:fs'
-import { layout } from '../src/chapter'
+import { imageSize, inkSize, layout } from '../src/chapter'
 import { mathFonts } from './math-fonts.mjs'
 const fonts = ['NotoSansSC', 'RobotoMono', 'NotoEmoji'].map((name) =>
   readFileSync(`${__dirname}/${name}.ttf`),
 )
-async function render({ blocks, images, size, reflow }) {
+async function render({ blocks, images, size, reflow, targets }) {
   const result = await layout(blocks, ...fonts, {
+    targets: new Set(targets),
     size,
     reflow,
     ...mathFonts(),
     async picture({ style }) {
-      if (!style.source) {
-        const pixels = Math.min(1200, Math.floor(4096 / style.height))
-        return { width: pixels, height: Math.round(pixels * style.height) }
-      }
-      const [w, h] = images[style.source.hash],
-        scale = reflow ? 1 : Math.min(1, 1800 / Math.max(w, h))
-      return {
-        width: Math.max(1, Math.round(w * scale)),
-        height: Math.max(1, Math.round(h * scale)),
-      }
+      if (!style.source) return inkSize(style.height)
+      const [width, height] = images[style.source.hash]
+      return reflow ? { width, height } : imageSize(width, height)
     },
   })
   const metadata = Buffer.from(
-    JSON.stringify({ links: result.links, anchors: result.anchors, pictures: result.pictures }),
+    JSON.stringify({
+      links: result.links,
+      anchors: result.anchors,
+      pictures: result.pictures,
+      headings: result.headings,
+    }),
   )
   for (const part of [metadata, Buffer.from(result.pdf)]) {
     const prefix = Buffer.alloc(4)

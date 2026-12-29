@@ -161,6 +161,7 @@ impl Book {
         self.nav
             .units
             .insert(section.id, (Anchor(ids[0], [0., self.paper[1]]), None));
+        let mut headings = pos.headings.into_iter();
         for (b, (page, x, y)) in section.blocks.iter().zip(pos.anchors) {
             let anchor = Anchor(
                 *ids.get(page).ok_or_else(|| fail("bad block position"))?,
@@ -170,9 +171,12 @@ impl Book {
                 self.nav.blocks.insert((section.id, id), anchor);
             }
             if let Some(level) = b.style["level"].as_u64() {
-                self.nav
-                    .headings
-                    .push((level, b.text.clone(), anchor, b.id));
+                self.nav.headings.push((
+                    level,
+                    headings.next().ok_or_else(|| fail("missing heading"))?,
+                    anchor,
+                    b.id,
+                ));
             }
         }
         let mut links = pos.links.into_iter().peekable();
@@ -338,8 +342,13 @@ impl Exporter for PdfExport {
                             } else {
                                 [595., 842.]
                             };
-                            let data =
-                                layout::request(&section.blocks, &book.pictures, size, reflow)?;
+                            let data = layout::request(
+                                &section.blocks,
+                                &book.pictures,
+                                &book.targets,
+                                size,
+                                reflow,
+                            )?;
                             Ok((book, section, sheets, size, data))
                         })
                         .await?;

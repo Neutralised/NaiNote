@@ -1,4 +1,4 @@
-import { layout } from './chapter'
+import { imageSize, inkSize, layout } from './chapter'
 import type { Paragraph } from './types'
 import { buildStroke, draw, pageSpace } from './ink'
 
@@ -6,8 +6,8 @@ async function picture(b: Paragraph) {
   const source = b.style.source
   if (!source) {
     if (!b.style.height) throw Error('无法排版未知块')
-    const pixels = Math.min(1200, Math.floor(4096 / b.style.height))
-    const canvas = new OffscreenCanvas(pixels, Math.round(pixels * b.style.height))
+    const { width, height } = inkSize(b.style.height)
+    const canvas = new OffscreenCanvas(width, height)
     draw(
       canvas as unknown as HTMLCanvasElement,
       (b.ink ?? []).map((s) => buildStroke(s)),
@@ -22,11 +22,8 @@ async function picture(b: Paragraph) {
   // Let the decoder apply EXIF orientation before determining the aspect ratio.
   const bitmap = await createImageBitmap(new Blob([bytes]))
   try {
-    const scale = Math.min(1, 1800 / Math.max(bitmap.width, bitmap.height))
-    const canvas = new OffscreenCanvas(
-      Math.max(1, Math.round(bitmap.width * scale)),
-      Math.max(1, Math.round(bitmap.height * scale)),
-    )
+    const { width, height } = imageSize(bitmap.width, bitmap.height)
+    const canvas = new OffscreenCanvas(width, height)
     canvas.getContext('2d')!.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
     const header = new Uint8Array(bytes)
     return { canvas, jpeg: header[0] === 0xff && header[1] === 0xd8 }

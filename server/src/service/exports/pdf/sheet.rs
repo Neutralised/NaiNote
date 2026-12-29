@@ -123,6 +123,10 @@ impl Sheet {
                 step,
                 origin,
             } => {
+                if origin[1] >= self.height as f64 {
+                    return;
+                }
+                let top = drawing::tile_top(pattern, origin[1]) as f32;
                 let name = format!("T{}", self.patterns.len());
                 let [w, h] = step.map(|v| v as f32);
                 let [r, g, b] = rgb(color);
@@ -158,7 +162,7 @@ impl Sheet {
                 self.content
                     .set_fill_color_space(Name(b"Pattern"))
                     .set_fill_pattern([], Name(name.as_bytes()))
-                    .rect(0., origin[1] as f32, 1., self.height)
+                    .rect(0., top, 1., self.height - top)
                     .fill_nonzero();
             }
             Rule {
@@ -285,4 +289,39 @@ struct PatternData {
     w: f32,
     h: f32,
     mat: Matrix,
+}
+
+#[test]
+fn paper_fill_covers_first_dot() {
+    let mut sheet = Sheet::new();
+    let m = Matrix::from(|p| p);
+    sheet.paint(
+        Command::Clip {
+            width: 1.,
+            height: 1.,
+        },
+        m,
+    );
+    sheet.paint(
+        Command::Tile {
+            pattern: Pattern::Dotted,
+            color: 0xff000000,
+            step: [0.05; 2],
+            origin: [0., 0.1],
+        },
+        m,
+    );
+    let content = lopdf::content::Content::decode(&sheet.content.finish()).unwrap();
+    let rect = content
+        .operations
+        .iter()
+        .rev()
+        .find(|op| op.operator == "re")
+        .unwrap();
+    let top = rect.operands[1].as_float().unwrap();
+    assert!(
+        (top - (0.1 - drawing::DOT_RADIUS) as f32).abs() < 1e-6,
+        "{top}"
+    );
+    assert!((top + rect.operands[3].as_float().unwrap() - 1.).abs() < 1e-6);
 }

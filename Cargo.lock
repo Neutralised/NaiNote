@@ -5484,12 +5484,14 @@ dependencies = [
  "parking_lot",
  "pdfium-render",
  "png",
+ "pulldown-cmark",
  "rand 0.8.8",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "shared-core",
+ "shared-export",
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",
@@ -5592,6 +5594,20 @@ dependencies = [
  "shared-core",
  "thiserror 2.0.21",
  "uniffi",
+]
+
+[[package]]
+name = "shared-export"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "pulldown-cmark",
+ "serde_json",
+ "shared-core",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zip",
 ]
 
 [[package]]

@@ -14,6 +14,12 @@ pub struct Layout {
     pub count: u32,
 }
 
+impl Layout {
+    pub(crate) fn matches(&self, section: &crate::markdown::Section) -> bool {
+        self.source_hash == section.source_hash
+    }
+}
+
 pub(crate) fn publication(unit: &LoroMap) -> Result<Option<Layout>> {
     let Some(value) = unit.get("layout") else {
         return Ok(None);

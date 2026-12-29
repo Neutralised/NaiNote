@@ -9,6 +9,7 @@ use crate::{
 use memmap2::Mmap;
 use sha2::{Digest, Sha256};
 use shared_core::{AssetHash, NoteReplica, WireVersion};
+use shared_export::Projection;
 use std::{
     collections::HashMap,
     fs::File,
@@ -46,7 +47,24 @@ pub struct FrozenNote {
     objects: Arc<dyn ObjectStore>,
 }
 
+impl From<shared_export::Error> for RenderError {
+    fn from(e: shared_export::Error) -> Self {
+        match e {
+            shared_export::Error::InvalidOriginal => Self::InvalidOriginal,
+            shared_export::Error::Output(e) => Self::Output(e),
+            other => RenderError::Render(other.to_string()),
+        }
+    }
+}
 impl FrozenNote {
+    pub(super) fn project(&self) -> Result<Projection, RenderError> {
+        Ok(Projection::new(
+            self.note
+                .export_view()
+                .map_err(|e| RenderError::Render(e.to_string()))?,
+        )?)
+    }
+
     /// After fetching originals, render the frozen input on the bounded blocking pool.
     pub async fn render_blocking<T: Send + 'static>(
         self,

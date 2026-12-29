@@ -24,6 +24,7 @@ rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+shared-export = { path = "../shared-export" }
 shared-core = { path = "../shared-core" }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
 tempfile = "3"
@@ -35,6 +36,7 @@ url = "2"
 uuid = { version = "1", features = ["v7", "serde"] }
 
 [dev-dependencies]
+pulldown-cmark = { version = "0.13", default-features = false }
 loro = "1.21.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 tokio-tungstenite = "0.26"

@@ -666,7 +666,7 @@ impl Block {
                     if paren { r"\)" } else { "$" },
                 ),
             ];
-            let wanted = tags
+            let mut wanted = tags
                 .into_iter()
                 .filter(|t| t.0)
                 .map(|(_, open, close)| {
@@ -678,6 +678,16 @@ impl Block {
                     (open.to_owned(), close)
                 })
                 .collect::<Vec<_>>();
+            // A nested mark must not close and reopen its enclosing mark. Keep
+            // the active prefix even if the new tag comes first in `tags`.
+            if last == span.start {
+                for (i, tag) in active.iter().enumerate() {
+                    let Some(j) = wanted.iter().position(|item| item == tag) else {
+                        break;
+                    };
+                    wanted[i..=j].rotate_right(1);
+                }
+            }
             let common = if last == span.start {
                 active
                     .iter()
@@ -705,6 +715,67 @@ impl Block {
             push(last, close);
         }
         tokens
+    }
+    /// GFM parses each cell separately. Keep the editor projection intact and
+    /// close cross-cell styles only on the disposable export view.
+    pub fn prepare_table_source(&mut self) {
+        let Some(cells) = self.style["cells"].as_array() else {
+            return;
+        };
+        let mut cells = cells
+            .iter()
+            .filter_map(|c| Some((c[0].as_u64()? as usize, c[1].as_u64()? as usize)))
+            .peekable();
+        let mut fragments = Vec::new();
+        for span in &self.spans {
+            while let Some(&(start, end)) = cells.peek() {
+                if start >= span.end {
+                    break;
+                }
+                let a = start.max(span.start);
+                let z = end.min(span.end);
+                if a < z {
+                    fragments.push(Span {
+                        start: a,
+                        end: z,
+                        ..span.clone()
+                    });
+                }
+                if end >= span.end {
+                    break;
+                }
+                cells.next();
+            }
+        }
+        if fragments != self.spans {
+            self.spans = fragments;
+            self.delimiters = self.delimiters();
+        }
+        let mut spans = self.spans.iter().peekable();
+        let mut pos = 0;
+        let mut escaped = false;
+        let mut extra = vec![];
+        for c in self.text.chars() {
+            if c == '|' && !escaped {
+                while spans.peek().is_some_and(|s| s.end <= pos) {
+                    spans.next();
+                }
+                if spans.peek().is_some_and(|s| {
+                    s.start <= pos
+                        && (s.attrs["code"] == true
+                            || s.attrs["math"] == true
+                            || s.attrs["link"].is_string())
+                }) {
+                    extra.push((pos, "\\".to_owned()));
+                }
+            }
+            escaped = c == '\\' && !escaped;
+            pos += c.len_utf16();
+        }
+        if !extra.is_empty() {
+            self.delimiters.extend(extra);
+            self.delimiters.sort_by_key(|t| t.0);
+        }
     }
     pub fn markdown_source(&self) -> Option<String> {
         if matches!(self.kind.as_str(), "inkBlock" | "imageBlock") {

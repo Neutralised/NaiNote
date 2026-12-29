@@ -1562,7 +1562,11 @@ fn export_keeps_the_original_index_of_ink_after_an_empty_overflow_sheet() -> Res
     )?;
     apply(&mut doc, publish(1))?;
     // Ink only on a surplus canvas has no dependency on the publication.
-    assert!(doc.replica().export_assets(true)?.is_empty());
+    assert!(
+        doc.replica()
+            .export_assets(shared_core::ExportFormat::MarkdownZip)?
+            .is_empty()
+    );
     let view = doc.replica().export_view()?;
     let shared_core::ExportUnit::Markdown { sheets, .. } = &view.units[0] else {
         panic!()
@@ -1596,13 +1600,19 @@ fn export_pins_a_course_page_even_when_its_hash_is_also_a_stale_layout() -> Resu
         1.,
         Rotation::Deg0,
     )?))?;
-    for backgrounds in [false, true] {
-        assert_eq!(doc.replica().export_assets(backgrounds)?, [hash]);
+    for format in [
+        shared_core::ExportFormat::Pdf,
+        shared_core::ExportFormat::MarkdownZip,
+    ] {
+        assert_eq!(doc.replica().export_assets(format)?, [hash]);
     }
     doc.delete_page(page)?;
     assert!(doc.replica().assets()[&hash].required);
-    for backgrounds in [false, true] {
-        assert!(doc.replica().export_assets(backgrounds)?.is_empty());
+    for format in [
+        shared_core::ExportFormat::Pdf,
+        shared_core::ExportFormat::MarkdownZip,
+    ] {
+        assert!(doc.replica().export_assets(format)?.is_empty());
     }
     Ok(())
 }

@@ -1476,8 +1476,12 @@ async fn markdown_package(
         .unwrap();
     let manifest: Value =
         serde_json::from_reader(archive.by_name("manifest.json").unwrap()).unwrap();
-    for destination in index.split("](").skip(1).filter_map(|s| s.split_once(')')) {
-        let path = destination.0;
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    for event in Parser::new_ext(&index, Options::ENABLE_TABLES) {
+        let Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) = event else {
+            continue;
+        };
+        let path = dest_url.as_ref();
         if path.starts_with("assets/") {
             assert!(archive.by_name(path).is_ok(), "missing {path}");
         } else if let Some(anchor) = path.strip_prefix('#') {
@@ -1583,22 +1587,21 @@ async fn markdown_zip_preserves_rich_text_assets_and_visible_order() {
         assert!(index.contains(&format!("<a id=\"unit-{page}\"></a>")));
         assert!(
             index.contains(&format!(
-                "[首页](#unit-{page}) 删除 [官网](https://example.org/)"
+                "[首页](#unit-{page}) 删除 [官网](https://example.org)"
             )),
             "{index}"
         );
         for fragment in [
             "# 课后总结",
-            "10. **概率**\n    - [x] 推导",
+            "10. **概率**\n  - [x] 推导",
             "> 引用",
             "😀==重点== $x+1$ ``a`b``",
             "|a|b|\n|---|---|\n|1|2|",
-            r"|`\|x\|`|`a\|b`|",
+            r"|$\|x\|$|`a\|b`|",
             r"|\||**加粗**|",
             "|**甲**|**乙**|",
-            r"|`\\|x\\|`|`a\\|b`|",
-            "````cpp\n```\n````",
-            "$$\na^2+b^2\n$$",
+            "~~~~cpp\n```\n~~~~",
+            r"\[a^2+b^2\]",
             "&lt;script&gt;",
         ] {
             assert!(index.contains(fragment), "{fragment} missing in {index}");
@@ -1692,34 +1695,55 @@ async fn markdown_zip_embeds_rotated_pdf_and_static_appearances() {
                 .next()
                 .unwrap()
         }
-        assert!(bitmap(&copied) == bitmap(&read_svg(&mut archive, target)));
-        assert!(bitmap(&copied) != bitmap(&read_svg(&mut archive, unrotated)));
+        fn decode(svg: &str) -> (png::OutputInfo, Vec<u8>) {
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(bitmap(svg))
+                .unwrap();
+            let mut reader = png::Decoder::new(data.as_slice()).read_info().unwrap();
+            let mut pixels = vec![0; reader.output_buffer_size()];
+            let info = reader.next_frame(&mut pixels).unwrap();
+            (info, pixels)
+        }
+        let normal = decode(&read_svg(&mut archive, unrotated)).0;
+        assert!(normal.width > normal.height);
         assert_eq!(manifest["missingAppearancePages"], json!([forms]));
         assert!(index.contains("查看原件"));
         for id in [target, forms] {
             let svg = read_svg(&mut archive, id);
             assert_eq!(svg.matches("<image ").count(), 1);
-            let base64 = bitmap(&svg);
-            let data = base64::engine::general_purpose::STANDARD
-                .decode(base64)
-                .unwrap();
-            let mut reader = png::Decoder::new(data.as_slice()).read_info().unwrap();
-            let mut pixels = vec![0; reader.output_buffer_size()];
-            let info = reader.next_frame(&mut pixels).unwrap();
+            let (info, pixels) = decode(&svg);
             let pixel = |x: usize, y: usize| {
+                let x = x * info.width as usize / 2000;
+                let y = y * info.height as usize / 1500;
                 let start = 4 * (y * info.width as usize + x);
                 &pixels[start..start + 3]
             };
             if id == target {
-                assert_eq!((info.width, info.height), (1500, 2000));
+                assert!(info.width < info.height);
+                assert!(pixels == decode(&copied).1);
                 assert!(svg.contains("<path fill=\"#3553cd\""));
-                assert!(
-                    pixel(1200, 500)[2] > 180 && pixel(1200, 500)[0] < 60,
-                    "{:?}",
-                    pixel(1200, 500)
-                );
+                // Map the pen centre through the actual SVG transform into the
+                // background, independently of PNG resolution or compression.
+                let numbers = |key: &str, end: char| {
+                    svg.split_once(key)
+                        .unwrap()
+                        .1
+                        .split(end)
+                        .next()
+                        .unwrap()
+                        .split_whitespace()
+                        .map(|s| s.parse::<f64>().unwrap())
+                        .collect::<Vec<_>>()
+                };
+                let m = numbers("matrix(", ')');
+                let bounds = numbers("viewBox=\"", '"');
+                let x = (m[0] * 0.25 + m[2] * 0.15 + m[4]) / bounds[2];
+                let y = (m[1] * 0.25 + m[3] * 0.15 + m[5]) / bounds[3];
+                assert!((x - 0.8).abs() < 1e-5 && (y - 0.25).abs() < 1e-5);
+                let c = pixel((x * 2000.).round() as usize, (y * 1500.).round() as usize);
+                assert!(c[2] > 180 && c[0] < 60);
             } else {
-                assert_eq!((info.width, info.height), (2000, 1500));
+                assert!(info.width > info.height);
                 assert!(pixel(1241, 590)[2] > 180 && pixel(1241, 590)[0] < 60);
                 assert!((802..870).any(|y| (1530..1610).any(|x| {
                     let c = pixel(x, y);
@@ -1852,7 +1876,12 @@ async fn stale_chapter_uses_frozen_text_and_retains_only_inked_overflow() {
                 count: 2,
             },
         );
-        assert!(note.replica().export_assets(true).unwrap().is_empty());
+        assert!(
+            note.replica()
+                .export_assets(shared_core::ExportFormat::MarkdownZip)
+                .unwrap()
+                .is_empty()
+        );
         let overflow = note.chapter_pages(id, false).unwrap()[1].unit_id;
         note.add_stroke(
             overflow,
@@ -1865,8 +1894,18 @@ async fn stale_chapter_uses_frozen_text_and_retains_only_inked_overflow() {
             Default::default(),
         )
         .unwrap();
-        assert_eq!(note.replica().export_assets(true).unwrap(), [hash]);
-        assert!(note.replica().export_assets(false).unwrap().is_empty());
+        assert_eq!(
+            note.replica()
+                .export_assets(shared_core::ExportFormat::MarkdownZip)
+                .unwrap(),
+            [hash]
+        );
+        assert!(
+            note.replica()
+                .export_assets(shared_core::ExportFormat::Pdf)
+                .unwrap()
+                .is_empty()
+        );
         edit(
             &mut note,
             Edit::Replace {
@@ -1905,13 +1944,24 @@ async fn stale_chapter_uses_frozen_text_and_retains_only_inked_overflow() {
         // The stale publication is still referenced for sync but was never uploaded.
         assert!(note.assets()[&hash].required);
         use std::io::Read;
-        let (mut archive, index, _, _) = markdown_package(&app, &token, &note).await;
+        let (mut archive, index, manifest, _) = markdown_package(&app, &token, &note).await;
+        let outline = &manifest["outline"][0];
+        assert_eq!(outline["title"], "自定义书签");
+        assert_eq!(outline["parentId"], Value::Null);
+        assert_eq!(outline["target"]["unitId"], json!(id));
         assert!(
             index.contains("更新后的标题")
-                && index.contains("[网站](https://example.org/) 保留文字"),
+                && index
+                    .contains("[网站](https://example.org) [保留文字](https://user@example.org)"),
             "{index}"
         );
-        assert!(!index.contains("user@example.org"));
+        assert!(
+            manifest["units"][0]["blocks"][2]["spans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["attrs"]["link"] == "https://user@example.org")
+        );
         let mut svg = String::new();
         archive
             .by_name(&format!("assets/pages/{overflow}.svg"))

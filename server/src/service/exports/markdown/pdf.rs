@@ -8,8 +8,9 @@ use parking_lot::{Mutex, MutexGuard};
 use pdfium_render::prelude::*;
 use shared_core::Page;
 use shared_core::appearance::{Placement, page_appearances};
+use shared_export::PageGroups;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     io::{BufWriter, Seek},
     sync::{Arc, OnceLock, Weak},
 };
@@ -31,45 +32,43 @@ fn resources(doc: &Document, mut id: ObjectId) -> lopdf::Result<Dictionary> {
     }
 }
 fn flatten(doc: &mut Document, id: ObjectId, paints: &[Placement]) -> lopdf::Result<()> {
-    if !paints.is_empty() {
-        let mut res = resources(doc, id)?;
-        let mut xobjects = if res.has(b"XObject") {
-            res.get_deref(b"XObject", doc)?.as_dict()?.clone()
-        } else {
-            Dictionary::new()
-        };
-        let mut commands = String::from("\nQ\n");
-        let mut n = 0;
-        for Placement {
-            id: form,
-            transform: [a, _, _, d, e, f],
-        } in paints
-        {
-            while xobjects.has(format!("NaiNote{n}").as_bytes()) {
-                n += 1;
-            }
-            let object: ObjectId = (form.obj_number, form.gen_number.try_into()?);
-            xobjects.set(format!("NaiNote{n}"), object);
-            commands.push_str(&format!("q {a} 0 0 {d} {e} {f} cm /NaiNote{n} Do Q\n"));
+    let mut res = resources(doc, id)?;
+    let mut xobjects = if res.has(b"XObject") {
+        res.get_deref(b"XObject", doc)?.as_dict()?.clone()
+    } else {
+        Dictionary::new()
+    };
+    let mut commands = String::from("\nQ\n");
+    let mut n = 0;
+    for Placement {
+        id: form,
+        transform: [a, _, _, d, e, f],
+    } in paints
+    {
+        while xobjects.has(format!("NaiNote{n}").as_bytes()) {
             n += 1;
         }
-        res.set("XObject", xobjects);
-        let mut contents = doc.get_page_contents(id);
-        contents.insert(
-            0,
-            doc.add_object(Stream::new(Dictionary::new(), b"q\n".to_vec())),
-        );
-        contents.push(doc.add_object(Stream::new(Dictionary::new(), commands.into_bytes())));
-        let page = doc.get_object_mut(id)?.as_dict_mut()?;
-        page.set(
-            "Contents",
-            contents
-                .into_iter()
-                .map(Object::Reference)
-                .collect::<Vec<_>>(),
-        );
-        page.set("Resources", res);
+        let object: ObjectId = (form.obj_number, form.gen_number.try_into()?);
+        xobjects.set(format!("NaiNote{n}"), object);
+        commands.push_str(&format!("q {a} 0 0 {d} {e} {f} cm /NaiNote{n} Do Q\n"));
+        n += 1;
     }
+    res.set("XObject", xobjects);
+    let mut contents = doc.get_page_contents(id);
+    contents.insert(
+        0,
+        doc.add_object(Stream::new(Dictionary::new(), b"q\n".to_vec())),
+    );
+    contents.push(doc.add_object(Stream::new(Dictionary::new(), commands.into_bytes())));
+    let page = doc.get_object_mut(id)?.as_dict_mut()?;
+    page.set(
+        "Contents",
+        contents
+            .into_iter()
+            .map(Object::Reference)
+            .collect::<Vec<_>>(),
+    );
+    page.set("Resources", res);
     doc.get_object_mut(id)?.as_dict_mut()?.remove(b"Annots");
     Ok(())
 }
@@ -80,13 +79,15 @@ static PDFIUM: OnceLock<Pdfium> = OnceLock::new();
 static NATIVE: Mutex<()> = Mutex::new(());
 // One source page and final rotation share pixels, never strokes. Only the
 // current group's bitmap needs to be resident, even for non-adjacent copies.
-pub(super) type PageGroups = BTreeMap<(u32, u16), Vec<Page>>;
 pub(super) fn render(
     bytes: Arc<Mmap>,
     pages: &PageGroups,
     lease: Weak<()>,
     mut emit: impl FnMut(&Page, &[u8], bool) -> Result<()>,
 ) -> Result<()> {
+    if lease.upgrade().is_none() {
+        return Err(error("export cancelled"));
+    }
     let indices = pages.keys().map(|&(index, _)| index);
     let appearances = page_appearances(bytes.clone(), indices).map_err(error)?;
     // With automatic annotation and widget drawing disabled, pages without

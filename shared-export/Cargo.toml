@@ -14,5 +14,5 @@ zip = { version = "4.6", default-features = false, features = ["deflate-flate2"]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
-pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+pulldown-cmark = { version = "0.13", default-features = false }
 tempfile = "3"

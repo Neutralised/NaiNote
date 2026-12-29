@@ -288,7 +288,6 @@ fn record(blocks: &LoroMap, id: Uuid) -> Result<LoroMap> {
     }
 }
 mod export;
-pub use export::ExportSource;
 mod presentation;
 pub(crate) mod source;
 #[derive(Clone, Copy, Debug, Deserialize)]

@@ -119,7 +119,14 @@ pub(super) fn derive(rows: &mut [Projected]) {
     }
 }
 
-fn footnote_label(text: &str) -> Option<&str> {
+pub(super) fn alert_title(text: &str) -> bool {
+    matches!(
+        text,
+        "[!NOTE]" | "[!TIP]" | "[!IMPORTANT]" | "[!CAUTION]" | "[!WARNING]"
+    )
+}
+
+pub(super) fn footnote_label(text: &str) -> Option<&str> {
     let (label, _) = text.strip_prefix("[^")?.split_once("]:")?;
     (!label.is_empty() && !label.contains(['[', ']']) && !label.contains(char::is_whitespace))
         .then_some(label)
@@ -164,12 +171,7 @@ fn extensions(b: &mut Block, refs: &std::collections::HashMap<String, String>) {
             marks.push(json!([offsets[a], offsets[z], key, value]));
         }
     };
-    if b.style["quoteDepth"].as_u64().unwrap_or_default() > 0
-        && matches!(
-            masked.as_str(),
-            "[!NOTE]" | "[!TIP]" | "[!IMPORTANT]" | "[!CAUTION]" | "[!WARNING]"
-        )
-    {
+    if b.style["quoteDepth"].as_u64().unwrap_or_default() > 0 && alert_title(&masked) {
         add(0, 2, "hidden", true.into());
         add(2, masked.len() - 1, "bold", true.into());
         add(masked.len() - 1, masked.len(), "hidden", true.into());

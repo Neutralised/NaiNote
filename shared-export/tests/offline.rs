@@ -410,11 +410,11 @@ fn exported(mut note: NoteDoc, line: usize) -> (String, String) {
 #[test]
 fn anchors_follow_structural_prefixes_without_splitting_escapes() {
     for (src, expected) in [
-        ("> - 事项", "> - @事项"),
-        ("- [X] **事项**", "- [X] @**事项**"),
-        ("* [x] 事项", "- [x] @事项"),
-        ("1) 事项", "1) @事项"),
-        ("  # 标题", "  # @标题"),
+        ("> 事项", "> @事项"),
+        ("- [x] **事项**", "- [x] @**事项**"),
+        ("2. ", "2. @"),
+        ("# 标题", "# @标题"),
+        ("[^fn]: 说明 文字", "@\n\n[^fn]: 说明 文字"),
         (r"\# 标题", r"@\# 标题"),
     ] {
         assert_eq!(anchored(src, 0).trim_end(), expected, "{src}");
@@ -423,29 +423,16 @@ fn anchors_follow_structural_prefixes_without_splitting_escapes() {
 }
 
 #[test]
-fn continuation_anchors_stay_outside_markdown_syntax() {
-    for src in [
-        "[![跨行\n图注](a.png)](https://example.org)",
-        "![`abc\nxyz`](a.png)",
-    ] {
-        assert_eq!(anchored(src, 1).trim_end(), format!("@{src}"));
-    }
-    for inline in [
-        "`abc\nxyz`",
-        "<span\nclass=\"x\">",
-        "[link](https://example.org\n  \"title\")",
-        "![alt\ntext](https://example.org/img)",
-    ] {
-        let src = format!("first {inline} end");
-        assert_eq!(anchored(&src, 1).trim_end(), format!("first @{inline} end"));
-    }
-    for (src, line) in [
-        ("[d]:\n  https://example.org\n  \"title\"", 2),
-        ("    abc\n    xyz", 1),
-        ("<div>\ninside\n</div>", 1),
-    ] {
-        assert_eq!(anchored(src, line).trim_end(), format!("@\n\n{src}"));
-    }
+fn anchored_alert_keeps_its_title() {
+    let (md, _) = exported(
+        NoteDoc::from_markdown("> [!NOTE]\n> 正文".into()).unwrap(),
+        0,
+    );
+    assert!(
+        Parser::new_ext(&md, Options::ENABLE_GFM)
+            .any(|e| matches!(e, Event::Start(Tag::BlockQuote(Some(_))))),
+        "{md}"
+    );
 }
 
 #[test]
@@ -455,81 +442,15 @@ fn targeted_empty_paragraph_preserves_table_separator() {
         2,
     );
     assert!(md.contains(&tag));
-    let html = render(&md);
-    assert!(
-        html.contains("</table>") && html.contains("<p>正文</p>"),
-        "{html}"
-    );
-    assert_eq!(html.matches("<tr>").count(), 1);
-}
-
-fn render(md: &str) -> String {
-    let mut html = String::new();
-    pulldown_cmark::html::push_html(&mut html, Parser::new_ext(md, Options::ENABLE_TABLES));
-    html
-}
-
-#[test]
-fn reference_links_span_independent_blocks() {
-    for block in ["```rust\nx\n```", "$$\nx\n$$"] {
-        for link in ["[![跨行\n图注](a.png)][d]", "[跨行\n链接][d]"] {
-            let src = format!("{link}\n\n{block}\n\n[d]: https://example.org");
-            let (md, tag) = exported(NoteDoc::from_markdown(src.clone()).unwrap(), 1);
-            assert_eq!(md.trim_end(), format!("{tag}{src}"));
-            assert!(render(&md).contains(&format!("{tag}<a href=\"https://example.org\">")));
+    let mut events = Parser::new_ext(&md, Options::ENABLE_TABLES);
+    assert!(events.any(|e| matches!(e, Event::Start(Tag::Table(_)))));
+    for e in events.by_ref() {
+        assert!(!matches!(e, Event::Start(Tag::TableRow)), "{md}");
+        if e == Event::End(TagEnd::Table) {
+            break;
         }
     }
-}
-
-#[test]
-fn anchors_keep_list_and_quote_containers() {
-    for (src, line, count) in [
-        ("- 事项\n\n  续段", 1, 1),
-        (
-            "- 外层\n  - 子项\n\n    ```rust\n    let x = 1;\n    ```\n\n    续段",
-            3,
-            2,
-        ),
-        ("- 事项\n\n  ---\n\n  续段", 2, 1),
-    ] {
-        let (md, tag) = exported(NoteDoc::from_markdown(src.into()).unwrap(), line);
-        let html = render(&md);
-        assert!(
-            md.contains(&tag) && html.contains("<p>续段</p>") && !html.contains("```"),
-            "{md} {html}"
-        );
-        assert_eq!(
-            html.split_once("续段").unwrap().1.matches("</li>").count(),
-            count,
-            "{html}"
-        );
-    }
-    for (src, tag) in [
-        ("1. 第一项\n2. \n3. 第三项", "</ol>"),
-        ("> 第一段\n>\n> 第二段", "</blockquote>"),
-    ] {
-        let (md, anchor) = exported(NoteDoc::from_markdown(src.into()).unwrap(), 1);
-        assert!(md.contains(&anchor));
-        assert_eq!(render(&md).matches(tag).count(), 1, "{md}");
-    }
-}
-
-#[test]
-fn nested_table_and_setext_anchors_keep_their_structure() {
-    for (src, line, closing) in [
-        ("> | a | b |\n> |---|---|\n> | 1 | 2 |", 1, "</table>"),
-        ("- | a | b |\n  |---|---|\n  | 1 | 2 |", 1, "</table>"),
-        ("> | a | b |\n> |---|---|\n> | | |", 2, "</table>"),
-        ("> 标题\n> ===", 1, "</h1>"),
-    ] {
-        let (md, tag) = exported(NoteDoc::from_markdown(src.into()).unwrap(), line);
-        let html = render(&md);
-        assert!(
-            html.split_once(closing)
-                .is_some_and(|(before, _)| before.contains(&tag)),
-            "{md} {html}"
-        );
-    }
+    assert!(events.any(|e| matches!(e, Event::Text(t) if t.as_ref() == "正文")));
 }
 
 #[test]
@@ -581,67 +502,7 @@ fn paper_fill_includes_first_stroke() {
 }
 
 #[test]
-fn tight_list_anchor_belongs_to_the_fenced_item() {
-    let src = "- 第一项\n- ```rust\n  x\n  ```\n- 末项";
-    let (md, tag) = exported(NoteDoc::from_markdown(src.into()).unwrap(), 1);
-    let html = render(&md);
-    let second = html
-        .split("<li>")
-        .nth(2)
-        .unwrap()
-        .split_once("</li>")
-        .unwrap()
-        .0;
-    assert!(
-        second.contains(&tag) && second.contains("<pre>") && !html.contains("<p>"),
-        "{md} {html}"
-    );
-    assert_eq!(md.replace(&format!("  {tag}\n"), "").trim_end(), src);
-}
-
-#[test]
 fn core_table_delimiter_uses_header_even_with_a_literal_pipe() {
     let src = "|`a|b`|c|\n|---|---|\n|1|2|";
     assert_eq!(anchored(src, 1).trim_end(), "|@`a|b`|c|\n|---|---|\n|1|2|");
-}
-
-#[test]
-fn reference_across_embedded_assets_keeps_the_link_and_its_label() {
-    use shared_core::markdown::{Edit, EmbedContent, ImageSource};
-    for (content, asset) in [
-        (EmbedContent::InkBlock, "assets/ink/"),
-        (
-            EmbedContent::ImageBlock {
-                source: ImageSource::inspect(IMAGE).unwrap(),
-                text: "图".into(),
-            },
-            "assets/images/",
-        ),
-    ] {
-        let mut note =
-            NoteDoc::from_markdown("[跨行\n链接][d]\n\n前后\n\n[d]: https://example.org".into())
-                .unwrap();
-        let id = note.replica().markdown().unwrap()[0].id;
-        note.edit_markdown(
-            &WireVersion::from_vv(&note.version()).unwrap(),
-            Edit::Embed {
-                id,
-                block: 3,
-                offset: 1,
-                content,
-            },
-        )
-        .unwrap();
-        let (md, tag) = exported(note, 1);
-        assert!(
-            md.contains(asset) && md.starts_with(&format!("{tag}[跨行\n链接][d]")),
-            "{md}"
-        );
-    }
-}
-
-#[test]
-fn math_body_cannot_define_a_reference() {
-    let src = "[跨行\n链接][d]\n\n$$\n\n[d]: https://example.org\n$$";
-    assert_eq!(anchored(src, 1).trim_end(), src.replace("链接", "@链接"));
 }

@@ -6,10 +6,10 @@ use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use memmap2::Mmap;
 use parking_lot::{Mutex, MutexGuard};
 use pdfium_render::prelude::*;
+use shared_core::Page;
 use shared_core::appearance::{Placement, page_appearances};
-use shared_core::{Page, PageKind};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     io::{BufWriter, Seek},
     sync::{Arc, OnceLock, Weak},
 };
@@ -78,16 +78,16 @@ fn flatten(doc: &mut Document, id: ObjectId, paints: &[Placement]) -> lopdf::Res
 // document destruction, even if a previous worker is still unwinding.
 static PDFIUM: OnceLock<Pdfium> = OnceLock::new();
 static NATIVE: Mutex<()> = Mutex::new(());
+// One source page and final rotation share pixels, never strokes. Only the
+// current group's bitmap needs to be resident, even for non-adjacent copies.
+pub(super) type PageGroups = BTreeMap<(u32, u16), Vec<Page>>;
 pub(super) fn render(
     bytes: Arc<Mmap>,
-    pages: &[Page],
+    pages: &PageGroups,
     lease: Weak<()>,
     mut emit: impl FnMut(&Page, &[u8], bool) -> Result<()>,
 ) -> Result<()> {
-    let indices = pages.iter().filter_map(|page| match &page.kind {
-        PageKind::Pdf(src) => Some(src.page_index),
-        _ => None,
-    });
+    let indices = pages.keys().map(|&(index, _)| index);
     let appearances = page_appearances(bytes.clone(), indices).map_err(error)?;
     // With automatic annotation and widget drawing disabled, pages without
     // saved appearances can use the original mapping directly.
@@ -126,26 +126,21 @@ pub(super) fn render(
         None => pdfium.load_pdf_from_byte_slice(&bytes, None),
     }
     .map_err(error)?;
-    for page in pages {
+    for (&(index, rotation), copies) in pages {
         if lease.upgrade().is_none() {
             return Err(error("export cancelled"));
         }
-        let PageKind::Pdf(src) = &page.kind else {
-            return Err(RenderError::InvalidOriginal);
-        };
         let mut original = pdf
             .pages()
-            .get(src.page_index.try_into().map_err(error)?)
+            .get(index.try_into().map_err(error)?)
             .map_err(error)?;
         use PdfPageRenderRotation::*;
-        original.set_rotation(
-            match (src.rotation as u16 + page.extra_rotation as u16) % 360 {
-                90 => Degrees90,
-                180 => Degrees180,
-                270 => Degrees270,
-                _ => None,
-            },
-        );
+        original.set_rotation(match rotation {
+            90 => Degrees90,
+            180 => Degrees180,
+            270 => Degrees270,
+            _ => None,
+        });
         let longest = original.width().value.max(original.height().value);
         if !longest.is_finite() || longest <= 0. {
             return Err(RenderError::InvalidOriginal);
@@ -171,7 +166,13 @@ pub(super) fn render(
                 .write_image_data(&rgba)
                 .map_err(error)?;
             drop(rgba);
-            emit(page, &png, appearances[&src.page_index].missing)
+            for page in copies {
+                if lease.upgrade().is_none() {
+                    return Err(error("export cancelled"));
+                }
+                emit(page, &png, appearances[&index].missing)?;
+            }
+            Ok(())
         })?;
     }
     Ok(())

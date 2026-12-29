@@ -1,6 +1,6 @@
 //! The only SVG inputs are numeric drawing commands and locally encoded pixels.
 use base64::{display::Base64Display, engine::general_purpose::STANDARD};
-use shared_core::drawing::{self, Command, Frame};
+use shared_core::drawing::{self, Command, DOT_RADIUS, Frame, RULE_WIDTH};
 use shared_core::{Page, Paper, Pattern, markdown::Block};
 use std::io::{self, BufWriter, Write};
 
@@ -88,13 +88,13 @@ fn paint(out: &mut impl Write, cmd: Command<'_>, height: f64) -> io::Result<()> 
             if pattern == Pattern::Dotted {
                 write!(
                     out,
-                    r#"<circle cx="{half}" cy="{half}" r="0.0015" {}/>"#,
+                    r#"<circle cx="{half}" cy="{half}" r="{DOT_RADIUS}" {}/>"#,
                     color("fill", c)
                 )?;
             } else {
                 write!(
                     out,
-                    r#"<path {} stroke-width="0.001" d="M0 {half}H{s}"#,
+                    r#"<path {} stroke-width="{RULE_WIDTH}" d="M0 {half}H{s}"#,
                     color("stroke", c)
                 )?;
                 if pattern == Pattern::Grid {
@@ -114,7 +114,7 @@ fn paint(out: &mut impl Write, cmd: Command<'_>, height: f64) -> io::Result<()> 
             color: c,
         } => write!(
             out,
-            r#"<path {} stroke-width="0.001" d="M{x} {y}L{a} {b}"/>"#,
+            r#"<path {} stroke-width="{RULE_WIDTH}" d="M{x} {y}L{a} {b}"/>"#,
             color("stroke", c)
         ),
         BeginInk(c) => write!(out, r#"<path {} d=""#, color("fill", c)),

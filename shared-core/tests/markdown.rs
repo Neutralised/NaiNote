@@ -1531,3 +1531,78 @@ fn an_insert_between_adjacent_ink_blocks_is_one_undoable_patch() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn export_keeps_the_original_index_of_ink_after_an_empty_overflow_sheet() -> Result<()> {
+    let mut doc = NoteDoc::new()?;
+    apply(
+        &mut doc,
+        Insert {
+            after: None,
+            text: "chapter".into(),
+        },
+    )?;
+    let section = doc.replica().markdown()?.remove(0);
+    let publish = |count| Publish {
+        id: section.id,
+        source_hash: section.source_hash,
+        hash: shared_core::AssetHash::digest(&[count as u8]),
+        count,
+    };
+    apply(&mut doc, publish(4))?;
+    let third = doc.chapter_pages(section.id, false)?[2].unit_id;
+    doc.add_stroke(
+        third,
+        shared_core::Points::new(&[shared_core::InkPoint {
+            u: 0.1,
+            v: 0.2,
+            pressure: 0.5,
+        }])?,
+        Default::default(),
+    )?;
+    apply(&mut doc, publish(1))?;
+    // Ink only on a surplus canvas has no dependency on the publication.
+    assert!(doc.replica().export_assets(true)?.is_empty());
+    let view = doc.replica().export_view()?;
+    let shared_core::ExportUnit::Markdown { sheets, .. } = &view.units[0] else {
+        panic!()
+    };
+    assert_eq!(sheets.len(), 3);
+    assert_eq!(sheets[2].unit_id, third);
+    assert_eq!(sheets[2].visible_strokes().count(), 1);
+    Ok(())
+}
+
+#[test]
+fn export_pins_a_course_page_even_when_its_hash_is_also_a_stale_layout() -> Result<()> {
+    use shared_core::{AssetHash, PdfSource, Rotation};
+    let mut doc = NoteDoc::from_markdown("before".into())?;
+    let section = doc.replica().markdown()?.remove(0);
+    let hash = AssetHash::digest(b"same PDF");
+    apply(
+        &mut doc,
+        Publish {
+            id: section.id,
+            source_hash: section.source_hash,
+            hash,
+            count: 1,
+        },
+    )?;
+    apply(&mut doc, splice(section.id, (0, 0), (0, 6), "after"))?;
+    let page = doc.add_page(PageKind::Pdf(PdfSource::new(
+        hash.to_hex(),
+        0,
+        [0., 0., 595., 842.],
+        1.,
+        Rotation::Deg0,
+    )?))?;
+    for backgrounds in [false, true] {
+        assert_eq!(doc.replica().export_assets(backgrounds)?, [hash]);
+    }
+    doc.delete_page(page)?;
+    assert!(doc.replica().assets()[&hash].required);
+    for backgrounds in [false, true] {
+        assert!(doc.replica().export_assets(backgrounds)?.is_empty());
+    }
+    Ok(())
+}

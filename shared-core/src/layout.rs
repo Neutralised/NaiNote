@@ -155,6 +155,19 @@ impl NoteDoc {
     }
 }
 
+pub(crate) fn has_published_ink(unit: &LoroMap, layout: &Layout) -> Result<bool> {
+    for (index, group) in groups(unit)?.range(..layout.count) {
+        if page(group, *index, layout, true)?
+            .visible_strokes()
+            .next()
+            .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn sheets(unit: &LoroMap, layout: &Layout, with_ink: bool) -> Result<Vec<Page>> {
     groups(unit)?
         .into_iter()

@@ -2,12 +2,12 @@
 mod pdf;
 mod svg;
 mod text;
+use super::projection::{Projection, hash};
 use super::{Exporter, FrozenNote, RenderError};
 use crate::store::ExportFormat;
 use serde_json::{Value, json};
 use shared_core::{
     AssetHash, BookmarkTarget, ExportUnit, ExportView, MediaType, Page, PageKind, Paper, Uuid,
-    markdown::Block,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -21,14 +21,6 @@ type Result<T> = std::result::Result<T, RenderError>;
 fn error(e: impl std::fmt::Display) -> RenderError {
     RenderError::Render(e.to_string())
 }
-fn hash(b: &Block) -> Result<AssetHash> {
-    AssetHash::parse(
-        b.style["source"]["hash"]
-            .as_str()
-            .ok_or(RenderError::InvalidOriginal)?,
-    )
-    .map_err(error)
-}
 fn page_path(id: Uuid) -> String {
     format!("assets/pages/{id}.svg")
 }
@@ -40,7 +32,19 @@ impl Exporter for MarkdownZip {
         ExportFormat::MarkdownZip
     }
     async fn render(&self, input: FrozenNote) -> Result<File> {
-        let (input, view, images) = input.project().await?;
+        let (
+            input,
+            Projection {
+                view,
+                images,
+                targets,
+            },
+        ) = input
+            .render_blocking(|input| {
+                let plan = input.project()?;
+                Ok((input, plan))
+            })
+            .await?;
         let mut archive = Archive::new()?;
         for hash in images {
             let bytes = input.original(hash).await?;
@@ -68,7 +72,9 @@ impl Exporter for MarkdownZip {
                 })
                 .await?;
         }
-        let (mut archive, originals) = input.compute(move || archive.compose(view)).await?;
+        let (mut archive, originals) = input
+            .compute(move || archive.compose(view, text::Links(targets)))
+            .await?;
         // Reading order is fixed in index.md and manifest.json, independent of
         // ZIP entry order. Download and parse each distinct course PDF once.
         // Dropping this future on lease loss stops the blocking renderer between pages.
@@ -96,27 +102,7 @@ impl Exporter for MarkdownZip {
     }
 }
 
-impl FrozenNote {
-    async fn project(self) -> Result<(Self, ExportView, BTreeSet<AssetHash>)> {
-        self.render_blocking(move |input| {
-            let view = input.note.export_view().map_err(error)?;
-            let mut images = BTreeSet::new();
-            for unit in &view.units {
-                if let ExportUnit::Markdown { section, .. } = unit {
-                    for b in &section.blocks {
-                        if b.kind == "imageBlock" {
-                            images.insert(hash(b)?);
-                        }
-                    }
-                }
-            }
-            Ok((input, view, images))
-        })
-        .await
-    }
-}
-
-type Originals = BTreeMap<AssetHash, Vec<Page>>;
+type Originals = BTreeMap<AssetHash, pdf::PageGroups>;
 struct Archive {
     zip: ZipWriter<BufWriter<File>>,
     images: BTreeMap<AssetHash, String>,
@@ -168,13 +154,17 @@ impl Archive {
                 originals
                     .entry(AssetHash::parse(src.hash()).map_err(error)?)
                     .or_default()
+                    .entry((
+                        src.page_index,
+                        (src.rotation as u16 + page.extra_rotation as u16) % 360,
+                    ))
+                    .or_default()
                     .push(page);
             }
         }
         Ok(meta)
     }
-    fn compose(mut self, view: ExportView) -> Result<(Self, Originals)> {
-        let links = text::Links::new(&view.units);
+    fn compose(mut self, view: ExportView, links: text::Links) -> Result<(Self, Originals)> {
         let mut originals = Originals::new();
         for bookmark in view.bookmarks {
             let target = match bookmark.target {

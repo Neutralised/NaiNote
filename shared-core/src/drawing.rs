@@ -3,6 +3,10 @@
 use crate::{Page, PageKind, Paper, Pattern, PdfSource, Rotation};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
+/// Paper dimensions in intrinsic page widths.
+pub const RULE_WIDTH: f64 = 0.001;
+pub const DOT_RADIUS: f64 = 0.0015;
+
 pub type Point = [f64; 2];
 
 #[derive(Clone, Copy, Debug, PartialEq)]

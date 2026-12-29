@@ -1,44 +1,11 @@
+use super::super::projection::marks;
 use serde_json::Value;
-use shared_core::{ExportUnit, Uuid, markdown::Block};
+use shared_core::{Uuid, markdown::Block};
 use std::collections::HashSet;
 
 // Keep generated anchors out of unreferenced paragraphs and list/table boundaries.
-pub(super) struct Links(HashSet<String>);
+pub(super) struct Links(pub HashSet<String>);
 impl Links {
-    pub fn new(units: &[ExportUnit]) -> Self {
-        let mut targets = HashSet::new();
-        let mut refs = HashSet::new();
-        for unit in units {
-            let id = match unit {
-                ExportUnit::Page(p, _) => p.unit_id,
-                ExportUnit::Markdown { section, .. } => {
-                    for b in &section.blocks {
-                        if let Some(id) = b.id {
-                            targets.insert(format!("#block:{id}"));
-                        }
-                        for link in b
-                            .spans
-                            .iter()
-                            .filter_map(|s| s.attrs["link"].as_str())
-                            .chain(
-                                marks(b)
-                                    .filter(|m| m[2] == "link")
-                                    .filter_map(|m| m[3].as_str()),
-                            )
-                        {
-                            if link.starts_with('#') {
-                                refs.insert(link);
-                            }
-                        }
-                    }
-                    section.id
-                }
-            };
-            targets.insert(format!("#unit:{id}"));
-        }
-        targets.retain(|s| refs.contains(s.as_str()));
-        Self(targets)
-    }
     pub fn anchor(&self, kind: &str, id: Uuid) -> String {
         if self.0.contains(&format!("#{kind}:{id}")) {
             format!(r#"<a id="{kind}-{id}"></a>"#)
@@ -51,7 +18,7 @@ impl Links {
             return self.0.contains(link).then(|| link.replace(':', "-"));
         }
         let mut url = String::new();
-        for ch in link.chars() {
+        for ch in super::super::projection::external_link(link)?.chars() {
             if ch.is_control() || ch.is_whitespace() || "()<>\\\"|".contains(ch) {
                 for byte in ch.encode_utf8(&mut [0; 4]).as_bytes() {
                     url.push_str(&format!("%{byte:02X}"));
@@ -62,9 +29,6 @@ impl Links {
         }
         Some(url)
     }
-}
-fn marks(b: &Block) -> impl Iterator<Item = &Value> {
-    b.style["marks"].as_array().into_iter().flatten()
 }
 fn escape(out: &mut String, s: &str) {
     for c in s.chars() {

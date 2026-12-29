@@ -8,6 +8,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import app.nainote.core.NoteSession
 import app.nainote.core.WorkspaceSession
 import app.nainote.core.versionAtMost
+import app.nainote.core.versionsEqual
 import app.nainote.core.decodeVersionJson
 import app.nainote.data.account.AccountApi
 import app.nainote.data.account.ReplicaApi
@@ -17,6 +18,7 @@ import app.nainote.data.core.PageOp
 import app.nainote.data.core.appendStroke
 import app.nainote.feature.ink.InkPoint
 import app.nainote.feature.ink.Stroke
+import app.nainote.data.local.NoteDatabase
 import app.nainote.data.local.NoteLibrary
 import app.nainote.feature.reader.MarkdownSection
 import java.io.IOException
@@ -68,10 +70,6 @@ class WorkspaceSyncTest {
     private fun useLegacySchema(version: Int) {
         SQLiteDatabase.openDatabase(context.getDatabasePath(a).path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
             if (version == 1) db.execSQL("DROP TABLE initialized")
-            if (version == 3) {
-                db.execSQL("CREATE TABLE note_progress (replica TEXT NOT NULL PRIMARY KEY, version BLOB NOT NULL, assets TEXT NOT NULL)")
-                db.execSQL("INSERT INTO note_progress SELECT replica, version, '[]' FROM writers WHERE version IS NOT NULL")
-            }
             db.execSQL("ALTER TABLE writers RENAME TO legacy")
             db.execSQL("CREATE TABLE writers (replica TEXT NOT NULL PRIMARY KEY, position INTEGER NOT NULL, docId TEXT NOT NULL, peerId INTEGER NOT NULL, nextCounter INTEGER NOT NULL, pendingSync INTEGER NOT NULL)")
             db.execSQL("INSERT INTO writers SELECT replica,position,docId,peerId,nextCounter,pendingSync FROM legacy")
@@ -80,21 +78,29 @@ class WorkspaceSyncTest {
         }
     }
 
-    @Test fun progressMigrationPreservesUnsyncedEditsAndContinuesTheWriter() = runBlocking {
+    @Test fun v2UnsyncedEditsSurviveUpgradeAndContinueWithTheSameWriter() = runBlocking {
         try {
-            val id = NoteLibrary(context, a).use { it.create("迁移").docId }
-            val writer = NoteLibrary(context, a).use { device ->
-                device.editBody(id) { it.addBlankPage(); it.writerState() }
-            }
-            useLegacySchema(3)
-            NoteLibrary(context, a).use { device ->
-                device.editBody(id) {
-                    assertEquals(writer, it.writerState())
-                    it.addBlankPage()
-                }
-            }
             Server().use { server ->
+                val (id, writer) = NoteLibrary(context, a).use { device ->
+                    val id = device.create("离线编辑").docId
+                    device.synchronize(server)
+                    id to device.editBody(id) { it.addBlankPage(); it.writerState() }
+                }
+                useLegacySchema(2)
+                // Sync before opening the editor. The checkpoint lacks the offline page.
                 NoteLibrary(context, a).use { it.synchronize(server) }
+                NoteSession.fromSnapshot(server.snapshot(id)).use { assertEquals(2, it.pageLayout().size) }
+                NoteDatabase.acquire(context, a).use { handle ->
+                    val head = checkNotNull(handle.db.journal().head(id))
+                    assertTrue(versionsEqual(server.noteVersion(id), checkNotNull(head.version)))
+                }
+                NoteLibrary(context, a).use { device ->
+                    device.editBody(id) {
+                        assertEquals(writer, it.writerState())
+                        it.addBlankPage()
+                    }
+                    device.synchronize(server)
+                }
                 NoteSession.fromSnapshot(server.snapshot(id)).use { assertEquals(3, it.pageLayout().size) }
             }
         } finally { context.deleteDatabase(a) }

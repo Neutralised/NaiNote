@@ -92,7 +92,7 @@ internal interface Journal {
 }
 
 @Database(entities = [Checkpoint::class, UpdateRecord::class, Head::class, PdfAsset::class, PdfRef::class, NoteStats::class, Initialized::class],
-    version = 4, exportSchema = false)
+    version = 3, exportSchema = false)
 internal abstract class NoteDatabase : RoomDatabase() {
     abstract fun journal(): Journal
     lateinit var files: java.io.File
@@ -118,14 +118,9 @@ internal abstract class NoteDatabase : RoomDatabase() {
                 db.execSQL("CREATE TABLE initialized (replica TEXT NOT NULL PRIMARY KEY)")
             }
         }
-        private fun writerMigration(from: Int) = object : androidx.room.migration.Migration(from, 4) {
+        private val writerMigration = object : androidx.room.migration.Migration(2, 3) {
             override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE writers ADD COLUMN version BLOB")
-                // Early sync builds kept the tail version in a separate table.
-                if (from == 3) {
-                    db.execSQL("UPDATE writers SET version = (SELECT version FROM note_progress WHERE replica = writers.replica)")
-                    db.execSQL("DROP TABLE note_progress")
-                }
             }
         }
         private val instances = mutableMapOf<String, NoteDatabase>()
@@ -135,7 +130,7 @@ internal abstract class NoteDatabase : RoomDatabase() {
             val path = context.getDatabasePath(name).path
             val db = instances.getOrPut(path) {
                 check(root.isDirectory || root.mkdirs()) { "无法创建工作区目录" }
-                Room.databaseBuilder(context.applicationContext, NoteDatabase::class.java, name).addMigrations(syncMigration, writerMigration(2), writerMigration(3)).build().apply { files = root }
+                Room.databaseBuilder(context.applicationContext, NoteDatabase::class.java, name).addMigrations(syncMigration, writerMigration).build().apply { files = root }
             }
             check(db.files == root) { "工作区目录不一致" }
             db.owners++

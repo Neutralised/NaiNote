@@ -16,6 +16,8 @@ uuid = { version = "1", features = ["serde", "v7"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio = { version = "1", features = ["macros"] }
 tokio-util = "0.7"
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 fs2 = "0.4"
 sha2 = "0.10"
 tempfile = "3"

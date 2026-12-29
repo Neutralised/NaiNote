@@ -49,7 +49,14 @@ export default defineConfig(({ mode }) => ({
       },
     ],
   },
-  server: { port: 5173, strictPort: true, proxy: { '/api/v1': 'http://127.0.0.1:3000' } },
+  server: {
+    port: 5173,
+    strictPort: true,
+    proxy: {
+      '/api/v1': 'http://127.0.0.1:3000',
+      '/ws/v1': { target: 'ws://127.0.0.1:3000', ws: true },
+    },
+  },
   build: {
     rollupOptions: mode === 'android' ? { input: ['layout.html','editor.html'] } : undefined,
     target: 'es2022',

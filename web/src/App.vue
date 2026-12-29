@@ -86,7 +86,9 @@ const sidebar = ref(innerWidth > 850),
   pagePanel = ref(false),
   query = ref(''),
   ready = ref(false)
-const { sync, message: syncMessage } = useSync(account, ready, () => client)
+const { sync, changed, message: syncMessage, cloud } = useSync(
+  account, ready, () => client, () => current.value?.entry.id,
+)
 const page = ref(0),
   zoom = ref(100),
   tool = ref('pen'),
@@ -780,6 +782,34 @@ function key(e: KeyboardEvent) {
     go(page.value + (e.key === 'PageDown' ? 1 : -1))
   }
 }
+// Only the short, local commit crosses the editor barrier. An in-flight
+// pull must never interrupt a stroke, a draft or an IME composition.
+const mergingBlocked = computed(() => frozen.value || chapters.state.dirty || chapters.locked)
+let deferred = false
+watch(mergingBlocked, (blocked) => {
+  if (deferred && !blocked) {
+    deferred = false
+    void sync()
+  }
+})
+async function merge(id: string, commit: () => Promise<View | undefined>) {
+  if (mergingBlocked.value) {
+    deferred = true
+    return false
+  }
+  busy.value = true
+  try {
+    const view = await commit()
+    if (view && current.value?.entry.id === id) {
+      clearThumbCache()
+      await show(view)
+    }
+    return true
+  } finally {
+    busy.value = false
+    void refresh()
+  }
+}
 function leave(e: BeforeUnloadEvent) {
   if (copyOpen.value || chapters.locked || frozen.value || chapters.state.dirty) {
     void chapters.flush()
@@ -793,6 +823,8 @@ onMounted(async () => {
   try {
     client = await connect(account, {
       sync,
+      changed,
+      merge,
       refresh,
       restored,
       canYield: () =>
@@ -948,6 +980,7 @@ onUnmounted(() => {
           <Check v-if="current && writable && !frozen && !chapters.state.dirty && !error" />
           {{ chapters.state.dirty && !error && status === '已保存到本机' ? '原稿待保存' : status }}
         </div>
+        <button v-if="current && account.profile && selected" class="status" @click="sync">{{ cloud }}</button>
         <button v-if="current && !writable" class="primary" :disabled="frozen" @click="takeover">
           在此页编辑
         </button>

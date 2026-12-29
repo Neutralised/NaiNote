@@ -40,6 +40,8 @@ test('directory survives offline restart, only the creator retries initializatio
   browser,
   page: a,
 }) => {
+  // Interrupt notifications so a lost response remains unconfirmed until restart.
+  await a.routeWebSocket('**/ws/v1', () => {})
   const b = await browser.newPage()
   const email = `${randomUUID()}@example.org`
   await login(a, email, true)
@@ -81,7 +83,7 @@ test('directory survives offline restart, only the creator retries initializatio
   await expect(a.getByText('同步失败，点击重试')).toBeVisible()
   await a.reload()
   await expect(a.getByText('刷新目录', { exact: true })).toBeVisible()
-  expect(pushes.length).toBeGreaterThanOrEqual(3)
+  expect(pushes).toHaveLength(2)
   expect(new Set(pushes).size).toBe(1)
   await refresh(b)
   await expect(nav(b, '待上传')).toHaveCount(1)
@@ -173,6 +175,8 @@ test('a rejected download renews once and a revoked session leaves cached notes 
   page: a,
 }) => {
   const email = `${randomUUID()}@example.org`
+  // A will need the foreground version check to discover B's offline edit.
+  await a.routeWebSocket('**/ws/v1', () => {})
   await login(a, email, true)
   const initial = a.waitForResponse('**/docs/*/push')
   await blank(a, '续期下载')
@@ -212,6 +216,19 @@ test('a rejected download renews once and a revoked session leaves cached notes 
   await addPage(b, 2)
   await expect(b.getByText('目录同步已暂停')).toBeVisible()
   expect(renewals).toBe(2)
+  await expect(b.getByText('已保存到本机')).toBeVisible()
+  await expect(b.getByText('云端待同步')).toBeVisible()
+  await b.reload()
+  await expect(b.getByText('会话已失效，请重新登录')).toBeVisible()
+  await nav(b, '续期下载').click()
+  await expect(b.locator('.pager')).toContainText('/ 2')
+  await b.unrouteAll()
+  await b.getByTitle('账号与工作区').click()
+  await b.locator('input[type=password]').fill('sync-test-password')
+  await b.getByRole('button', { name: '登录', exact: true }).click()
+  await expect(b.getByText('刷新目录', { exact: true })).toBeVisible()
+  await a.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await expect(a.locator('.pager')).toContainText('/ 2')
   await b.close()
 })
 
@@ -308,4 +325,156 @@ test('batch copy preserves embedded images and chapter backgrounds under the new
   await page.getByText('编辑 Markdown', { exact: true }).click()
   await expect(image).toBeVisible()
   await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(64)
+})
+
+test('offline ink survives restart and converges with another stroke and page without polling', async ({
+  browser,
+  page: a,
+}) => {
+  const b = await browser.newPage()
+  const email = `${randomUUID()}@example.org`
+  await login(a, email, true)
+  await blank(a, '共同书写')
+  await expect(a.getByText('云端已同步')).toBeVisible()
+  await login(b, email)
+  await nav(b, '共同书写').click()
+  await expect(b.getByText('云端已同步')).toBeVisible()
+  await a.waitForFunction(() => !!navigator.serviceWorker.controller)
+  await a.context().setOffline(true)
+  await a.getByLabel('手写画布').click({ position: { x: 180, y: 160 } })
+  await expect(a.getByLabel('已保存笔迹')).toBeVisible()
+  await expect(a.getByText('云端待同步')).toBeVisible()
+  await a.reload()
+  await nav(a, '共同书写').click()
+  await expect(a.getByLabel('已保存笔迹')).toBeVisible()
+  await b.getByLabel('手写画布').click({ position: { x: 260, y: 190 } })
+  await addPage(b, 2)
+  await expect(b.getByText('云端已同步')).toBeVisible()
+  await b.getByTitle('页面管理', { exact: true }).click()
+  await expect(b.locator('.panel-meta').first()).toContainText('1 笔')
+  await a.context().setOffline(false)
+  await expect(a.locator('.pager')).toContainText('/ 2')
+  await a.getByTitle('页面管理', { exact: true }).click()
+  for (const page of [a, b]) await expect(page.locator('.panel-meta').first()).toContainText('2 笔')
+  // Remote changes must not replace the current session or enter its history.
+  await b.getByTitle('撤销', { exact: true }).click()
+  await expect(a.locator('.pager')).toContainText('/ 1')
+  await expect(a.locator('.panel-meta').first()).toContainText('2 笔')
+  await b.close()
+})
+
+test('rejecting the remote transaction leaves the same version available to pull on restart', async ({
+  browser,
+  page: a,
+}) => {
+  const b = await browser.newPage()
+  const email = `${randomUUID()}@example.org`
+  await login(a, email, true)
+  await blank(a, '事务重试')
+  await expect(a.getByText('云端已同步')).toBeVisible()
+  await login(b, email)
+  await nav(b, '事务重试').click()
+  await expect(b.getByText('云端已同步')).toBeVisible()
+  await b.evaluate(() => {
+    const put = IDBObjectStore.prototype.put
+    IDBObjectStore.prototype.put = function (...args) {
+      const result = put.apply(this, args)
+      if (this.name === 'notes') this.transaction.abort()
+      return result
+    }
+  })
+  const received = b.waitForRequest('**/docs/*/pull')
+  await addPage(a, 2)
+  const original = (await received).postDataJSON()
+  await expect(b.getByText('云端同步失败')).toBeVisible()
+  await expect(b.locator('.pager')).toContainText('/ 1')
+  const retry = b.waitForRequest('**/docs/*/pull')
+  await b.reload()
+  expect((await retry).postDataJSON()).toEqual(original)
+  await expect(b.getByText('刷新目录', { exact: true })).toBeVisible()
+  await nav(b, '事务重试').click()
+  await expect(b.locator('.pager')).toContainText('/ 2')
+  await b.close()
+})
+
+test('composition defers a live Markdown merge and the final text reaches both editors', async ({
+  browser,
+  page: a,
+}) => {
+  const b = await browser.newPage()
+  const email = `${randomUUID()}@example.org`
+  await login(a, email, true)
+  await blank(a, '组词')
+  await a.getByText('＋ 页后批注').click()
+  const text = (page: Page) => page.getByLabel('即时编辑正文')
+  await text(a).focus()
+  await a.keyboard.insertText('原稿')
+  await a.getByText('完成编辑').click()
+  await expect(a.locator('.fixed-page')).toHaveCount(1)
+  await expect(a.getByText('云端已同步')).toBeVisible()
+  await login(b, email)
+  await nav(b, '组词').click()
+  for (const page of [a, b]) {
+    await page.getByText('编辑 Markdown', { exact: true }).click()
+    await expect(text(page)).toContainText('原稿')
+  }
+  await expect(b.getByText('云端已同步')).toBeVisible()
+  await text(b).focus()
+  await text(b).dispatchEvent('compositionstart')
+  const pulled = b.waitForResponse('**/docs/*/pull')
+  await text(a).focus()
+  await a.keyboard.press('Control+End')
+  await a.keyboard.insertText('远端')
+  expect((await pulled).ok()).toBeTruthy()
+  await expect(b.getByText('云端待同步')).toBeVisible()
+  await expect(text(b)).not.toContainText('远端')
+  await b.keyboard.insertText('本地')
+  await text(b).dispatchEvent('compositionend')
+  for (const page of [a, b]) {
+    await expect(text(page)).toContainText('本地')
+    await expect(text(page)).toContainText('远端')
+    await expect(text(page)).toContainText('原稿')
+  }
+  await b.close()
+})
+
+test('an annotated layout remains writable without its PDF and the image reference retains the source', async ({
+  browser,
+  page: a,
+}) => {
+  const b = await browser.newPage()
+  const email = `${randomUUID()}@example.org`
+  await login(a, email, true)
+  await blank(a, '保留批注')
+  await a.getByText('＋ 页后批注').click()
+  await a.getByLabel('即时编辑正文').focus()
+  await a.keyboard.insertText('带图的正文')
+  await a.getByLabel('图片原件').setInputFiles(resolve('../tests/fixtures/media/sample_64x48.png'))
+  await expect(a.locator('.chapters figure img')).toBeVisible()
+  await a.getByText('完成编辑').click()
+  const sheet = (page: Page) => page.locator('.fixed-page').first()
+  await sheet(a).getByLabel('手写画布').click()
+  await expect(sheet(a).getByLabel('已保存笔迹')).toBeVisible()
+  await expect(a.getByText('云端已同步')).toBeVisible()
+  await login(b, email)
+  const uploaded: string[] = []
+  b.on('request', (r) => {
+    if (r.url().endsWith('/push')) uploaded.push(r.url())
+  })
+  await nav(b, '保留批注').click()
+  await sheet(b).scrollIntoViewIfNeeded()
+  await expect(b.getByText('底图暂缺，仍可手写')).toBeVisible()
+  await expect(sheet(b).getByLabel('已保存笔迹')).toBeVisible()
+  b.once('dialog', (dialog) => dialog.dismiss())
+  await b.getByText('重新排版').click()
+  await expect(b.getByText('底图暂缺，仍可手写')).toBeVisible()
+  b.once('dialog', (dialog) => dialog.accept())
+  await b.getByText('编辑 Markdown', { exact: true }).click()
+  await expect(b.getByLabel('即时编辑正文')).toContainText('带图的正文')
+  await expect(b.getByText('图片原件不可用')).toBeVisible()
+  await b.getByText('完成编辑').click()
+  await expect(sheet(b).getByLabel('已保存笔迹')).toBeVisible()
+  await refresh(b)
+  expect(uploaded).toEqual([])
+  await b.close()
 })

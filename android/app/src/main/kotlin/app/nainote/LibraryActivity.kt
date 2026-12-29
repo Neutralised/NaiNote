@@ -43,7 +43,7 @@ class LibraryActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        accounts.active.library.sync()
+        accounts.active.connected()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -97,6 +97,7 @@ fun LibraryScreen(model: LibraryModel, router: PenRouter, samples: (() -> Unit)?
                         }
                         Text(note.entry.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.titleMedium)
+                        if (model.cloud.isNotEmpty()) TextButton(onClick = model::sync) { Text(model.cloud) }
                         if (note.pdfHash != null) PdfOriginal(note, model)
                     }
                     NoteEditor(router, note.reader, note.file, model.tools,

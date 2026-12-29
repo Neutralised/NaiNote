@@ -22,6 +22,8 @@ pub fn hash(data: &[u8]) -> String {
 pub struct Entry {
     pub id: String,
     pub asset: Option<String>,
+    #[serde(default)]
+    pub assets: Vec<String>,
     pub position: u32,
     pub modified: f64,
     pub pages: usize,
@@ -303,8 +305,27 @@ impl Session {
     pub fn duplicate(&self, title: &str, now: f64) -> Result<Self> {
         Self::initial(self.doc.duplicate()?, title.into(), now)
     }
-    pub fn initial_update(&self) -> Result<Vec<u8>> {
-        Ok(self.doc.updates_since(&Default::default())?)
+    pub fn updates(&self, version: &str) -> Result<Vec<u8>> {
+        let base = shared_core::WireVersion::from_json_str(version)?.to_vv();
+        if shared_core::version_leq(&self.doc.version(), &base) {
+            return Ok(vec![]);
+        }
+        Ok(self.doc.updates_since(&base)?)
+    }
+    // Run first on an isolated, recovered session. Only import into the live
+    // writer after the host has committed its log, references and header.
+    pub fn merge(&mut self, update: &[u8], now: f64) -> Result<bool> {
+        let before = self.doc.version();
+        self.doc.merge(update)?;
+        if self.doc.version() == before {
+            return Ok(false);
+        }
+        self.change = None;
+        self.hidden = Self::hidden(&self.doc, &self.entry)?;
+        self.entry.pages = self.doc.page_layout()?.visible_pages().count();
+        self.pending = update.to_vec();
+        self.advance(now);
+        Ok(true)
     }
     fn initial(mut doc: NoteDoc, title: String, now: f64) -> Result<Self> {
         let layout = doc.page_layout()?;
@@ -323,6 +344,7 @@ impl Session {
         let entry = Entry {
             id: doc.id().to_string(),
             asset,
+            assets: Self::references(&doc),
             position: 0,
             modified: now,
             pages: layout.visible_pages().count(),
@@ -353,6 +375,18 @@ impl Session {
         if doc.version() != shared_core::VersionVector::decode(&entry.version)? {
             return Err("version mismatch".into());
         }
+        let hidden = Self::hidden(&doc, &entry)?;
+        Ok(Self {
+            doc,
+            entry,
+            pending: vec![],
+            title: String::new(),
+            hidden,
+            change: None,
+            preview: None,
+        })
+    }
+    fn hidden(doc: &NoteDoc, entry: &Entry) -> Result<HashMap<Uuid, Option<usize>>> {
         let mut hidden = HashMap::new();
         for page in doc.view()?.pages {
             if page.creation_undone {
@@ -366,15 +400,7 @@ impl Session {
                 return Err("wrong PDF".into());
             }
         }
-        Ok(Self {
-            doc,
-            entry,
-            pending: vec![],
-            title: String::new(),
-            hidden,
-            change: None,
-            preview: None,
-        })
+        Ok(hidden)
     }
     fn erase(&mut self, batch: EraseBatch, finish: bool) -> Result<Vec<InkDelta>> {
         let page = parse_id(&batch.page)?;
@@ -544,21 +570,27 @@ impl Session {
             return Ok(false);
         }
         self.pending = self.doc.updates_since(&before)?;
+        self.advance(now);
+        Ok(true)
+    }
+    fn advance(&mut self, now: f64) {
         let writer = self.doc.writer_state();
         self.entry.position += 1;
         self.entry.modified = now;
         self.entry.peer = writer.peer_id().to_string();
         self.entry.next = writer.next_counter();
         self.entry.version = self.doc.version().encode();
-        Ok(true)
+        self.entry.assets = Self::references(&self.doc);
     }
     pub fn add_to(&self, data: &[u8]) -> Result<Vec<u8>> {
         let add = serde_json::json!({"type":"add","id":self.entry.id,"title":self.title});
         Ok(change_directory(data, &add.to_string())?)
     }
     pub fn asset_keys(&self) -> Vec<String> {
-        self.doc
-            .replica()
+        Self::references(&self.doc)
+    }
+    fn references(doc: &NoteDoc) -> Vec<String> {
+        doc.replica()
             .assets()
             .keys()
             .map(|key| key.to_hex())
@@ -688,6 +720,11 @@ mod browser {
         serde_json::to_string(&source).map_err(|e| e.to_string())
     }
     #[wasm_bindgen]
+    pub fn note_version(header: &str) -> std::result::Result<String, String> {
+        let entry: Entry = serde_json::from_str(header).map_err(|e| e.to_string())?;
+        entry.wire_version().map_err(|e| e.to_string())
+    }
+    #[wasm_bindgen]
     impl Session {
         pub fn from_cloud(
             id: &str,
@@ -699,15 +736,20 @@ mod browser {
         pub fn copy_note(&self, title: &str, now: f64) -> std::result::Result<Self, String> {
             self.duplicate(title, now).map_err(|e| e.to_string())
         }
-        pub fn export_initial(&self) -> std::result::Result<Vec<u8>, String> {
-            self.initial_update().map_err(|e| e.to_string())
+        pub fn updates_since(&self, version: &str) -> std::result::Result<Vec<u8>, String> {
+            self.updates(version).map_err(|e| e.to_string())
+        }
+        pub fn merge_remote(
+            &mut self,
+            update: &[u8],
+            now: f64,
+        ) -> std::result::Result<bool, String> {
+            self.merge(update, now).map_err(|e| e.to_string())
         }
         pub fn version_json(&self) -> std::result::Result<String, String> {
             self.entry().wire_version().map_err(|e| e.to_string())
         }
-        pub fn matches_version(&self, version: &[u8]) -> bool {
-            self.entry().version == version
-        }
+
         pub fn header(&self) -> String {
             serde_json::to_string(self.entry()).unwrap()
         }

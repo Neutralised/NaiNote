@@ -359,7 +359,7 @@ impl NoteSession {
         Ok(self.doc()?.updates_since(&base)?)
     }
 
-    /// In-memory replica only. Durable sync needs a host transaction around merge_with.
+    /// The host merges into a candidate first, then the live session after commit.
     pub fn merge(&self, update: Vec<u8>) -> Result<()> {
         Ok(self.doc()?.merge(&update)?)
     }

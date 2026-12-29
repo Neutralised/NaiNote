@@ -73,6 +73,7 @@ export type Header = {
   modified: number
   pages: number
   asset: string | null
+  assets?: string[]
 }
 export type Point = [number, number, number]
 export type Ink = { id: string; color: number; paths: Point[][] }
@@ -153,7 +154,9 @@ export function catalog(headers: Header[], items: DirectoryItem[]): Entry[] {
 }
 export type CopyResult = { copied: number; error?: string }
 export interface Client {
-  sync(): Promise<void>
+  sync(): Promise<string[]>
+  syncNote(id: string): Promise<boolean>
+  listen(signal: AbortSignal, notify: (id?: string) => void): Promise<void>
   localNotes(): Promise<Entry[]>
   copyLocal(ids: string[]): Promise<CopyResult>
   storeLayout(pdf: ArrayBuffer): Promise<string>
@@ -177,6 +180,8 @@ export interface Client {
 }
 export type Events = {
   sync: () => void
+  changed: (id?: string) => void
+  merge: (id: string, commit: () => Promise<View | undefined>) => Promise<boolean>
   refresh: () => void
   restored: (hash: string) => void
   canYield: () => boolean

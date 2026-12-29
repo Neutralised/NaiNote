@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import app.nainote.data.account.ReplicaApi
 import app.nainote.data.core.ReaderSession
 import app.nainote.data.local.LibraryEntry
@@ -20,6 +21,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
@@ -60,7 +62,24 @@ class LibraryModel(
     private val initialRefresh: Job? = change { null }
     private var refreshPending = false
     private val requests = Channel<Unit>(Channel.CONFLATED)
+    private val requested = mutableSetOf<String>()
+    private var checkAll = false
     private var replicas: (() -> ReplicaApi?)? = null
+    var cloud by mutableStateOf("")
+        private set
+    private var revision = 0L
+    private var deferred: Job? = null
+    private suspend fun receive(id: String, bytes: ByteArray): Boolean {
+        val reader = editor?.takeIf { it.entry.docId == id }?.reader ?: return false
+        if (reader.receive(bytes)) return true
+        deferred?.cancel()
+        deferred = scope.launch {
+            snapshotFlow { reader.canMerge || editor?.reader !== reader }.first { it }
+            syncNote(id)
+        }
+        return false
+    }
+
     var syncStatus by mutableStateOf("")
         private set
     internal var selection by mutableStateOf<CopySelection?>(null)
@@ -69,18 +88,32 @@ class LibraryModel(
     internal fun attach(provider: () -> ReplicaApi?) {
         replicas = provider
         syncStatus = "等待登录"
+        cloud = "云端待同步"
         scope.launch {
             initialRefresh?.join()
             while (isActive) {
-                withTimeoutOrNull(15000) { requests.receive() }
+                val triggered = withTimeoutOrNull(15000) { requests.receive() }
+                val targets = if (triggered == null || checkAll) null else requested.toSet()
+                requested.clear()
+                checkAll = false
                 val api = provider()
                 if (api == null) {
                     syncStatus = "目录同步已暂停"
+                    cloud = "云端待同步"
                     continue
                 }
                 syncStatus = "同步中…"
+                val active = editor?.takeIf { targets == null || it.entry.docId in targets }
+                var checking = active != null
+                if (checking) cloud = "云端同步中…"
+                val beforeSync = revision
                 try {
-                    library.synchronize(api) {
+                    library.synchronize(api, ::receive, targets, active?.entry?.docId, currentSynced = { complete ->
+                        checking = false
+                        if (editor === active && beforeSync == revision) {
+                            cloud = if (complete) "云端已同步" else "云端待同步"
+                        }
+                    }) {
                         // A background read must not disable local actions or replace a newer list.
                         if (busy) {
                             refreshPending = true
@@ -90,17 +123,29 @@ class LibraryModel(
                         val next = library.list()
                         if (busy || before !== entries) reloadWhenIdle() else entries = next
                     }
+                    if (checking && editor === active && beforeSync == revision) cloud = "云端待同步"
                     syncStatus = "刷新目录"
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     android.util.Log.w("NoteLibrary", "Sync pending", e)
+                    if (checking && editor === active && beforeSync == revision) cloud = "云端同步失败"
                     syncStatus = "同步失败，点击重试"
                 }
             }
         }
     }
 
-    fun sync() { if (replicas != null) requests.trySend(Unit) }
+    fun sync() {
+        if (replicas == null) return
+        checkAll = true
+        requests.trySend(Unit)
+    }
+
+    internal fun syncNote(id: String) {
+        if (replicas == null) return
+        requested.add(id)
+        requests.trySend(Unit)
+    }
 
     fun chooseLocal() {
         operation {
@@ -246,7 +291,13 @@ class LibraryModel(
     }
 
     private fun startEditor(entry: LibraryEntry, markdown: Boolean = false) {
-        val reader = ReaderSession()
+        val reader = ReaderSession {
+            if (replicas != null) {
+                revision++
+                cloud = "云端待同步"
+                syncNote(entry.docId)
+            }
+        }
         current = reader
         // Appending already accepted edits must survive workspace shutdown.
         writer = CoroutineScope(Dispatchers.Main.immediate).launch {
@@ -265,6 +316,8 @@ class LibraryModel(
                     if (!scope.isActive) return@run
                     editor = OpenNote(handle.entry.copy(pages = note.sheets.size), handle.file, reader, handle.pdfHash).also { it.editOnOpen = markdown }
                     busy = false
+                    if (replicas != null) cloud = "云端待同步"
+                    syncNote(entry.docId)
                 }
             } catch (e: Exception) {
                 error = message(e)

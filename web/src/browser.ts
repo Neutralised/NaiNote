@@ -8,6 +8,8 @@ import init, {
   merge_directory,
   directory_updates,
   directory_version,
+  note_version,
+  covers,
 } from '../pkg/note_client'
 import {
   catalog,
@@ -204,7 +206,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
     { once: true },
   )
   // Read the writer and the entire log in one consistent IndexedDB transaction.
-  async function recover(store: IDBPDatabase<Local>, key: string, opening = false) {
+  async function recover(store: IDBPDatabase<Local>, key: string) {
     const tx = store.transaction(['notes', 'records'])
     const range = IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER])
     const [entry, records, keys] = await Promise.all([
@@ -222,12 +224,13 @@ export async function connect(account: Account, events: Events): Promise<Client>
       JSON.stringify(entry),
       records.map((r) => r.bytes),
     )
-    if (opening) logBytes = records.reduce((sum, r, pos) => (pos === 0 ? 0 : sum + r.length), 0)
-    return next
+    const tail = records.slice(1).reduce((sum, r) => sum + r.length, 0)
+    return { note: next, tail }
   }
   async function read(key: string) {
     if (account.profile && !(await db.getKey('notes', key))) await download(key)
-    const next = await recover(db, key, true)
+    const { note: next, tail } = await recover(db, key)
+    logBytes = tail
     active?.free()
     active = next
     id = key
@@ -316,7 +319,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
         }
       }
       channel.postMessage({ type: 'changed', id })
-      if (!edit) events.sync()
+      events.changed(id)
       return view
     } catch (e) {
       throw Error('SAVE: ' + e)
@@ -374,13 +377,13 @@ export async function connect(account: Account, events: Events): Promise<Client>
     }
   }
   async function sync() {
-    if (!account.profile) return
-    await navigator.locks.request(name + ':sync', { signal }, async () => {
+    if (!account.profile) return []
+    return navigator.locks.request(name + ':sync', { signal }, async () => {
       const before = await db.get('workspace', 'local')
       const have = before && directory_version(before.data)
-      const remote = await api.workspace(have)
+      const remote = await api.pull('workspace', have)
       // No network I/O inside the directory lock. Re-read after pull to retain concurrent edits.
-      const { row, pending } = await navigator.locks.request(
+      const { row, ids } = await navigator.locks.request(
         name + ':workspace',
         { signal },
         async () => {
@@ -400,10 +403,11 @@ export async function connect(account: Account, events: Events): Promise<Client>
           }
           if (!row) throw Error('工作区快照缺失')
           await tx.done
-          const creators = notes.filter((n) => !n.initialized)
-          if (!creators.length) return { row, pending: [] }
-          const ids = new Set(items(row.data).map((item) => item.id))
-          return { row, pending: creators.filter((n) => ids.has(n.id)) }
+          const cached = new Set(notes.map((n) => n.id))
+          const ids = items(row.data)
+            .map((item) => item.id)
+            .filter((id) => cached.has(id))
+          return { row, ids }
         },
       )
       if (remote) {
@@ -412,7 +416,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
       }
       if (row.pending) {
         const version = directory_version(row.data)
-        const delta = directory_updates(row.data, await api.version())
+        const delta = directory_updates(row.data, await api.version('workspace'))
         if (delta.length) await api.push('workspace', delta, version)
         const tx = db.transaction('workspace', 'readwrite')
         const current = await tx.store.get('local')
@@ -420,32 +424,98 @@ export async function connect(account: Account, events: Events): Promise<Client>
           await tx.store.put({ ...current, pending: false }, 'local')
         await tx.done
       }
-      // Only bodies from the same committed directory cut are eligible for initialization.
-      let failure: unknown
-      for (const { id } of pending) {
-        signal.throwIfAborted()
-        try {
-          const note = await recover(db, id)
-          try {
-            const version = note.version_json()
-            await api.push(`docs/${id}`, note.export_initial(), version)
-            const tx = db.transaction('notes', 'readwrite')
-            const current = await tx.store.get(id)
-            if (current) {
-              const changed = !note.matches_version(new Uint8Array(current.version))
-              await tx.store.put({ ...current, initialized: true, pending: changed }, id)
-            }
-            await tx.done
-          } finally {
-            note.free()
-          }
-        } catch (error) {
-          if (!account.online.value) throw error
-          failure = error
-        }
-      }
-      if (failure) throw failure
+      // Include only cached notes in this committed cut of the directory.
+      return ids
     })
+  }
+  async function syncNote(key: string) {
+    const path = `docs/${key}`
+    let remote = await api.version(path)
+    const header = await db.get('notes', key)
+    if (!header) throw Error('本地快照缺失')
+    let have = note_version(JSON.stringify(header))
+    if (!covers(remote, have)) {
+      const { note } = await recover(db, key)
+      try {
+        have = note.version_json()
+        const delta = note.updates_since(remote)
+        if (delta.length) remote = await api.push(path, delta, have)
+      } finally {
+        note.free()
+      }
+    }
+    // Acknowledging a push must not clear a later edit or move the receive cursor.
+    if (header.pending || !header.initialized) {
+      const tx = db.transaction('notes', 'readwrite')
+      const current = await tx.store.get(key)
+      if (current) {
+        const pending = note_version(JSON.stringify(current)) !== have
+        await tx.store.put({ ...current, initialized: true, pending }, key)
+      }
+      await tx.done
+    }
+    if (covers(have, remote)) return true
+    const bytes = await api.pull(path, have)
+    if (!bytes) return true
+    return receive(key, bytes)
+  }
+  async function receive(key: string, bytes: Uint8Array<ArrayBuffer>) {
+    signal.throwIfAborted()
+    // Validate and hash off the live writer. A local edit racing this work
+    // invalidates the staged header, so retry against the newer durable cut.
+    const { note, tail } = await recover(db, key)
+    try {
+      const before = note.version_json()
+      const now = Date.now()
+      if (!note.merge_remote(bytes, now)) return true
+      const entry: Header = JSON.parse(note.header())
+      const previous = entry.position - 1
+      const compact = entry.position >= COMPACT_EDITS || bytes.length + tail >= COMPACT_BYTES
+      const data = compact ? new Uint8Array(note.export_snapshot()) : bytes
+      if (compact) entry.position = 0
+      const record = { bytes: data, length: data.length, sha: await hash(data.buffer) }
+      async function commitRemote() {
+        signal.throwIfAborted()
+        const tx = db.transaction(['notes', 'records'], 'readwrite', { durability: 'strict' })
+        const notes = tx.objectStore('notes'),
+          records = tx.objectStore('records')
+        const current = await notes.get(key)
+        if (
+          !current ||
+          current.position !== previous ||
+          note_version(JSON.stringify(current)) !== before
+        ) {
+          events.changed(key)
+          return
+        }
+        const writes: Promise<unknown>[] = []
+        if (compact)
+          writes.push(records.delete(IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER])))
+        await Promise.all([
+          ...writes,
+          records.add(record, [key, entry.position]),
+          notes.put({ ...entry, initialized: true, pending: current.pending }, key),
+          tx.done,
+        ])
+        signal.throwIfAborted()
+        channel.postMessage({ type: 'changed', id: key })
+        if (key === id && release && active) {
+          active.merge_remote(bytes, now)
+          if (compact) active.finish_compaction()
+          logBytes = compact ? 0 : logBytes + record.length
+          return JSON.parse(active.read()) as View
+        }
+        events.refresh()
+      }
+      if (id === key && release) return events.merge(key, commitRemote)
+      return navigator.locks.request(name + ':' + key, { ifAvailable: true }, async (lock) => {
+        if (!lock) return false // The other tab owns the live writer and receives its own hints.
+        await commitRemote()
+        return true
+      })
+    } finally {
+      note.free()
+    }
   }
   async function withLocal<T>(work: (local: IDBPDatabase<Local>) => Promise<T>) {
     if (!account.profile) throw Error('请选择目标账号')
@@ -474,7 +544,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
     })
   }
   async function copyOne(local: IDBPDatabase<Local>, key: string, title: string) {
-    const source = await recover(local, key)
+    const { note: source } = await recover(local, key)
     try {
       const copy = source.copy_note(title, Date.now())
       try {
@@ -510,6 +580,8 @@ export async function connect(account: Account, events: Events): Promise<Client>
     },
     list: () => list(db),
     sync,
+    syncNote,
+    listen: api.listen,
     localNotes: () => withLocal(list),
     copyLocal,
     async change(action) {

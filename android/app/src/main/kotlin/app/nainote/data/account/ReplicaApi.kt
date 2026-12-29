@@ -14,7 +14,9 @@ import org.json.JSONObject
 internal interface ReplicaApi {
     suspend fun workspace(have: ByteArray?): ByteArray?
     suspend fun workspaceVersion(): ByteArray
-    suspend fun push(path: String, bytes: ByteArray, version: ByteArray)
+    suspend fun noteVersion(id: String): ByteArray
+    suspend fun pull(path: String, have: ByteArray): ByteArray?
+    suspend fun push(path: String, bytes: ByteArray, version: ByteArray): ByteArray
     suspend fun snapshot(id: String): ByteArray
 }
 
@@ -60,7 +62,13 @@ internal class RemoteReplicas(
 
     override suspend fun workspace(have: ByteArray?): ByteArray? {
         if (have == null) return request("workspace/snapshot").binary()
-        val response = request("workspace/pull") {
+        return pull("workspace", have)
+    }
+
+    override suspend fun noteVersion(id: String) = request("docs/$id/version").version()
+
+    override suspend fun pull(path: String, have: ByteArray): ByteArray? {
+        val response = request("$path/pull") {
             method = HttpMethod.Post
             contentType(ContentType.Application.Json)
             setBody("""{"have":${encodeVersionJson(have)}}""")
@@ -70,7 +78,7 @@ internal class RemoteReplicas(
 
     override suspend fun workspaceVersion() = request("workspace/version").version()
 
-    override suspend fun push(path: String, bytes: ByteArray, version: ByteArray) {
+    override suspend fun push(path: String, bytes: ByteArray, version: ByteArray): ByteArray {
         val committed = request("$path/push") {
             method = HttpMethod.Post
             contentType(ContentType.Application.OctetStream)
@@ -78,6 +86,7 @@ internal class RemoteReplicas(
             setBody(bytes)
         }.version()
         if (!versionAtMost(version, committed)) throw SyncError("上传版本尚未确认")
+        return committed
     }
 
     override suspend fun snapshot(id: String) = request("docs/$id/snapshot").binary()

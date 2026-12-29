@@ -1069,6 +1069,7 @@ test('display math survives a saved empty pair, typing, Enter and full-row hit t
   await expect(row.locator('img.display')).toBeVisible()
   await page.keyboard.insertText('下方正文')
   await expect(area).toContainText('$$\n下方正文')
+  await saved()
   expect(await area.evaluate(el=>getComputedStyle(el,'::before').content)).toBe('none')
   await page.reload()
   await page.locator('button.recent').first().click()

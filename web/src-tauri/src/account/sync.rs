@@ -1,8 +1,10 @@
 use super::{Accounts, STALE, Store};
 use crate::store::CopyResult;
+use futures_util::{SinkExt, StreamExt};
 use note_client::{ContentDigest, covers, directory_updates, directory_version};
 use reqwest::{RequestBuilder, Response, StatusCode};
 use serde_json::{Value, json};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -60,13 +62,17 @@ impl Remote<'_> {
         ContentDigest::verify_header(&digest, &bytes).map_err(|e| e.to_string())?;
         Ok(bytes.to_vec())
     }
-    async fn workspace(&self, have: &str) -> Result<Option<Vec<u8>>, String> {
+    async fn pull(&self, path: &str, have: &str) -> Result<Option<Vec<u8>>, String> {
         if have.is_empty() {
-            let snapshot = self.send(self.get("workspace/snapshot"), NETWORK).await?;
+            let snapshot = self
+                .send(self.get(&format!("{path}/snapshot")), NETWORK)
+                .await?;
             return Self::binary(snapshot, NETWORK).await.map(Some);
         }
         let version: Value = serde_json::from_str(have).map_err(|e| e.to_string())?;
-        let pull = self.post("workspace/pull").json(&json!({"have":version}));
+        let pull = self
+            .post(&format!("{path}/pull"))
+            .json(&json!({"have":version}));
         let response = self.send(pull, NETWORK).await?;
         if response.status() == StatusCode::NO_CONTENT {
             return Ok(None);
@@ -81,26 +87,65 @@ impl Remote<'_> {
             .map_err(|_| NETWORK)?;
         Ok(response.json::<Value>().await.map_err(|_| NETWORK)?["version"].to_string())
     }
-    async fn push(&self, path: &str, data: Vec<u8>, sent: &str) -> Result<(), String> {
+    async fn push(&self, path: &str, data: Vec<u8>, sent: &str) -> Result<String, String> {
         let request = self
             .post(&format!("{path}/push"))
             .header("Content-Type", "application/octet-stream")
             .header("Content-Digest", ContentDigest::of(&data).to_header_value())
             .body(data);
-        if !covers(&self.version(request).await?, sent)? {
+        let committed = self.version(request).await?;
+        if !covers(&committed, sent)? {
             return Err("上传版本尚未确认".into());
+        }
+        Ok(committed)
+    }
+    async fn note(&self, id: &str) -> Result<Vec<u8>, String> {
+        let path = format!("docs/{id}");
+        let mut remote = self.version(self.get(&format!("{path}/version"))).await?;
+        let (delta, have, pending) = self
+            .host
+            .with_store(self.instance, |s| s.outgoing(id, &remote))?;
+        if !delta.is_empty() {
+            remote = self.push(&path, delta, &have).await?;
+        }
+        if pending {
+            self.host
+                .with_store(self.instance, |s| s.acknowledge(id, &have))?;
+        }
+        if covers(&have, &remote)? {
+            return Ok(vec![]);
+        }
+        Ok(self.pull(&path, &have).await?.unwrap_or_default())
+    }
+    async fn listen(&self, changed: tauri::ipc::Channel<Option<Uuid>>) -> Result<(), String> {
+        let mut url = reqwest::Url::parse(&self.host.origin).map_err(|_| NETWORK)?;
+        let scheme = match url.scheme() {
+            "https" => "wss",
+            "http" if url.host_str() == Some("127.0.0.1") => "ws",
+            _ => return Err(NETWORK.into()),
+        };
+        url.set_scheme(scheme).map_err(|_| NETWORK)?;
+        url.set_path("/ws/v1");
+        let (mut socket, _) = connect_async(url.as_str()).await.map_err(|_| NETWORK)?;
+        let auth = json!({"type":"AUTH", "accessToken":self.token});
+        socket
+            .send(Message::text(auth.to_string()))
+            .await
+            .map_err(|_| NETWORK)?;
+        while let Some(frame) = socket.next().await {
+            if let Message::Text(text) = frame.map_err(|_| NETWORK)? {
+                let event: Value = serde_json::from_str(&text).map_err(|_| NETWORK)?;
+                if event["type"] == "CHANGED" {
+                    let id = serde_json::from_value(event["docId"].clone()).map_err(|_| NETWORK)?;
+                    changed.send(id).map_err(|_| STALE)?;
+                }
+            }
         }
         Ok(())
     }
-    async fn initialize(&self, id: &str) -> Result<(), String> {
-        let (data, version) = self.host.with_store(self.instance, |s| s.initial(id))?;
-        self.push(&format!("docs/{id}"), data, &version).await?;
-        self.host
-            .with_store(self.instance, |s| s.confirm_initial(id, &version))
-    }
-    async fn sync(&self) -> Result<(), String> {
+    async fn sync(&self) -> Result<Vec<String>, String> {
         let have = self.host.with_store(self.instance, |s| s.have())?;
-        let remote = self.workspace(&have).await?;
+        let remote = self.pull("workspace", &have).await?;
         let (pending, ids) = self
             .host
             .with_store(self.instance, |s| s.reconcile(remote.as_deref()))?;
@@ -114,16 +159,7 @@ impl Remote<'_> {
             self.host
                 .with_store(self.instance, |s| s.confirm_directory(&data))?;
         }
-        let mut outcome = Ok(());
-        for id in ids {
-            if let Err(error) = self.initialize(&id).await {
-                if error == UNAUTHORIZED {
-                    return Err(error);
-                }
-                outcome = Err(error);
-            }
-        }
-        outcome
+        Ok(ids)
     }
     async fn download(&self, id: Uuid, now: f64) -> Result<(), String> {
         let response = self
@@ -155,7 +191,60 @@ impl Accounts {
             tasks: owner.tasks.clone(),
         })
     }
-    pub async fn synchronize(&self, instance: Uuid) -> Result<(), String> {
+    pub async fn listen(
+        &self,
+        instance: Uuid,
+        changed: tauri::ipc::Channel<Option<Uuid>>,
+    ) -> Result<(), String> {
+        let remote = self.remote(instance, NETWORK)?;
+        let stop = {
+            let mut guard = self.active.lock().unwrap();
+            let active = guard
+                .as_mut()
+                .filter(|a| a.instance == instance)
+                .ok_or(STALE)?;
+            active.notifications.cancel();
+            active.notifications = active.tasks.child_token();
+            active.notifications.clone()
+        };
+        stop.run_until_cancelled(remote.listen(changed))
+            .await
+            .unwrap_or(Ok(()))
+    }
+    // The frontend serializes notes and gates the local commit on editor idle.
+    // Keep at most one verified response in native memory. If the editor is
+    // composing, a later round can pull it again from the same durable version.
+    pub async fn sync_note(&self, instance: Uuid, id: Uuid) -> Result<bool, String> {
+        let remote = self.remote(instance, NETWORK)?;
+        let data = remote
+            .tasks
+            .run_until_cancelled(remote.note(&id.to_string()))
+            .await
+            .ok_or(STALE)??;
+        let mut guard = self.active.lock().unwrap();
+        let owner = guard
+            .as_mut()
+            .filter(|a| a.instance == instance)
+            .ok_or(STALE)?;
+        owner.incoming = (!data.is_empty()).then_some((id, data));
+        Ok(owner.incoming.is_some())
+    }
+    pub fn merge_note(&self, instance: Uuid, id: Uuid, now: f64) -> Result<Option<String>, String> {
+        let mut guard = self.active.lock().unwrap();
+        let owner = guard
+            .as_mut()
+            .filter(|a| a.instance == instance)
+            .ok_or(STALE)?;
+        let (_, bytes) = owner
+            .incoming
+            .take_if(|(key, _)| *key == id)
+            .ok_or("请重新拉取笔记")?;
+        owner
+            .store
+            .receive(&id.to_string(), &bytes, now)
+            .map_err(|e| e.to_string())
+    }
+    pub async fn synchronize(&self, instance: Uuid) -> Result<Vec<String>, String> {
         let remote = self.remote(instance, NETWORK)?;
         remote
             .tasks
@@ -201,9 +290,18 @@ mod tests {
     use super::*;
     use crate::account::Choice;
 
+    async fn synchronize(host: &Accounts, instance: Uuid) {
+        for id in host.synchronize(instance).await.unwrap() {
+            let id = id.parse().unwrap();
+            if host.sync_note(instance, id).await.unwrap() {
+                host.merge_note(instance, id, 10.).unwrap();
+            }
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires the local sync server on port 3000"]
-    async fn two_windows_stores_download_only_on_open() {
+    async fn two_windows_stores_download_on_open_and_merge_offline_edits() {
         let root = tempfile::tempdir().unwrap();
         let device =
             |name: &str| Accounts::new(root.path().join(name), "http://127.0.0.1:3000").unwrap();
@@ -233,8 +331,8 @@ mod tests {
         )
         .unwrap();
         let id = note["entry"]["id"].as_str().unwrap();
-        a.synchronize(x).await.unwrap();
-        b.synchronize(y).await.unwrap();
+        synchronize(&a, x).await;
+        synchronize(&b, y).await;
         let list = |host: &Accounts, instance| -> Value {
             serde_json::from_str(
                 &host
@@ -250,9 +348,115 @@ mod tests {
         let rename = json!({"type":"rename","id":id,"title":"新标题"});
         b.with_store(y, |s| s.execute("directory", &rename.to_string(), 4.))
             .unwrap();
-        b.synchronize(y).await.unwrap();
-        a.synchronize(x).await.unwrap();
+        synchronize(&b, y).await;
+        synchronize(&a, x).await;
         assert_eq!(list(&a, x)[1][0]["title"], "新标题");
+        // Both writers start from the cached page and draw before either reconnects.
+        let page = &note["pages"][0]["id"];
+        for (host, instance, offset) in [(&a, x, 0.2), (&b, y, 0.5)] {
+            let pen = json!({"type":"pen","page":page,"samples":[[offset,0.1,1],[offset,0.4,1]],"width":0.01,"color":123});
+            host.with_store(instance, |s| s.execute("edit", &pen.to_string(), 5.))
+                .unwrap();
+        }
+        let insert = json!({"type":"add","after":page});
+        let edited: Value = serde_json::from_str(
+            &b.with_store(y, |s| s.execute("edit", &insert.to_string(), 6.))
+                .unwrap(),
+        )
+        .unwrap();
+        let text = json!({"type":"markdown", "version":edited["entry"]["version"],
+            "edit":{"op":"insert","after":page,"text":"离线原稿"}});
+        let draft: Value = serde_json::from_str(
+            &b.with_store(y, |s| s.execute("edit", &text.to_string(), 7.))
+                .unwrap(),
+        )
+        .unwrap();
+        let section = &draft["sections"][0];
+        let hash = b.with_store(y, |s| s.store_layout(b"layout")).unwrap();
+        let publish = json!({"type":"markdown", "version":draft["entry"]["version"],
+            "edit":{"op":"publish","id":section["id"],"sourceHash":section["sourceHash"],"hash":hash,"count":1}});
+        let published: Value = serde_json::from_str(
+            &b.with_store(y, |s| s.execute("edit", &publish.to_string(), 7.))
+                .unwrap(),
+        )
+        .unwrap();
+        let pen = json!({"type":"pen","page":published["sections"][0]["sheets"][0]["id"],"samples":[[0.3,0.1,1],[0.3,0.4,1]],"width":0.01,"color":123});
+        b.with_store(y, |s| s.execute("edit", &pen.to_string(), 7.))
+            .unwrap();
+        drop(b);
+        let b = device("B");
+        let y = b
+            .enter(
+                None,
+                Choice::Open {
+                    profile: second.profile,
+                },
+            )
+            .await
+            .unwrap()
+            .instance;
+        // The restarted device has no access token yet but can reopen all offline edits.
+        assert!(b.synchronize(y).await.is_err());
+        let offline: Value =
+            serde_json::from_str(&b.open_note(y, id.parse().unwrap(), 7.).await.unwrap()).unwrap();
+        assert_eq!(offline["pages"][0]["ink"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            offline["sections"][0]["sheets"][0]["ink"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        b.renew(y).await.unwrap();
+        // The server accepted A's stroke but its acknowledgement never reached SQLite.
+        let path = format!("docs/{id}");
+        let remote = a.remote(x, NETWORK).unwrap();
+        let version = remote
+            .version(remote.get(&format!("{path}/version")))
+            .await
+            .unwrap();
+        let (delta, sent, _) = a.with_store(x, |s| s.outgoing(id, &version)).unwrap();
+        remote.push(&path, delta, &sent).await.unwrap();
+        synchronize(&a, x).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let changes = tauri::ipc::Channel::new(move |event| {
+            if let tauri::ipc::InvokeResponseBody::Json(value) = event {
+                tx.send(value).unwrap();
+            }
+            Ok(())
+        });
+        // The websocket has no ready frame. Retry an independent edit until
+        // subscribed, then deliberately drop the first downloaded response.
+        let notify = async {
+            use tokio::time::{Duration, timeout};
+            for rotation in [90, 180, 270, 0] {
+                let action = json!({"type":"rotate", "page":page, "rotation":rotation});
+                b.with_store(y, |s| s.execute("edit", &action.to_string(), 8.))
+                    .unwrap();
+                synchronize(&b, y).await;
+                if let Ok(Some(event)) = timeout(Duration::from_secs(1), rx.recv()).await {
+                    assert_eq!(event, json!(id).to_string());
+                    return;
+                }
+            }
+            panic!("missing note notification");
+        };
+        tokio::select! {
+            result = a.listen(x, changes) => panic!("notification channel ended: {result:?}"),
+            () = notify => (),
+        }
+        assert!(a.sync_note(x, id.parse().unwrap()).await.unwrap());
+        synchronize(&a, x).await;
+        let body: Value =
+            serde_json::from_str(&a.with_store(x, |s| s.execute("retry", "", 7.)).unwrap())
+                .unwrap();
+        assert_eq!(body["pages"].as_array().unwrap().len(), 2);
+        assert_eq!(body["pages"][0]["ink"].as_array().unwrap().len(), 2);
+        assert_eq!(body["undo"], true);
+        assert!(body["sections"].to_string().contains("离线原稿"));
+        assert_eq!(body["entry"]["assets"], json!([hash]));
+        assert_eq!(body["sections"], offline["sections"]);
+        assert!(a.with_store(x, |s| s.layout_asset(&hash)).is_err());
         b.enter(Some(y), Choice::Logout).await.unwrap();
         a.enter(Some(x), Choice::Logout).await.unwrap();
         let mut reopened = Store::open(
@@ -261,8 +465,9 @@ mod tests {
                 .join(first.profile.unwrap().user_id.to_string()),
         )
         .unwrap();
-        let body: Value = serde_json::from_str(&reopened.execute("open", id, 5.).unwrap()).unwrap();
-        assert_eq!(body["pages"], note["pages"]);
-        assert!(reopened.reconcile(None).unwrap().1.is_empty());
+        let restored: Value =
+            serde_json::from_str(&reopened.execute("open", id, 9.).unwrap()).unwrap();
+        assert_eq!(restored["pages"], body["pages"]);
+        assert_eq!(restored["sections"], body["sections"]);
     }
 }

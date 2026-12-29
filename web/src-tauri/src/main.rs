@@ -32,7 +32,28 @@ fn instance(request: &Request<'_>) -> Result<Uuid, String> {
         .ok_or_else(|| "缺少工作区标识".into())
 }
 #[tauri::command]
-async fn sync_workspace(host: Host<'_>, request: Request<'_>) -> Result<(), String> {
+async fn listen_changes(
+    host: Host<'_>,
+    request: Request<'_>,
+    changed: tauri::ipc::Channel<Option<Uuid>>,
+) -> Result<(), String> {
+    host.listen(instance(&request)?, changed).await
+}
+#[tauri::command]
+async fn sync_note(host: Host<'_>, request: Request<'_>, id: Uuid) -> Result<bool, String> {
+    host.sync_note(instance(&request)?, id).await
+}
+#[tauri::command]
+fn merge_note(
+    host: Host<'_>,
+    request: Request<'_>,
+    id: Uuid,
+    now: f64,
+) -> Result<Option<String>, String> {
+    host.merge_note(instance(&request)?, id, now)
+}
+#[tauri::command]
+async fn sync_workspace(host: Host<'_>, request: Request<'_>) -> Result<Vec<String>, String> {
     host.synchronize(instance(&request)?).await
 }
 #[tauri::command]
@@ -228,6 +249,9 @@ fn main() {
             renew,
             notes,
             sync_workspace,
+            listen_changes,
+            sync_note,
+            merge_note,
             open_note,
             local_notes,
             copy_local,

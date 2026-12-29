@@ -3,14 +3,19 @@ package app.nainote
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import java.io.File
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.test.platform.app.InstrumentationRegistry
 import app.nainote.core.NoteSession
 import app.nainote.core.WorkspaceSession
 import app.nainote.core.versionAtMost
+import app.nainote.core.decodeVersionJson
 import app.nainote.data.account.AccountApi
 import app.nainote.data.account.ReplicaApi
 import app.nainote.data.account.SyncError
 import app.nainote.data.core.ReaderSession
+import app.nainote.data.core.appendStroke
+import app.nainote.feature.ink.InkPoint
+import app.nainote.feature.ink.Stroke
 import app.nainote.data.local.NoteLibrary
 import app.nainote.feature.reader.MarkdownSection
 import java.io.IOException
@@ -39,13 +44,21 @@ class WorkspaceSyncTest {
             else -> directory.updatesSince(have)
         }
         override suspend fun workspaceVersion() = directory.checkpoint().version
-        override suspend fun push(path: String, bytes: ByteArray, version: ByteArray) {
+        override suspend fun noteVersion(id: String) = notes[id]?.let { bytes ->
+            NoteSession.fromSnapshot(bytes).use { it.version() }
+        } ?: decodeVersionJson("{}")
+        override suspend fun pull(path: String, have: ByteArray) = NoteSession.fromSnapshot(snapshot(path.removePrefix("docs/"))).use {
+            if (versionAtMost(it.version(), have)) null else it.updatesSince(have)
+        }
+        override suspend fun push(path: String, bytes: ByteArray, version: ByteArray): ByteArray {
             if (path == "workspace") directory.mergeRemote(bytes)
-            else NoteSession.recover(null, listOf(bytes), null).use { note ->
+            else NoteSession.recover(notes[path.removePrefix("docs/")], listOf(bytes), null).use { note ->
                 val id = note.writerState().docId
                 check(path == "docs/$id" && directory.entry(id) != null)
                 notes[id] = note.snapshot()
+                return note.version()
             }
+            return workspaceVersion()
         }
         override suspend fun snapshot(id: String) = notes[id] ?: throw SyncError("等待创建端")
         override fun close() = directory.close()
@@ -54,9 +67,10 @@ class WorkspaceSyncTest {
     @Test fun previousRoomSchemaPreservesNotesAndWriter() = runBlocking {
         try {
             val entry = NoteLibrary(context, a).use { it.create("升级之前", 2) }
-            // The only addition in v2 is the initialization marker table.
+            // Simulate the v1 database before either sync migration.
             SQLiteDatabase.openDatabase(context.getDatabasePath(a).path, null, SQLiteDatabase.OPEN_READWRITE).use {
                 it.execSQL("DROP TABLE initialized")
+                it.execSQL("DROP TABLE note_progress")
                 it.version = 1
             }
             NoteLibrary(context, a).use { device ->
@@ -213,23 +227,155 @@ class WorkspaceSyncTest {
         Server().use { exercise(it) }
     }
 
+    private suspend fun <T> NoteLibrary.editBody(id: String, action: (NoteSession) -> T): T {
+        val opened = open(id) { false }
+        try {
+            return opened.local.open { fail() }.use { core ->
+                val result = action(core)
+                opened.local.prepare(core, core.pageLayout().size)?.invoke()
+                result
+            }
+        } finally { opened.release() }
+    }
+
+    @Test fun liveReaderDefersRemoteEditsUntilTheDraftIsSavedAndUndoStaysLocal() = runBlocking {
+        try {
+            Server().use { server ->
+                val library = NoteLibrary(context, a)
+                val id = library.create("在线编辑").docId
+                library.synchronize(server)
+                val page = NoteSession.fromSnapshot(server.snapshot(id)).use { peer ->
+                    val page = peer.pageLayout().single().unitId
+                    peer.appendStroke(page, Stroke(listOf(InkPoint(.7f, .5f, .9f))))
+                    peer.addBlankPage()
+                    server.notes[id] = peer.snapshot()
+                    page
+                }
+                val pulling = CompletableDeferred<Unit>()
+                val resume = CompletableDeferred<Unit>()
+                val delayed = object : ReplicaApi by server {
+                    override suspend fun pull(path: String, have: ByteArray): ByteArray? {
+                        pulling.complete(Unit)
+                        resume.await()
+                        return server.pull(path, have)
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    val model = LibraryModel(library)
+                    try {
+                        withTimeout(10000) {
+                            while (model.busy) delay(10)
+                            model.attach { delayed }
+                            model.open(model.entries.single())
+                            pulling.await()
+                            val reader = checkNotNull(model.editor).reader
+                            // The outstanding network request must not hold the pen or the writer.
+                            reader.ink.page(page).add(Stroke(listOf(InkPoint(.2f, .3f, .8f))))
+                            while (reader.ink.busy) delay(10)
+                            assertTrue(reader.ink.canUndo)
+                            reader.chapterDraft = "组词中"
+                            resume.complete(Unit)
+                            while (model.syncStatus != "刷新目录") delay(10)
+                            assertEquals("云端待同步", model.cloud)
+                            assertEquals(1, reader.document!!.sheets.size)
+                            assertEquals(1, reader.ink.page(page).objects.size)
+                            // No Activity is driving Compose frames in this model test.
+                            Snapshot.withMutableSnapshot { reader.chapterDraft = null }
+                            while (model.cloud != "云端已同步") delay(10)
+                            assertEquals(2, reader.document!!.sheets.size)
+                            assertEquals(2, reader.ink.page(page).objects.size)
+                            assertTrue(reader.ink.undo())
+                            while (reader.ink.busy || model.cloud != "云端已同步") delay(10)
+                            assertEquals(2, reader.document!!.sheets.size)
+                            assertEquals(1, reader.ink.page(page).objects.count { it.visible.isNotEmpty() })
+                        }
+                    } finally { model.shutdown().join() }
+                }
+            }
+        } finally { context.deleteDatabase(a) }
+    }
+
+    @Test fun offlineBodiesAndRemoteTransactionRollback() = runBlocking {
+        Server().use { mergeBodies(it) }
+    }
+
+    private suspend fun mergeBodies(api: ReplicaApi) {
+        try {
+            val first = NoteLibrary(context, a).use { creator ->
+                val id = creator.create("共同书写").docId
+                creator.synchronize(api)
+                val stroke = creator.editBody(id) { note ->
+                    note.appendStroke(note.pageLayout().single().unitId, Stroke(listOf(InkPoint(.2f, .3f, .8f))))
+                }
+                id to stroke
+            }
+            val id = first.first
+            val second = NoteLibrary(context, b).use { device ->
+                device.synchronize(api)
+                device.ensureCached(id, api)
+                val stroke = device.editBody(id) { note ->
+                    val page = note.pageLayout().single().unitId
+                    val ink = note.appendStroke(page, Stroke(listOf(InkPoint(.7f, .5f, .9f))))
+                    note.addBlankPage()
+                    note.editMarkdown(note.version(), """{"op":"insert","after":"$page","text":"另一端的原稿"}""")
+                    ink
+                }
+                device.synchronize(api)
+                stroke
+            }
+            NoteLibrary(context, a).use { device ->
+                val lost = object : ReplicaApi by api {
+                    override suspend fun push(path: String, bytes: ByteArray, version: ByteArray): ByteArray {
+                        api.push(path, bytes, version)
+                        throw IOException("lost response")
+                    }
+                }
+                try { device.synchronize(lost); fail() } catch (_: IOException) { }
+                SQLiteDatabase.openDatabase(context.getDatabasePath(a).path, null, SQLiteDatabase.OPEN_READWRITE).use { sql ->
+                    sql.execSQL("CREATE TRIGGER fail BEFORE UPDATE ON note_progress BEGIN SELECT RAISE(ABORT, 'remote'); END")
+                    try { device.synchronize(api); fail() } catch (_: android.database.sqlite.SQLiteException) { }
+                    sql.execSQL("DROP TRIGGER fail")
+                }
+                assertEquals(1, device.list().single().pages)
+                device.editBody(id) { assertEquals(first.second, it.view().pages.single().strokes.single().objectId) }
+            }
+            for (name in listOf(a, b)) NoteLibrary(context, name).use { device ->
+                device.synchronize(api)
+                device.synchronize(api)
+                assertEquals(2, device.list().single().pages)
+                device.editBody(id) { note ->
+                    val strokes = note.view().pages.flatMap { it.strokes }.map { it.objectId }
+                    assertEquals(2, strokes.size)
+                    assertEquals(setOf(first.second, second), strokes.toSet())
+                    assertTrue(note.markdown().contains("另一端的原稿"))
+                }
+            }
+        } finally {
+            context.deleteDatabase(a)
+            context.deleteDatabase(b)
+        }
+    }
+
     @Test fun realServer() = runBlocking {
         val origin = InstrumentationRegistry.getArguments().getString("syncOrigin")
         assumeTrue(origin != null)
         AccountApi(checkNotNull(origin)).use { api ->
             val grant = api.login("${UUID.randomUUID()}@example.org", "test password", true).grant
             exercise(api.replicas(grant) { _, _ -> null })
+            val another = api.login("${UUID.randomUUID()}@example.org", "test password", true).grant
+            mergeBodies(api.replicas(another) { _, _ -> null })
         }
     }
 
     private suspend fun exercise(api: ReplicaApi) {
         var stage = 0
         val flaky = object : ReplicaApi by api {
-            override suspend fun push(path: String, bytes: ByteArray, version: ByteArray) {
+            override suspend fun push(path: String, bytes: ByteArray, version: ByteArray): ByteArray {
                 if (path == "workspace") return api.push(path, bytes, version)
                 if (stage == 0) throw IOException("offline")
-                api.push(path, bytes, version)
+                val committed = api.push(path, bytes, version)
                 if (stage == 1) throw IOException("lost acknowledgement")
+                return committed
             }
         }
         try {

@@ -172,7 +172,7 @@ private fun Library(model: LibraryModel, samples: (() -> Unit)?, account: @Compo
                 TextButton(onClick = model::sync) { Text(model.syncStatus) }
                 TextButton(onClick = model::chooseLocal, enabled = !model.busy) { Text("复制本地笔记") }
             }
-            Text("同步目录和首份正文，后续编辑和附件仅保存在本机。", style = MaterialTheme.typography.bodySmall)
+            Text("目录和笔记内容会自动同步，附件原件仅保存在本机。", style = MaterialTheme.typography.bodySmall)
         }
         model.selection?.let { CopyLocal(model, it) }
         if (!trash) Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {

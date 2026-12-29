@@ -13,6 +13,7 @@ import app.nainote.data.account.AccountApi
 import app.nainote.data.account.ReplicaApi
 import app.nainote.data.account.SyncError
 import app.nainote.data.core.ReaderSession
+import app.nainote.data.core.PageOp
 import app.nainote.data.core.appendStroke
 import app.nainote.feature.ink.InkPoint
 import app.nainote.feature.ink.Stroke
@@ -64,15 +65,45 @@ class WorkspaceSyncTest {
         override fun close() = directory.close()
     }
 
+    private fun useLegacySchema(version: Int) {
+        SQLiteDatabase.openDatabase(context.getDatabasePath(a).path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+            if (version == 1) db.execSQL("DROP TABLE initialized")
+            if (version == 3) {
+                db.execSQL("CREATE TABLE note_progress (replica TEXT NOT NULL PRIMARY KEY, version BLOB NOT NULL, assets TEXT NOT NULL)")
+                db.execSQL("INSERT INTO note_progress SELECT replica, version, '[]' FROM writers WHERE version IS NOT NULL")
+            }
+            db.execSQL("ALTER TABLE writers RENAME TO legacy")
+            db.execSQL("CREATE TABLE writers (replica TEXT NOT NULL PRIMARY KEY, position INTEGER NOT NULL, docId TEXT NOT NULL, peerId INTEGER NOT NULL, nextCounter INTEGER NOT NULL, pendingSync INTEGER NOT NULL)")
+            db.execSQL("INSERT INTO writers SELECT replica,position,docId,peerId,nextCounter,pendingSync FROM legacy")
+            db.execSQL("DROP TABLE legacy")
+            db.version = version
+        }
+    }
+
+    @Test fun progressMigrationPreservesUnsyncedEditsAndContinuesTheWriter() = runBlocking {
+        try {
+            val id = NoteLibrary(context, a).use { it.create("迁移").docId }
+            val writer = NoteLibrary(context, a).use { device ->
+                device.editBody(id) { it.addBlankPage(); it.writerState() }
+            }
+            useLegacySchema(3)
+            NoteLibrary(context, a).use { device ->
+                device.editBody(id) {
+                    assertEquals(writer, it.writerState())
+                    it.addBlankPage()
+                }
+            }
+            Server().use { server ->
+                NoteLibrary(context, a).use { it.synchronize(server) }
+                NoteSession.fromSnapshot(server.snapshot(id)).use { assertEquals(3, it.pageLayout().size) }
+            }
+        } finally { context.deleteDatabase(a) }
+    }
+
     @Test fun previousRoomSchemaPreservesNotesAndWriter() = runBlocking {
         try {
             val entry = NoteLibrary(context, a).use { it.create("升级之前", 2) }
-            // Simulate the v1 database before either sync migration.
-            SQLiteDatabase.openDatabase(context.getDatabasePath(a).path, null, SQLiteDatabase.OPEN_READWRITE).use {
-                it.execSQL("DROP TABLE initialized")
-                it.execSQL("DROP TABLE note_progress")
-                it.version = 1
-            }
+            useLegacySchema(1)
             NoteLibrary(context, a).use { device ->
                 assertEquals(entry, device.list().single())
                 device.rename(entry.docId, "升级之后")
@@ -238,6 +269,53 @@ class WorkspaceSyncTest {
         } finally { opened.release() }
     }
 
+    @Test fun redoRestoresBothThePageAndItsInkAfterReceivingRemoteChanges() = runBlocking {
+        try {
+            val library = NoteLibrary(context, a)
+            val entry = library.create("重做")
+            val update = library.editBody(entry.docId) { it.snapshot() }.let { snapshot ->
+                NoteSession.fromSnapshot(snapshot).use { peer ->
+                    val base = peer.version()
+                    peer.addBlankPage()
+                    peer.updatesSince(base)
+                }
+            }
+            withContext(Dispatchers.Main) {
+                val model = LibraryModel(library)
+                try {
+                    withTimeout(10000) {
+                        while (model.busy) delay(10)
+                        model.open(entry)
+                        while (model.busy) delay(10)
+                        val reader = checkNotNull(model.editor).reader
+                        val add = PageOp.Add(null, false)
+                        reader.editPage(add)
+                        while (!reader.canEditPage) delay(10)
+                        reader.ink.page(add.id).add(Stroke(listOf(InkPoint(.2f, .3f, .8f))))
+                        while (reader.ink.busy) delay(10)
+                        val stroke = reader.ink.page(add.id).objects.single().objectId
+                        repeat(2) {
+                            assertTrue(reader.ink.undo())
+                            while (!reader.canEditPage) delay(10)
+                        }
+                        assertEquals(1, reader.document!!.sheets.size)
+                        assertTrue(reader.receive(update))
+                        while (!reader.canEditPage) delay(10)
+                        assertEquals(2, reader.document!!.sheets.size)
+                        repeat(2) {
+                            assertTrue(reader.ink.redo())
+                            while (!reader.canEditPage) delay(10)
+                        }
+                        assertEquals(3, reader.document!!.sheets.size)
+                        val restored = reader.ink.page(add.id).objects.single()
+                        assertEquals(stroke, restored.objectId)
+                        assertTrue(restored.visible.isNotEmpty())
+                    }
+                } finally { model.shutdown().join() }
+            }
+        } finally { context.deleteDatabase(a) }
+    }
+
     @Test fun liveReaderDefersRemoteEditsUntilTheDraftIsSavedAndUndoStaysLocal() = runBlocking {
         try {
             Server().use { server ->
@@ -332,7 +410,7 @@ class WorkspaceSyncTest {
                 }
                 try { device.synchronize(lost); fail() } catch (_: IOException) { }
                 SQLiteDatabase.openDatabase(context.getDatabasePath(a).path, null, SQLiteDatabase.OPEN_READWRITE).use { sql ->
-                    sql.execSQL("CREATE TRIGGER fail BEFORE UPDATE ON note_progress BEGIN SELECT RAISE(ABORT, 'remote'); END")
+                    sql.execSQL("CREATE TRIGGER fail BEFORE UPDATE OF version ON writers BEGIN SELECT RAISE(ABORT, 'remote'); END")
                     try { device.synchronize(api); fail() } catch (_: android.database.sqlite.SQLiteException) { }
                     sql.execSQL("DROP TRIGGER fail")
                 }

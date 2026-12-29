@@ -91,9 +91,20 @@ class LibraryModel(
         cloud = "云端待同步"
         scope.launch {
             initialRefresh?.join()
+            var cursor = 0
             while (isActive) {
                 val triggered = withTimeoutOrNull(15000) { requests.receive() }
-                val targets = if (triggered == null || checkAll) null else requested.toSet()
+                // Bound periodic recovery to the active note and one rotating
+                // cached note. Startup, foreground and reconnection still check all.
+                if (triggered == null) {
+                    editor?.let { requested.add(it.entry.docId) }
+                    val cached = entries.filter { it.cached && it.docId != editor?.entry?.docId }
+                    if (cached.isNotEmpty()) {
+                        cursor %= cached.size
+                        requested.add(cached[cursor++].docId)
+                    }
+                }
+                val targets = if (checkAll) null else requested.toSet()
                 requested.clear()
                 checkAll = false
                 val api = provider()

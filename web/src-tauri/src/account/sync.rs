@@ -8,6 +8,14 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[derive(serde::Serialize, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum NoteSync {
+    Synced,
+    Updated,
+    Merge,
+}
+
 const UNAVAILABLE: &str = "正文尚未下载，请检查网络和登录状态后重试";
 const UNAUTHORIZED: &str = "REPLICA_UNAUTHORIZED";
 const NETWORK: &str = "同步请求失败，请稍后重试";
@@ -117,7 +125,11 @@ impl Remote<'_> {
         }
         Ok(self.pull(&path, &have).await?.unwrap_or_default())
     }
-    async fn listen(&self, changed: tauri::ipc::Channel<Option<Uuid>>) -> Result<(), String> {
+    async fn listen(
+        &self,
+        reconnecting: bool,
+        changed: tauri::ipc::Channel<Option<Uuid>>,
+    ) -> Result<(), String> {
         let mut url = reqwest::Url::parse(&self.host.origin).map_err(|_| NETWORK)?;
         let scheme = match url.scheme() {
             "https" => "wss",
@@ -132,6 +144,9 @@ impl Remote<'_> {
             .send(Message::text(auth.to_string()))
             .await
             .map_err(|_| NETWORK)?;
+        if reconnecting {
+            changed.send(None).map_err(|_| STALE)?;
+        }
         while let Some(frame) = socket.next().await {
             if let Message::Text(text) = frame.map_err(|_| NETWORK)? {
                 let event: Value = serde_json::from_str(&text).map_err(|_| NETWORK)?;
@@ -194,6 +209,7 @@ impl Accounts {
     pub async fn listen(
         &self,
         instance: Uuid,
+        reconnecting: bool,
         changed: tauri::ipc::Channel<Option<Uuid>>,
     ) -> Result<(), String> {
         let remote = self.remote(instance, NETWORK)?;
@@ -207,14 +223,13 @@ impl Accounts {
             active.notifications = active.tasks.child_token();
             active.notifications.clone()
         };
-        stop.run_until_cancelled(remote.listen(changed))
+        stop.run_until_cancelled(remote.listen(reconnecting, changed))
             .await
             .unwrap_or(Ok(()))
     }
-    // The frontend serializes notes and gates the local commit on editor idle.
-    // Keep at most one verified response in native memory. If the editor is
-    // composing, a later round can pull it again from the same durable version.
-    pub async fn sync_note(&self, instance: Uuid, id: Uuid) -> Result<bool, String> {
+    // Decide under the store lock after the fetch. The user may have opened
+    // or closed the target while the HTTP request was in flight.
+    pub async fn sync_note(&self, instance: Uuid, id: Uuid, now: f64) -> Result<NoteSync, String> {
         let remote = self.remote(instance, NETWORK)?;
         let data = remote
             .tasks
@@ -226,8 +241,21 @@ impl Accounts {
             .as_mut()
             .filter(|a| a.instance == instance)
             .ok_or(STALE)?;
-        owner.incoming = (!data.is_empty()).then_some((id, data));
-        Ok(owner.incoming.is_some())
+        if data.is_empty() {
+            return Ok(NoteSync::Synced);
+        }
+        let key = id.to_string();
+        if owner.store.is_open(&key) {
+            // Only the live writer needs a UI barrier. Keep verified bytes
+            // native so even a large update never crosses IPC twice.
+            owner.incoming = Some((id, data));
+            return Ok(NoteSync::Merge);
+        }
+        owner
+            .store
+            .receive(&key, &data, now)
+            .map_err(|e| e.to_string())?;
+        Ok(NoteSync::Updated)
     }
     pub fn merge_note(&self, instance: Uuid, id: Uuid, now: f64) -> Result<Option<String>, String> {
         let mut guard = self.active.lock().unwrap();
@@ -293,7 +321,7 @@ mod tests {
     async fn synchronize(host: &Accounts, instance: Uuid) {
         for id in host.synchronize(instance).await.unwrap() {
             let id = id.parse().unwrap();
-            if host.sync_note(instance, id).await.unwrap() {
+            if host.sync_note(instance, id, 10.).await.unwrap() == NoteSync::Merge {
                 host.merge_note(instance, id, 10.).unwrap();
             }
         }
@@ -442,10 +470,13 @@ mod tests {
             panic!("missing note notification");
         };
         tokio::select! {
-            result = a.listen(x, changes) => panic!("notification channel ended: {result:?}"),
+            result = a.listen(x, false, changes) => panic!("notification channel ended: {result:?}"),
             () = notify => (),
         }
-        assert!(a.sync_note(x, id.parse().unwrap()).await.unwrap());
+        assert_eq!(
+            a.sync_note(x, id.parse().unwrap(), 10.).await.unwrap(),
+            NoteSync::Merge
+        );
         synchronize(&a, x).await;
         let body: Value =
             serde_json::from_str(&a.with_store(x, |s| s.execute("retry", "", 7.)).unwrap())
@@ -454,9 +485,29 @@ mod tests {
         assert_eq!(body["pages"][0]["ink"].as_array().unwrap().len(), 2);
         assert_eq!(body["undo"], true);
         assert!(body["sections"].to_string().contains("离线原稿"));
-        assert_eq!(body["entry"]["assets"], json!([hash]));
+        assert_eq!(body["sections"][0]["layout"]["hash"], hash);
         assert_eq!(body["sections"], offline["sections"]);
         assert!(a.with_store(x, |s| s.layout_asset(&hash)).is_err());
+        // A different live note must not force an editor handshake for this update.
+        let another: Value = serde_json::from_str(
+            &a.with_store(x, |s| s.execute("create", create, 11.))
+                .unwrap(),
+        )
+        .unwrap();
+        b.with_store(y, |s| s.execute("edit", &insert.to_string(), 12.))
+            .unwrap();
+        synchronize(&b, y).await;
+        assert_eq!(
+            a.sync_note(x, id.parse().unwrap(), 13.).await.unwrap(),
+            NoteSync::Updated
+        );
+        let current: Value =
+            serde_json::from_str(&a.with_store(x, |s| s.execute("retry", "", 14.)).unwrap())
+                .unwrap();
+        assert_eq!(current, another);
+        let body: Value =
+            serde_json::from_str(&a.open_note(x, id.parse().unwrap(), 15.).await.unwrap()).unwrap();
+        assert_eq!(body["pages"].as_array().unwrap().len(), 3);
         b.enter(Some(y), Choice::Logout).await.unwrap();
         a.enter(Some(x), Choice::Logout).await.unwrap();
         let mut reopened = Store::open(

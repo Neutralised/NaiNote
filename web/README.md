@@ -22,6 +22,8 @@ PDF、图片和排版底图的文件仍留在本机。缺件时保留占位、�
 
 在隔离的测试环境启动后端，监听 `127.0.0.1:3000`，设置 `WEB_ORIGIN=http://127.0.0.1:5187` 和 `COOKIE_SECURE=false` 供本地 HTTP 测试使用。设置 `NAINOTE_SYNC_TEST=1` 后运行 `pnpm test`，启用两个浏览器工作区的端到端测试。Windows 在仓库根目录执行 `cargo test -p nainote-desktop -- --include-ignored` 验证两个 SQLite 库间的按需下载、离线合并和变更通知。测试会创建随机账号。
 
+验证桌面前端时，先在 `web/` 下运行 `pnpm run desktop:ui:build`，再设置 `NAINOTE_DESKTOP_TEST=1` 并运行 `pnpm exec playwright test`。测试使用桌面构建产物，模拟 Tauri IPC，检查组词时后台笔记能否独立更新，以及合并后长章节的阅读位置。
+
 ## 本地保存与导入限制
 
 - 空白笔记创建支持 1 至 100 页 A4 空白页；PDF 导入单文件上限为 200 MiB、单次最多 2000 页。

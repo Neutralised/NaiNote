@@ -64,15 +64,16 @@ internal class Workspace(
                     access = result
                     status = "已登录"
                     notifications = tasks.launch {
+                        var reconnecting = false
                         while (isActive && currentGrant === result) {
                             try {
-                                api.listen(result) { id -> if (id == null) library.sync() else library.syncNote(id) }
+                                api.listen(result, reconnecting) { id -> if (id == null) library.sync() else library.syncNote(id) }
                             } catch (e: Exception) {
                                 ensureActive()
                                 android.util.Log.w("Workspace", "Change notifications disconnected", e)
                             }
+                            reconnecting = true
                             delay(5000)
-                            library.sync()
                         }
                     }
                     schedule((ttl - minOf(30000L, ttl / 5)).coerceAtLeast(250L))

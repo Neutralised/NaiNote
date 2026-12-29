@@ -424,11 +424,20 @@ export async function connect(account: Account, events: Events): Promise<Client>
           await tx.store.put({ ...current, pending: false }, 'local')
         await tx.done
       }
-      // Include only cached notes in this committed cut of the directory.
-      return ids
+      // The tab holding a live writer is responsible for its network exchange.
+      // Never hold a writer lock across HTTP for a closed note.
+      const held = new Set((await navigator.locks.query()).held?.map((lock) => lock.name))
+      return ids.filter((key) => (id === key && release) || !held.has(name + ':' + key))
     })
   }
-  async function syncNote(key: string) {
+  async function syncNote(key: string): ReturnType<Client['syncNote']> {
+    return await navigator.locks.request(
+      name + ':sync:' + key,
+      key === id && release ? { signal } : { ifAvailable: true },
+      async (lock) => (lock ? exchange(key) : 'deferred'),
+    )
+  }
+  async function exchange(key: string): ReturnType<Client['syncNote']> {
     const path = `docs/${key}`
     let remote = await api.version(path)
     const header = await db.get('notes', key)
@@ -449,15 +458,15 @@ export async function connect(account: Account, events: Events): Promise<Client>
       const tx = db.transaction('notes', 'readwrite')
       const current = await tx.store.get(key)
       if (current) {
-        const pending = note_version(JSON.stringify(current)) !== have
+        const pending = current.pending && !covers(remote, note_version(JSON.stringify(current)))
         await tx.store.put({ ...current, initialized: true, pending }, key)
       }
       await tx.done
     }
-    if (covers(have, remote)) return true
+    if (covers(have, remote)) return 'synced'
     const bytes = await api.pull(path, have)
-    if (!bytes) return true
-    return receive(key, bytes)
+    if (!bytes) return 'synced'
+    return (await receive(key, bytes)) ? 'updated' : 'deferred'
   }
   async function receive(key: string, bytes: Uint8Array<ArrayBuffer>) {
     signal.throwIfAborted()
@@ -505,7 +514,6 @@ export async function connect(account: Account, events: Events): Promise<Client>
           logBytes = compact ? 0 : logBytes + record.length
           return JSON.parse(active.read()) as View
         }
-        events.refresh()
       }
       if (id === key && release) return events.merge(key, commitRemote)
       return navigator.locks.request(name + ':' + key, { ifAvailable: true }, async (lock) => {

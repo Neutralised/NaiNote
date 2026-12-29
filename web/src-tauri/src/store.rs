@@ -302,10 +302,19 @@ impl Store {
         )?;
         Ok(())
     }
+    pub fn is_open(&self, id: &str) -> bool {
+        self.session.as_ref().is_some_and(|s| s.entry().id == id)
+    }
     pub fn outgoing(&self, id: &str, remote: &str) -> Result<(Vec<u8>, String, bool)> {
         let have = self.entry(id)?.wire_version()?;
         let delta = if note_client::covers(remote, &have)? {
             vec![]
+        } else if let Some(session) = self
+            .session
+            .as_ref()
+            .filter(|s| !self.pending && s.entry().id == id)
+        {
+            session.updates(remote)?
         } else {
             self.load(id)?.0.updates(remote)?
         };
@@ -326,27 +335,32 @@ impl Store {
         Ok(())
     }
     pub fn receive(&mut self, id: &str, update: &[u8], now: f64) -> Result<Option<String>> {
-        let live = self.session.as_ref().is_some_and(|s| s.entry().id == id);
-        if live {
+        let mut closed;
+        let live = self.is_open(id);
+        let (session, total) = if live {
             self.ensure_saved()?;
-        }
-        let (mut staged, total) = self.load(id)?;
-        if !staged.merge(update, now)? {
+            (self.session.as_mut().unwrap(), &mut self.log_bytes)
+        } else {
+            closed = self.load(id)?;
+            (&mut closed.0, &mut closed.1)
+        };
+        let changed = session.merge_with(update, now, |entry| {
+            let tx = self.db.transaction()?;
+            let pending =
+                tx.query_row("SELECT pending FROM notes WHERE id=?1", [id], |r| r.get(0))?;
+            Self::insert_body(&tx, entry, update, pending)?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        if !changed {
             return Ok(None);
         }
-        let tx = self.db.transaction()?;
-        let pending = tx.query_row("SELECT pending FROM notes WHERE id=?1", [id], |r| r.get(0))?;
-        Self::insert_body(&tx, &staged, pending)?;
-        tx.commit()?;
-        let total = total + update.len();
-        if live {
-            self.session.as_mut().unwrap().merge(update, now)?;
-            self.log_bytes = total;
-            let _ = self.maybe_compact();
-            return self.session.as_ref().unwrap().view().map(Some);
+        *total += update.len();
+        // Compaction is optional once the update and version are durable.
+        if let Ok(true) = Self::compact(&mut self.db, session, *total) {
+            *total = 0;
         }
-        let _ = Self::compact(&mut self.db, &mut staged, total);
-        Ok(None)
+        live.then(|| session.view()).transpose()
     }
     pub fn cached(&self, id: &str) -> Result<bool> {
         self.ensure_saved()?;
@@ -369,7 +383,7 @@ impl Store {
         {
             return Err("目录条目已移除".into());
         }
-        Self::insert_body(&tx, &note, false)?;
+        Self::insert_body(&tx, note.entry(), note.bytes(), false)?;
         tx.execute("INSERT INTO initialized VALUES(?1)", [id])?;
         tx.commit()?;
         Ok(())
@@ -432,7 +446,7 @@ impl Store {
         }
         let tx = self.db.transaction()?;
         Self::insert_directory(&tx, &note, asset_size)?;
-        Self::insert_body(&tx, &note, true)?;
+        Self::insert_body(&tx, note.entry(), note.bytes(), true)?;
         tx.commit()?;
         Ok(())
     }
@@ -447,9 +461,7 @@ impl Store {
         tx.execute("INSERT OR REPLACE INTO workspace VALUES(1,?1,1)", [data])?;
         Ok(())
     }
-    fn insert_body(tx: &Connection, session: &Session, pending: bool) -> Result<()> {
-        let entry = session.entry();
-        let bytes = session.bytes();
+    fn insert_body(tx: &Connection, entry: &Entry, bytes: &[u8], pending: bool) -> Result<()> {
         tx.execute(
             "INSERT INTO records VALUES(?1,?2,?3,?4,?5)",
             params![entry.id, entry.position, bytes, bytes.len(), hash(bytes)],
@@ -558,7 +570,7 @@ impl Store {
                 .transpose()?;
             Self::insert_directory(&tx, session, size)?;
         }
-        Self::insert_body(&tx, session, true)?;
+        Self::insert_body(&tx, entry, bytes, true)?;
         tx.commit()?;
         self.log_bytes = if entry.position == 0 {
             0

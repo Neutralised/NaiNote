@@ -1,5 +1,6 @@
 package app.nainote
 
+import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
 import android.net.Uri
 import android.view.MotionEvent
@@ -16,7 +17,9 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.core.app.ActivityOptionsCompat
 import androidx.core.view.descendants
+import app.nainote.core.NoteSession
 import app.nainote.core.imageSource
+import kotlinx.coroutines.*
 import app.nainote.feature.ink.InkView
 import app.nainote.feature.ink.PenRouter
 import app.nainote.feature.reader.MarkdownSection
@@ -129,6 +132,45 @@ class ChapterDraftTest {
             image.delete()
             if (!existed) stored.delete()
         }
+    }
+
+    @Test fun autosaveWaitsForRemotePageCommitThroughTheWebViewBridge() {
+        show()
+        ui.waitUntil(10_000) { !model.busy }
+        ui.runOnIdle { model.create("并发保存", 1) }
+        ui.waitUntil(10_000) { model.editor != null }
+        ui.onNodeWithText("篇首批注").performClick()
+        ui.waitUntil(20_000) { editor() == "\"\"" }
+        val reader = ui.runOnIdle { model.editor!!.reader }
+        val snapshot = ui.runOnIdle { reader.pdfSnapshot() }
+        val update = NoteSession.fromSnapshot(runBlocking { snapshot.await() }).use { peer ->
+            val base = peer.version()
+            peer.addBlankPage()
+            peer.updatesSince(base)
+        }
+        // Hold the writer past the WebView debounce, after the merge has been accepted.
+        val file = storage.context.getDatabasePath(storage.name)
+        runBlocking {
+            val merge = SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+                db.beginTransaction()
+                try {
+                    val pending = async(Dispatchers.Main) { reader.receive(update) }
+                    ui.waitUntil(5000) { reader.pageBusy }
+                    typeText("并发输入")
+                    delay(350)
+                    pending
+                } finally { db.endTransaction() }
+            }
+            assertEquals(true, merge.await())
+        }
+        ui.waitUntil(5000) { reader.chapterDraft == null && !reader.pageBusy }
+        leave()
+        ui.runOnIdle { model.open(model.entries.single()) }
+        ui.waitUntil(10000) { model.editor != null }
+        assertEquals(2, ui.runOnIdle { model.editor!!.reader.document!!.sheets.size })
+        ui.onNodeWithText("编辑 Markdown").performClick()
+        ui.waitUntil(20000) { editor() == "\"并发输入\"" }
+        leave()
     }
 
     @Test fun autosaveWaitsForPenUpOnAnotherPage() {

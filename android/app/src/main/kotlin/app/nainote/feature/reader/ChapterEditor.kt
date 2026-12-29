@@ -177,7 +177,7 @@ internal class ChapterEditor(
                 // A pen gesture on another page can advance the note version while the
                 // draft debounce expires. Only rebase text if its chapter is unchanged.
                 if (op == "replace") {
-                    snapshotFlow { !reader.ink.editing && !reader.ink.busy || reader.saveError != null }.first { it }
+                    snapshotFlow { reader.canEditPage || reader.saveError != null || reader.closing }.first { it }
                     if (owner != id) return@launch
                     val section = reader.document?.visible?.find { it.unitId == owner } as? MarkdownSection
                     if (section?.sourceHash != sourceHash) return@launch fail("章节已变化，请重新定位选区")

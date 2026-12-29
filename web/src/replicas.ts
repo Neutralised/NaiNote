@@ -50,7 +50,7 @@ export function replicas(account: Account) {
     return bytes
   }
   return {
-    listen(signal: AbortSignal, notify: (id?: string) => void) {
+    listen(signal: AbortSignal, reconnecting: boolean, notify: (id?: string) => void) {
       return new Promise<void>((resolve) => {
         const socket = new WebSocket('/ws/v1')
         const close = () => socket.close()
@@ -59,6 +59,7 @@ export function replicas(account: Account) {
           const accessToken = account.accessToken
           if (!accessToken || signal.aborted) return close()
           socket.send(JSON.stringify({ type: 'AUTH', accessToken }))
+          if (reconnecting) notify()
         }
         socket.onmessage = ({ data }) => {
           if (signal.aborted) return

@@ -22,8 +22,6 @@ pub fn hash(data: &[u8]) -> String {
 pub struct Entry {
     pub id: String,
     pub asset: Option<String>,
-    #[serde(default)]
-    pub assets: Vec<String>,
     pub position: u32,
     pub modified: f64,
     pub pages: usize,
@@ -33,6 +31,13 @@ pub struct Entry {
     version: Vec<u8>,
 }
 impl Entry {
+    fn advance(&mut self, now: f64, writer: WriterState, version: &shared_core::VersionVector) {
+        self.position += 1;
+        self.modified = now;
+        self.peer = writer.peer_id().to_string();
+        self.next = writer.next_counter();
+        self.version = version.encode();
+    }
     pub fn wire_version(&self) -> Result<String> {
         let version = shared_core::VersionVector::decode(&self.version)?;
         Ok(shared_core::WireVersion::from_vv(&version)?.to_json_string()?)
@@ -312,19 +317,30 @@ impl Session {
         }
         Ok(self.doc.updates_since(&base)?)
     }
-    // Run first on an isolated, recovered session. Only import into the live
-    // writer after the host has committed its log, references and header.
-    pub fn merge(&mut self, update: &[u8], now: f64) -> Result<bool> {
-        let before = self.doc.version();
-        self.doc.merge(update)?;
-        if self.doc.version() == before {
+    // The candidate view already includes ink and visibility. Derive the
+    // host header and redo cache from it before committing the log record.
+    pub fn merge_with(
+        &mut self,
+        update: &[u8],
+        now: f64,
+        persist: impl FnOnce(&Entry) -> Result<()>,
+    ) -> Result<bool> {
+        let mut entry = self.entry.clone();
+        let mut hidden = None;
+        self.doc
+            .merge_with(update, |view, version, writer| -> Result<()> {
+                hidden = Some(Self::hidden(view, &entry)?);
+                entry.pages = view.visible_pages().count();
+                entry.advance(now, writer, version);
+                persist(&entry)
+            })?;
+        let Some(hidden) = hidden else {
             return Ok(false);
-        }
+        };
         self.change = None;
-        self.hidden = Self::hidden(&self.doc, &self.entry)?;
-        self.entry.pages = self.doc.page_layout()?.visible_pages().count();
-        self.pending = update.to_vec();
-        self.advance(now);
+        self.hidden = hidden;
+        self.pending.clear();
+        self.entry = entry;
         Ok(true)
     }
     fn initial(mut doc: NoteDoc, title: String, now: f64) -> Result<Self> {
@@ -344,7 +360,6 @@ impl Session {
         let entry = Entry {
             id: doc.id().to_string(),
             asset,
-            assets: Self::references(&doc),
             position: 0,
             modified: now,
             pages: layout.visible_pages().count(),
@@ -375,7 +390,7 @@ impl Session {
         if doc.version() != shared_core::VersionVector::decode(&entry.version)? {
             return Err("version mismatch".into());
         }
-        let hidden = Self::hidden(&doc, &entry)?;
+        let hidden = Self::hidden(&doc.view()?, &entry)?;
         Ok(Self {
             doc,
             entry,
@@ -386,15 +401,15 @@ impl Session {
             preview: None,
         })
     }
-    fn hidden(doc: &NoteDoc, entry: &Entry) -> Result<HashMap<Uuid, Option<usize>>> {
+    fn hidden(view: &shared_core::NoteView, entry: &Entry) -> Result<HashMap<Uuid, Option<usize>>> {
         let mut hidden = HashMap::new();
-        for page in doc.view()?.pages {
+        for page in &view.pages {
             if page.creation_undone {
                 hidden.insert(page.unit_id, None);
             } else if !page.hidden_by.is_empty() {
                 hidden.insert(page.unit_id, Some(page.visible_strokes().count()));
             }
-            if let PageKind::Pdf(src) = page.kind
+            if let PageKind::Pdf(src) = &page.kind
                 && entry.asset.as_deref() != Some(src.hash())
             {
                 return Err("wrong PDF".into());
@@ -570,27 +585,17 @@ impl Session {
             return Ok(false);
         }
         self.pending = self.doc.updates_since(&before)?;
-        self.advance(now);
+        self.entry
+            .advance(now, self.doc.writer_state(), &self.doc.version());
         Ok(true)
-    }
-    fn advance(&mut self, now: f64) {
-        let writer = self.doc.writer_state();
-        self.entry.position += 1;
-        self.entry.modified = now;
-        self.entry.peer = writer.peer_id().to_string();
-        self.entry.next = writer.next_counter();
-        self.entry.version = self.doc.version().encode();
-        self.entry.assets = Self::references(&self.doc);
     }
     pub fn add_to(&self, data: &[u8]) -> Result<Vec<u8>> {
         let add = serde_json::json!({"type":"add","id":self.entry.id,"title":self.title});
         Ok(change_directory(data, &add.to_string())?)
     }
     pub fn asset_keys(&self) -> Vec<String> {
-        Self::references(&self.doc)
-    }
-    fn references(doc: &NoteDoc) -> Vec<String> {
-        doc.replica()
+        self.doc
+            .replica()
             .assets()
             .keys()
             .map(|key| key.to_hex())
@@ -744,7 +749,8 @@ mod browser {
             update: &[u8],
             now: f64,
         ) -> std::result::Result<bool, String> {
-            self.merge(update, now).map_err(|e| e.to_string())
+            self.merge_with(update, now, |_| Ok(()))
+                .map_err(|e| e.to_string())
         }
         pub fn version_json(&self) -> std::result::Result<String, String> {
             self.entry().wire_version().map_err(|e| e.to_string())

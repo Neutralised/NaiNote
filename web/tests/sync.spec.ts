@@ -478,3 +478,67 @@ test('an annotated layout remains writable without its PDF and the image referen
   expect(uploaded).toEqual([])
   await b.close()
 })
+
+test('only the writing tab exchanges the open note and takeover transfers that role', async ({
+  page: writer,
+  browser,
+}) => {
+  const email = `${randomUUID()}@example.org`
+  await login(writer, email, true)
+  await blank(writer, '多标签同步')
+  await expect(writer.getByText('云端已同步')).toBeVisible()
+  const reader = await writer.context().newPage()
+  const requests: string[] = []
+  reader.on('request', (request) => {
+    if (request.url().includes('/docs/')) requests.push(request.url())
+  })
+  await reader.goto('/')
+  await nav(reader, '多标签同步').click()
+  await expect(reader.getByText('在此页编辑')).toBeVisible()
+  await expect(reader.getByText('刷新目录', { exact: true })).toBeVisible()
+  const remote = await browser.newPage()
+  await login(remote, email)
+  await nav(remote, '多标签同步').click()
+  await expect(remote.getByText('云端已同步')).toBeVisible()
+  const pulled = writer.waitForResponse('**/docs/*/pull')
+  await addPage(remote, 2)
+  expect((await pulled).ok()).toBeTruthy()
+  for (const tab of [writer, reader]) await expect(tab.locator('.pager')).toContainText('/ 2')
+  await refresh(reader)
+  expect(requests).toEqual([])
+  await expect(reader.getByText(/云端.*同步/)).toHaveCount(0)
+  await reader.getByText('在此页编辑').click()
+  await expect(writer.getByText('在此页编辑')).toBeVisible()
+  await expect(reader.getByText('云端已同步')).toBeVisible()
+  await addPage(reader, 3)
+  for (const tab of [writer, remote]) await expect(tab.locator('.pager')).toContainText('/ 3')
+  await remote.close()
+})
+
+test('periodic recovery checks the open note and rotates through the background cache', async ({
+  page,
+}) => {
+  await page.clock.install()
+  await page.routeWebSocket('**/ws/v1', () => {})
+  await login(page, `${randomUUID()}@example.org`, true)
+  const ids: string[] = []
+  for (const title of ['第一篇', '第二篇', '第三篇', '阅读中']) {
+    const pushed = page.waitForRequest('**/docs/*/push')
+    await blank(page, title)
+    ids.push((await pushed).url().split('/').at(-2)!)
+    await expect(page.getByText('云端已同步')).toBeVisible()
+  }
+  const checked: string[] = []
+  page.on('request', (request) => {
+    if (request.url().endsWith('/version')) checked.push(request.url().split('/').at(-2)!)
+  })
+  for (let i = 0; i < 3; i++) {
+    const poll = page.waitForResponse('**/workspace/pull')
+    await page.clock.fastForward(15000)
+    await poll
+    await expect(page.getByText('刷新目录', { exact: true })).toBeVisible()
+    expect(checked.slice(i * 2)).toHaveLength(2)
+    expect(checked.slice(i * 2)).toContain(ids.at(-1))
+  }
+  expect(new Set(checked)).toEqual(new Set(ids))
+})

@@ -88,8 +88,9 @@ internal class ReaderSession(private val saved: () -> Unit = {}) {
     var ink by mutableStateOf(InkSession(::submit))
         private set
 
-    val canMerge get() = opened && !closing && !ink.paused && !ink.editing && !ink.busy &&
-        !pageBusy && saveError == null && chapterDraft == null
+    val canEditPage get() = opened && !closing && !ink.paused && !ink.editing && !ink.busy &&
+        !pageBusy && saveError == null
+    val canMerge get() = canEditPage && chapterDraft == null
 
     suspend fun receive(update: ByteArray): Boolean {
         if (!canMerge) return false
@@ -113,7 +114,7 @@ internal class ReaderSession(private val saved: () -> Unit = {}) {
         onError: (String) -> Unit = {},
         onDone: (NoteView) -> Unit = {},
     ) {
-        if (!opened || closing || ink.paused || ink.editing || ink.busy || pageBusy || saveError != null) { onError("请等待当前编辑保存后重试"); return }
+        if (!canEditPage) { onError("请等待当前编辑保存后重试"); return }
         pageBusy = true
         ink.paused = true
         val result = commands.trySend(Command.PageAction(op, onDone, onError))
@@ -215,9 +216,9 @@ internal class ReaderSession(private val saved: () -> Unit = {}) {
                     is Command.Remote -> {
                         try {
                             val cache = InkSession(::submit)
-                            val next = local.receive(command.update, core) { candidate ->
-                                candidate.project(template, loadInk = true, cache = cache)
-                            }
+                            val next = if (local.receive(command.update, core)) {
+                                core.project(template, loadInk = true, cache = cache)
+                            } else null
                             cache.syncHistory(core.canUndo(), core.canRedo())
                             withContext(Dispatchers.Main) {
                                 if (next != null && !closing) {
@@ -301,7 +302,11 @@ internal class ReaderSession(private val saved: () -> Unit = {}) {
                 }
             }
         }
-        val sheets = source.filter { !it.creationUndone }.map(::projectSheet)
+        // Redo can restore the page first and its strokes later. Keep their
+        // object IDs in the cache even while the page is absent from the layout.
+        val sheets = source.mapNotNull { sheet ->
+            projectSheet(sheet).takeUnless { sheet.creationUndone }
+        }
         fun chapter(s: org.json.JSONObject): MarkdownSection {
             val id = s.getString("id")
             val layout = s.optJSONObject("layout")

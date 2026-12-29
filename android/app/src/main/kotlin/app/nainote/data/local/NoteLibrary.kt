@@ -199,7 +199,8 @@ class NoteLibrary private constructor(
             return withContext(Dispatchers.Main) { receiveOpen(id, update) }
         }
         try {
-            LocalNote(this, id, journal().asset(id)).receive(update) { }
+            val local = LocalNote(this, id, journal().asset(id))
+            local.open { error("本地笔记快照缺失") }.use { local.receive(update, it) }
             return true
         } finally { release(key, owner) }
     }
@@ -209,15 +210,15 @@ class NoteLibrary private constructor(
         val base = api.noteVersion(id)
         var remote = base
         val journal = journal()
-        val (head, version, confirmed) = runInTransaction(Callable {
-            Triple(checkNotNull(journal.head(id)), journal.version(id), journal.initialized(id))
+        val (head, confirmed) = runInTransaction(Callable {
+            checkNotNull(journal.head(id)) to journal.initialized(id)
         })
+        val version = head.version
         var position = head.position
         val have = if (version == null || !versionAtMost(version, base)) {
             // Only recover the log for outgoing edits or an upgraded v2 note.
             val local = LocalNote(this, id, journal.asset(id))
             val update = local.open { error("本地笔记快照缺失") }.use { core ->
-                if (version == null) local.index(core)
                 if (!versionAtMost(local.version, base)) core.updatesSince(base) else null
             }
             if (update != null) remote = api.push(path, update, local.version)

@@ -3,7 +3,7 @@
 
 use shared_core::{
     Canvas, Error, NoteDoc, PageKind, PdfSource, Pen, Points, Rotation, Uuid, VersionVector,
-    WireVersion, WriterState, version_leq,
+    WireVersion, WriterState, version_eq, version_leq,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -79,6 +79,24 @@ pub struct Writer {
     pub doc_id: String,
     pub peer_id: u64,
     pub next_counter: i32,
+}
+
+impl From<WriterState> for Writer {
+    fn from(w: WriterState) -> Self {
+        Self {
+            doc_id: w.doc_id().to_string(),
+            peer_id: w.peer_id(),
+            next_counter: w.next_counter(),
+        }
+    }
+}
+
+/// Called under the NoteSession lock. The host must finish its transaction
+/// before returning and must not re-enter the session from this callback.
+#[uniffi::export(callback_interface)]
+pub trait RemoteCommit: Send + Sync {
+    fn save(&self, version: Vec<u8>, writer: Writer, pages: u32, snapshot: Option<Vec<u8>>)
+    -> bool;
 }
 
 #[derive(uniffi::Enum)]
@@ -306,12 +324,7 @@ impl NoteSession {
     }
 
     pub fn writer_state(&self) -> Result<Writer> {
-        let w = self.doc()?.writer_state();
-        Ok(Writer {
-            doc_id: w.doc_id().to_string(),
-            peer_id: w.peer_id(),
-            next_counter: w.next_counter(),
-        })
+        Ok(self.doc()?.writer_state().into())
     }
 
     pub fn snapshot(&self) -> Result<Vec<u8>> {
@@ -336,7 +349,7 @@ impl NoteSession {
             .map_err(|_| Error::Invalid("section projection").into())
     }
     pub fn edit_markdown(&self, version: Vec<u8>, edit: String) -> Result<Option<String>> {
-        let vv = VersionVector::decode(&version).map_err(|_| Error::Invalid("version vector"))?;
+        let vv = decode_version(&version)?;
         let action = serde_json::from_str(&edit).map_err(|_| Error::Invalid("section edit"))?;
         self.doc()?
             .edit_markdown_with_patch(&WireVersion::from_vv(&vv)?, action)?
@@ -352,14 +365,42 @@ impl NoteSession {
     pub fn updates_since(&self, version: Option<Vec<u8>>) -> Result<Vec<u8>> {
         let base = match version {
             None => VersionVector::new(),
-            Some(bytes) => {
-                VersionVector::decode(&bytes).map_err(|_| Error::Invalid("version vector"))?
-            }
+            Some(bytes) => decode_version(&bytes)?,
         };
         Ok(self.doc()?.updates_since(&base)?)
     }
 
-    /// The host merges into a candidate first, then the live session after commit.
+    pub fn merge_remote(
+        &self,
+        update: Vec<u8>,
+        pdf: Option<String>,
+        checkpoint: bool,
+        commit: Box<dyn RemoteCommit>,
+    ) -> Result<()> {
+        self.doc()?
+            .merge_with_checkpoint(&update, checkpoint, |view, version, writer, snapshot| {
+                for page in &view.pages {
+                    if let PageKind::Pdf(source) = &page.kind
+                        && pdf.as_deref() != Some(source.hash())
+                    {
+                        return Err(Error::Invalid("PDF reference").into());
+                    }
+                }
+                if !commit.save(
+                    version.encode(),
+                    writer.into(),
+                    view.visible_pages().count() as u32,
+                    snapshot,
+                ) {
+                    return Err(CoreError::Failure {
+                        reason: "remote commit failed".into(),
+                    });
+                }
+                Ok(())
+            })
+    }
+
+    /// Import without a backing store.
     pub fn merge(&self, update: Vec<u8>) -> Result<()> {
         Ok(self.doc()?.merge(&update)?)
     }
@@ -663,10 +704,14 @@ fn directory_entry(entry: &shared_core::WorkspaceEntry) -> DirectoryEntry {
     }
 }
 
+fn decode_version(bytes: &[u8]) -> Result<VersionVector> {
+    VersionVector::decode(bytes).map_err(|_| Error::Invalid("version vector").into())
+}
+
 /// Convert Loro binary version vector bytes into canonical `/api/v1` JSON (`{"21":"10"}`).
 #[uniffi::export]
 pub fn encode_version_json(version: Vec<u8>) -> Result<String> {
-    let vv = VersionVector::decode(&version).map_err(|_| Error::Invalid("version vector"))?;
+    let vv = decode_version(&version)?;
     Ok(WireVersion::from_vv(&vv)?.to_json_string()?)
 }
 
@@ -679,9 +724,19 @@ pub fn decode_version_json(json: String) -> Result<Vec<u8>> {
 /// Partial order check `left <= right` on Loro binary version vectors.
 #[uniffi::export]
 pub fn version_at_most(left: Vec<u8>, right: Vec<u8>) -> Result<bool> {
-    let a = VersionVector::decode(&left).map_err(|_| Error::Invalid("version vector"))?;
-    let b = VersionVector::decode(&right).map_err(|_| Error::Invalid("version vector"))?;
-    Ok(version_leq(&a, &b))
+    Ok(version_leq(
+        &decode_version(&left)?,
+        &decode_version(&right)?,
+    ))
+}
+
+/// Loro encodes a map. Peer order may change between import and recovery.
+#[uniffi::export]
+pub fn versions_equal(left: Vec<u8>, right: Vec<u8>) -> Result<bool> {
+    Ok(version_eq(
+        &decode_version(&left)?,
+        &decode_version(&right)?,
+    ))
 }
 
 #[uniffi::export]

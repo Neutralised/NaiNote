@@ -9,6 +9,7 @@ export function useSync(
   ready: Ref<boolean>,
   client: () => Client,
   current: () => string | undefined,
+  refresh: () => void,
 ) {
   const message = ref('同步目录')
   const state = ref('云端待同步')
@@ -16,6 +17,7 @@ export function useSync(
   const requested = new Set<string>()
   let running = false,
     all = false,
+    cursor = 0,
     timer: number | undefined
   const { signal } = account.lifetime
   function changed(id = current()) {
@@ -28,7 +30,7 @@ export function useSync(
     all = true
     return drain()
   }
-  async function drain() {
+  async function drain(rotate = false) {
     clearTimeout(timer)
     timer = undefined
     if (running || !account.profile || !ready.value || signal.aborted || !account.online.value)
@@ -43,18 +45,26 @@ export function useSync(
     const id = current()
     const checking = id && (!targets || targets.has(id))
     if (checking) state.value = '云端同步中…'
+    let updated = false
     try {
       const cached = await client().sync()
+      if (rotate && targets) {
+        const background = cached.filter((key) => key !== id)
+        if (background.length) targets.add(background[cursor++ % background.length])
+      }
       const ids = targets ? cached.filter((key) => targets.has(key)) : cached
       let failure: unknown
-      if (id && ids.includes(id)) ids.unshift(...ids.splice(ids.indexOf(id), 1))
+      const active = id ? ids.indexOf(id) : -1
+      if (active > 0) ids.unshift(...ids.splice(active, 1))
+      if (checking && active < 0 && current() === id) state.value = '云端待同步'
       for (const key of ids) {
         signal.throwIfAborted()
         if (!account.online.value) break
         try {
-          const complete = await client().syncNote(key)
+          const result = await client().syncNote(key)
+          if (result === 'updated') updated = true
           if (key === id && current() === id && !requested.has(id))
-            state.value = complete ? '云端已同步' : '云端待同步'
+            state.value = result === 'deferred' ? '云端待同步' : '云端已同步'
         } catch (error) {
           if (key === id && current() === id) state.value = '云端同步失败'
           failure = error
@@ -70,6 +80,7 @@ export function useSync(
         message.value = '同步失败，点击重试'
       }
     } finally {
+      if (updated && !signal.aborted) refresh()
       running = false
       if (all || (requested.size && timer === undefined)) void drain()
     }
@@ -84,10 +95,10 @@ export function useSync(
       // Notifications are hints only. A dropped connection cannot lose an edit.
       const stop = AbortSignal.any([signal, controller.signal])
       let retry: number
-      async function listen() {
+      async function listen(reconnecting = false) {
         if (stop.aborted) return
         try {
-          await client().listen(stop, (id) => {
+          await client().listen(stop, reconnecting, (id) => {
             if (id) requested.add(id)
             else all = true
             void drain()
@@ -96,10 +107,7 @@ export function useSync(
           if (!stop.aborted) console.warn('变更通知已断开', e)
         }
         if (!stop.aborted) {
-          retry = window.setTimeout(() => {
-            void listen()
-            void sync()
-          }, 5000)
+          retry = window.setTimeout(() => void listen(true), 5000)
         }
       }
       stop.addEventListener('abort', () => clearTimeout(retry), { once: true })
@@ -109,7 +117,13 @@ export function useSync(
       if (document.visibilityState === 'visible') void sync()
     }
     document.addEventListener('visibilitychange', foreground, { signal })
-    const poll = window.setInterval(foreground, 15000)
+    // A missed hint should not require a full account scan every 15 seconds.
+    const poll = window.setInterval(() => {
+      if (document.visibilityState !== 'visible' || running || !account.online.value) return
+      const id = current()
+      if (id) requested.add(id)
+      void drain(true)
+    }, 15000)
     onUnmounted(() => {
       clearInterval(poll)
       clearTimeout(timer)

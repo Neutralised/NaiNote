@@ -35,13 +35,20 @@ fn instance(request: &Request<'_>) -> Result<Uuid, String> {
 async fn listen_changes(
     host: Host<'_>,
     request: Request<'_>,
+    reconnecting: bool,
     changed: tauri::ipc::Channel<Option<Uuid>>,
 ) -> Result<(), String> {
-    host.listen(instance(&request)?, changed).await
+    host.listen(instance(&request)?, reconnecting, changed)
+        .await
 }
 #[tauri::command]
-async fn sync_note(host: Host<'_>, request: Request<'_>, id: Uuid) -> Result<bool, String> {
-    host.sync_note(instance(&request)?, id).await
+async fn sync_note(
+    host: Host<'_>,
+    request: Request<'_>,
+    id: Uuid,
+    now: f64,
+) -> Result<account::NoteSync, String> {
+    host.sync_note(instance(&request)?, id, now).await
 }
 #[tauri::command]
 fn merge_note(

@@ -40,20 +40,23 @@ export async function connect(account: Account, events: Events): Promise<Client>
         events.refresh()
       }
     },
-    listen(signal, notify) {
+    listen(signal, reconnecting, notify) {
       const changed = new Channel<string | null>()
       changed.onmessage = (id) => {
         if (!signal.aborted) notify(id ?? undefined)
       }
-      return request<void>('listen_changes', { changed })
+      return request<void>('listen_changes', { changed, reconnecting })
     },
     async syncNote(id) {
-      const received = await account.authorized(() => request<boolean>('sync_note', { id }))
-      if (!received) return true
-      return events.merge(id, async () => {
+      const result = await account.authorized(() =>
+        request<'synced' | 'updated' | 'merge'>('sync_note', { id, now: Date.now() }),
+      )
+      if (result !== 'merge') return result
+      const merged = await events.merge(id, async () => {
         const view = await request<string | null>('merge_note', { id, now: Date.now() })
         if (view) return JSON.parse(view)
       })
+      return merged ? 'updated' : 'deferred'
     },
     localNotes: async () =>
       catalog(

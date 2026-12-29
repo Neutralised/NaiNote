@@ -4,7 +4,9 @@ import android.content.Context
 import androidx.room.*
 import app.nainote.core.NoteSession
 import app.nainote.core.Writer
-import app.nainote.core.Paper
+import app.nainote.core.RemoteCommit
+import app.nainote.core.CoreException
+import app.nainote.core.versionsEqual
 import java.security.MessageDigest
 import java.util.concurrent.Callable
 
@@ -30,18 +32,14 @@ internal class UpdateRecord(val replica: String, val position: Long, @Embedded v
 // SQLite INTEGER preserves the 64 bits of an unsigned Loro peer ID.
 @Entity(tableName = "writers")
 internal class Head(@PrimaryKey val replica: String, val position: Long, val docId: String,
-                    val peerId: Long, val nextCounter: Int, val pendingSync: Boolean) {
+                    val peerId: Long, val nextCounter: Int, val pendingSync: Boolean,
+                    val version: ByteArray? = null) {
     fun writer() = Writer(docId, peerId.toULong(), nextCounter)
 }
 
 // Only confirmed creators and downloaded bodies have this marker. Edits never remove it.
 @Entity(tableName = "initialized")
 internal class Initialized(@PrimaryKey val replica: String)
-
-// The durable version includes the tail after the checkpoint. References also
-// cover images and chapter backgrounds whose files may not be available yet.
-@Entity(tableName = "note_progress")
-internal class NoteProgress(@PrimaryKey val replica: String, val version: ByteArray, val assets: String)
 
 @Entity(tableName = "assets")
 internal data class PdfAsset(@PrimaryKey val hash: String, val length: Long, val pageCount: Int)
@@ -78,8 +76,8 @@ internal interface Journal {
     @Query("UPDATE note_stats SET modified = :time, pages = :pages WHERE docId = :id") fun updateStats(id: String, time: Long, pages: Int): Int
     @Insert(onConflict = OnConflictStrategy.IGNORE) fun confirm(row: Initialized)
     @Query("SELECT EXISTS(SELECT 1 FROM initialized WHERE replica = :id)") fun initialized(id: String): Boolean
-    @Upsert fun saveProgress(progress: NoteProgress)
-    @Query("SELECT version FROM note_progress WHERE replica = :id") fun version(id: String): ByteArray?
+    @Query("UPDATE writers SET version = :version WHERE replica = :id AND position = :position AND version IS NULL")
+    fun indexVersion(id: String, position: Long, version: ByteArray)
     @Query("UPDATE writers SET pendingSync = 0 WHERE replica = :id AND position = :position")
     fun acknowledge(id: String, position: Long)
     @Insert fun insert(stats: NoteStats)
@@ -93,8 +91,8 @@ internal interface Journal {
     @Update fun advance(head: Head): Int
 }
 
-@Database(entities = [Checkpoint::class, UpdateRecord::class, Head::class, PdfAsset::class, PdfRef::class, NoteStats::class, Initialized::class, NoteProgress::class],
-    version = 3, exportSchema = false)
+@Database(entities = [Checkpoint::class, UpdateRecord::class, Head::class, PdfAsset::class, PdfRef::class, NoteStats::class, Initialized::class],
+    version = 4, exportSchema = false)
 internal abstract class NoteDatabase : RoomDatabase() {
     abstract fun journal(): Journal
     lateinit var files: java.io.File
@@ -120,9 +118,14 @@ internal abstract class NoteDatabase : RoomDatabase() {
                 db.execSQL("CREATE TABLE initialized (replica TEXT NOT NULL PRIMARY KEY)")
             }
         }
-        private val progressMigration = object : androidx.room.migration.Migration(2, 3) {
+        private fun writerMigration(from: Int) = object : androidx.room.migration.Migration(from, 4) {
             override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
-                db.execSQL("CREATE TABLE IF NOT EXISTS note_progress (replica TEXT NOT NULL PRIMARY KEY, version BLOB NOT NULL, assets TEXT NOT NULL)")
+                db.execSQL("ALTER TABLE writers ADD COLUMN version BLOB")
+                // Early sync builds kept the tail version in a separate table.
+                if (from == 3) {
+                    db.execSQL("UPDATE writers SET version = (SELECT version FROM note_progress WHERE replica = writers.replica)")
+                    db.execSQL("DROP TABLE note_progress")
+                }
             }
         }
         private val instances = mutableMapOf<String, NoteDatabase>()
@@ -132,7 +135,7 @@ internal abstract class NoteDatabase : RoomDatabase() {
             val path = context.getDatabasePath(name).path
             val db = instances.getOrPut(path) {
                 check(root.isDirectory || root.mkdirs()) { "无法创建工作区目录" }
-                Room.databaseBuilder(context.applicationContext, NoteDatabase::class.java, name).addMigrations(syncMigration, progressMigration).build().apply { files = root }
+                Room.databaseBuilder(context.applicationContext, NoteDatabase::class.java, name).addMigrations(syncMigration, writerMigration(2), writerMigration(3)).build().apply { files = root }
             }
             check(db.files == root) { "工作区目录不一致" }
             db.owners++
@@ -182,20 +185,10 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
     lateinit var version: ByteArray
         private set
 
-    private fun progress(core: NoteSession, version: ByteArray) =
-        NoteProgress(id, version, org.json.JSONArray(core.referencedAssets()).toString())
-
-    fun index(core: NoteSession) {
-        val row = progress(core, version)
-        db.runInTransaction {
-            if (journal.head(id)?.position == position) journal.saveProgress(row)
-        }
-    }
-
     fun create(core: NoteSession, stats: NoteStats? = null) {
         version = core.version()
         val initial = Checkpoint(id, 0, version, Payload.of(core.snapshot()))
-        val first = core.writerState().head(0)
+        val first = core.writerState().head(0, version, true)
         db.runInTransaction {
             if (asset != null) {
                 journal.register(asset)
@@ -203,7 +196,6 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
                 journal.reference(PdfRef(id, asset.hash))
             }
             journal.create(initial, first)
-            journal.saveProgress(progress(core, version))
             if (stats != null) journal.insert(stats)
         }
     }
@@ -239,7 +231,9 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
             } else {
                 check(core.writerState() == checkNotNull(head).writer()) { "本地写入历史不一致" }
                 version = core.version()
-                if (updates.isEmpty()) check(version.contentEquals(checkpoint.version)) { "快照版本不一致" }
+                if (updates.isEmpty()) check(versionsEqual(version, checkpoint.version)) { "快照版本不一致" }
+                if (head.version == null) journal.indexVersion(id, position, version)
+                else check(versionsEqual(version, head.version)) { "笔记版本不一致" }
             }
             core.clearHistory()
             return core
@@ -249,64 +243,65 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
         }
     }
 
-    private fun Writer.head(at: Long, pending: Boolean = true) = Head(id, at, docId, peerId.toLong(), nextCounter, pending)
+    private fun Writer.head(at: Long, version: ByteArray, pending: Boolean) =
+        Head(id, at, docId, peerId.toLong(), nextCounter, pending, version)
+
+    private fun compact(size: Int) = position + 1 - checkpointPosition >= 128 || logBytes + size >= 2L * 1024 * 1024
 
     /** Freeze one edit before attempting I/O. Retrying never runs the core command twice. */
-    fun prepare(core: NoteSession, visiblePages: Int? = null, remote: Boolean = false): (() -> Unit)? {
+    fun prepare(core: NoteSession, visiblePages: Int? = null): (() -> Unit)? {
         val next = core.version()
-        if (next.contentEquals(version)) return null
+        if (versionsEqual(next, version)) return null
         val at = position + 1
         val writer = core.writerState()
-        val progress = progress(core, next)
-        val delta = if (at - checkpointPosition >= 128) null else {
-            core.updatesSince(version).takeIf { logBytes + it.size < 2L * 1024 * 1024 }
-        }
-        // A full Loro snapshot retains operation history for future delta sync.
+        val delta = if (compact(0)) null else core.updatesSince(version).takeUnless { compact(it.size) }
         val payload = Payload.of(delta ?: core.snapshot())
-        return {
-            db.runInTransaction {
-                val previous = checkNotNull(journal.head(id))
-                check(previous.position == at - 1) { "笔记版本已变化" }
-                val head = writer.head(at, !remote || previous.pendingSync)
-                if (delta == null) {
-                    check(journal.replaceCheckpoint(Checkpoint(id, at, next, payload)) == 1)
-                    journal.prune(id, at)
-                } else journal.append(UpdateRecord(id, at, payload))
-                if (head.docId == id) {
-                    if (visiblePages != null) journal.updateStats(id, System.currentTimeMillis(), visiblePages)
-                    else journal.touch(id, System.currentTimeMillis())
-                }
-                journal.saveProgress(progress)
-                check(journal.advance(head) == 1) { "本地写入者记录缺失" }
-            }
-            if (delta == null) {
-                checkpointPosition = at
-                logBytes = 0
-            } else logBytes += payload.length
-            position = at
-            version = next
-        }
+        return { commit(at, writer, next, visiblePages, payload, delta == null, remote = false) }
     }
 
-    // The lease prevents local writes during validation. An aborted Room
-    // transaction leaves both the reader and its durable position untouched.
-    fun <T> receive(update: ByteArray, live: NoteSession? = null, project: (NoteSession) -> T): T? {
-        val staged = LocalNote(db, id, journal.asset(id))
-        staged.open { error("本地笔记快照缺失") }.use { candidate ->
-            if (live != null) check(staged.position == position && live.version().contentEquals(version))
-            candidate.merge(update)
-            val pages = candidate.pageLayout()
-            check(pages.mapNotNull { it.paper as? Paper.Pdf }.all { it.hash == asset?.hash }) { "笔记页面与原件不符" }
-            val count = pages.count { !it.creationUndone && it.hiddenBy.isEmpty() }
-            val save = staged.prepare(candidate, count, remote = true) ?: return null
-            val view = project(candidate)
-            save()
-            live?.merge(update)
-            position = staged.position
-            checkpointPosition = staged.checkpointPosition
-            logBytes = staged.logBytes
-            version = staged.version
-            return view
+    private fun commit(at: Long, writer: Writer, next: ByteArray, pages: Int?, payload: Payload,
+                       checkpoint: Boolean, remote: Boolean) {
+        db.runInTransaction {
+            val previous = checkNotNull(journal.head(id))
+            check(previous.position == at - 1) { "笔记版本已变化" }
+            val head = writer.head(at, next, !remote || previous.pendingSync)
+            if (checkpoint) {
+                check(journal.replaceCheckpoint(Checkpoint(id, at, next, payload)) == 1)
+                journal.prune(id, at)
+            } else journal.append(UpdateRecord(id, at, payload))
+            if (head.docId == id) {
+                if (pages != null) journal.updateStats(id, System.currentTimeMillis(), pages)
+                else journal.touch(id, System.currentTimeMillis())
+            }
+            check(journal.advance(head) == 1) { "本地写入者记录缺失" }
         }
+        if (checkpoint) {
+            checkpointPosition = at
+            logBytes = 0
+        } else logBytes += payload.length
+        position = at
+        version = next
+    }
+
+    // The core holds the candidate until the host transaction succeeds. Keep
+    // SQLite errors on this side of the UniFFI callback for the retry UI.
+    fun receive(update: ByteArray, core: NoteSession): Boolean {
+        val before = position
+        var failure: Exception? = null
+        try {
+            core.mergeRemote(update, asset?.hash, compact(update.size), object : RemoteCommit {
+                override fun save(version: ByteArray, writer: Writer, pages: UInt, snapshot: ByteArray?): Boolean = try {
+                    commit(before + 1, writer, version, pages.toInt(), Payload.of(snapshot ?: update),
+                        checkpoint = snapshot != null, remote = true)
+                    true
+                } catch (e: Exception) {
+                    failure = e
+                    false
+                }
+            })
+        } catch (e: CoreException) {
+            throw failure ?: e
+        }
+        return position != before
     }
 }

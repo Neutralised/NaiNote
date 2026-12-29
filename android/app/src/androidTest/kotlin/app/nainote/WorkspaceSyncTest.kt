@@ -15,7 +15,12 @@ import app.nainote.data.local.NoteLibrary
 import app.nainote.feature.reader.MarkdownSection
 import java.io.IOException
 import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -151,6 +156,54 @@ class WorkspaceSyncTest {
                             reader.close()
                         }
                     } finally { opened.release() }
+                }
+            }
+        } finally { context.deleteDatabase(b) }
+    }
+
+    @Test fun failedOpenShowsTheConcurrentRenameAndKeepsTheDownloadError() = runBlocking {
+        try {
+            Server().use { server ->
+                val id = NoteSession().use { it.writerState().docId }
+                server.directory.addNote(id, "原名")
+                val library = NoteLibrary(context, b)
+                library.synchronize(server)
+                val downloading = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                val unchanged = CompletableDeferred<Unit>()
+                val delayed = object : ReplicaApi by server {
+                    override suspend fun workspace(have: ByteArray?) = server.workspace(have).also {
+                        if (it == null) unchanged.complete(Unit)
+                    }
+                    override suspend fun snapshot(id: String): ByteArray {
+                        downloading.complete(Unit)
+                        release.await()
+                        return server.snapshot(id)
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    val model = LibraryModel(library)
+                    try {
+                        withTimeout(10000) {
+                            while (model.busy) delay(10)
+                            model.attach { delayed }
+                            model.open(model.entries.single())
+                            downloading.await()
+                            server.directory.rename(id, "远端改名")
+                            model.sync()
+                            while (model.syncStatus != "刷新目录") delay(10)
+                            release.complete(Unit)
+                            while (model.busy) delay(10)
+                            assertEquals("远端改名", model.entries.single().name)
+                            assertEquals("等待创建端", model.error)
+                            model.sync()
+                            unchanged.await()
+                            while (model.syncStatus != "刷新目录") delay(10)
+                        }
+                        assertEquals("等待创建端", model.error)
+                        assertEquals("远端改名", model.entries.single().name)
+                        assertFalse(model.entries.single().cached)
+                    } finally { model.shutdown().join() }
                 }
             }
         } finally { context.deleteDatabase(b) }

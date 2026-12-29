@@ -76,11 +76,14 @@ class LibraryModel(private val library: NoteLibrary) {
                 syncStatus = "同步中…"
                 try {
                     library.synchronize(api) {
+                        // A background read must not disable local actions or replace a newer list.
+                        if (busy) {
+                            refreshPending = true
+                            return@synchronize
+                        }
                         val before = entries
                         val next = library.list()
-                        if (busy) refreshPending = true
-                        else if (before === entries) entries = next
-                        else refresh()
+                        if (busy || before !== entries) reloadWhenIdle() else entries = next
                     }
                     syncStatus = "刷新目录"
                 } catch (e: Exception) {
@@ -118,23 +121,29 @@ class LibraryModel(private val library: NoteLibrary) {
         }
     }
 
-    private fun operation(block: suspend () -> Unit): Job? {
+    // The merge is already on disk. A later pull may have no changes to deliver.
+    private fun reloadWhenIdle() {
+        refreshPending = busy || current != null
+        if (!refreshPending) operation(keepFeedback = true) { entries = library.list() }
+    }
+
+    private fun operation(keepFeedback: Boolean = false, block: suspend () -> Unit): Job? {
         if (!scope.isActive || busy || current != null) return null
         busy = true
-        error = null
-        verifiedName = null
+        if (!keepFeedback) {
+            error = null
+            verifiedName = null
+        }
         return scope.launch {
             try {
                 block()
             } catch (e: Exception) {
-                error = message(e)
+                val failure = message(e)
+                error = error?.let { "$it\n$failure" } ?: failure
             } finally {
                 if (current == null) {
                     busy = false
-                    if (refreshPending) {
-                        refreshPending = false
-                        if (error == null) refresh()
-                    }
+                    if (refreshPending) reloadWhenIdle()
                 }
             }
         }
@@ -234,7 +243,7 @@ class LibraryModel(private val library: NoteLibrary) {
                 editor = null
                 current = null
                 busy = false
-                if (scope.isActive && error == null) refresh()
+                reloadWhenIdle()
             }
         }
     }

@@ -8,7 +8,11 @@ async function digest(bytes: Uint8Array<ArrayBuffer>) {
 }
 
 export function replicas(account: Account) {
-  async function request(path: string, body?: string | Uint8Array<ArrayBuffer>) {
+  async function request(
+    path: string,
+    body?: string | Uint8Array<ArrayBuffer>,
+    method = body ? 'POST' : 'GET',
+  ) {
     const headers: Record<string, string> = {}
     if (typeof body === 'string') headers['Content-Type'] = 'application/json'
     else if (body) {
@@ -19,13 +23,16 @@ export function replicas(account: Account) {
       const token = account.accessToken
       if (!token) throw Error('正文尚未下载，请联网并登录后重试')
       const result = await fetch(`/api/v1/${path}`, {
-        method: body ? 'POST' : 'GET',
+        method,
         headers: { ...headers, Authorization: `Bearer ${token}` },
         body,
         cache: 'no-store',
         redirect: 'error',
         credentials: 'omit',
-        signal: AbortSignal.any([account.lifetime.signal, AbortSignal.timeout(30000)]),
+        signal: AbortSignal.any([
+          account.lifetime.signal,
+          AbortSignal.timeout(method === 'PUT' ? 120000 : 30000),
+        ]),
       }).catch((error) => {
         if (account.lifetime.signal.aborted) throw error
         throw Error('无法连接服务器，请检查网络后重试')
@@ -38,7 +45,7 @@ export function replicas(account: Account) {
         throw Error('等待创建端上传首份正文，请稍后重新打开')
       if (path.startsWith('docs/') && path.endsWith('/snapshot'))
         throw Error(`正文尚未下载，请稍后重试 (${response.status})`)
-      throw Error(`同步请求失败 (${response.status})`)
+      throw Object.assign(Error(`同步请求失败 (${response.status})`), { status: response.status })
     }
     return response
   }
@@ -50,7 +57,12 @@ export function replicas(account: Account) {
     return bytes
   }
   return {
-    listen(signal: AbortSignal, reconnecting: boolean, notify: (id?: string) => void) {
+    request,
+    listen(
+      signal: AbortSignal,
+      reconnecting: boolean,
+      notify: (id?: string, asset?: string) => void,
+    ) {
       return new Promise<void>((resolve) => {
         const socket = new WebSocket('/ws/v1')
         const close = () => socket.close()
@@ -65,6 +77,7 @@ export function replicas(account: Account) {
           if (signal.aborted) return
           const message = JSON.parse(data)
           if (message.type === 'CHANGED') notify(message.replica === 'workspace' ? 'workspace' : message.docId)
+          if (message.type === 'ASSET_READY') notify(undefined, message.hash)
         }
         socket.onclose = () => {
           signal.removeEventListener('abort', close)

@@ -1,0 +1,227 @@
+import type { IDBPDatabase } from 'idb'
+import type { Local } from './browser'
+import type { replicas } from './replicas'
+import { FileDigest, asset_media, upload_plan } from '../pkg/note_client'
+
+type Database = IDBPDatabase<Local>
+type Request = ReturnType<typeof replicas>['request']
+export async function hash(data: ArrayBuffer) {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', data))
+  return Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+async function fileHash(file: Blob, signal: AbortSignal) {
+  const digest = new FileDigest()
+  try {
+    const chunk = 1024 * 1024
+    for (let pos = 0; pos < file.size; pos += chunk) {
+      signal.throwIfAborted()
+      digest.update(new Uint8Array(await file.slice(pos, pos + chunk).arrayBuffer()))
+    }
+    return digest.finish()
+  } finally {
+    digest.free()
+  }
+}
+
+async function upload(
+  db: Database,
+  request: Request,
+  key: string,
+  file: File,
+  signal: AbortSignal,
+  previous: string | undefined,
+  required: () => Promise<boolean>,
+) {
+  const size = file.size
+  const mediaType = asset_media(new Uint8Array(await file.slice(0, 12).arrayBuffer()), size)
+  const plan = async (response: Response) =>
+    JSON.parse(upload_plan(await response.text(), key, size, mediaType))
+  let next
+  if (previous) {
+    try {
+      next = await plan(await request(`uploads/${previous}`))
+    } catch (error) {
+      if ((error as { status?: number }).status !== 404) throw error
+    }
+  }
+  // A past successful session does not imply the object is still available.
+  if (!next || next.action === 'restart' || next.action === 'ready')
+    next = await plan(await request('uploads', JSON.stringify({ hash: key, size, mediaType })))
+  if (next.action === 'send' || next.action === 'wait') {
+    const id = next.id
+    if (id !== previous) await db.put('asset_uploads', { confirmed: false, uploadId: id }, key)
+    if (next.action === 'send') {
+      if ((await fileHash(file, signal)) !== key) return false
+      for (const { number, offset, length } of next.parts) {
+        if (!(await required())) return true
+        await request(
+          `uploads/${id}/parts/${number}`,
+          new Uint8Array(await file.slice(offset, offset + length).arrayBuffer()),
+          'PUT',
+        )
+      }
+      if (!(await required())) return true
+      next = await plan(await request(`uploads/${id}/complete`, undefined, 'POST'))
+    }
+    if (next.action === 'wait') return false // ASSET_READY or the next periodic poll
+  }
+  const confirmed = next.action === 'ready'
+  await db.put('asset_uploads', { confirmed }, key)
+  return confirmed
+}
+
+// Keep only verified contiguous offsets. Signed URLs are never persisted.
+async function download(
+  db: Database,
+  key: string,
+  metadata: () => Promise<Response>,
+  signal: AbortSignal,
+) {
+  const range = IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER])
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { hash: expected, size, mediaType, url } = await (await metadata()).json()
+    const address = new URL(url)
+    if (
+      address.protocol !== 'https:' &&
+      !(address.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(address.hostname))
+    )
+      throw Error('下载地址无效')
+    const limit = mediaType === 'application/pdf' ? 200 : 20
+    if (expected !== key || !Number.isSafeInteger(size) || size <= 0 || size > limit * 1024 * 1024)
+      throw Error('原件信息无效')
+    const parts: Blob[] = []
+    let offset = 0
+    const clear = async () => {
+      await db.delete('asset_parts', range)
+      parts.length = 0
+      offset = 0
+    }
+    let cursor = await db.transaction('asset_parts').store.openCursor(range)
+    while (cursor) {
+      const { bytes, total } = cursor.value
+      if (total !== size || cursor.key[1] !== offset || offset + bytes.size > size) {
+        await clear()
+        break
+      }
+      parts.push(bytes)
+      offset += bytes.size
+      cursor = await cursor.continue()
+    }
+    if (offset < size) {
+      const response = await fetch(address, {
+        credentials: 'omit',
+        cache: 'no-store',
+        redirect: 'error',
+        referrerPolicy: 'no-referrer',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(300000)]),
+        headers: offset ? { Range: `bytes=${offset}-` } : {},
+      })
+      if ([401, 403].includes(response.status)) {
+        await response.body?.cancel()
+        continue
+      }
+      if (response.status === 200) {
+        if (offset) await clear()
+      } else if (
+        response.status !== 206 ||
+        response.headers.get('Content-Range') !== `bytes ${offset}-${size - 1}/${size}`
+      ) {
+        await response.body?.cancel()
+        throw Error('续传范围无效')
+      }
+      const reader = response.body!.getReader()
+      let buffer: BlobPart[] = [],
+        length = 0
+      async function save() {
+        if (!length) return
+        const bytes = new Blob(buffer)
+        await db.put('asset_parts', { total: size, bytes }, [key, offset])
+        parts.push(bytes)
+        offset += length
+        buffer = []
+        length = 0
+      }
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (offset + length + value.length > size) throw Error('下载超出长度')
+          buffer.push(value)
+          length += value.length
+          if (length >= 1024 * 1024) await save()
+        }
+      } finally {
+        await reader.cancel().catch(() => {})
+        await save()
+      }
+    }
+    if (offset !== size) throw Error('下载未完成')
+    const file = new File(parts, key, { type: mediaType })
+    if (
+      (await fileHash(file, signal)) !== key ||
+      asset_media(new Uint8Array(await file.slice(0, 12).arrayBuffer()), size) !== mediaType
+    ) {
+      await clear()
+      throw Error('下载校验失败')
+    }
+    signal.throwIfAborted()
+    const tx = db.transaction(['assets', 'asset_parts'], 'readwrite')
+    if (!(await tx.objectStore('assets').getKey(key))) await tx.objectStore('assets').put(file, key)
+    await tx.objectStore('asset_parts').delete(range)
+    await tx.done
+    return
+  }
+  throw Error('下载地址已过期')
+}
+
+export async function syncAssets(
+  db: Database,
+  id: string,
+  open: boolean,
+  request: Request,
+  signal: AbortSignal,
+  restored: (key: string) => void,
+) {
+  const keys = (await db.get('asset_refs', id))?.required ?? []
+  let complete = true
+  for (let index = 0; index < keys.length; index += 2048) {
+    const hashes = keys.slice(index, index + 2048)
+    const result = await (await request('assets/missing', JSON.stringify({ hashes }))).json()
+    const missing = new Set<string>(result.missing)
+    for (const key of hashes) {
+      try {
+        const ok = await navigator.locks.request(
+          `${db.name}:asset:${key}`,
+          { signal },
+          async () => {
+            const required = async () => !!(await db.get('asset_refs', id))?.required.includes(key)
+            const tx = db.transaction(['asset_uploads', 'assets'])
+            const [state, file] = await Promise.all([
+              tx.objectStore('asset_uploads').get(key),
+              tx.objectStore('assets').get(key),
+            ])
+            if (missing.has(key)) {
+              if (!(await required())) return true
+              if (state?.confirmed) await db.put('asset_uploads', { confirmed: false }, key)
+              return file
+                ? upload(db, request, key, file, signal, state?.uploadId, required)
+                : false
+            }
+            if (!state?.confirmed) await db.put('asset_uploads', { confirmed: true }, key)
+            if (open && !file && (await required())) {
+              await download(db, key, () => request(`assets/${key}`), signal)
+              restored(key)
+            }
+            return true
+          },
+        )
+        if (!ok) complete = false
+      } catch {
+        signal.throwIfAborted()
+        complete = false
+      }
+    }
+  }
+  return complete
+}

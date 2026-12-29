@@ -39,7 +39,7 @@ internal sealed interface PageOp {
 }
 
 /** One FIFO per open note. No native calls or document copies on the input thread. */
-internal class ReaderSession(private val saved: () -> Unit = {}) {
+internal class ReaderSession(private val saved: (Boolean) -> Unit = {}) {
     private sealed interface Command {
         class Edit(val change: InkChange, val accept: (InkDelta) -> Unit) : Command
         class PageAction(
@@ -57,6 +57,12 @@ internal class ReaderSession(private val saved: () -> Unit = {}) {
     })
     private val retry = Channel<Unit>(Channel.CONFLATED)
     // Activity recreation disposes the WebView. Only the open chapter and its unsaved source survive.
+    val restoredFiles = androidx.compose.runtime.mutableStateMapOf<String, Int>()
+    var onImageRestored: ((String) -> Unit)? = null
+    fun restored(hash: String) {
+        restoredFiles[hash] = (restoredFiles[hash] ?: 0) + 1
+        onImageRestored?.invoke(hash)
+    }
     var activeChapter by mutableStateOf<String?>(null)
     var chapterDraft by mutableStateOf<String?>(null)
     var version by mutableStateOf(byteArrayOf())
@@ -155,7 +161,7 @@ internal class ReaderSession(private val saved: () -> Unit = {}) {
                         } else null
                         if (change != InkChange.Cancel && (change !is InkChange.Erase || change.finish)) {
                             val commit = local.prepare(core, nextView?.sheets?.size)
-                            if (commit != null && !save(commit)) return@withContext
+                            if (commit != null && !save(commit, change is InkChange.History)) return@withContext
                         }
                         val changedVersion = local.version
                         withContext(Dispatchers.Main) {
@@ -250,11 +256,11 @@ internal class ReaderSession(private val saved: () -> Unit = {}) {
         }
     }
 
-    private suspend fun save(commit: () -> Unit): Boolean {
+    private suspend fun save(commit: () -> Unit, references: Boolean = true): Boolean {
         while (true) {
             try {
                 commit()
-                withContext(Dispatchers.Main) { saved() }
+                withContext(Dispatchers.Main) { saved(references) }
                 return true
             } catch (error: SQLiteException) {
                 withContext(Dispatchers.Main) {

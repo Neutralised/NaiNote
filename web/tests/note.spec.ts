@@ -804,7 +804,7 @@ $$\frac{1}{2}$$
     const uploads = tx.objectStore('asset_uploads').getAllKeys()
     await new Promise<void>((resolve) => { tx.oncomplete = () => resolve() })
     db.close()
-    return { keys: keys.result, refs: refs.result, uploads: uploads.result }
+    return { keys: keys.result, refs: refs.result.map(r => r.all), uploads: uploads.result }
   })
   expect(stored.keys).toHaveLength(2)
   expect(stored.refs[0]).toHaveLength(1)
@@ -1402,7 +1402,7 @@ test('legacy layout keys migrate on reopen without resetting a shared upload', a
       const row = refs.result!
       const files = tx.objectStore('assets')
       row.delete()
-      for (const hash of row.value) {
+      for (const hash of row.value.all) {
         const original = files.get(hash)
         original.onsuccess = () => {
           if (original.result.name !== hash || original.result.type !== 'application/pdf') return
@@ -1428,7 +1428,7 @@ test('legacy layout keys migrate on reopen without resetting a shared upload', a
     const uploads = tx.objectStore('asset_uploads').getAll()
     await new Promise<void>(resolve => { tx.oncomplete = () => resolve() })
     db.close()
-    return [files.result, refs.result.flat(), uploads.result]
+    return [files.result, refs.result.flatMap(r => r.required), uploads.result]
   })
   expect(state[0]).toHaveLength(3)
   expect(state[0]).toEqual(state[1].sort())

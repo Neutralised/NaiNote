@@ -67,7 +67,7 @@ internal class Workspace(
                         var reconnecting = false
                         while (isActive && currentGrant === result) {
                             try {
-                                api.listen(result, if (reconnecting) library::sync else null) { id ->
+                                api.listen(result, if (reconnecting) library::sync else null, library::assetReady) { id ->
                                     if (id == null) library.syncDirectory() else library.syncNote(id)
                                 }
                             } catch (e: Exception) {

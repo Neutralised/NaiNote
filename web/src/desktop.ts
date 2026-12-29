@@ -43,9 +43,22 @@ export async function connect(account: Account, events: Events): Promise<Client>
     listen(signal, reconnecting, notify) {
       const changed = new Channel<string | null>()
       changed.onmessage = (id) => {
-        if (!signal.aborted) notify(id ?? undefined)
+        if (!signal.aborted) {
+          if (id?.length === 64) notify(undefined, id)
+          else notify(id ?? undefined)
+        }
       }
       return request<void>('listen_changes', { changed, reconnecting })
+    },
+    async requiredBy(hash, active) {
+      return (await request<string | null>('required_by', { hash, active })) ?? undefined
+    },
+    async syncAssets(id, download) {
+      const restored = new Channel<string>()
+      restored.onmessage = (key) => {
+        if (!account.lifetime.signal.aborted) events.restored(key)
+      }
+      return account.authorized(() => request<boolean>('sync_assets', { id, download, restored }))
     },
     async syncNote(id) {
       const result = await account.authorized(() =>
@@ -90,7 +103,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
     },
     async edit(action) {
       const result = await call<EditResult>('edit', JSON.stringify(action))
-      events.changed(result.entry.id)
+      events.changed(result.entry.id, !('appended' in result || 'changed' in result))
       return result
     },
     deletedInk: (page) => call<Ink[]>('deleted_ink', page),

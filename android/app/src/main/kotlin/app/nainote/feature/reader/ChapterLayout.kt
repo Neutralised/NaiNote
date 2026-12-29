@@ -45,10 +45,14 @@ internal class LayoutClient(private val app: Context, private val files: File, @
                 path == "/chapter" -> WebResourceResponse("application/json", "utf-8", blocks.toString().byteInputStream())
                 path.startsWith("/images/") -> {
                     val hash = path.removePrefix("/images/")
-                    if ((0 until blocks.length()).none {
-                        blocks.getJSONObject(it).optJSONObject("style")?.optJSONObject("source")?.optString("hash") == hash
-                    }) return missing()
-                    WebResourceResponse("application/octet-stream", null, readImage(files, hash).first.inputStream())
+                    val current = blocks
+                    val sources = (0 until current.length()).mapNotNull {
+                        current.getJSONObject(it).optJSONObject("style")?.optJSONObject("source")?.takeIf { s -> s.optString("hash") == hash }
+                    }
+                    if (sources.isEmpty()) return missing()
+                    val (data, actual) = readImage(files, hash)
+                    if (sources.none { it.getInt("width") == actual.getInt("width") && it.getInt("height") == actual.getInt("height") }) return missing()
+                    WebResourceResponse("application/octet-stream", null, data.inputStream())
                 }
                 path == "/editor.html" || path == "/layout.html" || path.matches(Regex("/assets/[a-zA-Z0-9_.-]+")) -> {
                     val mime = when (path.substringAfterLast('.')) {

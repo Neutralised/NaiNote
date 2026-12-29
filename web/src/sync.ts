@@ -13,7 +13,14 @@ export function useSync(
 ) {
   const message = ref('同步目录')
   const state = ref('云端待同步')
-  const cloud = computed(() => (account.online.value ? state.value : '云端待同步'))
+  const pendingFiles = ref<string>()
+  const cloud = computed(() =>
+    !account.online.value
+      ? '云端待同步'
+      : state.value === '云端已同步' && pendingFiles.value && pendingFiles.value === current()
+        ? '正文已同步，附件待同步'
+        : state.value,
+  )
   const requested = new Set<string>()
   let running = false,
     all = false,
@@ -21,8 +28,35 @@ export function useSync(
     cursor = 0,
     timer: number | undefined
   const { signal } = account.lifetime
-  function changed(id = current()) {
+  // A single transfer queue per account never holds up body sync or the editor.
+  const files = new Set<string>()
+  let transferring = false
+  async function enqueue(id?: string) {
+    if (!id || signal.aborted) return
+    files.add(id)
+    if (transferring) return
+    transferring = true
+    try {
+      while (files.size && account.online.value && !signal.aborted) {
+        const active = current()
+        const key = active && files.has(active) ? active : files.values().next().value!
+        files.delete(key)
+        let complete = false
+        try {
+          complete = await client().syncAssets(key, key === active)
+        } catch {
+          if (signal.aborted) return
+        }
+        if (key === current()) pendingFiles.value = complete ? undefined : key
+      }
+    } finally {
+      transferring = false
+    }
+  }
+  const references = new Set<string>()
+  function changed(id = current(), checkFiles = true) {
     if (!account.profile || signal.aborted || !id) return
+    if (checkFiles) references.add(id)
     requested.add(id)
     if (current() === id) state.value = '云端待同步'
     if (timer === undefined) timer = window.setTimeout(drain, 300)
@@ -83,6 +117,10 @@ export function useSync(
         try {
           const result = await client().syncNote(key)
           if (result === 'updated') updated = true
+          if (result !== 'deferred') {
+            const checkFiles = references.delete(key)
+            if (checkFiles || result === 'updated' || !targets || rotate) void enqueue(key)
+          }
           if (current() === key && !requested.has(key))
             state.value = result === 'deferred' ? '云端待同步' : '云端已同步'
         } catch (error) {
@@ -118,7 +156,12 @@ export function useSync(
       async function listen(reconnecting = false) {
         if (stop.aborted) return
         try {
-          await client().listen(stop, reconnecting, (id) => {
+          await client().listen(stop, reconnecting, (id, asset) => {
+            if (asset) {
+              // A shared original needs one recheck. Prefer the open reader for download.
+              void client().requiredBy(asset, current()).then(enqueue).catch(() => {})
+              return
+            }
             if (id === 'workspace') directoryPending = true
             else if (id) requested.add(id)
             else all = true

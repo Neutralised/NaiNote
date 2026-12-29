@@ -78,6 +78,8 @@ test('desktop applies a closed note while the live Markdown editor is composing'
               return notes.map(({ id }) => id)
             case 'open_note':
               return view()
+            case 'sync_assets':
+              return true
             case 'sync_note':
               if (!revisions.has(args.id)) return 'synced'
               if (args.id === active.id) return 'merge'

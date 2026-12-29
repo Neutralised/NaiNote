@@ -77,6 +77,9 @@ impl Store {
         if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 0 {
             db.execute_batch("BEGIN; ALTER TABLE notes ADD COLUMN assets_indexed INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=1; COMMIT;")?;
         }
+        if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 1 {
+            db.execute_batch("BEGIN; ALTER TABLE asset_refs ADD COLUMN required INTEGER NOT NULL DEFAULT 0; UPDATE notes SET assets_indexed=0; PRAGMA user_version=2; COMMIT;")?;
+        }
         Ok(Self {
             _lock: lock,
             root,
@@ -118,16 +121,13 @@ impl Store {
         self.pending = true;
         self.finish(false, Some(directory))
     }
-    fn index_assets(
-        tx: &Connection,
-        id: &str,
-        keys: impl IntoIterator<Item = String>,
-    ) -> Result<()> {
+    fn index_assets(tx: &Connection, id: &str, assets: &note_client::NoteAssets) -> Result<()> {
         tx.execute("DELETE FROM asset_refs WHERE id=?1", [id])?;
-        let mut link = tx.prepare("INSERT INTO asset_refs VALUES(?1,?2)")?;
+        let mut link = tx.prepare("INSERT INTO asset_refs VALUES(?1,?2,?3)")?;
         let mut register = tx.prepare("INSERT OR IGNORE INTO asset_uploads(hash) VALUES(?1)")?;
-        for key in keys {
-            link.execute(params![id, key])?;
+        for (hash, usage) in assets {
+            let key = hash.to_hex();
+            link.execute(params![id, key, usage.required])?;
             register.execute([key])?;
         }
         Ok(())
@@ -162,13 +162,13 @@ impl Store {
             }
         }
         let tx = self.db.unchecked_transaction()?;
-        Self::index_assets(&tx, id, note.asset_keys())?;
+        Self::index_assets(&tx, id, note.assets())?;
         tx.execute("UPDATE notes SET assets_indexed=1 WHERE id=?1", [id])?;
         tx.commit()?;
         Ok(())
     }
 
-    fn pending_assets(&self, id: &str) -> Result<Vec<String>> {
+    fn ensure_index(&self, id: &str) -> Result<()> {
         if !self
             .db
             .query_row("SELECT assets_indexed FROM notes WHERE id=?1", [id], |r| {
@@ -177,6 +177,55 @@ impl Store {
         {
             self.load(id)?;
         }
+        Ok(())
+    }
+    pub fn required_assets(&self, id: &str) -> Result<Vec<String>> {
+        self.ensure_index(id)?;
+        let mut query = self
+            .db
+            .prepare("SELECT hash FROM asset_refs WHERE id=?1 AND required=1")?;
+        Ok(query
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn required_by(&self, key: &str, active: Option<&str>) -> Result<Option<String>> {
+        Ok(self.db.query_row("SELECT id FROM asset_refs WHERE hash=?1 AND required=1 ORDER BY id=?2 DESC LIMIT 1",params![key,active],|row|row.get(0)).optional()?)
+    }
+    pub fn unregistered_course(&self, id: &str) -> Result<Option<String>> {
+        if let Some(key) = self.entry(id)?.asset
+            && !self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM assets WHERE hash=?1)",
+                [&key],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(Some(key));
+        }
+        Ok(None)
+    }
+    pub fn upload_state(&self, id: &str, key: &str) -> Result<Option<(PathBuf, Option<String>)>> {
+        let row=self.db.query_row("SELECT upload_id FROM asset_refs JOIN asset_uploads USING(hash) WHERE id=?1 AND hash=?2 AND required=1",params![id,key],|r|r.get(0)).optional()?;
+        Ok(row.map(|upload| (self.root.join(key), upload)))
+    }
+    pub fn track_asset(&self, key: &str, confirmed: bool, upload: Option<&str>) -> Result<()> {
+        self.db.execute("UPDATE asset_uploads SET confirmed=?2,upload_id=?3 WHERE hash=?1 AND (confirmed!=?2 OR upload_id IS NOT ?3)",params![key,confirmed,upload])?;
+        Ok(())
+    }
+    pub fn register_pdf(&self, key: &str, size: u64) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO assets VALUES(?1,?2)",
+            params![key, size],
+        )?;
+        Ok(())
+    }
+    pub fn register_download(&self, key: &str, size: u64, pdf: bool) -> Result<()> {
+        if pdf {
+            self.register_pdf(key, size)?;
+        }
+        self.track_asset(key, true, None)
+    }
+    fn pending_assets(&self, id: &str) -> Result<Vec<String>> {
+        self.ensure_index(id)?;
         let mut query = self.db.prepare("SELECT hash FROM asset_refs JOIN asset_uploads USING(hash) WHERE id=?1 AND confirmed=0")?;
         let mut pending = Vec::new();
         for row in query.query_map([id], |r| r.get::<_, String>(0))? {
@@ -435,7 +484,7 @@ impl Store {
             let pending =
                 tx.query_row("SELECT pending FROM notes WHERE id=?1", [id], |r| r.get(0))?;
             Self::insert_body(&tx, entry, update, pending)?;
-            Self::index_assets(&tx, id, assets.keys().map(|hash| hash.to_hex()))?;
+            Self::index_assets(&tx, id, assets)?;
             tx.commit()?;
             Ok(())
         })?;
@@ -474,7 +523,7 @@ impl Store {
             return Err("目录条目已移除".into());
         }
         Self::insert_body(&tx, note.entry(), note.bytes(), false)?;
-        Self::index_assets(&tx, id, note.asset_keys())?;
+        Self::index_assets(&tx, id, note.assets())?;
         tx.execute("INSERT INTO initialized VALUES(?1)", [id])?;
         tx.commit()?;
         Ok(())
@@ -527,7 +576,7 @@ impl Store {
             }
         }
         let tx = self.db.transaction()?;
-        Self::index_assets(&tx, &note.entry().id, keys)?;
+        Self::index_assets(&tx, &note.entry().id, note.assets())?;
         Self::insert_directory(&tx, &note, asset_size, None)?;
         Self::insert_body(&tx, note.entry(), note.bytes(), true)?;
         tx.commit()?;
@@ -644,7 +693,7 @@ impl Store {
         }
         Self::insert_body(&tx, entry, bytes, true)?;
         if entry.position == 0 || session.asset_revision() != self.indexed_revision {
-            Self::index_assets(&tx, &entry.id, session.asset_keys())?;
+            Self::index_assets(&tx, &entry.id, session.assets())?;
         }
         tx.commit()?;
         self.indexed_revision = session.asset_revision();

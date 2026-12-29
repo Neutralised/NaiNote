@@ -87,7 +87,7 @@ internal fun PageManagerPanel(
     }.distinctBy { it.unitId }
     val backgrounds = visibleSections.associate { s ->
         val hash = (s.sheets.first() as Page).source.hash
-        s.unitId to key(s.unitId, hash, chapters.refreshed[s.unitId]) {
+        s.unitId to key(s.unitId, hash, chapters.reader.restoredFiles[hash], chapters.refreshed[s.unitId]) {
             chapterBackground(File(chapters.directory, "$hash.pdf"), hash, s.sheets.count { it is Page })
         }
     }

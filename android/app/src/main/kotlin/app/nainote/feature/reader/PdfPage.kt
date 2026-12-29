@@ -54,7 +54,8 @@ internal suspend fun OpenPdf.renderPage(page: Page, widthPx: Int, retain: Boolea
     val ratio = if (page.extraRotation % 180 == 0) g[0] / g[1] else g[1] / g[0]
     if (ratio !in 0.1f..10f) throw IOException("Unsupported PDF dimensions")
     val box = page.source.viewBox
-    val aligned = abs(g[2] - box.x0) < .01f && abs(g[3] - box.y0) < .01f &&
+    val aligned = userUnit(page.source.pageIndex) == page.source.userUnit &&
+        abs(g[2] - box.x0) < .01f && abs(g[3] - box.y0) < .01f &&
         abs(g[4] - box.x1) < .01f && abs(g[5] - box.y1) < .01f && g[6] == page.source.rotation.toFloat()
     val width = minOf(widthPx, 1800, (1800 * ratio).roundToInt()).coerceAtLeast(1)
     val height = (width / ratio).roundToInt().coerceIn(1, 1800)

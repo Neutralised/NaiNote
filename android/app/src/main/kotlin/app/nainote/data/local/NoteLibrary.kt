@@ -11,6 +11,11 @@ import app.nainote.core.WorkspaceSession
 import app.nainote.core.validNoteTitle
 import app.nainote.core.versionAtMost
 import app.nainote.data.account.AuthorizationRequired
+import app.nainote.data.account.UploadResult
+import app.nainote.data.account.RemoteReplicas
+import app.nainote.data.account.missing
+import app.nainote.data.account.upload
+import app.nainote.data.account.downloadAsset
 import app.nainote.data.account.ReplicaApi
 import app.nainote.data.account.SyncError
 import app.nainote.data.pdf.MAX_PDF_BYTES
@@ -77,13 +82,73 @@ class NoteLibrary private constructor(
         block(db)
     }
 
-    internal suspend fun pendingAssets(id: String): List<String> = access { db ->
+    private fun ensureIndex(db: NoteDatabase, id: String): Journal {
         val journal = db.journal()
         val head = checkNotNull(journal.head(id)) { "本地正文缺失" }
         if (!head.assetsIndexed) {
             LocalNote(db, id, journal.asset(id)).open { error("本地快照缺失") }.close()
         }
-        journal.unconfirmed(id).filter { File(files, it).isFile || File(files, "$it.pdf").isFile }
+        return journal
+    }
+
+    internal suspend fun requiredBy(hash: String, active: String?) = access { it.journal().requiredBy(hash, active) }
+
+    internal suspend fun syncAssets(api: RemoteReplicas, id: String, open: Boolean,
+                                    restored: (String, File) -> Unit): Boolean = access { db ->
+        val journal = ensureIndex(db, id)
+        var complete = true
+        val course = journal.asset(id)
+        for (keys in journal.required(id).chunked(2048)) {
+            val missing = api.missing(keys)
+            for (key in keys) {
+                currentCoroutineContext().ensureActive()
+                val state = journal.transfer(id, key) ?: continue
+                val pdf = File(files, "$key.pdf")
+                val local = if (pdf.isFile) pdf else File(files, key)
+                try {
+                    if (key in missing) {
+                        fun track(session: String?) = journal.trackUpload(AssetUpload(key, false, session))
+                        if (state.confirmed) track(null)
+                        val result = if (local.isFile) api.upload(key, local, state.uploadId,
+                            { journal.transfer(id, key) != null }, ::track) else UploadResult.PENDING
+                        when (result) {
+                            UploadResult.STOPPED -> continue
+                            UploadResult.PENDING -> { complete = false; continue }
+                            UploadResult.READY -> Unit
+                        }
+                    } else if (open && !local.isFile) {
+                        val (temp, isPdf) = api.downloadAsset(files, key)
+                        val target = if (isPdf) pdf else local
+                        val size = temp.length()
+                        val pages = if (isPdf) temp.withPdf { it.count } else 0
+                        val context = currentCoroutineContext()
+                        synchronized(publication) {
+                            context.ensureActive()
+                            if (isPdf) journal.completeAsset(key, size, pages)
+                            if (target.exists()) temp.delete()
+                            else Files.move(temp.toPath(), target.toPath(), ATOMIC_MOVE)
+                        }
+                        withContext(Dispatchers.Main) { restored(key, target) }
+                    }
+                    // A shared layout may already exist when a course referencing it arrives.
+                    if (open && local == pdf && course?.hash == key && course.length == 0L) {
+                        check(pdf.matchesPdfHash(key))
+                        journal.completeAsset(key, pdf.length(), pdf.withPdf { it.count })
+                        withContext(Dispatchers.Main) { restored(key, pdf) }
+                    }
+                    if (!state.confirmed || key in missing) journal.trackUpload(AssetUpload(key, true))
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    if (e is AuthorizationRequired) throw e
+                    complete = false
+                }
+            }
+        }
+        complete
+    }
+
+    internal suspend fun pendingAssets(id: String): List<String> = access { db ->
+        ensureIndex(db, id).unconfirmed(id).filter { File(files, it).isFile || File(files, "$it.pdf").isFile }
     }
 
     // Load, edit and checkpoint under the same database transaction. A failed write
@@ -139,6 +204,7 @@ class NoteLibrary private constructor(
         targets: Set<String>? = null,
         current: String? = null,
         currentSynced: (Boolean) -> Unit = {},
+        assets: (String, Boolean) -> Unit = { _, _ -> },
         refreshed: suspend () -> Unit = {},
     ) = access { db ->
         val journal = db.journal()
@@ -185,7 +251,10 @@ class NoteLibrary private constructor(
                 val update = db.exchange(id, api)
                 currentCoroutineContext().ensureActive()
                 val complete = update == null || db.receive(id, update, receiveOpen)
-                if (id == current) withContext(Dispatchers.Main) { currentSynced(complete) }
+                withContext(Dispatchers.Main) {
+                    if (id == current) currentSynced(complete)
+                    if (complete) assets(id, update != null)
+                }
                 if (update != null && complete) withContext(Dispatchers.Main) { refreshed() }
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()

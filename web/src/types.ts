@@ -87,6 +87,7 @@ export type EraseBatch = {
 type Paper = {
   id: string
   rotation: number
+  source?: Source
   pdf: number | null
   height: number
 }
@@ -170,8 +171,10 @@ export type CopyResult = { copied: number; error?: string }
 export interface Client {
   sync(): Promise<string[]>
   syncNote(id: string): Promise<'synced' | 'updated' | 'deferred'>
-  listen(signal: AbortSignal, reconnecting: boolean, notify: (id?: string) => void): Promise<void>
+  listen(signal: AbortSignal, reconnecting: boolean, notify: (id?: string, asset?: string) => void): Promise<void>
   localNotes(): Promise<Entry[]>
+  requiredBy(hash: string, active?: string): Promise<string | undefined>
+  syncAssets(id: string, download: boolean): Promise<boolean>
   pendingAssets(id: string): Promise<string[]>
   copyLocal(ids: string[]): Promise<CopyResult>
   storeLayout(pdf: ArrayBuffer): Promise<string>
@@ -196,7 +199,7 @@ export interface Client {
 export type Events = {
   syncDirectory: () => void
   sync: () => void
-  changed: (id?: string) => void
+  changed: (id?: string, references?: boolean) => void
   merge: (id: string, commit: () => Promise<View | undefined>) => Promise<boolean>
   refresh: () => void
   restored: (hash: string) => void

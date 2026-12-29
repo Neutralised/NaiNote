@@ -11,6 +11,8 @@ import app.nainote.core.versionAtMost
 import app.nainote.core.versionsEqual
 import app.nainote.core.decodeVersionJson
 import app.nainote.data.account.AccountApi
+import app.nainote.data.account.upload
+import app.nainote.data.account.UploadResult
 import app.nainote.data.account.ReplicaApi
 import app.nainote.data.account.SyncError
 import app.nainote.data.core.ReaderSession
@@ -531,6 +533,58 @@ class WorkspaceSyncTest {
         } finally {
             context.deleteDatabase(a)
             context.deleteDatabase(b)
+        }
+    }
+
+    @Test fun realOriginalTransfer() = runBlocking {
+        val origin = InstrumentationRegistry.getArguments().getString("syncOrigin")
+        assumeTrue(origin != null)
+        val source = UUID.randomUUID()
+        val target = UUID.randomUUID()
+        val pdf = File.createTempFile("asset", ".pdf", context.cacheDir)
+        try {
+            context.assets.open("reader.pdf").use { input -> pdf.outputStream().use { input.copyTo(it) } }
+            AccountApi(checkNotNull(origin)).use { api ->
+                val grant = api.login("${UUID.randomUUID()}@example.org", "test password", true).grant
+                val remote = api.replicas(grant) { _, _ -> null } as app.nainote.data.account.RemoteReplicas
+                val id = NoteLibrary(context, source).use { creator ->
+                    val id = creator.importPdf(Uri.fromFile(pdf)).docId
+                    creator.synchronize(remote)
+                    val key = creator.pendingAssets(id).single()
+                    var session: String? = null
+                    assertEquals(UploadResult.STOPPED, remote.upload(key, pdf, null, { false }) { session = it })
+                    assertNotNull(session)
+                    assertEquals(id, creator.requiredBy(key, null))
+                    assertEquals(listOf(key), creator.pendingAssets(id))
+                    kotlinx.coroutines.withTimeout(20000) {
+                        while (!creator.syncAssets(remote, id, false) { _, _ -> fail() }) kotlinx.coroutines.delay(350)
+                    }
+                    assertTrue(creator.pendingAssets(id).isEmpty())
+                    id
+                }
+                NoteLibrary(context, target).use { reader ->
+                    reader.synchronize(remote)
+                    reader.ensureCached(id, remote)
+                    assertTrue(reader.syncAssets(remote, id, false) { _, _ -> fail() })
+                    val hash = pdf.inputStream().use { app.nainote.data.pdf.fingerprint(it) }
+                    val temp = File(context.filesDir, "accounts/$target/$hash.${pdf.length()}.part")
+                    temp.writeBytes(pdf.readBytes().copyOf(300))
+                    assertTrue(reader.syncAssets(remote, id, true) { key, _ -> assertEquals(hash, key) })
+                    assertFalse(temp.exists())
+                    assertEquals(pdf.length(), reader.verifyPdf(id).length())
+                    NoteDatabase.acquire(context, "account-$target.db", File(context.filesDir, "accounts/$target")).use {
+                        it.db.openHelper.writableDatabase.execSQL("UPDATE assets SET length=0, pageCount=0")
+                    }
+                    assertTrue(reader.syncAssets(remote, id, true) { key, _ -> assertEquals(hash, key) })
+                    assertEquals(pdf.length(), reader.verifyPdf(id).length())
+                }
+            }
+        } finally {
+            pdf.delete()
+            for (user in listOf(source, target)) {
+                context.deleteDatabase("account-$user.db")
+                File(context.filesDir, "accounts/$user").deleteRecursively()
+            }
         }
     }
 

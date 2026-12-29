@@ -450,6 +450,7 @@ test('an annotated layout remains writable without its PDF and the image referen
   const b = await browser.newPage()
   const email = `${randomUUID()}@example.org`
   await login(a, email, true)
+  await a.route('**/api/v1/uploads', (route) => route.abort())
   await blank(a, '保留批注')
   await a.getByText('＋ 页后批注').click()
   await a.getByLabel('即时编辑正文').focus()
@@ -460,7 +461,7 @@ test('an annotated layout remains writable without its PDF and the image referen
   const sheet = (page: Page) => page.locator('.fixed-page').first()
   await sheet(a).getByLabel('手写画布').click()
   await expect(sheet(a).getByLabel('已保存笔迹')).toBeVisible()
-  await expect(a.getByText('云端已同步')).toBeVisible()
+  await expect(a.getByText('正文已同步，附件待同步')).toBeVisible()
   await login(b, email)
   const uploaded: string[] = []
   b.on('request', (r) => {
@@ -762,4 +763,107 @@ test('moving a folder does not poll cached bodies or lose a queued edit', async 
   await saved
   await expect(page.getByText('云端已同步', { exact: true })).toBeVisible()
   expect(new Set(versions).size).toBe(1)
+})
+
+test('originals resume after lost acknowledgement and refresh a cached body without reopening', async ({
+  page: a,
+  browser,
+}) => {
+  test.setTimeout(60000)
+  const b = await browser.newPage()
+  const email = `${randomUUID()}@example.org`
+  await login(a, email, true)
+  await a.route('**/uploads/*/complete', (route) => route.abort())
+  let puts = 0
+  const saved = Promise.withResolvers<void>()
+  await a.route('**/uploads/*/parts/*', async (route) => {
+    puts++
+    const response = await route.fetch()
+    expect(response.status()).toBe(204)
+    await route.abort()
+    saved.resolve()
+  })
+  await a.locator('input[type=file]').setInputFiles(resolve('../docs/assets/pdf_reference.pdf'))
+  await saved.promise
+  await login(b, email)
+  let requests = 0
+  b.on('request', (r) => {
+    if (r.url().includes('/api/v1/assets/') && r.method() === 'GET') requests++
+  })
+  await nav(b, 'pdf_reference').click()
+  await expect(b.locator('.pager')).toContainText('1 / 2')
+  await expect(b.getByText('正文已同步，附件待同步')).toBeVisible()
+  expect(requests).toBe(0)
+  const headers: string[] = []
+  await b.route('http://127.0.0.1:9000/**', async (route) => {
+    const req = route.request()
+    expect(req.headers().authorization).toBeUndefined()
+    headers.push(req.headers().range ?? '')
+    if (headers.length === 1)
+      return route.fulfill({ status: 403, headers: { 'Access-Control-Allow-Origin': '*' } })
+    if (headers.length === 2) {
+      const data = await (await route.fetch()).body()
+      return route.fulfill({
+        status: 200,
+        body: data.subarray(0, 1111),
+        headers: { 'Access-Control-Allow-Origin': '*' },
+      })
+    }
+    await route.continue()
+  })
+  await a.unroute('**/uploads/*/complete')
+  await a.reload()
+  await expect.poll(() => headers.length, { timeout: 20000 }).toBeGreaterThanOrEqual(2)
+  await b.reload()
+  await nav(b, 'pdf_reference').click()
+  await expect.poll(() => headers, { timeout: 18000 }).toContain('bytes=1111-')
+  await expect(b.getByText('云端已同步', { exact: true })).toBeVisible({ timeout: 15000 })
+  await expect(b.getByTitle('PDF 原件')).not.toHaveClass(/missing/)
+  expect(puts).toBe(1)
+  await b.context().setOffline(true)
+  await b.reload()
+  await nav(b, 'pdf_reference').click()
+  await expect(b.locator('.pager')).toContainText('1 / 2')
+  await expect(b.getByTitle('PDF 原件')).not.toHaveClass(/missing/)
+  await b.close()
+})
+
+test('a quota refusal leaves Markdown and its layout usable, then fills in the missing image', async ({
+  page: a,
+  browser,
+}) => {
+  test.setTimeout(60000)
+  const email = `${randomUUID()}@example.org`
+  await login(a, email, true)
+  let refused = false
+  await a.route('**/api/v1/uploads', (route) => {
+    if (route.request().postDataJSON().mediaType === 'image/png') {
+      refused = true
+      return route.fulfill({ status: 413, json: { code: 'QUOTA_EXCEEDED' } })
+    }
+    return route.continue()
+  })
+  await blank(a, '图文同步')
+  await a.getByText('＋ 页后批注').click()
+  await a.getByLabel('即时编辑正文').focus()
+  await a.keyboard.insertText('附图')
+  await a.getByLabel('图片原件').setInputFiles(resolve('../tests/fixtures/media/sample_64x48.png'))
+  await expect(a.locator('.chapters figure img')).toBeVisible()
+  const complete = a.waitForResponse('**/uploads/*/complete')
+  await a.getByText('完成编辑').click()
+  expect((await complete).ok()).toBeTruthy()
+  expect(refused).toBeTruthy()
+  const b = await browser.newPage()
+  await login(b, email)
+  await nav(b, '图文同步').click()
+  await b.getByTitle('下一页').click()
+  await expect(b.locator('.fixed-page canvas').first()).toBeVisible({ timeout: 18000 })
+  await expect(b.getByText('底图暂缺，仍可手写')).toHaveCount(0)
+  await b.getByText('编辑 Markdown', { exact: true }).click()
+  await expect(b.getByText('图片原件不可用')).toBeVisible()
+  await a.unroute('**/api/v1/uploads')
+  await refresh(a)
+  await expect(b.locator('.chapters figure img')).toBeVisible({ timeout: 20000 })
+  await expect(b.getByText('图片原件不可用')).toHaveCount(0)
+  await b.close()
 })

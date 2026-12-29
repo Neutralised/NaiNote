@@ -20,6 +20,11 @@ const picker = ref<HTMLInputElement>()
 const failure = ref('')
 const restoring = ref(false)
 const revision = ref(0)
+function assetRestored(event: Event) {
+  if (!url.value && (event as CustomEvent).detail === props.block.style.source?.hash) revision.value++
+}
+window.addEventListener('asset-restored', assetRestored)
+onUnmounted(() => window.removeEventListener('asset-restored', assetRestored))
 async function restore(file?: File) {
   const hash = props.block.style.source?.hash
   if (!hash || restoring.value || !props.writable || (!file && !props.pickImage)) return
@@ -60,6 +65,15 @@ watch(
   },
   { immediate: true },
 )
+function checkSize(event: Event) {
+  const img = event.target as HTMLImageElement
+  const source = props.block.style.source
+  if (source && (source.width !== img.naturalWidth || source.height !== img.naturalHeight)) {
+    URL.revokeObjectURL(url.value)
+    url.value = ''
+    missing.value = true
+  }
+}
 function paint() {
   const el = canvas.value
   if (!el) return
@@ -124,6 +138,7 @@ onUnmounted(() => end(false))
         :src="url"
         :alt="block.text"
         :style="{ width: block.style.widthRatio! * 100 + '%' }"
+        @load="checkSize"
         @error="missing = true"
       />
       <div v-if="missing">

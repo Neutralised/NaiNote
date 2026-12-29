@@ -25,10 +25,10 @@ internal class SyncError(message: String) : Exception(message)
 internal class AuthorizationRequired : Exception("无法续期，请检查网络和登录状态")
 
 internal class RemoteReplicas(
-    private val http: HttpClient, private val origin: String, private var grant: Grant,
+    internal val http: HttpClient, private val origin: String, private var grant: Grant,
     private val rejected: suspend (Grant, Boolean) -> Grant?,
 ) : ReplicaApi {
-    private suspend fun request(path: String, configure: HttpRequestBuilder.() -> Unit = {}): HttpResponse {
+    internal suspend fun request(path: String, configure: HttpRequestBuilder.() -> Unit = {}): HttpResponse {
         repeat(2) { attempt ->
             val sent = grant
             val response = http.request("$origin/api/v1/$path") {
@@ -41,7 +41,7 @@ internal class RemoteReplicas(
         throw AuthorizationRequired()
     }
 
-    private fun digest(bytes: ByteArray): String {
+    internal fun digest(bytes: ByteArray): String {
         val sha = MessageDigest.getInstance("SHA-256").digest(bytes)
         return "sha-256=:${Base64.getEncoder().encodeToString(sha)}:"
     }

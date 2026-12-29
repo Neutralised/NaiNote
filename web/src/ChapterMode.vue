@@ -90,6 +90,11 @@ watch(
     }
   },
 )
+function assetRestored(event: Event) {
+  if (!pdf.value && (event as CustomEvent).detail === props.chapter.layout?.hash) revision.value++
+}
+window.addEventListener('asset-restored', assetRestored)
+onBeforeUnmount(() => window.removeEventListener('asset-restored', assetRestored))
 async function regenerate() {
   if ((await props.session.generate(props.chapter.id)) && missing.value) revision.value++
 }

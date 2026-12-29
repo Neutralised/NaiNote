@@ -3,10 +3,13 @@ mod directory;
 pub use directory::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-pub use shared_core::ContentDigest;
 use shared_core::{
     Canvas, Eraser, InkPoint, InkUpdate, NoteDoc, Page, PageKind, PdfSource, Pen, Points, Rotation,
     Stroke, Uuid, WriterState, parse_id,
+};
+pub use shared_core::{
+    ContentDigest, MediaType, NoteAssets,
+    transfer::{UploadPlan, original_media},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
@@ -43,7 +46,7 @@ impl Entry {
         Ok(shared_core::WireVersion::from_vv(&version)?.to_json_string()?)
     }
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Source {
     bounds: [f64; 4],
     unit: f64,
@@ -157,6 +160,8 @@ struct Sheet {
     id: String,
     height: f64,
     pdf: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<Source>,
     rotation: u16,
     // Absent on a layout edit when the client already has this page's ink.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -182,6 +187,14 @@ impl Sheet {
             height: page.kind.height(),
             rotation: page.extra_rotation as u16,
             pdf: pdf_index(page),
+            source: match &page.kind {
+                PageKind::Pdf(src) => Some(Source {
+                    bounds: src.view_box(),
+                    unit: src.user_unit(),
+                    rotation: src.rotation as i64,
+                }),
+                _ => None,
+            },
             ink,
         }
     }
@@ -525,6 +538,7 @@ impl Session {
                         id: id.to_string(),
                         height,
                         pdf: None,
+                        source: None,
                         rotation: 0,
                         ink: Some(vec![]),
                     },
@@ -603,6 +617,9 @@ impl Session {
     }
     pub fn asset_revision(&self) -> u64 {
         self.doc.asset_revision()
+    }
+    pub fn assets(&self) -> &NoteAssets {
+        self.doc.replica().assets()
     }
     pub fn asset_keys(&self) -> Vec<String> {
         self.doc
@@ -731,6 +748,36 @@ mod browser {
     use super::*;
     use wasm_bindgen::prelude::*;
     #[wasm_bindgen]
+    pub struct FileDigest(Sha256);
+    #[wasm_bindgen]
+    impl FileDigest {
+        #[wasm_bindgen(constructor)]
+        pub fn start() -> Self {
+            Self(Sha256::new())
+        }
+        pub fn update(&mut self, chunk: &[u8]) {
+            self.0.update(chunk);
+        }
+        pub fn finish(&self) -> String {
+            format!("{:x}", self.0.clone().finalize())
+        }
+    }
+    #[wasm_bindgen]
+    pub fn asset_media(prefix: &[u8], size: u32) -> std::result::Result<String, String> {
+        original_media(prefix, size.into())
+            .map(|m| m.to_string())
+            .map_err(|e| e.to_string())
+    }
+    #[wasm_bindgen]
+    pub fn upload_plan(
+        body: &str,
+        hash: &str,
+        size: u32,
+        media: &str,
+    ) -> std::result::Result<String, String> {
+        UploadPlan::json(body, hash, size.into(), media).map_err(|e| e.to_string())
+    }
+    #[wasm_bindgen]
     pub fn inspect_image(bytes: &[u8]) -> std::result::Result<String, String> {
         let source = ImageSource::inspect(bytes).map_err(|e| e.to_string())?;
         serde_json::to_string(&source).map_err(|e| e.to_string())
@@ -809,6 +856,13 @@ mod browser {
         }
         pub fn reference_revision(&self) -> u64 {
             self.asset_revision()
+        }
+        pub fn required_assets(&self) -> Vec<String> {
+            self.assets()
+                .iter()
+                .filter(|(_, usage)| usage.required)
+                .map(|(k, _)| k.to_hex())
+                .collect()
         }
         pub fn referenced_assets(&self) -> Vec<String> {
             self.asset_keys()

@@ -340,6 +340,7 @@ function recoverPdf(id: string, file?: File, mode: 'check' | 'recover' = file ||
 }
 let restoredAsset: string | undefined
 function restored(hash: string) {
+  window.dispatchEvent(new CustomEvent('asset-restored', {detail:hash}))
   if (current.value?.entry.asset !== hash) return
   if (frozen.value) {
     restoredAsset = hash
@@ -1391,6 +1392,7 @@ onUnmounted(() => {
                       :height="p.height"
                       :rotation="p.rotation"
                       :pdf-index="p.pdf"
+                      :source="p.source"
                       :ink="p.ink"
                       :pdf="unit.chapter ? undefined : pdf"
                       :key="chapters.state.refreshed.get(unit.id)"
@@ -1471,6 +1473,7 @@ onUnmounted(() => {
                       :height="d.height"
                       :rotation="d.rotation"
                       :pdf-index="d.pdf"
+                      :source="d.source"
                       :deleted="d"
                       :load-deleted="client.deletedInk"
                       :pdf="pdf"

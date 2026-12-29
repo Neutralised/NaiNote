@@ -33,8 +33,11 @@ internal suspend fun <T> File.withPdf(block: suspend (OpenPdf) -> T): T = withCo
     ParcelFileDescriptor.open(this@withPdf, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
         val length = fd.statSize
         if (length !in 1L..MAX_PDF_BYTES) throw IOException("Unsupported PDF size")
-        val pdf = engine.withLock { OpenPdf(Pdfium.open(fd.fd, length.toInt())) }
+        val units = try { app.nainote.core.pdfUnits("/proc/self/fd/${fd.fd}") }
+            catch (e: app.nainote.core.CoreException) { throw IOException("无法读取 PDF 页树", e) }
+        val pdf = engine.withLock { OpenPdf(Pdfium.open(fd.fd, length.toInt()), units) }
         try {
+            if (pdf.count != units.size) throw IOException("PDF 页数不符")
             block(pdf)
         } finally {
             withContext(NonCancellable) { pdf.close() }
@@ -42,7 +45,8 @@ internal suspend fun <T> File.withPdf(block: suspend (OpenPdf) -> T): T = withCo
     }
 }
 
-internal class OpenPdf(private val handle: Long) {
+internal class OpenPdf(private val handle: Long, private val units: List<Double>) {
+    fun userUnit(index: Int) = units[index].toFloat()
     val count = Pdfium.count(handle)
     private var closed = false
     private val warnings = mutableSetOf<Int>()
@@ -93,6 +97,6 @@ internal class OpenPdf(private val handle: Long) {
     }
 
     suspend fun source(hash: String, index: Int): PdfSource = read(index) { _, g ->
-        PdfSource(hash, index, ViewBox(g[2], g[3], g[4], g[5]), g[6].toInt())
+        PdfSource(hash, index, ViewBox(g[2], g[3], g[4], g[5]), g[6].toInt(), userUnit(index))
     }
 }

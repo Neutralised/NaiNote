@@ -373,3 +373,87 @@ fn table_anchor_accounts_for_delimiters_before_the_first_cell() {
         "{md}"
     );
 }
+
+fn anchored(src: &str, line: usize) -> String {
+    use shared_core::markdown::Edit;
+    let mut note = NoteDoc::from_markdown(src.into()).unwrap();
+    let section = note.replica().markdown().unwrap().remove(0);
+    let id = section.blocks[line].id.unwrap();
+    note.edit_markdown(
+        &WireVersion::from_vv(&note.version()).unwrap(),
+        Edit::Insert {
+            after: Some(section.id),
+            text: format!("[go](#block:{id})"),
+        },
+    )
+    .unwrap();
+    let md = offline(&note).0;
+    md.split("[go](")
+        .next()
+        .unwrap()
+        .replace(&format!(r#"<a id="block:{id}"></a>"#), "@")
+}
+
+#[test]
+fn anchors_follow_structural_prefixes_without_splitting_escapes() {
+    for (src, expected) in [
+        ("> - 事项", "> - @事项"),
+        ("- [X] **事项**", "- [X] @**事项**"),
+        ("* [x] 事项", "- [x] @事项"),
+        ("1) 事项", "1) @事项"),
+        ("  # 标题", "  # @标题"),
+        (r"\# 标题", r"@\# 标题"),
+    ] {
+        assert_eq!(anchored(src, 0).trim_end(), expected, "{src}");
+    }
+    assert!(anchored("|a|b|\n|---|---|\n|\u{301}x|y|", 2).contains("|@\u{301}x|y|"));
+}
+
+#[test]
+fn continuation_anchors_stay_outside_markdown_syntax() {
+    for src in [
+        "[![跨行\n图注](a.png)](https://example.org)",
+        "![`abc\nxyz`](a.png)",
+    ] {
+        assert_eq!(anchored(src, 1).trim_end(), format!("@{src}"));
+    }
+    for inline in [
+        "`abc\nxyz`",
+        "<span\nclass=\"x\">",
+        "[link](https://example.org\n  \"title\")",
+        "![alt\ntext](https://example.org/img)",
+    ] {
+        let src = format!("first {inline} end");
+        assert_eq!(anchored(&src, 1).trim_end(), format!("first @{inline} end"));
+    }
+    for (src, line) in [
+        ("[d]:\n  https://example.org\n  \"title\"", 2),
+        ("    abc\n    xyz", 1),
+        ("<div>\ninside\n</div>", 1),
+    ] {
+        assert_eq!(anchored(src, line).trim_end(), format!("@\n\n{src}"));
+    }
+}
+
+#[test]
+fn targeted_empty_paragraph_preserves_table_separator() {
+    let note = NoteDoc::from_markdown("|a|b|\n|---|---|\n\n正文".into()).unwrap();
+    let section = note.replica().markdown().unwrap().remove(0);
+    let mut source = shared_core::markdown::ExportSource::default();
+    let mut out = String::new();
+    for (line, block) in section.blocks.iter().enumerate() {
+        source
+            .push(
+                &mut out,
+                block,
+                if line == 2 {
+                    "<a id=\"empty\"></a>"
+                } else {
+                    ""
+                },
+            )
+            .unwrap();
+    }
+    source.flush(&mut out);
+    assert_eq!(out, "|a|b|\n|---|---|\n\n<a id=\"empty\"></a>\n\n\n正文\n");
+}

@@ -167,6 +167,7 @@ impl<W: Write + Seek> Archive<W> {
                 ExportUnit::Markdown { section, sheets } => {
                     let mut blocks = vec![];
                     let mut previous = None;
+                    let mut source = shared_core::markdown::ExportSource::default();
                     let mut blocks_iter = section.blocks.into_iter().peekable();
                     while let Some(b) = blocks_iter.next() {
                         check()?;
@@ -211,12 +212,13 @@ impl<W: Write + Seek> Archive<W> {
                             }
                             _ => None,
                         };
-                        text::write(&mut self.index, &b, &anchor, path.as_deref())?;
+                        text::write(&mut source, &mut self.index, &b, &anchor, path.as_deref())?;
                         if let Some(path) = path {
                             row["path"] = json!(path);
                         }
                         blocks.push(row);
                     }
+                    source.flush(&mut self.index);
                     self.index.push('\n');
                     let mut ink = vec![];
                     for (n, page) in sheets.into_iter().enumerate() {

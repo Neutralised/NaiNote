@@ -32,12 +32,14 @@ pub(super) fn image(alt: &str, path: &str) -> String {
     format!("{out}]({path})")
 }
 pub(super) fn write(
+    source: &mut shared_core::markdown::ExportSource,
     out: &mut String,
     b: &Block,
     anchor: &str,
     asset: Option<&str>,
 ) -> super::Result<()> {
     if let Some(path) = asset {
+        source.flush(out);
         if !out.is_empty() && !out.ends_with("\n\n") {
             out.push('\n');
         }
@@ -50,7 +52,7 @@ pub(super) fn write(
         out.push_str(&image(alt, path));
         out.push_str("\n\n");
     } else {
-        b.write_export_source(out, anchor).map_err(super::error)?;
+        source.push(out, b, anchor).map_err(super::error)?;
     }
     Ok(())
 }

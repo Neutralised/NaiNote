@@ -744,22 +744,44 @@ impl Block {
         tokens
     }
     pub fn markdown_source(&self) -> Option<String> {
+        Some(self.source_with_offset(None)?.0)
+    }
+    // A table cell boundary is a UTF-16 syntax offset, not a cursor position.
+    pub(super) fn source_with_offset(
+        &self,
+        cell: Option<usize>,
+    ) -> Option<(String, Option<usize>)> {
         if matches!(self.kind.as_str(), "inkBlock" | "imageBlock") {
             return None;
         }
         let mut out = String::new();
         let mut chars = self.text.chars();
         let mut pos = 0;
-        for (at, delimiter) in &self.delimiters {
-            while pos < *at {
+        let mut offset = None;
+        let mut advance = |target: usize, out: &mut String| -> Option<()> {
+            while pos < target {
+                if cell == Some(pos) {
+                    offset.get_or_insert(out.len());
+                }
                 let ch = chars.next()?;
                 out.push(ch);
                 pos += ch.len_utf16();
             }
+            if cell == Some(pos) {
+                offset.get_or_insert(out.len());
+            }
+            Some(())
+        };
+        for (at, delimiter) in &self.delimiters {
+            advance(*at, &mut out)?;
             out.push_str(delimiter);
         }
+        if let Some(cell) = cell {
+            advance(cell, &mut out)?;
+            offset?;
+        }
         out.extend(chars);
-        Some(out)
+        Some((out, offset))
     }
 }
 

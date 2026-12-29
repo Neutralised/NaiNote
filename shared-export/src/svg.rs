@@ -79,13 +79,7 @@ fn paint(out: &mut impl Write, cmd: Command<'_>, height: f64) -> io::Result<()> 
                 return Ok(());
             }
             let half = s / 2.;
-            // Include the full first stroke without exposing the preceding tile.
-            let radius = if pattern == Pattern::Dotted {
-                DOT_RADIUS
-            } else {
-                RULE_WIDTH / 2.
-            };
-            let top = (y - radius).max(0.);
+            let top = drawing::tile_top(pattern, y);
             write!(
                 out,
                 r#"<defs><pattern id="paper" patternUnits="userSpaceOnUse" x="{}" y="{}" width="{s}" height="{s}">"#,

@@ -264,3 +264,26 @@ fn internal_references_preserve_visible_links_and_drop_missing_targets() {
     );
     assert!(Parser::new(&md).any(|ev|matches!(ev,Event::Start(Tag::Link{dest_url,..}) if *dest_url==format!("#unit-{target}"))),"{md}");
 }
+
+#[test]
+fn anchored_setext_keeps_inline_delimiters() {
+    use shared_core::markdown::Edit;
+    for src in ["中文**标题**\n===", "`code`\n==="] {
+        let mut note = NoteDoc::from_markdown(src.into()).unwrap();
+        let section = note.replica().markdown().unwrap().remove(0);
+        let id = section.blocks[0].id.unwrap();
+        note.edit_markdown(
+            &WireVersion::from_vv(&note.version()).unwrap(),
+            Edit::Insert {
+                after: Some(section.id),
+                text: format!("[标题](#block:{id})"),
+            },
+        )
+        .unwrap();
+        let (md, _) = offline(&note);
+        assert!(
+            md.starts_with(&format!("<a id=\"block-{id}\"></a>{src}")),
+            "{md}"
+        );
+    }
+}

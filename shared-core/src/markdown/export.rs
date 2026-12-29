@@ -84,7 +84,7 @@ impl Block {
                 }
                 src.push(ch);
             })
-            .ok_or(Error::Invalid("invalid source offsets"))?;
+            .ok_or(Error::Invalid("source offsets"))?;
         if let Some(mask) = &mut masked {
             mask.push_str(&source[mask.len()..]);
         }
@@ -110,7 +110,11 @@ impl Block {
                     super::source::byte_offset(&self.text, cell as usize)?
                 } else if self.style["type"] == "listItem"
                     || self.style["quoteDepth"].as_u64().unwrap_or_default() > 0
-                    || self.style["type"] == "heading"
+                    || (self.style["type"] == "heading"
+                        && self
+                            .delimiters
+                            .first()
+                            .is_some_and(|(at, token)| *at == 0 && token.starts_with('#')))
                 {
                     self.delimiters
                         .first()
@@ -119,7 +123,7 @@ impl Block {
                     0
                 };
                 if !source.is_char_boundary(at) {
-                    return Err(Error::Invalid("invalid anchor offset"));
+                    return Err(Error::Invalid("anchor offset"));
                 }
                 source.insert_str(at, anchor);
             }

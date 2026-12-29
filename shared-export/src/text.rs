@@ -99,7 +99,8 @@ impl Links {
                 .markdown_source()
                 .ok_or_else(|| super::error("invalid source offsets"))?;
             if b.kind == "textBlock" && (b.text.contains('<') || b.text.contains("]:")) {
-                self.literal_markup(out, &source);
+                let masked = mask_math(&mut b);
+                self.literal_markup(out, &source, masked.as_deref().unwrap_or(&source));
             } else {
                 out.push_str(&source);
             }
@@ -110,8 +111,8 @@ impl Links {
 
     // Keep author text that would become raw HTML inert. Markdown autolinks,
     // code spans and the supported underline/break syntax keep their source.
-    fn literal_markup(&self, out: &mut String, source: &str) {
-        let parser = Parser::new(source);
+    fn literal_markup(&self, out: &mut String, source: &str, masked: &str) {
+        let parser = Parser::new(masked);
         if let Some((_, def)) = parser.reference_definitions().iter().next()
             && (def.dest.starts_with("#unit:") || def.dest.starts_with("#block:"))
             && let Some((label, tail)) = source.split_once("]:")
@@ -147,4 +148,29 @@ impl Links {
         }
         out.push_str(&source[last..]);
     }
+}
+
+// Parse HTML against a copy with formula punctuation hidden. Replacing only
+// ASCII keeps both UTF-16 delimiter offsets and parser byte ranges unchanged.
+fn mask_math(block: &mut Block) -> Option<String> {
+    let mut math = block
+        .spans
+        .iter()
+        .filter(|s| s.attrs["math"] == true)
+        .peekable();
+    math.peek()?;
+    let mut pos = 0;
+    block.text = block
+        .text
+        .chars()
+        .map(|c| {
+            while math.peek().is_some_and(|s| s.end <= pos) {
+                math.next();
+            }
+            let hide = c.is_ascii_punctuation() && math.peek().is_some_and(|s| s.start <= pos);
+            pos += c.len_utf16();
+            if hide { 'x' } else { c }
+        })
+        .collect();
+    block.markdown_source()
 }

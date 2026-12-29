@@ -141,3 +141,17 @@ fn cancellation_stops_between_canvases() {
     assert!(matches!(result, Err(shared_export::Error::Cancelled)));
     assert_eq!(checks.get(), 2);
 }
+#[test]
+fn inline_math_is_not_html() {
+    let note = NoteDoc::from_markdown(r"$<x>$ 和 \(f<T>(x)\) <script>bad</script>".into()).unwrap();
+    assert_eq!(
+        offline(&note).0,
+        "$<x>$ 和 \\(f<T>(x)\\) &lt;script&gt;bad&lt;/script&gt;\n\n"
+    );
+}
+#[test]
+fn styles_starting_together_close_inside_out() {
+    let source = "***a** b*\n*[a](https://example.org) b*\n***a* b**";
+    let note = NoteDoc::from_markdown(source.into()).unwrap();
+    assert_eq!(offline(&note).0, format!("{source}\n\n"));
+}

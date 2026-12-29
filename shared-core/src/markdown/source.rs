@@ -632,7 +632,9 @@ impl Block {
         let mut chars = self.text.chars();
         let mut cursor = 0;
         let mut last = 0;
-        for span in &self.spans {
+        // Cache run ends so nested marks never rescan a long outer run.
+        let mut ends = [0usize; 5];
+        for (index, span) in self.spans.iter().enumerate() {
             let a = &span.attrs;
             let paren = matches!(span.syntax.as_deref(), Some("paren" | "adjacentParen"));
             let mut fence = 1;
@@ -697,6 +699,31 @@ impl Block {
             } else {
                 0
             };
+            // At a shared start the longest run is the outermost. Stable
+            // ordering preserves canonical delimiters for identical ranges.
+            if wanted.len() > common + 1 {
+                wanted[common..].sort_by_key(|(tag, _)| {
+                    let (slot, key) = match tag.as_str() {
+                        "[" => (0, "link"),
+                        "**" => (1, "bold"),
+                        "*" => (2, "italic"),
+                        "~~" => (3, "strikethrough"),
+                        "==" => (4, "highlight"),
+                        _ => return std::cmp::Reverse(span.end),
+                    };
+                    let end = &mut ends[slot];
+                    if *end < span.end {
+                        *end = span.end;
+                        for next in &self.spans[index + 1..] {
+                            if next.start != *end || next.attrs[key] != a[key] {
+                                break;
+                            }
+                            *end = next.end;
+                        }
+                    }
+                    std::cmp::Reverse(*end)
+                });
+            }
             for (_, close) in active[common..].iter().rev() {
                 push(last, close);
             }

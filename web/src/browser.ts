@@ -5,7 +5,7 @@ import {
   type IDBPTransaction,
   type IDBPDatabase,
 } from 'idb'
-import { syncAssets, hash } from './assets'
+import { clearAssets, syncAssets, hash } from './assets'
 import { MAX_PDF_BYTES } from './pdf'
 import init, {
   inspect_image,
@@ -230,7 +230,19 @@ export async function connect(account: Account, events: Events): Promise<Client>
   async function withCommit<T>(key: string, work: () => Promise<T>) {
     return await navigator.locks.request(name + ':commit:' + key, { signal }, work)
   }
-  function lock(key: string) {
+  // Keep the read lease when another tab takes over editing.
+  let endReading: (() => void) | undefined
+  async function lock(key: string) {
+    if (!endReading && account.profile) {
+      const acquired = Promise.withResolvers<void>()
+      void navigator.locks.request(`${name}:reading:${key}`, { mode: 'shared', signal }, () => {
+        const hold = Promise.withResolvers<void>()
+        endReading = hold.resolve
+        acquired.resolve()
+        return hold.promise
+      }).catch(acquired.reject)
+      await acquired.promise
+    }
     return withCommit(key, () => {
       const acquired = Promise.withResolvers<void>()
       void navigator.locks
@@ -254,6 +266,8 @@ export async function connect(account: Account, events: Events): Promise<Client>
     else if (data.type === 'changed' && (!release || id !== data.id)) events.refresh()
   }
   function releaseSession() {
+    endReading?.()
+    endReading = undefined
     unlock()
     active?.free()
     active = undefined
@@ -434,6 +448,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
     if (!(await db.getKey('asset_refs', id))) (await recover(db, id)).note.free()
   }
   const api = replicas(account)
+  const blocked = new Set<string>()
   async function storeInitial(note: Session, title?: string, files = new Map<string, File>()) {
     const entry: Header = JSON.parse(note.header())
     const bytes = new Uint8Array(note.update()),
@@ -715,6 +730,22 @@ export async function connect(account: Account, events: Events): Promise<Client>
     sync,
     syncNote,
     listen: api.listen,
+    quota: async () => (await api.request('users/me/quota')).json(),
+    unused: async () => (await api.request('assets/unused')).json(),
+    async releaseAssets(body) {
+      const { released } = await (await api.request('assets/release', JSON.stringify(body))).json()
+      const tx = db.transaction('asset_uploads', 'readwrite')
+      for (const hash of released) {
+        if ((await tx.store.get(hash))?.confirmed) await tx.store.put({confirmed: false},hash)
+      }
+      await tx.done
+    },
+    async clearAssets(key) {
+      if (!account.profile) throw Error('请先登录')
+      const indexed = new Set(await db.getAllKeys('asset_refs'))
+      for (const other of await db.getAllKeys('notes')) if (!indexed.has(other)) await ensureIndex(other)
+      return clearAssets(db, key, api.request)
+    },
     localNotes: () => withLocal(list),
     copyLocal,
     async requiredBy(hash, active) {
@@ -723,7 +754,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
     },
     async syncAssets(id, download) {
       await ensureIndex(id)
-      return syncAssets(db, id, download, api.request, signal, (key) => {
+      return syncAssets(db, id, download, api.request, signal, blocked, (key) => {
         events.restored(key)
         channel.postMessage({ type: 'restored', hash: key })
       })

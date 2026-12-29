@@ -54,7 +54,7 @@ test('desktop applies a closed note while the live Markdown editor is composing'
         transformCallback: () => 1,
         async invoke(
           command: string,
-          args: { id: string; op: string; changed: { onmessage: (id: string) => void } },
+          args: { action?: string; id: string; op: string; changed: { onmessage: (id: string) => void } },
         ) {
           switch (command) {
             case 'enter':
@@ -78,6 +78,10 @@ test('desktop applies a closed note while the live Markdown editor is composing'
               return notes.map(({ id }) => id)
             case 'open_note':
               return view()
+            case 'asset_management':
+              if (args.action === 'quota') return { usedBytes: 2048, quotaBytes: 4096, reservedBytes: 1024 }
+              if (args.action === 'unused') return { assets: [] }
+              break
             case 'sync_assets':
               return true
             case 'sync_note':
@@ -98,6 +102,11 @@ test('desktop applies a closed note while the live Markdown editor is composing'
     })
   })
   await page.goto('/')
+  await page.getByRole('button', { name: '附件管理' }).click()
+  await expect(page.getByText(/上传预留 1.0 KiB/)).toBeVisible()
+  await page.getByText('查看未使用附件').click()
+  await expect(page.getByText('没有可释放的云端附件')).toBeVisible()
+  await page.getByRole('button', { name: '关闭', exact: true }).click()
   await page.locator('nav button').filter({ hasText: '当前笔记' }).click()
   await page.getByText('编辑 Markdown', { exact: true }).click()
   const area = page.getByLabel('即时编辑正文')

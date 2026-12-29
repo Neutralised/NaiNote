@@ -552,6 +552,37 @@ mod tests {
         );
         assert!(!temp.exists());
         assert_eq!(b.with_store(y, |s| s.asset(true)).unwrap(), pdf);
+        assert!(
+            b.asset_management(y, "clear", Some(course), None)
+                .await
+                .is_err()
+        );
+        b.with_store(y, |s| s.execute("close", "", 18.)).unwrap();
+        assert!(
+            b.asset_management(y, "quota", None, None).await.unwrap()["usedBytes"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(b.asset_management(y, "unused", None, None).await.unwrap()["assets"].is_array());
+        let release = json!({"requestId":Uuid::now_v7(),"assets":[{"hash":key,"hiddenRefs":[]}]});
+        assert_eq!(
+            b.asset_management(y, "release", None, Some(release))
+                .await
+                .unwrap_err(),
+            "VERSION_CHANGED"
+        );
+        assert_eq!(
+            b.asset_management(y, "clear", Some(course), None)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            b.sync_assets(y, course, true, |k| assert_eq!(k, key))
+                .await
+                .unwrap()
+        );
         b.enter(Some(y), Choice::Logout).await.unwrap();
         a.enter(Some(x), Choice::Logout).await.unwrap();
         let mut reopened = Store::open(

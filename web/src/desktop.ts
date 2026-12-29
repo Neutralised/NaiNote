@@ -33,6 +33,10 @@ export async function connect(account: Account, events: Events): Promise<Client>
   }
   return {
     writable: true,
+    quota: () => account.authorized(() => request('asset_management', {action: 'quota'})),
+    unused: () => account.authorized(() => request('asset_management', {action: 'unused'})),
+    releaseAssets: (body) => account.authorized(() => request('asset_management', {action: 'release', body})),
+    clearAssets: (id) => account.authorized(() => request('asset_management', {action: 'clear', id})),
     async sync() {
       try {
         return await account.authorized(() => request<string[]>('sync_workspace', {}))

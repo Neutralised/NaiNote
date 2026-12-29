@@ -1,7 +1,8 @@
 import type { IDBPDatabase } from 'idb'
+import type { DirectoryItem } from './types'
 import type { Local } from './browser'
 import type { replicas } from './replicas'
-import { FileDigest, asset_media, upload_plan } from '../pkg/note_client'
+import { FileDigest, asset_media, upload_plan, directory } from '../pkg/note_client'
 
 type Database = IDBPDatabase<Local>
 type Request = ReturnType<typeof replicas>['request']
@@ -32,6 +33,8 @@ async function upload(
   signal: AbortSignal,
   previous: string | undefined,
   required: () => Promise<boolean>,
+  blocked: Set<string>,
+  remaining: () => Promise<number>,
 ) {
   const size = file.size
   const mediaType = asset_media(new Uint8Array(await file.slice(0, 12).arrayBuffer()), size)
@@ -46,8 +49,18 @@ async function upload(
     }
   }
   // A past successful session does not imply the object is still available.
-  if (!next || next.action === 'restart' || next.action === 'ready')
-    next = await plan(await request('uploads', JSON.stringify({ hash: key, size, mediaType })))
+  if (!next || next.action === 'restart' || next.action === 'ready') {
+    const quotaError = () => new QuotaError(`云端空间不足，附件需要 ${size} 字节`)
+    if (blocked.has(key) && (await remaining()) < size) throw quotaError()
+    try {
+      next = await plan(await request('uploads', JSON.stringify({ hash: key, size, mediaType })))
+      blocked.delete(key)
+    } catch (e) {
+      if ((e as { code?: string }).code !== 'QUOTA_EXCEEDED') throw e
+      blocked.add(key)
+      throw quotaError()
+    }
+  }
   if (next.action === 'send' || next.action === 'wait') {
     const id = next.id
     if (id !== previous) await db.put('asset_uploads', { confirmed: false, uploadId: id }, key)
@@ -175,20 +188,31 @@ async function download(
   throw Error('下载地址已过期')
 }
 
+class QuotaError extends Error {}
+
 export async function syncAssets(
   db: Database,
   id: string,
   open: boolean,
   request: Request,
   signal: AbortSignal,
+  blocked: Set<string>,
   restored: (key: string) => void,
 ) {
   const keys = (await db.get('asset_refs', id))?.required ?? []
   let complete = true
+  let quota: QuotaError | undefined
+  let free: number | undefined
+  async function remaining() {
+    if (free === undefined) {
+      const q = await (await request('users/me/quota')).json()
+      free = q.quotaBytes - q.usedBytes - q.reservedBytes
+    }
+    return free
+  }
   for (let index = 0; index < keys.length; index += 2048) {
     const hashes = keys.slice(index, index + 2048)
-    const result = await (await request('assets/missing', JSON.stringify({ hashes }))).json()
-    const missing = new Set<string>(result.missing)
+    const missing = await missingAssets(request, hashes)
     for (const key of hashes) {
       try {
         const ok = await navigator.locks.request(
@@ -205,9 +229,20 @@ export async function syncAssets(
               if (!(await required())) return true
               if (state?.confirmed) await db.put('asset_uploads', { confirmed: false }, key)
               return file
-                ? upload(db, request, key, file, signal, state?.uploadId, required)
+                ? upload(
+                    db,
+                    request,
+                    key,
+                    file,
+                    signal,
+                    state?.uploadId,
+                    required,
+                    blocked,
+                    remaining,
+                  )
                 : false
             }
+            blocked.delete(key)
             if (!state?.confirmed) await db.put('asset_uploads', { confirmed: true }, key)
             if (open && !file && (await required())) {
               await download(db, key, () => request(`assets/${key}`), signal)
@@ -217,11 +252,72 @@ export async function syncAssets(
           },
         )
         if (!ok) complete = false
-      } catch {
+      } catch (e) {
+        if (e instanceof QuotaError) quota = e
         signal.throwIfAborted()
         complete = false
       }
     }
   }
+  if (quota) throw quota
   return complete
+}
+async function missingAssets(request: Request, hashes: string[]) {
+  const result = await (await request('assets/missing', JSON.stringify({ hashes }))).json()
+  if (!Array.isArray(result.missing)) throw Error('无法确认云端原件')
+  return new Set<string>(result.missing)
+}
+
+export async function clearAssets(db: Database, id: string, request: Request) {
+  const keys = (await db.get('asset_refs', id))?.required ?? []
+  const available = new Set<string>()
+  for (let i = 0; i < keys.length; i += 2048) {
+    const hashes = keys.slice(i, i + 2048)
+    const missing = await missingAssets(request, hashes)
+    for (const hash of hashes) if (!missing.has(hash)) available.add(hash)
+  }
+  return navigator.locks.request(
+    `${db.name}:reading:${id}`,
+    { ifAvailable: true },
+    async (lock) => {
+      if (!lock) throw Error('请先关闭正在阅读的笔记')
+      const tx = db.transaction(
+        ['workspace', 'notes', 'assets', 'asset_refs', 'asset_uploads'],
+        'readwrite',
+      )
+      const row = await tx.objectStore('workspace').get('local')
+      if (
+        !row ||
+        !(JSON.parse(directory(row.data)) as DirectoryItem[]).some(
+          (n) => n.id === id && !n.trashed && !n.folder,
+        )
+      )
+        return 0
+      const notes = tx.objectStore('notes')
+      const refs = tx.objectStore('asset_refs')
+      if ((await notes.get(id))?.pending || (await notes.count()) !== (await refs.count())) return 0
+      const required = new Set((await refs.get(id))?.required)
+      let cursor = await refs.openCursor()
+      while (cursor) {
+        if (cursor.key !== id) for (const hash of cursor.value.all) available.delete(hash)
+        cursor = await cursor.continue()
+      }
+      const assets = tx.objectStore('assets')
+      let count = 0
+      for (const hash of available) {
+        const state = await tx.objectStore('asset_uploads').get(hash)
+        if (
+          required.has(hash) &&
+          state?.confirmed &&
+          !state.uploadId &&
+          (await assets.getKey(hash))
+        ) {
+          await assets.delete(hash)
+          count++
+        }
+      }
+      await tx.done
+      return count
+    },
+  )
 }

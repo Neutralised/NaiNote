@@ -41,6 +41,8 @@ export function replicas(account: Account) {
       return result
     })
     if (!response.ok) {
+      if (path === 'uploads' && response.status === 413)
+        throw Object.assign(Error('上传被拒绝'), { code: (await response.json()).code })
       if (response.status === 409 && (await response.json()).code === 'DOC_NOT_INITIALIZED')
         throw Error('等待创建端上传首份正文，请稍后重新打开')
       if (path.startsWith('docs/') && path.endsWith('/snapshot'))

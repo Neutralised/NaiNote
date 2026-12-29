@@ -13,6 +13,8 @@ import app.nainote.core.versionAtMost
 import app.nainote.data.account.AuthorizationRequired
 import app.nainote.data.account.UploadResult
 import app.nainote.data.account.RemoteReplicas
+import app.nainote.data.account.QuotaExceeded
+import app.nainote.data.account.quota
 import app.nainote.data.account.missing
 import app.nainote.data.account.upload
 import app.nainote.data.account.downloadAsset
@@ -93,10 +95,44 @@ class NoteLibrary private constructor(
 
     internal suspend fun requiredBy(hash: String, active: String?) = access { it.journal().requiredBy(hash, active) }
 
+    internal suspend fun clearAssets(api: RemoteReplicas, id: String): Int = access { db ->
+        val journal = db.journal()
+        for (other in journal.unindexedNotes()) ensureIndex(db, other)
+        val available = mutableSetOf<String>()
+        for (keys in journal.cacheCandidates(id).chunked(2048)) {
+            val missing = api.missing(keys)
+            available.addAll(keys.filterNot { it in missing })
+        }
+        currentCoroutineContext().ensureActive()
+        synchronized(writers) {
+            check((database to id) !in writers) { "请先关闭正在阅读的笔记" }
+            synchronized(publication) {
+                db.runInTransaction(Callable {
+                    if (db.entry(id)?.trashed != false) return@Callable 0
+                    journal.cacheCandidates(id).count { key ->
+                        if (key !in available) return@count false
+                        val pdf = File(files, "$key.pdf")
+                        val file = if (pdf.isFile) pdf else File(files, key)
+                        file.isFile && file.delete()
+                    }
+                })
+            }
+        }
+    }
+
+    internal suspend fun forgetReleased(hashes: Set<String>) = access { db ->
+        db.runInTransaction {
+            for (chunk in hashes.chunked(500)) db.journal().forgetReleased(chunk)
+        }
+    }
+
+    private val quotaBlocked = mutableSetOf<String>()
     internal suspend fun syncAssets(api: RemoteReplicas, id: String, open: Boolean,
                                     restored: (String, File) -> Unit): Boolean = access { db ->
         val journal = ensureIndex(db, id)
         var complete = true
+        var quotaIssue: QuotaExceeded? = null
+        var free: Long? = null
         val course = journal.asset(id)
         for (keys in journal.required(id).chunked(2048)) {
             val missing = api.missing(keys)
@@ -109,8 +145,13 @@ class NoteLibrary private constructor(
                     if (key in missing) {
                         fun track(session: String?) = journal.trackUpload(AssetUpload(key, false, session))
                         if (state.confirmed) track(null)
+                        if (key in quotaBlocked && local.isFile) {
+                            val remaining = free ?: api.quota().let { it.total - it.used - it.reserved }.also { free = it }
+                            if (remaining < local.length()) throw QuotaExceeded(local.length())
+                        }
                         val result = if (local.isFile) api.upload(key, local, state.uploadId,
                             { journal.transfer(id, key) != null }, ::track) else UploadResult.PENDING
+                        quotaBlocked.remove(key)
                         when (result) {
                             UploadResult.STOPPED -> continue
                             UploadResult.PENDING -> { complete = false; continue }
@@ -136,14 +177,20 @@ class NoteLibrary private constructor(
                         journal.completeAsset(key, pdf.length(), pdf.withPdf { it.count })
                         withContext(Dispatchers.Main) { restored(key, pdf) }
                     }
+                    quotaBlocked.remove(key)
                     if (!state.confirmed || key in missing) journal.trackUpload(AssetUpload(key, true))
                 } catch (e: Exception) {
                     currentCoroutineContext().ensureActive()
                     if (e is AuthorizationRequired) throw e
+                    if (e is QuotaExceeded) {
+                        quotaBlocked.add(key)
+                        quotaIssue = e
+                    }
                     complete = false
                 }
             }
         }
+        quotaIssue?.let { throw it }
         complete
     }
 

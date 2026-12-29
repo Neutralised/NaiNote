@@ -39,6 +39,7 @@ import CopyLocal from './CopyLocal.vue'
 import { connect } from '@host'
 import type { Account } from './account'
 import AccountMenu from './AccountMenu.vue'
+import AssetManager from './AssetManager.vue'
 import type { Chapter, Client, DeletedSheet, Edit, EditResult, Entry, Ink, View } from './types'
 import { useEditor } from './useEditor'
 import { loadPdf, inspect, type Pdf } from './pdf'
@@ -90,7 +91,7 @@ const sidebar = ref(innerWidth > 850),
   pagePanel = ref(false),
   query = ref(''),
   ready = ref(false)
-const { sync, syncDirectory, changed, message: syncMessage, cloud } = useSync(
+const { sync, syncDirectory, changed, message: syncMessage, cloud, manageFiles } = useSync(
   account, ready, () => client, () => current.value?.entry.id, refresh,
 )
 const page = ref(0),
@@ -686,10 +687,12 @@ const paperProps = computed(() => ({
 }))
 const chapters = useChapters(current, () => client, frozen, retry, writable, saveChapter)
 const accountMenuOpen = ref(false),
-  copyOpen = ref(false)
+  copyOpen = ref(false),
+  assetMenuOpen = ref(false)
 const navigationLocked = computed(
   () =>
     copyOpen.value ||
+    assetMenuOpen.value ||
     accountMenuOpen.value ||
     chapters.state.switching ||
     (frozen.value && !autosaving.value),
@@ -1050,6 +1053,9 @@ onUnmounted(() => {
         <button :disabled="!account.online.value" @click="sync">
           <RotateCw />{{ account.online.value ? syncMessage : '目录同步已暂停' }}
         </button>
+        <AssetManager :client="client" :entries="entries" :active="current?.entry.id"
+          :manage="manageFiles" :disabled="navigationLocked || chapters.locked"
+          :prepare="() => chapters.change()" @visible="assetMenuOpen = $event" @released="sync" />
         <CopyLocal
           :client="client"
           :email="account.profile.email"
@@ -1178,7 +1184,7 @@ onUnmounted(() => {
           </template>
           <p class="hint">
             <HardDrive />
-            <template v-if="account.profile">目录和笔记内容会自动同步，附件原件仅保存在本机。</template>
+            <template v-if="account.profile">目录和正文自动同步，打开笔记时按需下载附件。</template>
             <template v-else>
               内容仅保存在{{ desktop ? '此电脑' : '当前浏览器，清除站点数据将移除本地笔记' }}。
             </template>

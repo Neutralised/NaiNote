@@ -102,6 +102,14 @@ internal interface Journal {
     fun transfer(id: String, hash: String): AssetUpload?
     @Query("SELECT replica FROM asset_refs WHERE hash=:hash AND required=1 ORDER BY replica=:active DESC LIMIT 1")
     fun requiredBy(hash: String, active: String?): String?
+    @Query("SELECT replica FROM writers WHERE assetsIndexed=0 AND replica IN (SELECT docId FROM note_stats)")
+    fun unindexedNotes(): List<String>
+    @Query("""SELECT r.hash FROM asset_refs r JOIN asset_uploads u USING(hash) JOIN writers w USING(replica)
+        WHERE r.replica=:id AND r.required=1 AND u.confirmed=1 AND u.uploadId IS NULL AND w.pendingSync=0
+        AND r.hash NOT IN (SELECT hash FROM asset_refs WHERE replica<>:id)""")
+    fun cacheCandidates(id: String): List<String>
+    @Query("UPDATE asset_uploads SET confirmed=0 WHERE hash IN (:hashes) AND confirmed=1")
+    fun forgetReleased(hashes: List<String>)
     @Update fun trackUpload(state: AssetUpload)
     @Insert(onConflict = OnConflictStrategy.IGNORE) fun register(asset: PdfAsset)
     @Query("UPDATE assets SET length = :length, pageCount = :pages WHERE hash = :hash AND length = 0")

@@ -853,12 +853,13 @@ test('a quota refusal leaves Markdown and its layout usable, then fills in the m
   await a.getByText('完成编辑').click()
   expect((await complete).ok()).toBeTruthy()
   expect(refused).toBeTruthy()
+  await expect(a.getByText(/云端空间不足，附件需要/)).toBeVisible({ timeout: 15000 })
   const b = await browser.newPage()
   await login(b, email)
   await nav(b, '图文同步').click()
   await b.getByTitle('下一页').click()
   await expect(b.locator('.fixed-page canvas').first()).toBeVisible({ timeout: 18000 })
-  await expect(b.getByText('底图暂缺，仍可手写')).toHaveCount(0)
+  await expect(b.getByText('底图暂缺，仍可手写')).toHaveCount(0, { timeout: 15000 })
   await b.getByText('编辑 Markdown', { exact: true }).click()
   await expect(b.getByText('图片原件不可用')).toBeVisible()
   await a.unroute('**/api/v1/uploads')
@@ -866,4 +867,131 @@ test('a quota refusal leaves Markdown and its layout usable, then fills in the m
   await expect(b.locator('.chapters figure img')).toBeVisible({ timeout: 20000 })
   await expect(b.getByText('图片原件不可用')).toHaveCount(0)
   await b.close()
+})
+
+test('online release retains the confirmed request only until refresh or restart', async ({
+  page,
+}) => {
+  await login(page, `${randomUUID()}@example.org`, true)
+  const ref = { docId: randomUUID(), unitId: randomUUID(), blockId: randomUUID() }
+  const asset = { hash: 'ab'.repeat(32), size: 2048, hiddenRefs: [ref] }
+  const requests: { requestId: string; assets: unknown[] }[] = []
+  await page.route('**/api/v1/assets/unused', (route) =>
+    route.fulfill({ json: { assets: [asset] } }),
+  )
+  await page.route('**/api/v1/assets/release', (route) => {
+    requests.push(route.request().postDataJSON())
+    if (requests.length === 2) {
+      asset.hiddenRefs = [{ ...ref, blockId: randomUUID() }]
+      return route.fulfill({ status: 409, json: { code: 'VERSION_CHANGED' } })
+    }
+    return route.abort()
+  })
+  const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
+  const select = async () => {
+    await page.getByRole('checkbox').check()
+    await click('释放所选 (1)')
+    await click('确认释放')
+    await expect(page.getByText(/未确认释放结果/)).toBeVisible()
+  }
+  await click('附件管理')
+  await click('查看未使用附件')
+  await expect(page.getByText(new RegExp(ref.blockId))).toBeVisible()
+  await select()
+  await click('确认释放')
+  await expect(page.getByText(/引用已变化/)).toBeVisible()
+  await expect(page.getByRole('checkbox')).not.toBeChecked()
+  expect(requests[0].assets).toEqual([{ hash: asset.hash, hiddenRefs: [ref] }])
+  expect(requests[1]).toEqual(requests[0])
+  await select()
+  expect(requests[2].requestId).not.toBe(requests[0].requestId)
+  await page.reload()
+  await click('附件管理')
+  await click('查看未使用附件')
+  await expect(page.getByRole('checkbox')).not.toBeChecked()
+  expect(requests).toHaveLength(3)
+})
+
+test('manual cache clearing protects a second tab and supports offline reading after download', async ({
+  page,
+}) => {
+  test.setTimeout(60000)
+  await login(page, `${randomUUID()}@example.org`, true)
+  const ready = page.waitForResponse('**/uploads/*/complete')
+  await page.locator('input[type=file]').setInputFiles(resolve('../docs/assets/pdf_reference.pdf'))
+  await ready
+  await refresh(page)
+  await expect(page.getByText('云端已同步', { exact: true })).toBeVisible({ timeout: 18000 })
+  const other = await page.context().newPage()
+  await other.goto('/')
+  await nav(other, 'pdf_reference').click()
+  await expect(other.locator('.pager')).toContainText('1 / 2')
+  await page.locator('.brand').click()
+  const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
+  await click('附件管理')
+  await click('清理本机已同步附件缓存')
+  await expect(page.getByText(/请先关闭正在阅读/)).toBeVisible()
+  await other.close()
+  await click('清理本机已同步附件缓存')
+  await expect(page.getByText('已清理 1 个本机附件')).toBeVisible()
+  const downloaded = page.waitForResponse('http://127.0.0.1:9000/**')
+  await click('下载全部附件')
+  expect((await downloaded).ok()).toBeTruthy()
+  await expect(page.getByText('本篇所需附件已在本机')).toBeVisible()
+  await page.context().setOffline(true)
+  await page.reload()
+  await nav(page, 'pdf_reference').click()
+  await expect(page.getByTitle('PDF 原件')).not.toHaveClass(/missing/)
+})
+
+test('one download restores a course, layout and embedded image for offline use', async ({
+  page,
+}) => {
+  test.setTimeout(60000)
+  await login(page, `${randomUUID()}@example.org`, true)
+  await page.locator('input[type=file]').setInputFiles(resolve('../docs/assets/pdf_reference.pdf'))
+  await page.getByText('＋ 页后批注').first().click()
+  await page.getByLabel('即时编辑正文').focus()
+  await page.keyboard.insertText('附图')
+  await page
+    .getByLabel('图片原件')
+    .setInputFiles(resolve('../tests/fixtures/media/sample_64x48.png'))
+  const image = page.locator('.chapters figure img')
+  await expect(image).toBeVisible()
+  const uploaded = new Set<string>()
+  page.on('response', async (r) => {
+    if (r.url().endsWith('/assets/missing') && r.ok()) {
+      const { hashes } = r.request().postDataJSON()
+      if (hashes.length === 3 && !(await r.json()).missing.length)
+        hashes.forEach((key: string) => uploaded.add(key))
+    }
+  })
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
+  await expect
+    .poll(
+      async () => {
+        await refresh(page)
+        return uploaded.size
+      },
+      { timeout: 20000 },
+    )
+    .toBe(3)
+  await page.locator('.brand').click()
+  const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
+  await click('附件管理')
+  await click('清理本机已同步附件缓存')
+  await expect(page.getByText('已清理 3 个本机附件')).toBeVisible()
+  await click('下载全部附件')
+  await expect(page.getByText('本篇所需附件已在本机')).toBeVisible({ timeout: 15000 })
+  await page.context().setOffline(true)
+  await page.reload()
+  await nav(page, 'pdf_reference').click()
+  await expect(page.getByTitle('PDF 原件')).not.toHaveClass(/missing/)
+  await page.getByTitle('下一页').click()
+  await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
+  await expect(page.getByText('底图暂缺，仍可手写')).toHaveCount(0)
+  await click('编辑 Markdown')
+  await expect(image).toBeVisible()
+  await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(64)
 })

@@ -60,6 +60,7 @@ pub struct Store {
     pending: bool,
     log_bytes: usize,
     indexed_revision: u64,
+    pub quota_blocked: std::collections::HashSet<String>,
 }
 impl Store {
     pub fn open(root: PathBuf) -> Result<Self> {
@@ -88,6 +89,7 @@ impl Store {
             pending: false,
             log_bytes: 0,
             indexed_revision: 0,
+            quota_blocked: Default::default(),
         })
     }
     pub fn has_pending(&self) -> bool {
@@ -188,6 +190,52 @@ impl Store {
             .query_map([id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
+    pub fn cache_candidates(&self, id: &str) -> Result<Vec<String>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT id FROM notes WHERE assets_indexed=0")?;
+        let pending = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        for other in pending {
+            self.ensure_index(&other)?;
+        }
+        if self.is_open(id) {
+            return Err("请先关闭正在阅读的笔记".into());
+        }
+        let mut stmt = self.db.prepare(
+            "SELECT r.hash FROM asset_refs r
+            JOIN notes n ON n.id=r.id JOIN asset_uploads u ON u.hash=r.hash
+            WHERE r.id=?1 AND r.required=1 AND n.pending=0 AND u.confirmed=1 AND u.upload_id IS NULL
+            AND r.hash NOT IN (SELECT hash FROM asset_refs WHERE id<>?1)",
+        )?;
+        Ok(stmt
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?)
+    }
+    pub fn clear_cache(
+        &self,
+        id: &str,
+        available: &std::collections::HashSet<String>,
+    ) -> Result<usize> {
+        let mut count = 0;
+        if !note_client::directory_items(&Self::directory(&self.db)?)?
+            .iter()
+            .any(|item| item.id == id && !item.trashed && !item.folder)
+        {
+            return Ok(0);
+        }
+        for key in self.cache_candidates(id)? {
+            if available.contains(&key) {
+                match fs::remove_file(self.root.join(key)) {
+                    Ok(()) => count += 1,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(count)
+    }
     pub fn required_by(&self, key: &str, active: Option<&str>) -> Result<Option<String>> {
         Ok(self.db.query_row("SELECT id FROM asset_refs WHERE hash=?1 AND required=1 ORDER BY id=?2 DESC LIMIT 1",params![key,active],|row|row.get(0)).optional()?)
     }
@@ -207,8 +255,22 @@ impl Store {
         let row=self.db.query_row("SELECT upload_id FROM asset_refs JOIN asset_uploads USING(hash) WHERE id=?1 AND hash=?2 AND required=1",params![id,key],|r|r.get(0)).optional()?;
         Ok(row.map(|upload| (self.root.join(key), upload)))
     }
-    pub fn track_asset(&self, key: &str, confirmed: bool, upload: Option<&str>) -> Result<()> {
+    pub fn track_asset(&mut self, key: &str, confirmed: bool, upload: Option<&str>) -> Result<()> {
+        if confirmed {
+            self.quota_blocked.remove(key);
+        }
         self.db.execute("UPDATE asset_uploads SET confirmed=?2,upload_id=?3 WHERE hash=?1 AND (confirmed!=?2 OR upload_id IS NOT ?3)",params![key,confirmed,upload])?;
+        Ok(())
+    }
+    pub fn forget_released(&mut self, hashes: &[String]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for key in hashes {
+            tx.execute(
+                "UPDATE asset_uploads SET confirmed=0 WHERE hash=?1 AND confirmed=1",
+                [key],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
     pub fn register_pdf(&self, key: &str, size: u64) -> Result<()> {
@@ -218,7 +280,7 @@ impl Store {
         )?;
         Ok(())
     }
-    pub fn register_download(&self, key: &str, size: u64, pdf: bool) -> Result<()> {
+    pub fn register_download(&mut self, key: &str, size: u64, pdf: bool) -> Result<()> {
         if pdf {
             self.register_pdf(key, size)?;
         }

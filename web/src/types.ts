@@ -168,7 +168,14 @@ export function catalog(headers: Header[], items: DirectoryItem[]): Entry[] {
   return items.map((item) => ({ modified: 0, ...byId.get(item.id), ...item }))
 }
 export type CopyResult = { copied: number; error?: string }
+export type Quota = { quotaBytes: number; usedBytes: number; reservedBytes: number }
+export type Unused = { hash: string; size: number; hiddenRefs: { docId: string; unitId: string; blockId?: string }[] }
+export type Release = { requestId: string; assets: Pick<Unused, 'hash' | 'hiddenRefs'>[] }
 export interface Client {
+  quota(): Promise<Quota>
+  unused(): Promise<{ assets: Unused[] }>
+  releaseAssets(body: Release): Promise<void>
+  clearAssets(id: string): Promise<number>
   sync(): Promise<string[]>
   syncNote(id: string): Promise<'synced' | 'updated' | 'deferred'>
   listen(signal: AbortSignal, reconnecting: boolean, notify: (id?: string, asset?: string) => void): Promise<void>

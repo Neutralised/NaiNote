@@ -51,6 +51,7 @@ impl Remote<'_> {
         key: &str,
         path: &Path,
         previous: Option<String>,
+        free: &mut Option<u64>,
     ) -> Result<bool, String> {
         let required = || {
             self.host
@@ -70,17 +71,47 @@ impl Remote<'_> {
             }
         }
         if matches!(plan, UploadPlan::Restart | UploadPlan::Ready) {
+            if self
+                .host
+                .with_store(self.instance, |s| Ok(s.quota_blocked.contains(key)))?
+            {
+                if free.is_none() {
+                    let q: Value = self
+                        .response(self.get("users/me/quota"))
+                        .await?
+                        .json()
+                        .await
+                        .map_err(|_| NETWORK)?;
+                    let bytes = |field: &str| q[field].as_u64().ok_or(NETWORK);
+                    *free = Some(
+                        bytes("quotaBytes")?
+                            .saturating_sub(bytes("usedBytes")?)
+                            .saturating_sub(bytes("reservedBytes")?),
+                    );
+                }
+                if free.is_some_and(|bytes| bytes < size) {
+                    return Err(format!("云端空间不足，附件需要 {size} 字节"));
+                }
+            }
             let request = self
                 .post("uploads")
                 .json(&json!({"hash":key,"mediaType":media,"size":size}));
-            plan = parse(
-                &self
-                    .response(request)
-                    .await?
-                    .text()
-                    .await
-                    .map_err(|_| NETWORK)?,
-            )?;
+            let response = self.send(request, NETWORK).await?;
+            if !response.status().is_success() {
+                if response.status() != StatusCode::PAYLOAD_TOO_LARGE
+                    || response.json::<Value>().await.map_err(|_| NETWORK)?["code"]
+                        != "QUOTA_EXCEEDED"
+                {
+                    return Err(NETWORK.into());
+                }
+                self.host.with_store(self.instance, |s| {
+                    Ok(s.quota_blocked.insert(key.to_owned()))
+                })?;
+                return Err(format!("云端空间不足，附件需要 {size} 字节"));
+            }
+            plan = parse(&response.text().await.map_err(|_| NETWORK)?)?;
+            self.host
+                .with_store(self.instance, |s| Ok(s.quota_blocked.remove(key)))?;
         }
         if let UploadPlan::Send { id: session, parts } = plan {
             self.track(key, false, Some(&session.to_string()))?;
@@ -209,6 +240,19 @@ impl Remote<'_> {
         }
         Err(NETWORK.into())
     }
+    async fn missing_assets(&self, hashes: &[String]) -> Result<HashSet<String>, String> {
+        #[derive(serde::Deserialize)]
+        struct Missing {
+            missing: HashSet<String>,
+        }
+        let result: Missing = self
+            .response(self.post("assets/missing").json(&json!({"hashes":hashes})))
+            .await?
+            .json()
+            .await
+            .map_err(|_| NETWORK)?;
+        Ok(result.missing)
+    }
     async fn assets(
         &self,
         id: &str,
@@ -225,17 +269,10 @@ impl Remote<'_> {
             None
         };
         let mut complete = true;
+        let mut quota = None;
+        let mut free = None;
         for hashes in keys.chunks(2048) {
-            #[derive(serde::Deserialize)]
-            struct Missing {
-                missing: HashSet<String>,
-            }
-            let result: Missing = self
-                .response(self.post("assets/missing").json(&json!({"hashes":hashes})))
-                .await?
-                .json()
-                .await
-                .map_err(|_| NETWORK)?;
+            let missing = self.missing_assets(hashes).await?;
             for key in hashes {
                 let Some((path, previous)) = self
                     .host
@@ -253,10 +290,10 @@ impl Remote<'_> {
                         continue;
                     }
                 }
-                let outcome = if result.missing.contains(key) {
+                let outcome = if missing.contains(key) {
                     self.track(key, false, previous.as_deref())?;
                     if path.is_file() {
-                        self.upload(id, key, &path, previous).await
+                        self.upload(id, key, &path, previous, &mut free).await
                     } else {
                         Ok(false)
                     }
@@ -274,14 +311,62 @@ impl Remote<'_> {
                 match outcome {
                     Ok(true) => (),
                     Err(e) if e == UNAUTHORIZED || e == STALE => return Err(e),
+                    Err(e) if e.starts_with("云端空间不足") => quota = Some(e),
                     _ => complete = false,
                 }
             }
         }
-        Ok(complete)
+        quota.map_or(Ok(complete), Err)
     }
 }
 impl Accounts {
+    pub async fn asset_management(
+        &self,
+        instance: Uuid,
+        action: &str,
+        id: Option<Uuid>,
+        body: Option<Value>,
+    ) -> Result<Value, String> {
+        let remote = self.remote(instance, NETWORK)?;
+        remote
+            .tasks
+            .run_until_cancelled(async {
+                let request = match action {
+                    "quota" => remote.get("users/me/quota"),
+                    "unused" => remote.get("assets/unused"),
+                    "release" => remote.post("assets/release").json(&body.ok_or(NETWORK)?),
+                    "clear" => {
+                        let id = id.ok_or(NETWORK)?.to_string();
+                        let keys = self.with_store(instance, |s| s.cache_candidates(&id))?;
+                        let mut available = HashSet::new();
+                        for hashes in keys.chunks(2048) {
+                            let missing = remote.missing_assets(hashes).await?;
+                            available
+                                .extend(hashes.iter().filter(|k| !missing.contains(*k)).cloned());
+                        }
+                        return self
+                            .with_store(instance, |s| Ok(json!(s.clear_cache(&id, &available)?)));
+                    }
+                    _ => return Err(NETWORK.into()),
+                };
+                let response = remote.send(request, NETWORK).await?;
+                if response.status() == StatusCode::CONFLICT {
+                    return Err("VERSION_CHANGED".into());
+                }
+                if !response.status().is_success() {
+                    return Err(NETWORK.into());
+                }
+                let result: Value = response.json().await.map_err(|_| NETWORK.to_owned())?;
+                if action == "release" {
+                    let released: Vec<String> =
+                        serde_json::from_value(result["released"].clone()).map_err(|_| NETWORK)?;
+                    self.with_store(instance, |s| s.forget_released(&released))?;
+                }
+                Ok(result)
+            })
+            .await
+            .ok_or(STALE)?
+    }
     pub async fn sync_assets(
         &self,
         instance: Uuid,

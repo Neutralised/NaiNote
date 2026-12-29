@@ -20,6 +20,8 @@ Web 和桌面开发服务共用 5173 端口，分别启动。Web 生产构建部
 
 浏览器同源访问 `/api/v1` 和 WebSocket `/ws/v1`。开发服务器默认代理至 `http://127.0.0.1:3000`。用 `http://localhost:5173` 打开开发页面，确保服务端 `WEB_ORIGIN` 完全一致。生产站点需同源转发这两个路径，并为 `/ws/v1` 启用 WebSocket 升级。Windows 由 Rust 进程直连服务端，构建时用环境变量 `NAINOTE_API_ORIGIN` 指定 HTTPS 来源（不含 `/api/v1`），默认连接 `http://127.0.0.1:3000`。
 
+登录后从侧栏打开“附件管理”，选择已下载正文的笔记，可一次下载全部附件。点击侧栏顶部的 NaiNote 关闭笔记后，可联网清理本机已同步附件缓存。其他笔记共用的文件会保留。云端空间单独显示已用、总额和上传预留，选择未使用附件后可核对受影响的隐藏引用，再确认释放。清理本机缓存不会释放云端空间。
+
 ## 同步验收
 
 在隔离的测试环境启动后端，监听 `127.0.0.1:3000`，设置 `WEB_ORIGIN=http://127.0.0.1:5187` 和 `COOKIE_SECURE=false` 供本地 HTTP 测试使用。测试桶须按[直连下载](../docs/protocol.md#直连下载)为 `http://127.0.0.1:5187` 允许 GET 和 `Range` 请求头，暴露 `Content-Range` 响应头。设置 `NAINOTE_SYNC_TEST=1` 后运行 `pnpm test`，启用两个浏览器工作区的端到端测试。Windows 在仓库根目录执行 `cargo test -p nainote-desktop -- --include-ignored` 验证两个 SQLite 库间的按需下载、离线合并和变更通知。测试会创建随机账号。

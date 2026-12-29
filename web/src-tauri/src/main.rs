@@ -53,6 +53,17 @@ fn required_by(
     })
 }
 #[tauri::command]
+async fn asset_management(
+    host: Host<'_>,
+    request: Request<'_>,
+    action: String,
+    id: Option<Uuid>,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    host.asset_management(instance(&request)?, &action, id, body)
+        .await
+}
+#[tauri::command]
 async fn sync_assets(
     host: Host<'_>,
     request: Request<'_>,
@@ -282,6 +293,7 @@ fn main() {
             sync_workspace,
             listen_changes,
             sync_note,
+            asset_management,
             sync_assets,
             required_by,
             merge_note,

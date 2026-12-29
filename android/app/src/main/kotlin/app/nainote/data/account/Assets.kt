@@ -14,6 +14,49 @@ import java.io.RandomAccessFile
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal class QuotaExceeded(size: Long) : Exception("云端空间不足，附件需要 $size 字节")
+internal data class Quota(val used: Long, val reserved: Long, val total: Long)
+internal data class HiddenRef(val docId: String, val unitId: String, val blockId: String?)
+internal data class Unused(val hash: String, val size: Long, val refs: List<HiddenRef>)
+
+internal suspend fun RemoteReplicas.quota(): Quota {
+    val q = JSONObject(request("users/me/quota").checked())
+    return Quota(q.getLong("usedBytes"), q.getLong("reservedBytes"), q.getLong("quotaBytes"))
+}
+
+internal suspend fun RemoteReplicas.unused(): List<Unused> {
+    val assets = JSONObject(request("assets/unused").checked()).getJSONArray("assets")
+    return List(assets.length()) { index ->
+        val asset = assets.getJSONObject(index)
+        val refs = asset.getJSONArray("hiddenRefs")
+        Unused(asset.getString("hash"), asset.getLong("size"), List(refs.length()) {
+            val ref = refs.getJSONObject(it)
+            HiddenRef(ref.getString("docId"), ref.getString("unitId"), ref.optString("blockId").takeIf(String::isNotEmpty))
+        })
+    }
+}
+
+internal fun releaseBody(assets: List<Unused>): String {
+    val items = JSONArray()
+    for (asset in assets) {
+        val refs = JSONArray()
+        for (ref in asset.refs) refs.put(JSONObject().put("docId", ref.docId).put("unitId", ref.unitId).put("blockId", ref.blockId))
+        items.put(JSONObject().put("hash", asset.hash).put("hiddenRefs", refs))
+    }
+    return JSONObject().put("requestId", java.util.UUID.randomUUID().toString()).put("assets", items).toString()
+}
+
+internal suspend fun RemoteReplicas.releaseAssets(body: String): Boolean {
+    val response = request("assets/release") {
+        method = HttpMethod.Post
+        contentType(ContentType.Application.Json)
+        setBody(body)
+    }
+    if (response.status == HttpStatusCode.Conflict) return false
+    JSONObject(response.checked()).getJSONArray("released")
+    return true
+}
+
 private suspend fun HttpResponse.checked(): String {
     if (!status.isSuccess()) throw SyncError("附件请求失败 (${status.value})")
     return bodyAsText()
@@ -47,7 +90,14 @@ internal suspend fun RemoteReplicas.upload(
     fun parse(text: String) = JSONObject(uploadPlan(text, hash, size.toULong(), media))
     val old = previous?.let { request("uploads/$it") }?.takeUnless { it.status.value == 404 }?.let { parse(it.checked()) }
     var plan = if (old == null || old.getString("action") in listOf("ready", "restart")) {
-        parse(postJson("uploads", JSONObject().put("hash", hash).put("size", size).put("mediaType", media)))
+        val response = request("uploads") {
+            method = HttpMethod.Post
+            contentType(ContentType.Application.Json)
+            setBody(JSONObject().put("hash", hash).put("size", size).put("mediaType", media).toString())
+        }
+        if (response.status.value == 413 && JSONObject(response.bodyAsText()).optString("code") == "QUOTA_EXCEEDED")
+            throw QuotaExceeded(size)
+        parse(response.checked())
     } else old
     if (plan.getString("action") == "send") {
         val session = plan.getString("id")

@@ -11,6 +11,11 @@ import app.nainote.core.versionAtMost
 import app.nainote.core.versionsEqual
 import app.nainote.core.decodeVersionJson
 import app.nainote.data.account.AccountApi
+import app.nainote.data.account.quota
+import app.nainote.data.account.releaseAssets
+import app.nainote.data.account.releaseBody
+import app.nainote.data.account.Unused
+import app.nainote.data.account.unused
 import app.nainote.data.account.upload
 import app.nainote.data.account.UploadResult
 import app.nainote.data.account.ReplicaApi
@@ -560,6 +565,9 @@ class WorkspaceSyncTest {
                         while (!creator.syncAssets(remote, id, false) { _, _ -> fail() }) kotlinx.coroutines.delay(350)
                     }
                     assertTrue(creator.pendingAssets(id).isEmpty())
+                    creator.importPdf(Uri.fromFile(pdf))
+                    assertEquals(0, creator.clearAssets(remote, id))
+                    assertEquals(pdf.length(), creator.verifyPdf(id).length())
                     id
                 }
                 NoteLibrary(context, target).use { reader ->
@@ -571,6 +579,15 @@ class WorkspaceSyncTest {
                     temp.writeBytes(pdf.readBytes().copyOf(300))
                     assertTrue(reader.syncAssets(remote, id, true) { key, _ -> assertEquals(hash, key) })
                     assertFalse(temp.exists())
+                    assertTrue(remote.quota().used >= pdf.length())
+                    assertTrue(remote.unused().isEmpty())
+                    assertFalse(remote.releaseAssets(releaseBody(listOf(Unused(hash, pdf.length(), emptyList())))))
+                    val lease = reader.open(id) { false }
+                    try { assertTrue(runCatching { reader.clearAssets(remote, id) }.exceptionOrNull() is IllegalStateException) }
+                    finally { lease.release() }
+                    assertEquals(1, reader.clearAssets(remote, id))
+                    assertTrue(runCatching { reader.verifyPdf(id) }.isFailure)
+                    assertTrue(reader.syncAssets(remote, id, true) { key, _ -> assertEquals(hash, key) })
                     assertEquals(pdf.length(), reader.verifyPdf(id).length())
                     NoteDatabase.acquire(context, "account-$target.db", File(context.filesDir, "accounts/$target")).use {
                         it.db.openHelper.writableDatabase.execSQL("UPDATE assets SET length=0, pageCount=0")

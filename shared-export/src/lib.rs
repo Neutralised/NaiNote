@@ -168,31 +168,19 @@ impl<W: Write + Seek> Archive<W> {
                     let mut blocks = vec![];
                     let mut previous = None;
                     let mut source = shared_core::markdown::ExportSource::default();
-                    let mut blocks_iter = section.blocks.into_iter().peekable();
-                    while let Some(b) = blocks_iter.next() {
+                    for b in section.blocks {
                         check()?;
                         let mut row = json!({"kind":b.kind,"style":b.style,"checked":b.checked,"spans":b.spans});
                         let mut anchor = String::new();
                         if let Some(block) = b.id {
                             previous = Some(block);
                             row["blockId"] = json!(block);
-                            if b.style["type"] != "tableDelimiter" && b.style["type"] != "setext" {
-                                anchor = links.anchor("block", block);
-                            }
+                            anchor = links.anchor("block", block);
                         } else {
                             row["key"] = match previous {
                                 Some(prev) => json!([id, "after", prev]),
                                 None => json!([id, "start"]),
                             };
-                        }
-                        // A GFM delimiter row cannot contain inline HTML.
-                        if (b.style["type"] == "tableHead"
-                            || blocks_iter
-                                .peek()
-                                .is_some_and(|next| next.style["type"] == "setext"))
-                            && let Some(delimiter) = blocks_iter.peek().and_then(|row| row.id)
-                        {
-                            anchor.push_str(&links.anchor("block", delimiter));
                         }
                         let path = match b.kind.as_str() {
                             "imageBlock" => Some(
@@ -212,7 +200,7 @@ impl<W: Write + Seek> Archive<W> {
                             }
                             _ => None,
                         };
-                        text::write(&mut source, &mut self.index, &b, &anchor, path.as_deref())?;
+                        text::write(&mut source, &b, &anchor, path.as_deref())?;
                         if let Some(path) = path {
                             row["path"] = json!(path);
                         }

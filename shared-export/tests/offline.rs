@@ -3,21 +3,30 @@ use shared_core::{NoteDoc, WireVersion};
 use shared_export::{Archive, Projection};
 use std::io::Read;
 
-fn offline(note: &NoteDoc) -> (String, serde_json::Value) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("note.zip");
-    let file = std::fs::File::create(&path).unwrap();
-    let plan = Projection::new(note.replica().export_view().unwrap()).unwrap();
-    let (zip, pdfs) = Archive::new(file).compose(plan, || false).unwrap();
+const IMAGE: &[u8] = include_bytes!("../../tests/fixtures/media/sample_64x48.png");
+
+fn archive(note: &NoteDoc, plan: Projection) -> zip::ZipArchive<std::fs::File> {
+    let mut zip = Archive::new(tempfile::tempfile().unwrap());
+    for hash in &plan.images {
+        assert_eq!(*hash, shared_core::AssetHash::digest(IMAGE));
+        zip.image(*hash, IMAGE).unwrap();
+    }
+    let (zip, pdfs) = zip.compose(plan, || false).unwrap();
     assert!(pdfs.is_empty());
-    zip.finish(
-        note.replica().id(),
-        "本地笔记",
-        &WireVersion::from_vv(&note.version()).unwrap(),
-        true,
-    )
-    .unwrap();
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let file = zip
+        .finish(
+            note.replica().id(),
+            "本地笔记",
+            &WireVersion::from_vv(&note.version()).unwrap(),
+            true,
+        )
+        .unwrap();
+    zip::ZipArchive::new(file).unwrap()
+}
+
+fn offline(note: &NoteDoc) -> (String, serde_json::Value) {
+    let plan = Projection::new(note.replica().export_view().unwrap()).unwrap();
+    let mut zip = archive(note, plan);
     let mut md = String::new();
     zip.by_name("index.md")
         .unwrap()
@@ -375,8 +384,12 @@ fn table_anchor_accounts_for_delimiters_before_the_first_cell() {
 }
 
 fn anchored(src: &str, line: usize) -> String {
+    let (md, tag) = exported(NoteDoc::from_markdown(src.into()).unwrap(), line);
+    md.replace(&tag, "@")
+}
+
+fn exported(mut note: NoteDoc, line: usize) -> (String, String) {
     use shared_core::markdown::Edit;
-    let mut note = NoteDoc::from_markdown(src.into()).unwrap();
     let section = note.replica().markdown().unwrap().remove(0);
     let id = section.blocks[line].id.unwrap();
     note.edit_markdown(
@@ -388,10 +401,10 @@ fn anchored(src: &str, line: usize) -> String {
     )
     .unwrap();
     let md = offline(&note).0;
-    md.split("[go](")
-        .next()
-        .unwrap()
-        .replace(&format!(r#"<a id="block:{id}"></a>"#), "@")
+    (
+        md.split_once("[go](").unwrap().0.to_owned(),
+        format!(r#"<a id="block:{id}"></a>"#),
+    )
 }
 
 #[test]
@@ -437,23 +450,198 @@ fn continuation_anchors_stay_outside_markdown_syntax() {
 
 #[test]
 fn targeted_empty_paragraph_preserves_table_separator() {
-    let note = NoteDoc::from_markdown("|a|b|\n|---|---|\n\n正文".into()).unwrap();
-    let section = note.replica().markdown().unwrap().remove(0);
-    let mut source = shared_core::markdown::ExportSource::default();
-    let mut out = String::new();
-    for (line, block) in section.blocks.iter().enumerate() {
-        source
-            .push(
-                &mut out,
-                block,
-                if line == 2 {
-                    "<a id=\"empty\"></a>"
-                } else {
-                    ""
-                },
-            )
-            .unwrap();
+    let (md, tag) = exported(
+        NoteDoc::from_markdown("|a|b|\n|---|---|\n\n正文".into()).unwrap(),
+        2,
+    );
+    assert!(md.contains(&tag));
+    let html = render(&md);
+    assert!(
+        html.contains("</table>") && html.contains("<p>正文</p>"),
+        "{html}"
+    );
+    assert_eq!(html.matches("<tr>").count(), 1);
+}
+
+fn render(md: &str) -> String {
+    let mut html = String::new();
+    pulldown_cmark::html::push_html(&mut html, Parser::new_ext(md, Options::ENABLE_TABLES));
+    html
+}
+
+#[test]
+fn reference_links_span_independent_blocks() {
+    for block in ["```rust\nx\n```", "$$\nx\n$$"] {
+        for link in ["[![跨行\n图注](a.png)][d]", "[跨行\n链接][d]"] {
+            let src = format!("{link}\n\n{block}\n\n[d]: https://example.org");
+            let (md, tag) = exported(NoteDoc::from_markdown(src.clone()).unwrap(), 1);
+            assert_eq!(md.trim_end(), format!("{tag}{src}"));
+            assert!(render(&md).contains(&format!("{tag}<a href=\"https://example.org\">")));
+        }
     }
-    source.flush(&mut out);
-    assert_eq!(out, "|a|b|\n|---|---|\n\n<a id=\"empty\"></a>\n\n\n正文\n");
+}
+
+#[test]
+fn anchors_keep_list_and_quote_containers() {
+    for (src, line, count) in [
+        ("- 事项\n\n  续段", 1, 1),
+        (
+            "- 外层\n  - 子项\n\n    ```rust\n    let x = 1;\n    ```\n\n    续段",
+            3,
+            2,
+        ),
+        ("- 事项\n\n  ---\n\n  续段", 2, 1),
+    ] {
+        let (md, tag) = exported(NoteDoc::from_markdown(src.into()).unwrap(), line);
+        let html = render(&md);
+        assert!(
+            md.contains(&tag) && html.contains("<p>续段</p>") && !html.contains("```"),
+            "{md} {html}"
+        );
+        assert_eq!(
+            html.split_once("续段").unwrap().1.matches("</li>").count(),
+            count,
+            "{html}"
+        );
+    }
+    for (src, tag) in [
+        ("1. 第一项\n2. \n3. 第三项", "</ol>"),
+        ("> 第一段\n>\n> 第二段", "</blockquote>"),
+    ] {
+        let (md, anchor) = exported(NoteDoc::from_markdown(src.into()).unwrap(), 1);
+        assert!(md.contains(&anchor));
+        assert_eq!(render(&md).matches(tag).count(), 1, "{md}");
+    }
+}
+
+#[test]
+fn nested_table_and_setext_anchors_keep_their_structure() {
+    for (src, line, closing) in [
+        ("> | a | b |\n> |---|---|\n> | 1 | 2 |", 1, "</table>"),
+        ("- | a | b |\n  |---|---|\n  | 1 | 2 |", 1, "</table>"),
+        ("> | a | b |\n> |---|---|\n> | | |", 2, "</table>"),
+        ("> 标题\n> ===", 1, "</h1>"),
+    ] {
+        let (md, tag) = exported(NoteDoc::from_markdown(src.into()).unwrap(), line);
+        let html = render(&md);
+        assert!(
+            html.split_once(closing)
+                .is_some_and(|(before, _)| before.contains(&tag)),
+            "{md} {html}"
+        );
+    }
+}
+
+#[test]
+fn paper_fill_includes_first_stroke() {
+    use shared_core::{
+        ExportUnit, Paper, Pattern,
+        drawing::{DOT_RADIUS, RULE_WIDTH},
+    };
+    let mut note = NoteDoc::new().unwrap();
+    let id = note.add_page(Default::default()).unwrap();
+    for (pattern, radius) in [
+        (Pattern::Dotted, DOT_RADIUS),
+        (Pattern::Grid, RULE_WIDTH / 2.),
+    ] {
+        let mut view = note.replica().export_view().unwrap();
+        let ExportUnit::Page(_, paper) = &mut view.units[0] else {
+            panic!()
+        };
+        *paper = Some(Paper {
+            pattern,
+            paper_color: 0xffffffff,
+            line_color: 0xff000000,
+            spacing: 0.05,
+            top_margin: 0.1,
+        });
+        let mut zip = archive(&note, Projection::new(view).unwrap());
+        let mut svg = String::new();
+        zip.by_name(&format!("assets/pages/{id}.svg"))
+            .unwrap()
+            .read_to_string(&mut svg)
+            .unwrap();
+        let rect = svg
+            .split("<rect ")
+            .filter_map(|s| s.split_once('>'))
+            .map(|(attrs, _)| attrs)
+            .find(|s| s.contains("url(#paper)"))
+            .unwrap();
+        let top: f64 = rect
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix("y=\""))
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(top <= 0.1 - radius && top > 0.05 + radius);
+    }
+}
+
+#[test]
+fn tight_list_anchor_belongs_to_the_fenced_item() {
+    let src = "- 第一项\n- ```rust\n  x\n  ```\n- 末项";
+    let (md, tag) = exported(NoteDoc::from_markdown(src.into()).unwrap(), 1);
+    let html = render(&md);
+    let second = html
+        .split("<li>")
+        .nth(2)
+        .unwrap()
+        .split_once("</li>")
+        .unwrap()
+        .0;
+    assert!(
+        second.contains(&tag) && second.contains("<pre>") && !html.contains("<p>"),
+        "{md} {html}"
+    );
+    assert_eq!(md.replace(&format!("  {tag}\n"), "").trim_end(), src);
+}
+
+#[test]
+fn core_table_delimiter_uses_header_even_with_a_literal_pipe() {
+    let src = "|`a|b`|c|\n|---|---|\n|1|2|";
+    assert_eq!(anchored(src, 1).trim_end(), "|@`a|b`|c|\n|---|---|\n|1|2|");
+}
+
+#[test]
+fn reference_across_embedded_assets_keeps_the_link_and_its_label() {
+    use shared_core::markdown::{Edit, EmbedContent, ImageSource};
+    for (content, asset) in [
+        (EmbedContent::InkBlock, "assets/ink/"),
+        (
+            EmbedContent::ImageBlock {
+                source: ImageSource::inspect(IMAGE).unwrap(),
+                text: "图".into(),
+            },
+            "assets/images/",
+        ),
+    ] {
+        let mut note =
+            NoteDoc::from_markdown("[跨行\n链接][d]\n\n前后\n\n[d]: https://example.org".into())
+                .unwrap();
+        let id = note.replica().markdown().unwrap()[0].id;
+        note.edit_markdown(
+            &WireVersion::from_vv(&note.version()).unwrap(),
+            Edit::Embed {
+                id,
+                block: 3,
+                offset: 1,
+                content,
+            },
+        )
+        .unwrap();
+        let (md, tag) = exported(note, 1);
+        assert!(
+            md.contains(asset) && md.starts_with(&format!("{tag}[跨行\n链接][d]")),
+            "{md}"
+        );
+    }
+}
+
+#[test]
+fn math_body_cannot_define_a_reference() {
+    let src = "[跨行\n链接][d]\n\n$$\n\n[d]: https://example.org\n$$";
+    assert_eq!(anchored(src, 1).trim_end(), src.replace("链接", "@链接"));
 }

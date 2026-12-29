@@ -33,26 +33,19 @@ pub(super) fn image(alt: &str, path: &str) -> String {
 }
 pub(super) fn write(
     source: &mut shared_core::markdown::ExportSource,
-    out: &mut String,
     b: &Block,
     anchor: &str,
     asset: Option<&str>,
 ) -> super::Result<()> {
     if let Some(path) = asset {
-        source.flush(out);
-        if !out.is_empty() && !out.ends_with("\n\n") {
-            out.push('\n');
-        }
-        out.push_str(anchor);
         let alt = if b.kind == "inkBlock" {
             "手写推导"
         } else {
             &b.text
         };
-        out.push_str(&image(alt, path));
-        out.push_str("\n\n");
+        source.push_image(&image(alt, path), anchor);
     } else {
-        source.push(out, b, anchor).map_err(super::error)?;
+        source.push(b, anchor).map_err(super::error)?;
     }
     Ok(())
 }

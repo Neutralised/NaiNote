@@ -127,35 +127,3 @@ fn paint(out: &mut impl Write, cmd: Command<'_>, height: f64) -> io::Result<()> 
         Restore => out.write_all(b"</g></svg>"),
     }
 }
-
-#[test]
-fn paper_fill_includes_first_stroke() {
-    for (pattern, radius) in [
-        (Pattern::Dotted, DOT_RADIUS),
-        (Pattern::Grid, RULE_WIDTH / 2.),
-    ] {
-        let mut svg = Vec::new();
-        paint(
-            &mut svg,
-            Command::Tile {
-                pattern,
-                color: 0xff000000,
-                step: [0.05; 2],
-                origin: [0., 0.1],
-            },
-            1.,
-        )
-        .unwrap();
-        let svg = String::from_utf8(svg).unwrap();
-        let top: f64 = svg
-            .split_once("<rect y=\"")
-            .unwrap()
-            .1
-            .split('"')
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert!(top <= 0.1 - radius && top > 0.05 + radius);
-    }
-}

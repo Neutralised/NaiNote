@@ -745,7 +745,7 @@ impl Block {
     }
     /// GFM parses each cell separately. Keep the editor projection intact and
     /// close cross-cell styles only on the disposable export view.
-    pub fn prepare_table_source(&mut self) {
+    pub(super) fn prepare_table_source(&mut self) {
         let Some(cells) = self.style["cells"].as_array() else {
             return;
         };
@@ -789,6 +789,7 @@ impl Block {
                 }
                 if spans.peek().is_some_and(|s| {
                     s.start <= pos
+                        && s.syntax.as_deref() != Some("escape")
                         && (s.attrs["code"] == true
                             || s.attrs["math"] == true
                             || s.attrs["link"].is_string())
@@ -805,6 +806,12 @@ impl Block {
         }
     }
     pub fn markdown_source(&self) -> Option<String> {
+        self.render_source(|_, ch, out| out.push(ch))
+    }
+    pub(super) fn render_source(
+        &self,
+        mut emit: impl FnMut(usize, char, &mut String),
+    ) -> Option<String> {
         if matches!(self.kind.as_str(), "inkBlock" | "imageBlock") {
             return None;
         }
@@ -814,17 +821,20 @@ impl Block {
         for (at, delimiter) in &self.delimiters {
             while pos < *at {
                 let ch = chars.next()?;
-                out.push(ch);
+                emit(pos, ch, &mut out);
                 pos += ch.len_utf16();
             }
             out.push_str(delimiter);
         }
-        out.extend(chars);
+        for ch in chars {
+            emit(pos, ch, &mut out);
+            pos += ch.len_utf16();
+        }
         Some(out)
     }
 }
 
-fn byte_offset(text: &str, offset: usize) -> Result<usize> {
+pub(super) fn byte_offset(text: &str, offset: usize) -> Result<usize> {
     let count = boundary(text, offset)?;
     Ok(text
         .char_indices()

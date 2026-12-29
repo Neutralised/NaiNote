@@ -12,7 +12,7 @@ zip = { version = "4.6", default-features = false, features = ["deflate-flate2"]
 
 # zip's deflate-flate2 feature leaves backend selection to the caller.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-pulldown-cmark = { version = "0.13", default-features = false }
 
 [dev-dependencies]
+pulldown-cmark = { version = "0.13", default-features = false }
 tempfile = "3"

@@ -79,6 +79,13 @@ fn paint(out: &mut impl Write, cmd: Command<'_>, height: f64) -> io::Result<()> 
                 return Ok(());
             }
             let half = s / 2.;
+            // Include the full first stroke without exposing the preceding tile.
+            let radius = if pattern == Pattern::Dotted {
+                DOT_RADIUS
+            } else {
+                RULE_WIDTH / 2.
+            };
+            let top = (y - radius).max(0.);
             write!(
                 out,
                 r#"<defs><pattern id="paper" patternUnits="userSpaceOnUse" x="{}" y="{}" width="{s}" height="{s}">"#,
@@ -104,8 +111,8 @@ fn paint(out: &mut impl Write, cmd: Command<'_>, height: f64) -> io::Result<()> 
             }
             write!(
                 out,
-                r#"</pattern></defs><rect y="{y}" width="1" height="{}" fill="url(#paper)"/>"#,
-                height - y
+                r#"</pattern></defs><rect y="{top}" width="1" height="{}" fill="url(#paper)"/>"#,
+                height - top
             )
         }
         Rule {
@@ -124,5 +131,37 @@ fn paint(out: &mut impl Write, cmd: Command<'_>, height: f64) -> io::Result<()> 
         Close => out.write_all(b"Z"),
         Fill => out.write_all(b"\"/>"),
         Restore => out.write_all(b"</g></svg>"),
+    }
+}
+
+#[test]
+fn paper_fill_includes_first_stroke() {
+    for (pattern, radius) in [
+        (Pattern::Dotted, DOT_RADIUS),
+        (Pattern::Grid, RULE_WIDTH / 2.),
+    ] {
+        let mut svg = Vec::new();
+        paint(
+            &mut svg,
+            Command::Tile {
+                pattern,
+                color: 0xff000000,
+                step: [0.05; 2],
+                origin: [0., 0.1],
+            },
+            1.,
+        )
+        .unwrap();
+        let svg = String::from_utf8(svg).unwrap();
+        let top: f64 = svg
+            .split_once("<rect y=\"")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(top <= 0.1 - radius && top > 0.05 + radius);
     }
 }

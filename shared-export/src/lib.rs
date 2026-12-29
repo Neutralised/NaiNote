@@ -2,10 +2,10 @@
 mod projection;
 mod svg;
 mod text;
-pub use projection::*;
+pub use projection::{Projection, hash, internal_links};
 use serde_json::{Value, json};
 use shared_core::{
-    AssetHash, BookmarkTarget, ExportUnit, MediaType, Page, PageKind, Paper, Uuid, WireVersion,
+    AssetHash, BookmarkTarget, ExportUnit, Page, PageKind, Paper, Uuid, WireVersion,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -56,14 +56,11 @@ impl<W: Write + Seek> Archive<W> {
             index: String::new(),
         }
     }
-    /// The caller verifies the digest when reading the original.
+    /// The caller supplies an already validated original and verifies its digest.
     pub fn image(&mut self, hash: AssetHash, bytes: &[u8]) -> Result<()> {
-        let ext = match shared_core::inspect_image(bytes).map_err(error)?.0 {
-            MediaType::Jpeg => "jpg",
-            MediaType::Png => "png",
-            MediaType::Webp => "webp",
-            MediaType::Pdf => return Err(Error::InvalidOriginal),
-        };
+        let ext = shared_core::media::image_type(bytes)
+            .map_err(|_| Error::InvalidOriginal)?
+            .extension();
         let path = format!("assets/images/{hash}.{ext}");
         // PNG, JPEG and WebP already contain compressed data.
         self.zip
@@ -174,6 +171,21 @@ impl<W: Write + Seek> Archive<W> {
                     while let Some(b) = blocks_iter.next() {
                         check()?;
                         let mut row = json!({"kind":b.kind,"style":b.style,"checked":b.checked,"spans":b.spans});
+                        // The manifest must not expose destinations omitted from index.md.
+                        if let Some(marks) =
+                            row["style"].get_mut("marks").and_then(Value::as_array_mut)
+                        {
+                            marks.retain(|m| m[2] != "link" || !links.missing(&m[3]));
+                        }
+                        if let Some(spans) = row["spans"].as_array_mut() {
+                            for span in spans {
+                                if links.missing(&span["attrs"]["link"])
+                                    && let Some(attrs) = span["attrs"].as_object_mut()
+                                {
+                                    attrs.remove("link");
+                                }
+                            }
+                        }
                         let mut anchor = String::new();
                         if let Some(block) = b.id {
                             previous = Some(block);

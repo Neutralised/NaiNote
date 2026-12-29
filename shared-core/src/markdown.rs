@@ -37,6 +37,8 @@ pub struct Block {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ink: Vec<Trace>,
     #[serde(skip)]
+    pub image_hash: Option<crate::AssetHash>,
+    #[serde(skip)]
     pub ink_layout: Option<(f64, crate::Paper)>,
 }
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -285,6 +287,7 @@ fn record(blocks: &LoroMap, id: Uuid) -> Result<LoroMap> {
         _ => Err(Error::Invalid("block record")),
     }
 }
+mod export;
 mod presentation;
 pub(crate) mod source;
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -337,6 +340,7 @@ impl Projected {
                 continuation: None,
                 spans: vec![],
                 ink: vec![],
+                image_hash: None,
                 ink_layout: None,
             },
             marker: pos,
@@ -447,6 +451,9 @@ fn project(unit: &LoroMap, include_ink: bool) -> Result<Vec<Projected>> {
                         }
                         "imageBlock" => {
                             b.text = schema::child_text(&m, "alt")?.to_string();
+                            b.image_hash = Some(crate::AssetHash::parse(schema::string(
+                                &fields["source"]["hash"],
+                            )?)?);
                             b.style = json!({"source":fields["source"].to_json_value(),"widthRatio":fields["widthRatio"].to_json_value()});
                         }
                         "inkBlock" => {

@@ -132,14 +132,19 @@ fn cancellation_stops_between_canvases() {
     for _ in 0..5 {
         note.add_page(Default::default()).unwrap();
     }
-    let checks = std::cell::Cell::new(0);
     let plan = Projection::new(note.replica().export_view().unwrap()).unwrap();
-    let result = Archive::new(std::io::Cursor::new(Vec::new())).compose(plan, || {
-        checks.set(checks.get() + 1);
-        checks.get() > 1
-    });
+    let file = tempfile::tempfile().unwrap();
+    let monitor = file.try_clone().unwrap();
+    let result = Archive::new(file).compose(plan, || monitor.metadata().unwrap().len() > 0);
     assert!(matches!(result, Err(shared_export::Error::Cancelled)));
-    assert_eq!(checks.get(), 2);
+    let archive = zip::ZipArchive::new(monitor).unwrap();
+    assert_eq!(
+        archive
+            .file_names()
+            .filter(|name| name.starts_with("assets/pages/"))
+            .count(),
+        1
+    );
 }
 #[test]
 fn inline_math_is_not_html() {
@@ -154,4 +159,108 @@ fn styles_starting_together_close_inside_out() {
     let source = "***a** b*\n*[a](https://example.org) b*\n***a* b**";
     let note = NoteDoc::from_markdown(source.into()).unwrap();
     assert_eq!(offline(&note).0, format!("{source}\n\n"));
+}
+
+#[test]
+fn embedded_ink_is_a_separate_paragraph() {
+    use shared_core::markdown::{Edit, EmbedContent};
+    let mut note = NoteDoc::from_markdown("前段后段\n---".into()).unwrap();
+    let id = note.replica().markdown().unwrap()[0].id;
+    note.edit_markdown(
+        &WireVersion::from_vv(&note.version()).unwrap(),
+        Edit::Embed {
+            id,
+            block: 0,
+            offset: 2,
+            content: EmbedContent::InkBlock,
+        },
+    )
+    .unwrap();
+    let (md, _) = offline(&note);
+    assert!(
+        md.contains("前段\n\n![手写推导]") && md.contains(".svg)\n\n后段"),
+        "{md}"
+    );
+}
+
+#[test]
+fn anchored_fence_ends_table_and_link_pipe_stays_escaped() {
+    use shared_core::markdown::Edit;
+    let src = "|a|b|\n|---|---|\n|[x\\|y](https://example.org)|d|\n```rs\nx\n```";
+    let mut note = NoteDoc::from_markdown(src.into()).unwrap();
+    let section = note.replica().markdown().unwrap().remove(0);
+    let id = section.blocks.last().unwrap().id.unwrap();
+    note.edit_markdown(
+        &WireVersion::from_vv(&note.version()).unwrap(),
+        Edit::Insert {
+            after: Some(section.id),
+            text: format!("[code](#block:{id})"),
+        },
+    )
+    .unwrap();
+    let (md, _) = offline(&note);
+    assert!(
+        md.contains("|[x\\|y](https://example.org)|d|\n\n<a id="),
+        "{md}"
+    );
+    assert_eq!(
+        Parser::new_ext(&md, Options::ENABLE_TABLES)
+            .filter(|e| matches!(e, Event::Start(Tag::TableRow)))
+            .count(),
+        1,
+        "{md}"
+    );
+}
+
+#[test]
+fn indented_html_and_literal_anchor_tags_are_text() {
+    let src = "- a\n  - b\n    - <script>bad</script>\n\n正文\n    Result<T>\n<a href=\"x\">字</a> `</a>`";
+    let note = NoteDoc::from_markdown(src.into()).unwrap();
+    let (md, _) = offline(&note);
+    assert!(
+        md.contains("&lt;script&gt;bad&lt;/script&gt;")
+            && md.contains("Result&lt;T&gt;")
+            && md.contains("字&lt;/a&gt; `</a>`"),
+        "{md}"
+    );
+}
+
+#[test]
+fn internal_references_preserve_visible_links_and_drop_missing_targets() {
+    use shared_core::markdown::Edit;
+    let mut note = NoteDoc::from_markdown("# target".into()).unwrap();
+    let target = note.replica().markdown().unwrap()[0].id;
+    let missing = shared_core::Uuid::now_v7();
+    let text = format!("[正文][a] [失效][b]\n\n[a]: #unit:{target}\n[b]: #unit:{missing}");
+    note.edit_markdown(
+        &WireVersion::from_vv(&note.version()).unwrap(),
+        Edit::Insert {
+            after: Some(target),
+            text,
+        },
+    )
+    .unwrap();
+    let section = note.replica().markdown().unwrap().remove(1);
+    let def = section.blocks[2].id.unwrap();
+    note.edit_markdown(
+        &WireVersion::from_vv(&note.version()).unwrap(),
+        Edit::Insert {
+            after: Some(section.id),
+            text: format!("[definition](#block:{def})"),
+        },
+    )
+    .unwrap();
+    let (md, manifest) = offline(&note);
+    assert!(!manifest.to_string().contains(&missing.to_string()));
+    assert!(
+        !md.contains(&missing.to_string()) && md.contains("[正文][a] 失效"),
+        "{md}"
+    );
+    assert!(
+        md.contains(&format!(
+            "<a id=\"block-{def}\"></a>\n\n[a]: #unit-{target}"
+        )),
+        "{md}"
+    );
+    assert!(Parser::new(&md).any(|ev|matches!(ev,Event::Start(Tag::Link{dest_url,..}) if *dest_url==format!("#unit-{target}"))),"{md}");
 }

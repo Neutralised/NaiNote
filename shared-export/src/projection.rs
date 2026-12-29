@@ -58,10 +58,5 @@ pub fn marks(b: &Block) -> impl Iterator<Item = &Value> {
     b.style["marks"].as_array().into_iter().flatten()
 }
 pub fn hash(b: &Block) -> Result<AssetHash, Error> {
-    AssetHash::parse(
-        b.style["source"]["hash"]
-            .as_str()
-            .ok_or(Error::InvalidOriginal)?,
-    )
-    .map_err(|_| Error::InvalidOriginal)
+    b.image_hash.ok_or(Error::InvalidOriginal)
 }

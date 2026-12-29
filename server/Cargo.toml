@@ -18,7 +18,6 @@ lopdf = { version = "0.38", default-features = false }
 parking_lot = "0.12"
 pdfium-render = { version = "0.8.37", default-features = false, features = ["pdfium_latest", "sync"] }
 png = "0.17"
-zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }
 memmap2 = "0.9"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
@@ -32,10 +31,10 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs", "io-util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-url = "2"
 uuid = { version = "1", features = ["v7", "serde"] }
 
 [dev-dependencies]
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 loro = "1.21.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }

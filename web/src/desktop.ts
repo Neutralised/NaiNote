@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { Channel, invoke } from '@tauri-apps/api/core'
 import { MAX_PDF_BYTES } from './pdf'
 import {
   catalog,
@@ -35,10 +35,28 @@ export async function connect(account: Account, events: Events): Promise<Client>
     writable: true,
     async sync() {
       try {
-        await account.authorized(() => request('sync_workspace', {}))
+        return await account.authorized(() => request<string[]>('sync_workspace', {}))
       } finally {
         events.refresh()
       }
+    },
+    listen(signal, reconnecting, notify) {
+      const changed = new Channel<string | null>()
+      changed.onmessage = (id) => {
+        if (!signal.aborted) notify(id ?? undefined)
+      }
+      return request<void>('listen_changes', { changed, reconnecting })
+    },
+    async syncNote(id) {
+      const result = await account.authorized(() =>
+        request<'synced' | 'updated' | 'merge'>('sync_note', { id, now: Date.now() }),
+      )
+      if (result !== 'merge') return result
+      const merged = await events.merge(id, async () => {
+        const view = await request<string | null>('merge_note', { id, now: Date.now() })
+        if (view) return JSON.parse(view)
+      })
+      return merged ? 'updated' : 'deferred'
     },
     localNotes: async () =>
       catalog(
@@ -69,11 +87,19 @@ export async function connect(account: Account, events: Events): Promise<Client>
       events.sync()
       return view
     },
-    edit: (action) => call<EditResult>('edit', JSON.stringify(action)),
+    async edit(action) {
+      const result = await call<EditResult>('edit', JSON.stringify(action))
+      events.changed(result.entry.id)
+      return result
+    },
     deletedInk: (page) => call<Ink[]>('deleted_ink', page),
     erasePreview: (batch) => call<InkDelta[]>('erase_preview', JSON.stringify(batch)),
     cancelErase: () => call<InkDelta[]>('cancel_erase'),
-    retry: () => call('retry'),
+    async retry() {
+      const result = await call('retry')
+      events.changed(result.entry.id)
+      return result
+    },
     asset: (_, mode = 'open') =>
       request<ArrayBuffer>('asset', {
         verify: mode !== 'open',

@@ -48,7 +48,7 @@ class AccountTest {
             val reader = socket.getInputStream().bufferedReader()
             // A workspace switch may cancel a background pull before it sends any headers.
             val request = reader.readLine() ?: return@use
-            if (request.startsWith("GET /api/v1/workspace/")) return@use
+            if (request.startsWith("GET /api/v1/workspace/") || request.startsWith("GET /ws/v1 ")) return@use
             assertTrue(request.startsWith("POST /api/v1/auth/$action "))
             val headers = generateSequence { reader.readLine() }.takeWhile { it.isNotEmpty() }.toList()
             val size = headers.first { it.startsWith("content-length:", true) }.substringAfter(':').trim().toInt()
@@ -72,13 +72,16 @@ class AccountTest {
         val accounts = AccountStore(app, api.origin)
         fun rejectSnapshot(token: String) {
             server.soTimeout = 10000
-            server.accept().use { socket ->
+            while (true) server.accept().use { socket ->
                 socket.soTimeout = 10000
                 val reader = socket.getInputStream().bufferedReader()
-                assertTrue(reader.readLine().startsWith("GET /api/v1/workspace/snapshot "))
+                val request = reader.readLine() ?: return@use
+                if (request.startsWith("GET /ws/v1 ")) return@use
+                assertTrue(request.startsWith("GET /api/v1/workspace/snapshot "))
                 val headers = generateSequence { reader.readLine() }.takeWhile { it.isNotEmpty() }.toList()
                 assertTrue(headers.any { it.equals("Authorization: Bearer $token", true) })
                 socket.getOutputStream().write("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                return
             }
         }
         try {

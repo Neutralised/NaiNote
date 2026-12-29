@@ -50,22 +50,45 @@ export function replicas(account: Account) {
     return bytes
   }
   return {
+    listen(signal: AbortSignal, reconnecting: boolean, notify: (id?: string) => void) {
+      return new Promise<void>((resolve) => {
+        const socket = new WebSocket('/ws/v1')
+        const close = () => socket.close()
+        signal.addEventListener('abort', close, { once: true })
+        socket.onopen = () => {
+          const accessToken = account.accessToken
+          if (!accessToken || signal.aborted) return close()
+          socket.send(JSON.stringify({ type: 'AUTH', accessToken }))
+          if (reconnecting) notify()
+        }
+        socket.onmessage = ({ data }) => {
+          if (signal.aborted) return
+          const message = JSON.parse(data)
+          if (message.type === 'CHANGED') notify(message.docId)
+        }
+        socket.onclose = () => {
+          signal.removeEventListener('abort', close)
+          resolve()
+        }
+      })
+    },
     async snapshot(id: string) {
       return binary(await request(`docs/${id}/snapshot`))
     },
-    async workspace(have?: string) {
-      if (!have) return binary(await request('workspace/snapshot'))
-      const response = await request('workspace/pull', `{"have":${have}}`)
+    async pull(path: string, have?: string) {
+      if (!have) return binary(await request(`${path}/snapshot`))
+      const response = await request(`${path}/pull`, `{"have":${have}}`)
       if (response.status !== 204) return binary(response)
     },
-    async version() {
-      const { version } = await (await request('workspace/version')).json()
+    async version(path: string) {
+      const { version } = await (await request(`${path}/version`)).json()
       return JSON.stringify(version)
     },
     async push(path: string, bytes: Uint8Array, sent: string) {
       const response = await request(`${path}/push`, new Uint8Array(bytes))
-      if (!covers(JSON.stringify((await response.json()).version), sent))
-        throw Error('上传版本尚未确认')
+      const committed = JSON.stringify((await response.json()).version)
+      if (!covers(committed, sent)) throw Error('上传版本尚未确认')
+      return committed
     },
   }
 }

@@ -1,50 +1,147 @@
-import { ref, watch, onUnmounted, type Ref } from 'vue'
+import { computed, ref, watch, onUnmounted, type Ref } from 'vue'
 import type { Account } from './account'
 import type { Client } from './types'
 
-// Coalesce triggers, including edits committed while a previous push is in flight.
-export function useSync(account: Account, ready: Ref<boolean>, client: () => Client) {
+// The network runs independently of the editor. A change during a round
+// schedules another comparison against the newly committed versions.
+export function useSync(
+  account: Account,
+  ready: Ref<boolean>,
+  client: () => Client,
+  current: () => string | undefined,
+  refresh: () => void,
+) {
   const message = ref('同步目录')
+  const state = ref('云端待同步')
+  const cloud = computed(() => (account.online.value ? state.value : '云端待同步'))
+  const requested = new Set<string>()
   let running = false,
-    again = false
+    all = false,
+    cursor = 0,
+    timer: number | undefined
   const { signal } = account.lifetime
-  async function sync() {
-    if (!account.profile || !ready.value || signal.aborted || !account.online.value) return
-    if (running) {
-      again = true
+  function changed(id = current()) {
+    if (!account.profile || signal.aborted || !id) return
+    requested.add(id)
+    if (current() === id) state.value = '云端待同步'
+    if (timer === undefined) timer = window.setTimeout(drain, 300)
+  }
+  function sync() {
+    all = true
+    return drain()
+  }
+  async function drain(rotate = false) {
+    clearTimeout(timer)
+    timer = undefined
+    if (!all && !rotate && !requested.size) return
+    if (running || !account.profile || !ready.value || signal.aborted || !account.online.value)
       return
-    }
+    // Poll every cached note on startup and recovery. Edits and notifications
+    // only need the affected bodies, even in a large account.
+    const targets = all ? undefined : new Set(requested)
+    requested.clear()
+    all = false
     running = true
     message.value = '同步中…'
+    const id = current()
+    const checking = id && (!targets || targets.has(id))
+    if (checking) state.value = '云端同步中…'
+    let updated = false
     try {
-      await client().sync()
+      const cached = await client().sync()
+      if (rotate && targets) {
+        const background = cached.filter((key) => key !== id)
+        if (background.length) targets.add(background[cursor++ % background.length])
+      }
+      const eligible = new Set(cached)
+      const queue = new Set(targets ? [...targets].filter((key) => eligible.has(key)) : cached)
+      if (checking && !queue.has(id) && current() === id) state.value = '云端待同步'
+      let failure: unknown
+      let last: string | undefined
+      const background = queue.values()
+      while (queue.size) {
+        signal.throwIfAborted()
+        if (!account.online.value) break
+        // Recheck focus between requests. Give a busy writer the next turn,
+        // but still let background notes advance between successive edits.
+        const active = current()
+        const priority =
+          active &&
+          (queue.has(active) || (active !== last && requested.has(active) && eligible.has(active)))
+        const key = priority ? active : background.next().value!
+        queue.delete(key)
+        // This comparison covers requests made before it starts. Keep later ones.
+        requested.delete(key)
+        last = key
+        if (key === active) state.value = '云端同步中…'
+        try {
+          const result = await client().syncNote(key)
+          if (result === 'updated') updated = true
+          if (current() === key && !requested.has(key))
+            state.value = result === 'deferred' ? '云端待同步' : '云端已同步'
+        } catch (error) {
+          if (current() === key && !requested.has(key)) state.value = '云端同步失败'
+          failure = error
+        }
+      }
+      if (failure) throw failure
       message.value = '刷新目录'
     } catch (error) {
       if (!signal.aborted) {
         console.warn('同步失败', error)
+        if (checking && current() === id && state.value === '云端同步中…')
+          state.value = '云端同步失败'
         message.value = '同步失败，点击重试'
       }
     } finally {
+      if (updated && !signal.aborted) refresh()
       running = false
-      if (again) {
-        again = false
-        void sync()
-      }
+      if (all || (requested.size && timer === undefined)) void drain()
     }
   }
   if (account.profile) {
-    watch([ready, account.online], sync)
-    document.addEventListener(
-      'visibilitychange',
-      () => {
-        if (document.visibilityState === 'visible') void sync()
-      },
-      { signal },
-    )
-    const timer = window.setInterval(() => {
+    watch(current, (id) => changed(id))
+    watch([ready, account.online], ([connected, online], _, cleanup) => {
+      if (!connected || !online) return
+      void sync()
+      const controller = new AbortController()
+      cleanup(() => controller.abort())
+      // Notifications are hints only. A dropped connection cannot lose an edit.
+      const stop = AbortSignal.any([signal, controller.signal])
+      let retry: number
+      async function listen(reconnecting = false) {
+        if (stop.aborted) return
+        try {
+          await client().listen(stop, reconnecting, (id) => {
+            if (id) requested.add(id)
+            else all = true
+            void drain()
+          })
+        } catch (e) {
+          if (!stop.aborted) console.warn('变更通知已断开', e)
+        }
+        if (!stop.aborted) {
+          retry = window.setTimeout(() => void listen(true), 5000)
+        }
+      }
+      stop.addEventListener('abort', () => clearTimeout(retry), { once: true })
+      void listen()
+    })
+    function foreground() {
       if (document.visibilityState === 'visible') void sync()
+    }
+    document.addEventListener('visibilitychange', foreground, { signal })
+    // A missed hint should not require a full account scan every 15 seconds.
+    const poll = window.setInterval(() => {
+      if (document.visibilityState !== 'visible' || running || !account.online.value) return
+      const id = current()
+      if (id) requested.add(id)
+      void drain(true)
     }, 15000)
-    onUnmounted(() => clearInterval(timer))
+    onUnmounted(() => {
+      clearInterval(poll)
+      clearTimeout(timer)
+    })
   }
-  return { sync, message }
+  return { sync, changed, message, cloud }
 }

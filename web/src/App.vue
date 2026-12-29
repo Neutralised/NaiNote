@@ -86,7 +86,9 @@ const sidebar = ref(innerWidth > 850),
   pagePanel = ref(false),
   query = ref(''),
   ready = ref(false)
-const { sync, message: syncMessage } = useSync(account, ready, () => client)
+const { sync, changed, message: syncMessage, cloud } = useSync(
+  account, ready, () => client, () => current.value?.entry.id, refresh,
+)
 const page = ref(0),
   zoom = ref(100),
   tool = ref('pen'),
@@ -199,7 +201,22 @@ async function diagnosePdf() {
     if (current.value?.entry.asset === key && checkedPdf) pdfIssue.value = String(e)
   }
 }
-async function show(view: View) {
+// A remote edit can move the page above the viewport. Anchor to the DOM
+// element being read, including an expanded editor without a fixed sheet.
+function readingAnchor() {
+  const pane = reader.value
+  if (!pane) return
+  const rect = pane.getBoundingClientRect()
+  const element = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height * focusLine)
+    ?.closest<HTMLElement>('[data-sheet], [data-chapter]')
+  if (!element || !pane.contains(element)) return
+  const top = element.getBoundingClientRect().top
+  return () => {
+    if (element.isConnected) pane.scrollTop += element.getBoundingClientRect().top - top
+  }
+}
+async function show(view: View, remote = false) {
+  const restore = remote && readingAnchor()
   const selectedId = reading.value[page.value]?.id
   const changed = current.value?.entry.id !== view.entry.id
   current.value = view
@@ -222,7 +239,11 @@ async function show(view: View) {
     if (innerWidth <= 850) sidebar.value = false
   } else {
     const index = reading.value.findIndex((p) => p.id === selectedId)
-    if (index >= 0) go(index, focusFraction, false)
+    if (remote) {
+      page.value = index >= 0 ? index : Math.max(0, Math.min(page.value, reading.value.length - 1))
+      await nextTick()
+      if (restore) restore()
+    } else if (index >= 0) go(index, focusFraction, false)
     else if (reading.value.length) go(Math.min(page.value, reading.value.length - 1), undefined, false)
     else page.value = 0
   }
@@ -293,7 +314,7 @@ async function refresh() {
   if (id && !client.writable) {
     await run(async () => {
       entries.value = await readEntries()
-      await show(await client.open(id))
+      await show(await client.open(id), true)
     })
     return
   }
@@ -431,6 +452,7 @@ async function takeover() {
   void run(async () => {
     await client.takeover()
     await show(await client.open(current.value!.entry.id))
+    changed()
   })
 }
 async function toggleTrash(n: Entry) {
@@ -780,6 +802,32 @@ function key(e: KeyboardEvent) {
     go(page.value + (e.key === 'PageDown' ? 1 : -1))
   }
 }
+// Only the short, local commit crosses the editor barrier. An in-flight
+// pull must never interrupt a stroke, a draft or an IME composition.
+const mergingBlocked = computed(() => frozen.value || chapters.state.dirty || chapters.locked)
+const deferred = new Set<string>()
+watch(mergingBlocked, (blocked) => {
+  if (blocked) return
+  for (const id of deferred) changed(id)
+  deferred.clear()
+})
+async function merge(id: string, commit: () => Promise<View | undefined>) {
+  if (mergingBlocked.value) {
+    deferred.add(id)
+    return false
+  }
+  busy.value = true
+  try {
+    const view = await commit()
+    if (view && current.value?.entry.id === id) {
+      clearThumbCache()
+      await show(view, true)
+    }
+    return true
+  } finally {
+    busy.value = false
+  }
+}
 function leave(e: BeforeUnloadEvent) {
   if (copyOpen.value || chapters.locked || frozen.value || chapters.state.dirty) {
     void chapters.flush()
@@ -793,6 +841,8 @@ onMounted(async () => {
   try {
     client = await connect(account, {
       sync,
+      changed,
+      merge,
       refresh,
       restored,
       canYield: () =>
@@ -948,6 +998,7 @@ onUnmounted(() => {
           <Check v-if="current && writable && !frozen && !chapters.state.dirty && !error" />
           {{ chapters.state.dirty && !error && status === '已保存到本机' ? '原稿待保存' : status }}
         </div>
+        <button v-if="current && writable && account.profile && selected" class="status" @click="sync">{{ cloud }}</button>
         <button v-if="current && !writable" class="primary" :disabled="frozen" @click="takeover">
           在此页编辑
         </button>
@@ -1026,7 +1077,7 @@ onUnmounted(() => {
           </template>
           <p class="hint">
             <HardDrive />
-            <template v-if="account.profile">同步目录和首份正文，后续编辑和附件仅保存在本机。</template>
+            <template v-if="account.profile">目录和笔记内容会自动同步，附件原件仅保存在本机。</template>
             <template v-else>
               内容仅保存在{{ desktop ? '此电脑' : '当前浏览器，清除站点数据将移除本地笔记' }}。
             </template>

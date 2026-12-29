@@ -124,7 +124,14 @@ class NoteLibrary private constructor(
     private data class Outgoing(val ids: List<String>, val position: Long, val directory: DirectoryCheckpoint?)
 
     // Network waits never hold a Room transaction. Reread the latest local checkpoint after pulling.
-    internal suspend fun synchronize(api: ReplicaApi, refreshed: suspend () -> Unit = {}) = access { db ->
+    internal suspend fun synchronize(
+        api: ReplicaApi,
+        receiveOpen: suspend (String, ByteArray) -> Boolean = { _, _ -> false },
+        targets: Set<String>? = null,
+        current: String? = null,
+        currentSynced: (Boolean) -> Unit = {},
+        refreshed: suspend () -> Unit = {},
+    ) = access { db ->
         val journal = db.journal()
         val have = db.runInTransaction(Callable {
             if (journal.initialized(WORKSPACE)) checkNotNull(journal.checkpointVersion(WORKSPACE)) else null
@@ -142,7 +149,9 @@ class NoteLibrary private constructor(
                 }
             }
             check(journal.initialized(WORKSPACE))
-            val ids = journal.creators()
+            val ids = journal.stats().map { it.docId }
+                .filter { targets == null || it in targets }
+                .sortedByDescending { it == current }
             val head = checkNotNull(journal.head(WORKSPACE))
             if (!pending && ids.isEmpty()) return@Callable Outgoing(emptyList(), head.position, null)
             journal.workspace().use { session ->
@@ -164,22 +173,64 @@ class NoteLibrary private constructor(
         for (id in outgoing.ids) {
             currentCoroutineContext().ensureActive()
             try {
-                val local = LocalNote(db, id, journal.asset(id))
-                val update = local.open { error("本地笔记快照缺失") }.use { it.updatesSince(null) }
-                api.push("docs/$id", update, local.version)
+                val update = db.exchange(id, api)
                 currentCoroutineContext().ensureActive()
-                db.runInTransaction {
-                    journal.confirm(Initialized(id))
-                    journal.acknowledge(id, local.position)
-                }
+                val complete = update == null || db.receive(id, update, receiveOpen)
+                if (id == current) withContext(Dispatchers.Main) { currentSynced(complete) }
+                if (update != null && complete) withContext(Dispatchers.Main) { refreshed() }
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 if (e is AuthorizationRequired) throw e
-                failure = e // Continue with the other creators, retry failed bodies on the next round.
+                failure = e
             }
         }
         failure?.let { throw it }
         Unit
+    }
+
+    // A closed note takes a short writer lease. An open note must go through
+    // its own FIFO and keep its undo manager.
+    private suspend fun NoteDatabase.receive(
+        id: String, update: ByteArray, receiveOpen: suspend (String, ByteArray) -> Boolean,
+    ): Boolean {
+        val key = database to id
+        val owner = WriterLease { true }
+        if (synchronized(writers) { writers.putIfAbsent(key, owner) } != null) {
+            return withContext(Dispatchers.Main) { receiveOpen(id, update) }
+        }
+        try {
+            val local = LocalNote(this, id, journal().asset(id))
+            local.open { error("本地笔记快照缺失") }.use { local.receive(update, it) }
+            return true
+        } finally { release(key, owner) }
+    }
+
+    private suspend fun NoteDatabase.exchange(id: String, api: ReplicaApi): ByteArray? {
+        val path = "docs/$id"
+        val base = api.noteVersion(id)
+        var remote = base
+        val journal = journal()
+        val (head, confirmed) = runInTransaction(Callable {
+            checkNotNull(journal.head(id)) to journal.initialized(id)
+        })
+        val version = head.version
+        var position = head.position
+        val have = if (version == null || !versionAtMost(version, base)) {
+            // Only recover the log for outgoing edits or an upgraded v2 note.
+            val local = LocalNote(this, id, journal.asset(id))
+            val update = local.open { error("本地笔记快照缺失") }.use { core ->
+                if (!versionAtMost(local.version, base)) core.updatesSince(base) else null
+            }
+            if (update != null) remote = api.push(path, update, local.version)
+            position = local.position
+            local.version
+        } else version
+        currentCoroutineContext().ensureActive()
+        if (head.pendingSync || !confirmed) runInTransaction {
+            journal.confirm(Initialized(id))
+            journal.acknowledge(id, position)
+        }
+        return if (versionAtMost(remote, have)) null else api.pull(path, have)
     }
 
     internal suspend fun ensureCached(id: String, api: ReplicaApi?) = access { db ->
@@ -415,15 +466,7 @@ class NoteLibrary private constructor(
             check(previous.isClosing()) { "笔记正在其他窗口中编辑，请稍后重试" }
             previous.released.await()
         }
-        val release = {
-            val removed = synchronized(writers) {
-                if (writers[key] === owner) {
-                    writers.remove(key)
-                    true
-                } else false
-            }
-            if (removed) owner.released.complete(Unit)
-        }
+        val release = { release(key, owner) }
         try {
             return access { db ->
                 val journal = db.journal()
@@ -437,6 +480,10 @@ class NoteLibrary private constructor(
             release()
             throw error
         }
+    }
+
+    private fun release(key: Pair<String, String>, owner: WriterLease) {
+        if (synchronized(writers) { writers.remove(key, owner) }) owner.released.complete(Unit)
     }
 
     private class WriterLease(val isClosing: () -> Boolean) {

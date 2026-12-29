@@ -3,6 +3,11 @@ package app.nainote.data.account
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.websocket.WebSockets
+import io.ktor.client.plugins.websocket.webSocket
+import io.ktor.websocket.Frame
+import io.ktor.websocket.readText
+import io.ktor.websocket.send
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
@@ -20,6 +25,7 @@ internal class AccountError(message: String) : Exception(message)
 internal class AccountApi(val origin: String) : AutoCloseable {
     private val http = HttpClient(OkHttp) {
         followRedirects = false
+        install(WebSockets)
         install(HttpTimeout) { requestTimeoutMillis = 15000 }
     }
     private suspend fun <T> post(action: String, body: JSONObject, parse: JSONObject.() -> T): T? {
@@ -61,5 +67,17 @@ internal class AccountApi(val origin: String) : AutoCloseable {
     }
     fun replicas(grant: Grant, rejected: suspend (Grant, Boolean) -> Grant?): ReplicaApi =
         RemoteReplicas(http, origin, grant, rejected)
+    suspend fun listen(grant: Grant, reconnecting: Boolean, changed: (String?) -> Unit) {
+        val url = origin.replaceFirst("http", "ws") + "/ws/v1"
+        http.webSocket(url) {
+            send(JSONObject().put("type", "AUTH").put("accessToken", grant.accessToken).toString())
+            if (reconnecting) changed(null)
+            for (frame in incoming) {
+                if (frame !is Frame.Text) continue
+                val message = JSONObject(frame.readText())
+                if (message.optString("type") == "CHANGED") changed(message.optString("docId").ifEmpty { null })
+            }
+        }
+    }
     override fun close() = http.close()
 }

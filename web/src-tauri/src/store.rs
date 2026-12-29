@@ -265,7 +265,7 @@ impl Store {
     pub fn have(&self) -> Result<String> {
         Ok(note_client::directory_version(&Self::directory(&self.db)?)?)
     }
-    // Read both the outbound directory and eligible creators under one store lock.
+    // Read both the outbound directory and cached note IDs under one store lock.
     pub fn reconcile(&mut self, remote: Option<&[u8]>) -> Result<(Option<Vec<u8>>, Vec<String>)> {
         let tx = self.db.transaction()?;
         let mut data = Self::directory(&tx)?;
@@ -280,14 +280,14 @@ impl Store {
                 params![data, pending],
             )?;
         }
-        let creators = tx
-            .prepare("SELECT id FROM notes WHERE id NOT IN (SELECT id FROM initialized)")?
+        let cached = tx
+            .prepare("SELECT id FROM notes")?
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<std::collections::HashSet<String>>>()?;
         let mut ids = Vec::new();
-        if !creators.is_empty() {
+        if !cached.is_empty() {
             for item in note_client::directory_items(&data)? {
-                if creators.contains(&item.id) {
+                if cached.contains(&item.id) {
                     ids.push(item.id);
                 }
             }
@@ -302,11 +302,29 @@ impl Store {
         )?;
         Ok(())
     }
-    pub fn initial(&self, id: &str) -> Result<(Vec<u8>, String)> {
-        let (session, _) = self.load(id)?;
-        Ok((session.initial_update()?, session.entry().wire_version()?))
+    pub fn is_open(&self, id: &str) -> bool {
+        self.session.as_ref().is_some_and(|s| s.entry().id == id)
     }
-    pub fn confirm_initial(&mut self, id: &str, version: &str) -> Result<()> {
+    pub fn outgoing(&self, id: &str, remote: &str) -> Result<(Vec<u8>, String, bool)> {
+        let have = self.entry(id)?.wire_version()?;
+        let delta = if note_client::covers(remote, &have)? {
+            vec![]
+        } else if let Some(session) = self
+            .session
+            .as_ref()
+            .filter(|s| !self.pending && s.entry().id == id)
+        {
+            session.updates(remote)?
+        } else {
+            self.load(id)?.0.updates(remote)?
+        };
+        let pending = self.db.query_row(
+            "SELECT pending OR NOT EXISTS(SELECT 1 FROM initialized WHERE id=?1) FROM notes WHERE id=?1",
+            [id], |r| r.get(0),
+        )?;
+        Ok((delta, have, pending))
+    }
+    pub fn acknowledge(&mut self, id: &str, version: &str) -> Result<()> {
         let unchanged = self.entry(id)?.wire_version()? == version;
         let tx = self.db.transaction()?;
         tx.execute("INSERT OR IGNORE INTO initialized VALUES(?1)", [id])?;
@@ -315,6 +333,34 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+    pub fn receive(&mut self, id: &str, update: &[u8], now: f64) -> Result<Option<String>> {
+        let mut closed;
+        let live = self.is_open(id);
+        let (session, total) = if live {
+            self.ensure_saved()?;
+            (self.session.as_mut().unwrap(), &mut self.log_bytes)
+        } else {
+            closed = self.load(id)?;
+            (&mut closed.0, &mut closed.1)
+        };
+        let changed = session.merge_with(update, now, |entry| {
+            let tx = self.db.transaction()?;
+            let pending =
+                tx.query_row("SELECT pending FROM notes WHERE id=?1", [id], |r| r.get(0))?;
+            Self::insert_body(&tx, entry, update, pending)?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        if !changed {
+            return Ok(None);
+        }
+        *total += update.len();
+        // Compaction is optional once the update and version are durable.
+        if let Ok(true) = Self::compact(&mut self.db, session, *total) {
+            *total = 0;
+        }
+        live.then(|| session.view()).transpose()
     }
     pub fn cached(&self, id: &str) -> Result<bool> {
         self.ensure_saved()?;
@@ -337,7 +383,7 @@ impl Store {
         {
             return Err("目录条目已移除".into());
         }
-        Self::insert_body(&tx, &note, false)?;
+        Self::insert_body(&tx, note.entry(), note.bytes(), false)?;
         tx.execute("INSERT INTO initialized VALUES(?1)", [id])?;
         tx.commit()?;
         Ok(())
@@ -400,7 +446,7 @@ impl Store {
         }
         let tx = self.db.transaction()?;
         Self::insert_directory(&tx, &note, asset_size)?;
-        Self::insert_body(&tx, &note, true)?;
+        Self::insert_body(&tx, note.entry(), note.bytes(), true)?;
         tx.commit()?;
         Ok(())
     }
@@ -415,9 +461,7 @@ impl Store {
         tx.execute("INSERT OR REPLACE INTO workspace VALUES(1,?1,1)", [data])?;
         Ok(())
     }
-    fn insert_body(tx: &Connection, session: &Session, pending: bool) -> Result<()> {
-        let entry = session.entry();
-        let bytes = session.bytes();
+    fn insert_body(tx: &Connection, entry: &Entry, bytes: &[u8], pending: bool) -> Result<()> {
         tx.execute(
             "INSERT INTO records VALUES(?1,?2,?3,?4,?5)",
             params![entry.id, entry.position, bytes, bytes.len(), hash(bytes)],
@@ -526,7 +570,7 @@ impl Store {
                 .transpose()?;
             Self::insert_directory(&tx, session, size)?;
         }
-        Self::insert_body(&tx, session, true)?;
+        Self::insert_body(&tx, entry, bytes, true)?;
         tx.commit()?;
         self.log_bytes = if entry.position == 0 {
             0
@@ -539,30 +583,35 @@ impl Store {
         let Some(session) = self.session.as_mut() else {
             return Ok(());
         };
+        if Self::compact(&mut self.db, session, self.log_bytes)? {
+            self.log_bytes = 0;
+        }
+        Ok(())
+    }
+    fn compact(db: &mut Connection, session: &mut Session, total: usize) -> Result<bool> {
         let entry = session.entry().clone();
         if entry.position == 0 {
-            return Ok(());
+            return Ok(false);
         }
-        if entry.position < COMPACT_EDITS && self.log_bytes < COMPACT_BYTES {
-            return Ok(());
+        if entry.position < COMPACT_EDITS && total < COMPACT_BYTES {
+            return Ok(false);
         }
         let snap = session.snapshot()?;
         let mut compacted = entry;
         compacted.position = 0;
-        let tx = self.db.transaction()?;
+        let tx = db.transaction()?;
         tx.execute("DELETE FROM records WHERE id=?1", [&compacted.id])?;
         tx.execute(
             "INSERT INTO records VALUES(?1,0,?2,?3,?4)",
             params![compacted.id, snap, snap.len(), hash(&snap)],
         )?;
         tx.execute(
-            "INSERT OR REPLACE INTO notes VALUES(?1,?2,1)",
+            "UPDATE notes SET entry=?2 WHERE id=?1",
             params![compacted.id, serde_json::to_string(&compacted)?],
         )?;
         tx.commit()?;
-        self.log_bytes = 0;
         session.mark_compacted();
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -694,6 +743,43 @@ mod tests {
         assert!(view["entry"]["asset"].is_null());
         assert_eq!(view["pages"], json!([]));
         assert_eq!(view["sections"][0]["blocks"][1]["kind"], "mathBlock");
+    }
+
+    #[test]
+    fn remote_failure_keeps_the_writer_and_receive_version_until_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().to_owned()).unwrap();
+        let first: Value = serde_json::from_str(
+            &store
+                .execute("create", r#"{"title":"合并","pages":[]}"#, 1.)
+                .unwrap(),
+        )
+        .unwrap();
+        let id = first["entry"]["id"].as_str().unwrap();
+        let mut other =
+            note_client::Session::download(id, &store.load(id).unwrap().0.snapshot().unwrap(), 2.)
+                .unwrap();
+        let version = other.entry().wire_version().unwrap();
+        store.acknowledge(id, &version).unwrap();
+        let add = json!({"type":"add","after":first["pages"][0]["id"]});
+        other.edit(&add.to_string(), 3.).unwrap();
+        let update = other.updates(&version).unwrap();
+        store.db.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON notes BEGIN SELECT RAISE(ABORT, 'remote write'); END;").unwrap();
+        assert!(store.receive(id, &update, 4.).is_err());
+        let live: Value = serde_json::from_str(&store.execute("retry", "", 5.).unwrap()).unwrap();
+        assert_eq!(live, first);
+        store.db.execute_batch("DROP TRIGGER fail").unwrap();
+        drop(store);
+        let mut store = Store::open(root.path().to_owned()).unwrap();
+        assert_eq!(
+            store.outgoing(id, &version).unwrap(),
+            (vec![], version, false)
+        );
+        store.receive(id, &update, 6.).unwrap();
+        assert!(store.receive(id, &update, 7.).unwrap().is_none());
+        let result: Value = serde_json::from_str(&store.execute("open", id, 8.).unwrap()).unwrap();
+        assert_eq!(result["pages"].as_array().unwrap().len(), 2);
+        assert_eq!(result["undo"], false);
     }
 
     #[test]
@@ -923,7 +1009,7 @@ mod tests {
         // Inject a failure only when compaction attempts to replace the incremental log.
         host.db
             .execute_batch(
-                "CREATE TRIGGER fail_compact BEFORE INSERT ON notes
+                "CREATE TRIGGER fail_compact BEFORE UPDATE ON notes
                  WHEN json_extract(NEW.entry, '$.position') = 0
                    AND EXISTS (SELECT 1 FROM records WHERE id = NEW.id AND pos = 0)
                  BEGIN SELECT mark_fault(); SELECT RAISE(ABORT, 'fail_compact_writer'); END;",

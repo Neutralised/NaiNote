@@ -299,16 +299,26 @@ impl NoteReplica {
     pub(crate) fn merge_client_with<E: From<Error>>(
         &mut self,
         bytes: &[u8],
-        persist: impl FnOnce(&NoteView, &VersionVector, WriterState) -> std::result::Result<(), E>,
+        checkpoint: bool,
+        persist: impl FnOnce(
+            &NoteView,
+            &VersionVector,
+            WriterState,
+            Option<Vec<u8>>,
+        ) -> std::result::Result<(), E>,
     ) -> std::result::Result<Option<NoteView>, E> {
-        let Some((_, version, inspected)) = self.prepare_merge_candidate(bytes)? else {
+        let Some((candidate, version, inspected)) = self.prepare_merge_candidate(bytes)? else {
             return Ok(None);
         };
         let (doc_id, assets, view) = inspected.into_client_view()?;
         if doc_id != self.id {
             return Err(Error::WrongDocument.into());
         }
-        persist(&view, &version, self.writer_at(&version))?;
+        let snapshot = checkpoint
+            .then(|| candidate.export(ExportMode::Snapshot))
+            .transpose()
+            .map_err(Error::from)?;
+        persist(&view, &version, self.writer_at(&version), snapshot)?;
         import_complete(&self.doc, bytes)?;
         self.assets = assets;
         Ok(Some(view))

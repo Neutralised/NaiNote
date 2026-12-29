@@ -31,6 +31,13 @@ pub struct Entry {
     version: Vec<u8>,
 }
 impl Entry {
+    fn advance(&mut self, now: f64, writer: WriterState, version: &shared_core::VersionVector) {
+        self.position += 1;
+        self.modified = now;
+        self.peer = writer.peer_id().to_string();
+        self.next = writer.next_counter();
+        self.version = version.encode();
+    }
     pub fn wire_version(&self) -> Result<String> {
         let version = shared_core::VersionVector::decode(&self.version)?;
         Ok(shared_core::WireVersion::from_vv(&version)?.to_json_string()?)
@@ -303,8 +310,38 @@ impl Session {
     pub fn duplicate(&self, title: &str, now: f64) -> Result<Self> {
         Self::initial(self.doc.duplicate()?, title.into(), now)
     }
-    pub fn initial_update(&self) -> Result<Vec<u8>> {
-        Ok(self.doc.updates_since(&Default::default())?)
+    pub fn updates(&self, version: &str) -> Result<Vec<u8>> {
+        let base = shared_core::WireVersion::from_json_str(version)?.to_vv();
+        if shared_core::version_leq(&self.doc.version(), &base) {
+            return Ok(vec![]);
+        }
+        Ok(self.doc.updates_since(&base)?)
+    }
+    // The candidate view already includes ink and visibility. Derive the
+    // host header and redo cache from it before committing the log record.
+    pub fn merge_with(
+        &mut self,
+        update: &[u8],
+        now: f64,
+        persist: impl FnOnce(&Entry) -> Result<()>,
+    ) -> Result<bool> {
+        let mut entry = self.entry.clone();
+        let mut hidden = None;
+        self.doc
+            .merge_with(update, |view, version, writer| -> Result<()> {
+                hidden = Some(Self::hidden(view, &entry)?);
+                entry.pages = view.visible_pages().count();
+                entry.advance(now, writer, version);
+                persist(&entry)
+            })?;
+        let Some(hidden) = hidden else {
+            return Ok(false);
+        };
+        self.change = None;
+        self.hidden = hidden;
+        self.pending.clear();
+        self.entry = entry;
+        Ok(true)
     }
     fn initial(mut doc: NoteDoc, title: String, now: f64) -> Result<Self> {
         let layout = doc.page_layout()?;
@@ -353,19 +390,7 @@ impl Session {
         if doc.version() != shared_core::VersionVector::decode(&entry.version)? {
             return Err("version mismatch".into());
         }
-        let mut hidden = HashMap::new();
-        for page in doc.view()?.pages {
-            if page.creation_undone {
-                hidden.insert(page.unit_id, None);
-            } else if !page.hidden_by.is_empty() {
-                hidden.insert(page.unit_id, Some(page.visible_strokes().count()));
-            }
-            if let PageKind::Pdf(src) = page.kind
-                && entry.asset.as_deref() != Some(src.hash())
-            {
-                return Err("wrong PDF".into());
-            }
-        }
+        let hidden = Self::hidden(&doc.view()?, &entry)?;
         Ok(Self {
             doc,
             entry,
@@ -375,6 +400,22 @@ impl Session {
             change: None,
             preview: None,
         })
+    }
+    fn hidden(view: &shared_core::NoteView, entry: &Entry) -> Result<HashMap<Uuid, Option<usize>>> {
+        let mut hidden = HashMap::new();
+        for page in &view.pages {
+            if page.creation_undone {
+                hidden.insert(page.unit_id, None);
+            } else if !page.hidden_by.is_empty() {
+                hidden.insert(page.unit_id, Some(page.visible_strokes().count()));
+            }
+            if let PageKind::Pdf(src) = &page.kind
+                && entry.asset.as_deref() != Some(src.hash())
+            {
+                return Err("wrong PDF".into());
+            }
+        }
+        Ok(hidden)
     }
     fn erase(&mut self, batch: EraseBatch, finish: bool) -> Result<Vec<InkDelta>> {
         let page = parse_id(&batch.page)?;
@@ -544,12 +585,8 @@ impl Session {
             return Ok(false);
         }
         self.pending = self.doc.updates_since(&before)?;
-        let writer = self.doc.writer_state();
-        self.entry.position += 1;
-        self.entry.modified = now;
-        self.entry.peer = writer.peer_id().to_string();
-        self.entry.next = writer.next_counter();
-        self.entry.version = self.doc.version().encode();
+        self.entry
+            .advance(now, self.doc.writer_state(), &self.doc.version());
         Ok(true)
     }
     pub fn add_to(&self, data: &[u8]) -> Result<Vec<u8>> {
@@ -688,6 +725,11 @@ mod browser {
         serde_json::to_string(&source).map_err(|e| e.to_string())
     }
     #[wasm_bindgen]
+    pub fn note_version(header: &str) -> std::result::Result<String, String> {
+        let entry: Entry = serde_json::from_str(header).map_err(|e| e.to_string())?;
+        entry.wire_version().map_err(|e| e.to_string())
+    }
+    #[wasm_bindgen]
     impl Session {
         pub fn from_cloud(
             id: &str,
@@ -699,15 +741,21 @@ mod browser {
         pub fn copy_note(&self, title: &str, now: f64) -> std::result::Result<Self, String> {
             self.duplicate(title, now).map_err(|e| e.to_string())
         }
-        pub fn export_initial(&self) -> std::result::Result<Vec<u8>, String> {
-            self.initial_update().map_err(|e| e.to_string())
+        pub fn updates_since(&self, version: &str) -> std::result::Result<Vec<u8>, String> {
+            self.updates(version).map_err(|e| e.to_string())
+        }
+        pub fn merge_remote(
+            &mut self,
+            update: &[u8],
+            now: f64,
+        ) -> std::result::Result<bool, String> {
+            self.merge_with(update, now, |_| Ok(()))
+                .map_err(|e| e.to_string())
         }
         pub fn version_json(&self) -> std::result::Result<String, String> {
             self.entry().wire_version().map_err(|e| e.to_string())
         }
-        pub fn matches_version(&self, version: &[u8]) -> bool {
-            self.entry().version == version
-        }
+
         pub fn header(&self) -> String {
             serde_json::to_string(self.entry()).unwrap()
         }

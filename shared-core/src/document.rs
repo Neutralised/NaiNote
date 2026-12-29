@@ -161,8 +161,26 @@ impl NoteDoc {
         bytes: &[u8],
         persist: impl FnOnce(&NoteView, &VersionVector, WriterState) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
+        self.merge_with_checkpoint(bytes, false, |view, version, writer, _| {
+            persist(view, version, writer)
+        })
+    }
+
+    /// Include a snapshot of the validated candidate when a host must compact
+    /// in the same transaction (for example, to fit Android's cursor window).
+    pub fn merge_with_checkpoint<E: From<Error>>(
+        &mut self,
+        bytes: &[u8],
+        checkpoint: bool,
+        persist: impl FnOnce(
+            &NoteView,
+            &VersionVector,
+            WriterState,
+            Option<Vec<u8>>,
+        ) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
         self.require_idle()?;
-        if let Some(view) = self.replica.merge_client_with(bytes, persist)? {
+        if let Some(view) = self.replica.merge_client_with(bytes, checkpoint, persist)? {
             self.imported_view = Some(view);
         }
         Ok(())

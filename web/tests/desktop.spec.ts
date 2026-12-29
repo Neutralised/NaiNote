@@ -1,0 +1,114 @@
+import { expect, test } from '@playwright/test'
+
+// Exercise the desktop bundle and its Tauri IPC contract. The SQLite tests
+// exercise the native side of the same distinction between open and closed notes.
+test('desktop applies a closed note while the live Markdown editor is composing', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const profile = { userId: crypto.randomUUID(), email: 'desktop@example.org' }
+    const notes = ['当前笔记', '后台笔记'].map((title, i) => ({
+      id: crypto.randomUUID(),
+      title,
+      trashed: false,
+      modified: i,
+      pages: 1,
+      version: [1],
+      position: 0,
+      asset: null,
+    }))
+    const [active, background] = notes
+    const sheet = (id: string) => ({ id, pdf: null, rotation: 0, height: 1.4, ink: [] })
+    const chapter = {
+      id: crypto.randomUUID(),
+      standalone: true,
+      deleted: false,
+      sourceHash: 'original',
+      layout: { sourceHash: 'original', hash: 'missing', count: 1 },
+      sheets: [{ ...sheet('fixed'), pdf: 0 }],
+      blocks: Array.from({ length: 65 }, (_, i) => ({
+        id: crypto.randomUUID(),
+        kind: 'paragraph',
+        style: { type: 'paragraph' },
+        text: `原稿第${i}段`,
+        spans: [],
+      })),
+    }
+    function view() {
+      const pages = Array.from({ length: active.pages }, (_, i) => sheet(`paper-${i}`))
+      return JSON.stringify({
+        entry: active,
+        sections: [chapter],
+        pages,
+        deleted: [],
+        undo: false,
+        redo: false,
+        order: [pages[0], chapter, ...pages.slice(1)].map(({ id }) => ({ id, deleted: false })),
+      })
+    }
+    const revisions = new Set<string>()
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        transformCallback: () => 1,
+        async invoke(
+          command: string,
+          args: { id: string; op: string; changed: { onmessage: (id: string) => void } },
+        ) {
+          switch (command) {
+            case 'enter':
+              return {
+                instance: 'test',
+                profile,
+                grant: { ...profile, expiresAt: Date.now() + 600000 },
+              }
+            case 'notes':
+              if (args.op === 'list') return JSON.stringify([notes, notes])
+              break
+            case 'listen_changes':
+              window.addEventListener('remote', () => {
+                for (const { id } of notes) {
+                  revisions.add(id)
+                  args.changed.onmessage(id)
+                }
+              })
+              return new Promise(() => {})
+            case 'sync_workspace':
+              return notes.map(({ id }) => id)
+            case 'open_note':
+              return view()
+            case 'sync_note':
+              if (!revisions.has(args.id)) return 'synced'
+              if (args.id === active.id) return 'merge'
+              background.pages = 2
+              revisions.delete(args.id)
+              return 'updated'
+            case 'merge_note':
+              if (args.id !== active.id) throw Error('unexpected writer')
+              revisions.delete(active.id)
+              active.pages = 2
+              return view()
+          }
+          throw Error(command)
+        },
+      },
+    })
+  })
+  await page.goto('/')
+  await page.locator('nav button').filter({ hasText: '当前笔记' }).click()
+  await page.getByText('编辑 Markdown', { exact: true }).click()
+  const area = page.getByLabel('即时编辑正文')
+  await expect(area).toContainText('原稿第64段')
+  await expect(page.getByText('云端已同步')).toBeVisible()
+  await area.dispatchEvent('compositionstart')
+  const pane = page.locator('.reader')
+  const top = await pane.evaluate((el) => (el.scrollTop = el.scrollHeight - el.clientHeight - 200))
+  expect(top).toBeGreaterThan(1400)
+  await page.evaluate(() => window.dispatchEvent(new Event('remote')))
+  await expect(page.locator('nav button').filter({ hasText: '后台笔记' })).toContainText('2 页')
+  await expect(page.getByText('云端待同步')).toBeVisible()
+  await expect(page.locator('.pager')).toContainText('/ 2')
+  await area.dispatchEvent('compositionend')
+  await expect(page.locator('.pager')).toContainText('/ 3')
+  await expect(page.getByText('云端已同步')).toBeVisible()
+  expect(await pane.evaluate((el) => el.scrollTop)).toBeCloseTo(top, 0)
+})

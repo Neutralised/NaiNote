@@ -39,7 +39,7 @@ internal sealed interface PageOp {
 }
 
 /** One FIFO per open note. No native calls or document copies on the input thread. */
-internal class ReaderSession {
+internal class ReaderSession(private val saved: () -> Unit = {}) {
     private sealed interface Command {
         class Edit(val change: InkChange, val accept: (InkDelta) -> Unit) : Command
         class PageAction(
@@ -47,11 +47,13 @@ internal class ReaderSession {
             val accept: (NoteView) -> Unit,
             val onError: (String) -> Unit,
         ) : Command
+        class Remote(val update: ByteArray, val result: CompletableDeferred<Boolean>) : Command
         class Snapshot(val result: CompletableDeferred<ByteArray>) : Command
     }
 
     private val commands = Channel<Command>(Channel.UNLIMITED, onUndeliveredElement = {
         if (it is Command.Snapshot) it.result.cancel()
+        if (it is Command.Remote) it.result.complete(false)
     })
     private val retry = Channel<Unit>(Channel.CONFLATED)
     // Activity recreation disposes the WebView. Only the open chapter and its unsaved source survive.
@@ -83,7 +85,21 @@ internal class ReaderSession {
         retry.close()
     }
 
-    val ink = InkSession(::submit)
+    var ink by mutableStateOf(InkSession(::submit))
+        private set
+
+    val canEditPage get() = opened && !closing && !ink.paused && !ink.editing && !ink.busy &&
+        !pageBusy && saveError == null
+    val canMerge get() = canEditPage && chapterDraft == null
+
+    suspend fun receive(update: ByteArray): Boolean {
+        if (!canMerge) return false
+        val result = CompletableDeferred<Boolean>()
+        if (!commands.trySend(Command.Remote(update, result)).isSuccess) return false
+        pageBusy = true
+        ink.paused = true
+        return result.await()
+    }
 
     private fun submit(change: InkChange, accept: (InkDelta) -> Unit) {
         // History can remove or rotate the page. Resume input when the new layout is published.
@@ -98,7 +114,7 @@ internal class ReaderSession {
         onError: (String) -> Unit = {},
         onDone: (NoteView) -> Unit = {},
     ) {
-        if (!opened || closing || ink.paused || ink.editing || ink.busy || pageBusy || saveError != null) { onError("请等待当前编辑保存后重试"); return }
+        if (!canEditPage) { onError("请等待当前编辑保存后重试"); return }
         pageBusy = true
         ink.paused = true
         val result = commands.trySend(Command.PageAction(op, onDone, onError))
@@ -197,6 +213,31 @@ internal class ReaderSession {
                             }
                         }
                     }
+                    is Command.Remote -> {
+                        try {
+                            val cache = InkSession(::submit)
+                            val next = if (local.receive(command.update, core)) {
+                                core.project(template, loadInk = true, cache = cache)
+                            } else null
+                            cache.syncHistory(core.canUndo(), core.canRedo())
+                            withContext(Dispatchers.Main) {
+                                if (next != null && !closing) {
+                                    ink.close()
+                                    ink = cache
+                                    version = local.version
+                                    document = next
+                                }
+                                command.result.complete(true)
+                            }
+                        } catch (error: Exception) {
+                            command.result.completeExceptionally(error)
+                        } finally {
+                            withContext(Dispatchers.Main) {
+                                pageBusy = false
+                                if (!closing) ink.paused = false
+                            }
+                        }
+                    }
                     is Command.Snapshot -> try {
                         command.result.complete(core.snapshot())
                     } catch (error: CoreException) {
@@ -216,6 +257,7 @@ internal class ReaderSession {
         while (true) {
             try {
                 commit()
+                withContext(Dispatchers.Main) { saved() }
                 return true
             } catch (error: SQLiteException) {
                 withContext(Dispatchers.Main) {
@@ -242,11 +284,11 @@ internal class ReaderSession {
     })
 
     // Build the cache off-thread, before the UI can access any of its pages.
-    private fun NoteSession.project(template: NoteView?, loadInk: Boolean, previous: NoteView? = null, added: org.json.JSONObject? = null): NoteView {
+    private fun NoteSession.project(template: NoteView?, loadInk: Boolean, previous: NoteView? = null, added: org.json.JSONObject? = null, cache: InkSession = ink): NoteView {
         val source = if (loadInk) view().pages else pageLayout()
         fun projectSheet(sheet: app.nainote.core.Sheet): WritingPage {
             if (loadInk) {
-                val page = ink.page(sheet.unitId)
+                val page = cache.page(sheet.unitId)
                 for (stroke in sheet.strokes) page.add(stroke.toStroke())
             }
             val hidden = sheet.hiddenBy.toSet()
@@ -260,7 +302,11 @@ internal class ReaderSession {
                 }
             }
         }
-        val sheets = source.filter { !it.creationUndone }.map(::projectSheet)
+        // Redo can restore the page first and its strokes later. Keep their
+        // object IDs in the cache even while the page is absent from the layout.
+        val sheets = source.mapNotNull { sheet ->
+            projectSheet(sheet).takeUnless { sheet.creationUndone }
+        }
         fun chapter(s: org.json.JSONObject): MarkdownSection {
             val id = s.getString("id")
             val layout = s.optJSONObject("layout")

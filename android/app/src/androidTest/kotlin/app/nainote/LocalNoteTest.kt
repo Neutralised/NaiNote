@@ -2,6 +2,7 @@ package app.nainote
 
 import android.database.sqlite.SQLiteException
 import app.nainote.core.InkPen
+import app.nainote.core.NoteSession
 import app.nainote.core.Paper
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -153,25 +154,33 @@ class LocalNoteTest {
         }
     }
 
-    @Test fun largeSnapshotReopensCleanly() {
+    @Test fun largeRemoteUpdateReopensAsASlicedCheckpointAndKeepsLocalEdits() {
         database { db ->
             val random = Random(42)
             val ids = mutableListOf<String>()
-            var page = ""
-            LocalNote(db, "a", asset).open {
-                page = addPage(Paper.Blank(1.0))
-                repeat(3) {
-                    val points = ByteBuffer.allocate(50000 * 12).order(ByteOrder.LITTLE_ENDIAN)
-                    repeat(50000 * 3) { points.putFloat(random.nextFloat()) }
-                    ids.add(addStroke(page, points.array(), InkPen(0xff000000u, .002f, .5f)))
+            val local = LocalNote(db, "a", asset)
+            local.open { addPage(Paper.Blank(1.0)) }.use { core ->
+                val page = core.view().pages.single().unitId
+                val delta = NoteSession.fromSnapshot(core.snapshot()).use { peer ->
+                    val base = peer.version()
+                    repeat(5) {
+                        val points = ByteBuffer.allocate(50000 * 12).order(ByteOrder.LITTLE_ENDIAN)
+                        repeat(50000 * 3) { points.putFloat(random.nextFloat()) }
+                        ids.add(peer.addStroke(page, points.array(), InkPen(0xff000000u, .002f, .5f)))
+                    }
+                    peer.updatesSince(base)
                 }
-            }.use { core ->
-                assertTrue(core.snapshot().size > 1024 * 1024)
+                assertTrue(delta.size > 2 * 1024 * 1024)
+                assertTrue(local.receive(delta, core))
+                assertFalse(local.receive(delta, core))
+                assertNull(local.prepare(core))
+                assertEquals(ids, core.view().pages.single().strokes.map { it.objectId })
             }
             val store = LocalNote(db, "a", asset)
             store.open { fail("Reimport") }.use { core ->
-                assertEquals(ids, core.view().pages.single().strokes.map { it.objectId })
-                ids.add(core.appendStroke(page, stroke))
+                val page = core.view().pages.single()
+                assertEquals(ids, page.strokes.map { it.objectId })
+                ids.add(core.appendStroke(page.unitId, stroke))
                 checkNotNull(store.prepare(core))()
             }
             LocalNote(db, "a", asset).open { fail("Reimport") }.use { restored ->

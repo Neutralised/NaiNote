@@ -153,7 +153,9 @@ export function catalog(headers: Header[], items: DirectoryItem[]): Entry[] {
 }
 export type CopyResult = { copied: number; error?: string }
 export interface Client {
-  sync(): Promise<void>
+  sync(): Promise<string[]>
+  syncNote(id: string): Promise<'synced' | 'updated' | 'deferred'>
+  listen(signal: AbortSignal, reconnecting: boolean, notify: (id?: string) => void): Promise<void>
   localNotes(): Promise<Entry[]>
   copyLocal(ids: string[]): Promise<CopyResult>
   storeLayout(pdf: ArrayBuffer): Promise<string>
@@ -177,6 +179,8 @@ export interface Client {
 }
 export type Events = {
   sync: () => void
+  changed: (id?: string) => void
+  merge: (id: string, commit: () => Promise<View | undefined>) => Promise<boolean>
   refresh: () => void
   restored: (hash: string) => void
   canYield: () => boolean

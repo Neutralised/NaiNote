@@ -21,6 +21,7 @@ internal class Workspace(
     val library = LibraryModel(NoteLibrary(app, profile?.id))
     private val tasks = MainScope()
     private var timer: Job? = null
+    private var notifications: Job? = null
     private var renewal: Job? = null
     private var offline = false
     private var access: Grant? = null
@@ -47,6 +48,7 @@ internal class Workspace(
     private fun refresh(initial: Grant? = null): Job {
         renewal?.takeIf { it.isActive }?.let { return it }
         timer?.cancel()
+        notifications?.cancel()
         access = null
         offline = false
         status = "正在续期…"
@@ -61,6 +63,19 @@ internal class Workspace(
                 } else {
                     access = result
                     status = "已登录"
+                    notifications = tasks.launch {
+                        var reconnecting = false
+                        while (isActive && currentGrant === result) {
+                            try {
+                                api.listen(result, reconnecting) { id -> if (id == null) library.sync() else library.syncNote(id) }
+                            } catch (e: Exception) {
+                                ensureActive()
+                                android.util.Log.w("Workspace", "Change notifications disconnected", e)
+                            }
+                            reconnecting = true
+                            delay(5000)
+                        }
+                    }
                     schedule((ttl - minOf(30000L, ttl / 5)).coerceAtLeast(250L))
                 }
             } catch (e: IOException) {
@@ -83,6 +98,7 @@ internal class Workspace(
             refresh().join()
         } else {
             timer?.cancel()
+            notifications?.cancel()
             access = null
             status = "会话已失效，请重新登录"
             library.sync()

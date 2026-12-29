@@ -4,6 +4,7 @@ use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{path::PathBuf, sync::Mutex, time::Duration};
+pub use sync::NoteSync;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -86,6 +87,8 @@ struct Active {
     profile: Option<Profile>,
     access: Option<String>,
     tasks: CancellationToken,
+    notifications: CancellationToken,
+    incoming: Option<(Uuid, Vec<u8>)>,
     store: Store,
 }
 impl Active {
@@ -98,6 +101,7 @@ impl Active {
     fn recover(&mut self) -> Workspace {
         self.tasks.cancel();
         self.tasks = CancellationToken::new();
+        self.incoming = None;
         self.instance = Uuid::now_v7();
         self.access = None;
         Workspace {
@@ -290,6 +294,8 @@ impl Accounts {
             store,
             access,
             tasks: CancellationToken::new(),
+            notifications: CancellationToken::new(),
+            incoming: None,
         });
         Ok(Workspace {
             instance,
@@ -306,6 +312,7 @@ impl Accounts {
                 .as_mut()
                 .filter(|a| a.instance == instance)
                 .ok_or(STALE)?;
+            active.notifications.cancel();
             active.access = None;
             (active.user().ok_or(STALE)?, active.tasks.clone())
         };

@@ -856,6 +856,49 @@ mod tests {
     }
 
     #[test]
+    fn remote_layout_and_pending_original_commit_together() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().to_owned()).unwrap();
+        let seed = json!({"title":"章节", "pages":[], "markdown":"# 积分"});
+        let first: Value =
+            serde_json::from_str(&store.execute("create", &seed.to_string(), 1.).unwrap()).unwrap();
+        let id = first["entry"]["id"].as_str().unwrap();
+        let hash = store.store_layout(b"local layout").unwrap();
+        let mut peer =
+            note_client::Session::download(id, &store.load(id).unwrap().0.snapshot().unwrap(), 2.)
+                .unwrap();
+        let base = peer.entry().wire_version().unwrap();
+        let view: Value = serde_json::from_str(&peer.view().unwrap()).unwrap();
+        let section = &view["sections"][0];
+        let publish = json!({"type":"markdown", "version":view["entry"]["version"],
+            "edit":{"op":"publish", "id":section["id"], "sourceHash":section["sourceHash"], "hash":hash, "count":1}});
+        peer.edit(&publish.to_string(), 3.).unwrap();
+        let update = peer.updates(&base).unwrap();
+        store.db.execute_batch("CREATE TRIGGER fail AFTER INSERT ON asset_uploads BEGIN SELECT RAISE(ABORT, 'upload state'); END;").unwrap();
+        assert!(store.receive(id, &update, 4.).is_err());
+        assert_eq!(store.entry(id).unwrap().wire_version().unwrap(), base);
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT COUNT(*) FROM asset_refs WHERE id=?1", [id], |r| r
+                    .get::<_, i64>(
+                    0
+                ))
+                .unwrap(),
+            0
+        );
+        store.db.execute_batch("DROP TRIGGER fail").unwrap();
+        store.receive(id, &update, 5.).unwrap();
+        store
+            .acknowledge(id, &peer.entry().wire_version().unwrap())
+            .unwrap();
+        drop(store);
+        let mut reopened = Store::open(root.path().to_owned()).unwrap();
+        assert_eq!(reopened.pending_assets(id).unwrap(), [hash]);
+        assert!(reopened.receive(id, &update, 6.).unwrap().is_none());
+    }
+
+    #[test]
     fn remote_failure_keeps_the_writer_and_receive_version_until_retry() {
         let root = tempfile::tempdir().unwrap();
         let mut store = Store::open(root.path().to_owned()).unwrap();

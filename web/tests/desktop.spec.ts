@@ -11,6 +11,8 @@ test('desktop applies a closed note while the live Markdown editor is composing'
       id: crypto.randomUUID(),
       title,
       trashed: false,
+      parent: null,
+      folder: false,
       modified: i,
       pages: 1,
       version: [1],

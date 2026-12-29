@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 
 // Uses two independent browser profiles and the actual server's Loro validation.
 test.skip(!process.env.NAINOTE_SYNC_TEST, 'Requires the sync server on localhost:3000')
-const nav = (page: Page, name: string) => page.locator('nav button').filter({ hasText: name })
+const nav = (page: Page, name: string) => page.locator('nav .entry').filter({ hasText: name })
 async function login(page: Page, email: string, register = false) {
   await page.goto('/')
   await page.getByTitle('账号与工作区').click()
@@ -126,7 +126,7 @@ test('selective copy retains the local PDF and its original title', async ({ pag
   await page.getByRole('button', { name: '复制本地笔记' }).click()
   await page.getByRole('checkbox', { name: /pdf_reference/ }).check()
   await page.getByText('复制所选 (1)').click()
-  await expect(page.locator('nav button')).toHaveCount(1)
+  await expect(page.locator('nav .entry')).toHaveCount(1)
   await nav(page, 'pdf_reference').click()
   await expect(page.locator('.pager')).toContainText('1 / 2')
   await addPage(page, 3)
@@ -666,5 +666,56 @@ test('an upload during a failed save only sends the last committed edit until re
   await expect(b.locator('.pager')).toContainText('/ 2')
   await retry.click()
   await expect(b.locator('.pager')).toContainText('/ 3')
+  await b.close()
+})
+
+test('offline folder move and rename converge, and uncached notes move without fetching a body', async ({ browser, page: a }) => {
+  const b = await browser.newPage()
+  const email = `${randomUUID()}@example.org`
+  await login(a, email, true)
+  for (const name of ['课程', '习题']) {
+    await a.getByTitle('新建文件夹').click()
+    await a.getByPlaceholder('文件夹名称').fill(name)
+    await a.getByRole('button', { name: '创建', exact: true }).click()
+    await nav(a, name).click()
+  }
+  const initial = a.waitForResponse('**/docs/*/push')
+  await blank(a, '例题')
+  const url = (await initial).url().replace('/push', '/snapshot')
+  await login(b, email)
+  await nav(b, '课程').click()
+  await a.locator('aside').getByText('课程', { exact: true }).click()
+  for (const page of [a,b]) {
+    await page.context().setOffline(true)
+    await expect(page.getByText('目录同步已暂停')).toBeVisible()
+  }
+  await a.getByTitle('移动「习题」').click()
+  await a.getByText('移动到这里').click()
+  await expect(nav(a, '习题')).toHaveCount(0)
+  await b.getByTitle('重命名「习题」').click()
+  await b.getByPlaceholder('文件夹名称').fill('作业')
+  await b.getByRole('button', { name: '保存', exact: true }).click()
+  await expect(nav(b, '作业')).toBeVisible()
+  for (const page of [a,b]) {
+    await page.context().setOffline(false)
+    await expect(page.getByText('刷新目录', { exact: true })).toBeVisible()
+    await page.locator('aside').getByText('根目录', { exact: true }).click()
+  }
+  await refresh(a)
+  await refresh(b)
+  await expect(nav(a, '作业')).toBeVisible()
+  await nav(b, '作业').click()
+  await expect(nav(b, '例题')).toContainText('正文未下载')
+  const gets: string[] = []
+  b.on('request', (req) => { if (req.url().endsWith('/snapshot')) gets.push(req.url()) })
+  await b.getByTitle('移动「例题」').click()
+  await b.getByText('移动到这里').click()
+  await expect(nav(b, '例题')).toHaveCount(0)
+  await b.locator('aside').getByText('根目录', { exact: true }).click()
+  await expect(nav(b, '例题')).toContainText('正文未下载')
+  expect(gets).toEqual([])
+  await nav(b, '例题').click()
+  await expect(b.locator('header strong')).toContainText('例题')
+  expect(gets).toEqual([url])
   await b.close()
 })

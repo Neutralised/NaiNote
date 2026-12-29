@@ -56,7 +56,7 @@ pub use workspace::{
     PurgeMember, PurgePlan, WorkspaceEntry as WorkspaceTreeEntry, WorkspaceEntryKind,
     WorkspaceReplica, WorkspaceView, WorkspaceWriter, fresh_unused_peer_id,
 };
-pub use workspace_doc::{WorkspaceDoc, WorkspaceEntry};
+pub use workspace_doc::WorkspaceDoc;
 
 pub type Result<T> = std::result::Result<T, Error>;
 

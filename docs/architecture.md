@@ -36,7 +36,7 @@
 
 例如，笔迹的平移、旋转和缩放满足格式约束时，服务端可以保存它。暂时画不出该变换的客户端保留原始数据并提示升级。若缩放倍率为零，副本层就会拒绝这次更新。校验覆盖所有合法字段，具体规则见[合并时检查什么](./data_model.md#合并时检查什么)。
 
-`WorkspaceDoc` 保留完整目录树，平铺列表只显示笔记，按 `in_trash` 计入从上级文件夹继承的回收站状态。`NoteDoc` 组合 `NoteReplica`。副本层负责恢复、合并和资源引用，编辑会话额外负责撤销、手势和客户端视图投影。[目录会话](../shared-core/src/workspace_doc.rs) · [编辑会话](../shared-core/src/document.rs) · [历史检查](../shared-core/src/history.rs) · [文档读取](../shared-core/src/schema.rs)
+`WorkspaceDoc` 直接使用 `WorkspaceReplica` 的有序目录树投影。三端按父节点浏览文件夹，按 `in_trash` 计入从上级文件夹继承的回收站状态。`NoteDoc` 组合 `NoteReplica`。副本层负责恢复、合并和资源引用，编辑会话额外负责撤销、手势和客户端视图投影。[目录会话](../shared-core/src/workspace_doc.rs) · [编辑会话](../shared-core/src/document.rs) · [历史检查](../shared-core/src/history.rs) · [文档读取](../shared-core/src/schema.rs)
 
 ## 从界面到云端
 

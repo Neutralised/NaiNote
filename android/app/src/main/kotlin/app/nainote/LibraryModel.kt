@@ -49,6 +49,7 @@ class LibraryModel(
     internal var editor by mutableStateOf<OpenNote?>(null)
         private set
     var tools by mutableStateOf(InkTools())
+    var folderId by mutableStateOf<String?>(null)
     var entries by mutableStateOf(emptyList<LibraryEntry>())
         private set
     var busy by mutableStateOf(false)
@@ -161,7 +162,7 @@ class LibraryModel(
     fun chooseLocal() {
         operation {
             val notes = openLocal().use { it.list() }
-            selection = CopySelection(notes.filterNot { it.trashed })
+            selection = CopySelection(notes.filterNot { it.folder || it.trashed })
         }
     }
 
@@ -275,19 +276,24 @@ class LibraryModel(
     }
 
     fun refresh() { change { null } }
-    fun create(name: String, pages: Int) { change { library.create(name, pages) } }
+    fun createFolder(name: String) {
+        val parent = folderId
+        change { library.createFolder(parent, name); sync(); null }
+    }
+    fun move(id: String, parent: String?) { change { library.move(id, parent); sync(); null } }
+    fun create(name: String, pages: Int) { change { library.create(name, pages, folderId) } }
 
-    fun createMarkdown(name: String) { change(markdown = true) { library.createMarkdown(name) } }
+    fun createMarkdown(name: String) { change(markdown = true) { library.createMarkdown(name, folderId) } }
     fun importMarkdown(uri: Uri) { scope.launch {
         initialRefresh?.join()
-        change(markdown = true) { library.importMarkdown(uri) }
+        change(markdown = true) { library.importMarkdown(uri, folderId) }
     } }
 
     fun importPdf(uri: Uri) {
         if (!scope.isActive) return
         scope.launch {
             initialRefresh?.join()
-            change { library.importPdf(uri) }
+            change { library.importPdf(uri, folderId) }
         }
     }
 

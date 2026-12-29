@@ -16,12 +16,32 @@ struct Header {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum Change {
-    Add { id: String, title: String },
-    Rename { id: String, title: String },
-    Trash { id: String, trashed: bool },
+    Add {
+        id: String,
+        title: String,
+        parent: Option<String>,
+    },
+    Folder {
+        title: String,
+        parent: Option<String>,
+    },
+    Move {
+        id: String,
+        parent: Option<String>,
+    },
+    Rename {
+        id: String,
+        title: String,
+    },
+    Trash {
+        id: String,
+        trashed: bool,
+    },
 }
 #[derive(Serialize)]
 pub struct Item {
+    pub parent: Option<String>,
+    pub folder: bool,
     pub id: String,
     pub title: String,
     pub trashed: bool,
@@ -59,9 +79,11 @@ pub fn directory_items(data: &[u8]) -> std::result::Result<Vec<Item>, String> {
         .entries()
         .iter()
         .map(|n| Item {
-            id: n.doc_id.to_string(),
+            id: n.id.to_string(),
+            parent: n.parent_id.map(|id| id.to_string()),
+            folder: n.kind == shared_core::WorkspaceEntryKind::Folder,
             title: n.name.clone(),
-            trashed: n.trashed,
+            trashed: n.in_trash,
         })
         .collect::<Vec<_>>();
     Ok(items)
@@ -73,8 +95,18 @@ pub fn change_directory(data: &[u8], change: &str) -> std::result::Result<Vec<u8
 fn update(data: &[u8], change: &str) -> Result<Vec<u8>> {
     let (mut doc, cloud) = load(data)?;
     match serde_json::from_str(change)? {
-        Change::Add { id, title } => {
-            doc.add_note(parse_id(&id)?, &title)?;
+        Change::Add { id, title, parent } => {
+            doc.add_note(
+                parse_id(&id)?,
+                &title,
+                parent.as_deref().map(parse_id).transpose()?,
+            )?;
+        }
+        Change::Folder { title, parent } => {
+            doc.create_folder(parent.as_deref().map(parse_id).transpose()?, &title)?;
+        }
+        Change::Move { id, parent } => {
+            doc.move_entry(parse_id(&id)?, parent.as_deref().map(parse_id).transpose()?)?;
         }
         Change::Rename { id, title } => doc.rename(parse_id(&id)?, &title)?,
         Change::Trash { id, trashed } => doc.set_trashed(parse_id(&id)?, trashed)?,
@@ -160,7 +192,10 @@ mod tests {
         let cached = merge_directory(&[], &server.snapshot()?)?;
         let version = directory_version(&cached)?;
         assert!(directory_updates(&cached, &version)?.is_empty());
-        assert_eq!(directory_items(&cached)?[0].title, "代数");
+        let items = directory_items(&cached)?;
+        assert!(items[0].folder);
+        assert_eq!(items[1].title, "代数");
+        assert_eq!(items[1].parent, Some(items[0].id.clone()));
         let changed = change_directory(
             &cached,
             &serde_json::json!({"type":"rename","id":id,"title":"线性代数"}).to_string(),

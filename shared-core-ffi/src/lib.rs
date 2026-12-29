@@ -597,6 +597,8 @@ fn append(doc: &mut NoteDoc, page: String, points_bin: Vec<u8>, pen: InkPen) -> 
 
 #[derive(uniffi::Record)]
 pub struct DirectoryEntry {
+    pub parent: Option<String>,
+    pub folder: bool,
     pub doc_id: String,
     pub name: String,
     pub trashed: bool,
@@ -684,9 +686,28 @@ impl WorkspaceSession {
         Ok(self.doc()?.entry(id(&doc_id)?).map(directory_entry))
     }
 
-    pub fn add_note(&self, doc_id: String, name: String) -> Result<DirectoryEntry> {
-        let entry = self.doc()?.add_note(id(&doc_id)?, &name)?;
-        Ok(directory_entry(&entry))
+    pub fn add_note(
+        &self,
+        doc_id: String,
+        name: String,
+        parent: Option<String>,
+    ) -> Result<DirectoryEntry> {
+        Ok(directory_entry(self.doc()?.add_note(
+            id(&doc_id)?,
+            &name,
+            parent.as_deref().map(id).transpose()?,
+        )?))
+    }
+    pub fn create_folder(&self, parent: Option<String>, name: String) -> Result<String> {
+        Ok(self
+            .doc()?
+            .create_folder(parent.as_deref().map(id).transpose()?, &name)?
+            .to_string())
+    }
+    pub fn move_entry(&self, entry: String, parent: Option<String>) -> Result<()> {
+        Ok(self
+            .doc()?
+            .move_entry(id(&entry)?, parent.as_deref().map(id).transpose()?)?)
     }
     pub fn rename(&self, doc_id: String, name: String) -> Result<()> {
         Ok(self.doc()?.rename(id(&doc_id)?, &name)?)
@@ -696,11 +717,13 @@ impl WorkspaceSession {
     }
 }
 
-fn directory_entry(entry: &shared_core::WorkspaceEntry) -> DirectoryEntry {
+fn directory_entry(entry: &shared_core::WorkspaceTreeEntry) -> DirectoryEntry {
     DirectoryEntry {
-        doc_id: entry.doc_id.to_string(),
+        doc_id: entry.id.to_string(),
+        parent: entry.parent_id.map(|id| id.to_string()),
+        folder: entry.kind == shared_core::WorkspaceEntryKind::Folder,
         name: entry.name.clone(),
-        trashed: entry.trashed,
+        trashed: entry.in_trash,
     }
 }
 

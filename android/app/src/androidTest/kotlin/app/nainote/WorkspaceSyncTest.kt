@@ -106,6 +106,40 @@ class WorkspaceSyncTest {
         } finally { context.deleteDatabase(a) }
     }
 
+    @Test fun movingAnUncachedNoteKeepsItsOriginalBodyAndInheritedTrash() = runBlocking {
+        try {
+            Server().use { server ->
+                NoteLibrary(context, a).use { first ->
+                    val course = first.createFolder(null, "课程")
+                    val lesson = first.createFolder(course, "习题")
+                    val note = first.create("数学", 2, lesson)
+                    first.synchronize(server)
+                    NoteLibrary(context, b).use { second ->
+                        second.synchronize(server)
+                        assertEquals(lesson, second.list().single { !it.folder }.parent)
+                        second.move(note.docId, null)
+                        assertFalse(second.list().single { !it.folder }.cached)
+                        second.synchronize(server)
+                        first.synchronize(server)
+                        val moved = first.list().single { !it.folder }
+                        assertNull(moved.parent)
+                        assertTrue(moved.cached)
+                        assertEquals(note.docId, moved.docId)
+                        second.move(note.docId, lesson)
+                        second.trash(course, true)
+                        assertTrue(second.list().all { it.trashed })
+                        second.trash(note.docId, false)
+                        second.ensureCached(note.docId, server)
+                        val restored = second.list().single { !it.folder }
+                        assertNull(restored.parent)
+                        assertEquals(2, restored.pages)
+                        assertEquals(setOf(note.docId), server.notes.keys)
+                    }
+                }
+            }
+        } finally { context.deleteDatabase(a); context.deleteDatabase(b) }
+    }
+
     @Test fun previousRoomSchemaPreservesNotesAndWriter() = runBlocking {
         try {
             val entry = NoteLibrary(context, a).use { it.create("升级之前", 2) }
@@ -190,7 +224,7 @@ class WorkspaceSyncTest {
                         .put("sourceHash", section.getString("sourceHash")).put("hash", "ab".repeat(32)).put("count", 2)
                     note.editMarkdown(note.version(), publish.toString())
                     val id = note.writerState().docId
-                    server.directory.addNote(id, "章节")
+                    server.directory.addNote(id, "章节", null)
                     server.notes[id] = note.snapshot()
                     id
                 }
@@ -216,7 +250,7 @@ class WorkspaceSyncTest {
         try {
             Server().use { server ->
                 val id = NoteSession().use { it.writerState().docId }
-                server.directory.addNote(id, "原名")
+                server.directory.addNote(id, "原名", null)
                 val library = NoteLibrary(context, b)
                 library.synchronize(server)
                 val downloading = CompletableDeferred<Unit>()

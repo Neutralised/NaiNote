@@ -2,6 +2,9 @@
 import { computed, watch, nextTick, ref, shallowRef, onMounted, onUnmounted } from 'vue'
 import {
   Plus,
+  Folder,
+  FolderPlus,
+  FolderInput,
   FileUp,
   FileText,
   Search,
@@ -31,6 +34,7 @@ import {
   ArrowDown,
 } from 'lucide-vue-next'
 import { useSync } from './sync'
+import FolderPath from './FolderPath.vue'
 import CopyLocal from './CopyLocal.vue'
 import { connect } from '@host'
 import type { Account } from './account'
@@ -76,7 +80,7 @@ const {
   applyEdit,
   async () => {
     await show(await client.retry())
-    entries.value = await readEntries()
+    entries.value = await client.list()
     ready.value = true
   },
 )
@@ -168,13 +172,63 @@ function movePage(id: string, to: number) {
 const trash = ref(false),
   renaming = ref('')
 const selected = computed(() => entries.value.find((n) => n.id === current.value?.entry.id))
-const live = computed(() => entries.value.filter((n) => !n.trashed))
-const filtered = computed(() =>
-  entries.value.filter(
-    (n) =>
-      n.trashed === trash.value && n.title.toLowerCase().includes(query.value.trim().toLowerCase()),
+const folder = ref<string | null>(null)
+const folders = computed(
+  () => new Map(entries.value.filter((n) => n.folder && !n.trashed).map((n) => [n.id, n])),
+)
+const folderName = ref(false)
+const movingId = ref<string>()
+const moving = computed(() => {
+  const id = movingId.value
+  return id ? entries.value.find((n) => n.id === id && !n.trashed) : undefined
+})
+const destination = ref<string | null>(null)
+const moveDialog = ref<HTMLDialogElement>()
+const targets = computed(() =>
+  Array.from(folders.value.values()).filter(
+    (n) => n.parent === destination.value && n.id !== movingId.value,
   ),
 )
+watch(folders, (available) => {
+  if (folder.value && !available.has(folder.value)) enter(null)
+  if (
+    movingId.value &&
+    (!moving.value || (destination.value && !available.has(destination.value)))
+  )
+    moveDialog.value?.close()
+})
+function enter(id: string | null) {
+  folder.value = id
+  query.value = ''
+}
+function chooseDestination(n: Entry) {
+  movingId.value = n.id
+  destination.value = null
+  moveDialog.value?.showModal()
+}
+async function move() {
+  const item = moving.value
+  if (!item) return
+  const parent = destination.value
+  moveDialog.value?.close()
+  await waitForWork()
+  void run(async () => {
+    await client.change({ type: 'move', id: item.id, parent })
+    entries.value = await client.list()
+    status.value = '已移动'
+  })
+}
+const live = computed(() =>
+  entries.value.filter((n) => !n.folder && !n.trashed).sort((a, b) => b.modified - a.modified),
+)
+const filtered = computed(() => {
+  const text = query.value.trim().toLowerCase()
+  return entries.value.filter(
+    (n) =>
+      n.trashed === trash.value &&
+      (text ? n.title.toLowerCase().includes(text) : trash.value || n.parent === folder.value),
+  )
+})
 const tools = [
   ['read', '阅读与链接', MousePointer2],
   ['pen', '压感笔', PenLine],
@@ -187,9 +241,6 @@ const date = new Intl.DateTimeFormat('zh-CN', {
   hour: '2-digit',
   minute: '2-digit',
 })
-async function readEntries() {
-  return (await client.list()).sort((a, b) => b.modified - a.modified)
-}
 let checkedPdf = false
 async function diagnosePdf() {
   const key = current.value?.entry.asset
@@ -313,7 +364,7 @@ async function refresh() {
   const id = current.value?.entry.id
   if (id && !client.writable) {
     await run(async () => {
-      entries.value = await readEntries()
+      entries.value = await client.list()
       await show(await client.open(id), true)
     })
     return
@@ -322,7 +373,7 @@ async function refresh() {
   refreshing = true
   const before = entries.value
   try {
-    const next = await readEntries()
+    const next = await client.list()
     if (frozen.value || entries.value !== before) refreshPending = true
     else entries.value = next
   } catch (e) {
@@ -381,6 +432,7 @@ function slotTitle(index: number): string {
   return tool.value === 'pen' && slot.value === index ? `${name}（再次点击调色）` : name
 }
 async function create(file?: File) {
+  const parent = trash.value ? null : folder.value
   if (!(await chapters.change())) return
   void run(async () => {
     const name = (file ? file.name.replace(/\.(pdf|md)$/i, '') : title.value).trim() || '未命名笔记'
@@ -398,6 +450,7 @@ async function create(file?: File) {
     const view = await client.create(
       {
         title: name,
+        parent,
         pages,
         blankPages: file || markdown ? undefined : blankPages.value,
         markdown: markdown ? text : undefined,
@@ -406,10 +459,9 @@ async function create(file?: File) {
     )
     await show(view)
     if (markdown) chapters.state.active = view.sections[0].id
-    query.value = ''
     trash.value = false
-    const created: Entry = { ...view.entry, title: name, trashed: false }
-    entries.value = [created, ...entries.value.filter((n) => n.id !== created.id)]
+    enter(parent)
+    entries.value = await client.list()
   })
 }
 async function pick() {
@@ -419,7 +471,8 @@ async function pick() {
   await waitForWork()
   create(selected)
 }
-function newNote() {
+function newNote(asFolder = false) {
+  folderName.value = asFolder
   editingSlot.value = null
   renaming.value = ''
   title.value = ''
@@ -428,18 +481,25 @@ function newNote() {
   dialog.value?.showModal()
 }
 function rename(note: Entry) {
+  folderName.value = note.folder
   editingSlot.value = null
   renaming.value = note.id
   title.value = note.title
   dialog.value?.showModal()
 }
-function submit() {
-  if (!renaming.value && !validBlankPages.value) return
+async function submit() {
+  if (!renaming.value && !folderName.value && !validBlankPages.value) return
   dialog.value?.close()
-  if (!renaming.value) return create()
+  if (!renaming.value && !folderName.value) return create()
+  await waitForWork()
   void run(async () => {
-    await client.change({ type: 'rename', id: renaming.value, title: title.value })
-    entries.value = await readEntries()
+    if (renaming.value)
+      await client.change({ type: 'rename', id: renaming.value, title: title.value })
+    else {
+      await client.change({ type: 'folder', parent: folder.value, title: title.value })
+      query.value = ''
+    }
+    entries.value = await client.list()
     status.value = '已保存到本机'
   })
 }
@@ -459,8 +519,9 @@ async function toggleTrash(n: Entry) {
   if (!(await chapters.change())) return
   void run(async () => {
     await client.change({ type: 'trash', id: n.id, trashed: !n.trashed })
-    entries.value = await readEntries()
-    if (n.id === current.value?.entry.id) await home()
+    entries.value = await client.list()
+    if (n.id === current.value?.entry.id || (n.folder && !n.trashed && selected.value?.trashed))
+      await home()
     status.value = '已保存到本机'
   })
 }
@@ -567,10 +628,9 @@ async function applyEdit(result: EditResult) {
   }
   // A server purge can remove the entry while the local writer still holds the note.
   if (selected.value) {
-    entries.value = [
-      { ...selected.value, ...result.entry },
-      ...entries.value.filter((n) => n.id !== result.entry.id),
-    ]
+    entries.value = entries.value.map((n) =>
+      n.id === result.entry.id ? { ...n, ...result.entry } : n,
+    )
   }
   status.value = '已保存到本机'
 }
@@ -861,7 +921,7 @@ onMounted(async () => {
       retry.value = true
       await saveAgain()
     } else {
-      entries.value = await readEntries()
+      entries.value = await client.list()
       ready.value = true
       status.value = account.profile ? '账号工作区' : '仅本机'
     }
@@ -888,9 +948,18 @@ onUnmounted(() => {
         NaiNote
       </button>
       <div class="actions">
-        <button class="primary" @click="newNote" :disabled="navigationLocked || !ready">
+        <button class="primary" @click="newNote()" :disabled="navigationLocked || !ready">
           <Plus />
           新建笔记
+        </button>
+        <button
+          v-if="!trash"
+          class="square"
+          title="新建文件夹"
+          :disabled="navigationLocked || !ready"
+          @click="newNote(true)"
+        >
+          <FolderPlus />
         </button>
         <button
           class="square"
@@ -903,46 +972,61 @@ onUnmounted(() => {
       </div>
       <label class="search">
         <Search />
-        <input :placeholder="account.profile ? '搜索笔记' : '搜索本地笔记'" v-model="query" />
+        <input placeholder="搜索笔记和文件夹" v-model="query" />
       </label>
+      <FolderPath v-if="!trash && folder" :current="folder" :folders="folders" @enter="enter" />
       <div class="label">
-        {{ trash ? '回收站' : '我的笔记' }}
+        {{ query.trim() ? '搜索结果' : trash ? '回收站' : folder ? '当前文件夹' : '我的笔记' }}
         <span>{{ filtered.length }}</span>
       </div>
       <nav>
         <div v-for="n in filtered" :key="n.id" class="note-row">
           <button
+            class="entry"
+            :title="n.title"
             :disabled="navigationLocked"
-            @click="trash ? toggleTrash(n) : open(n.id)"
+            @click="trash ? toggleTrash(n) : n.folder ? enter(n.id) : open(n.id)"
             :class="{ selected: n.id === current?.entry.id }"
           >
-            <component :is="trash ? RotateCcw : n.asset ? FileText : NotebookPen" />
+            <component
+              :is="n.folder ? Folder : trash ? RotateCcw : n.asset ? FileText : NotebookPen"
+            />
             <span>
               {{ n.title }}
               <small>
                 {{ trash ? '点击恢复 · ' : '' }}
-                <template v-if="n.pages === undefined">正文未下载</template>
+                <template v-if="n.folder">文件夹</template>
+                <template v-else-if="n.pages === undefined">正文未下载</template>
                 <template v-else>
                   {{ n.pages ? `${n.pages} 页` : '笔记' }} · {{ date.format(n.modified) }}
                 </template>
               </small>
             </span>
           </button>
-          <template v-if="!trash && n.pages === undefined">
-            <button :title="`重命名「${n.title}」`" :disabled="navigationLocked" @click="rename(n)">
-              <Pencil />
+          <div v-if="!trash" :class="{ 'entry-actions': n.folder || n.pages === undefined }">
+            <button :title="`移动「${n.title}」`" :disabled="navigationLocked" @click="chooseDestination(n)">
+              <FolderInput />
             </button>
-            <button
-              :title="`将「${n.title}」移入回收站`"
-              :disabled="navigationLocked"
-              @click="toggleTrash(n)"
-            >
-              <Trash2 />
-            </button>
-          </template>
+            <template v-if="n.folder || n.pages === undefined">
+              <button :title="`重命名「${n.title}」`" :disabled="navigationLocked" @click="rename(n)">
+                <Pencil />
+              </button>
+              <button :title="`将「${n.title}」移入回收站`" :disabled="navigationLocked" @click="toggleTrash(n)">
+                <Trash2 />
+              </button>
+            </template>
+          </div>
         </div>
         <p v-if="!filtered.length">
-          {{ query ? '没有匹配的笔记' : trash ? '回收站为空' : '新建的笔记会出现在这里' }}
+          {{
+            query
+              ? '没有匹配的笔记或文件夹'
+              : trash
+                ? '回收站为空'
+                : folder
+                  ? '文件夹为空'
+                  : '新建的笔记会出现在这里'
+          }}
         </p>
       </nav>
       <template v-if="account.profile && ready">
@@ -1042,7 +1126,7 @@ onUnmounted(() => {
             </div>
           </div>
           <div class="choices">
-            <button :disabled="navigationLocked || !ready" @click="newNote">
+            <button :disabled="navigationLocked || !ready" @click="newNote()">
               <span><FilePlus2 /></span>
               <div>
                 新建空白笔记
@@ -1441,21 +1525,46 @@ onUnmounted(() => {
         </div>
       </form>
     </dialog>
+    <dialog ref="moveDialog" aria-label="移动到" @close="movingId = undefined">
+      <h2>移动到</h2>
+      <p class="moving-title">{{ moving?.title }}</p>
+      <FolderPath v-if="moving" :current="destination" :folders="folders" @enter="destination = $event" />
+      <section v-if="moving" class="targets">
+        <button v-for="n in targets" :key="n.id" @click="destination = n.id">
+          <Folder />{{ n.title }}<ChevronRight />
+        </button>
+        <p v-if="!targets.length">没有可选的子文件夹</p>
+      </section>
+      <footer>
+        <button @click="moveDialog?.close()">取消</button
+        ><button
+          class="primary"
+          :disabled="navigationLocked || moving?.parent === destination"
+          @click="move"
+        >
+          移动到这里
+        </button>
+      </footer>
+    </dialog>
     <dialog ref="dialog">
       <form @submit.prevent="submit">
-        <h2>{{ renaming ? '重命名' : '新建笔记' }}</h2>
+        <h2>{{ renaming ? '重命名' : folderName ? '新建文件夹' : '新建笔记' }}</h2>
         <label>
-          笔记名称
-          <input autofocus v-model="title" placeholder="未命名笔记" />
+          {{ folderName ? '文件夹名称' : '笔记名称' }}
+          <input
+            autofocus
+            v-model="title"
+            :placeholder="folderName ? '文件夹名称' : '未命名笔记'"
+          />
         </label>
-        <label v-if="!renaming"
+        <label v-if="!renaming && !folderName"
           >起始内容
           <select v-model="markdownNote">
             <option :value="false">空白画布</option>
             <option :value="true">Markdown</option>
           </select>
         </label>
-        <label v-if="!renaming && !markdownNote">
+        <label v-if="!renaming && !folderName && !markdownNote">
           空白页数（1–100）
           <input
             type="number"
@@ -1468,7 +1577,10 @@ onUnmounted(() => {
         </label>
         <div>
           <button type="button" @click="dialog?.close()">取消</button>
-          <button class="primary" :disabled="!renaming && !validBlankPages">
+          <button
+            class="primary"
+            :disabled="folderName ? !title.trim() : !renaming && !validBlankPages"
+          >
             {{ renaming ? '保存' : '创建' }}
           </button>
         </div>

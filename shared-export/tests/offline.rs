@@ -211,7 +211,7 @@ fn zip_body_matches_editor_source() {
     - <script>bad</script>
 
 正文
-    Result<T>
+    Result<T> 和 Result&lt;T&gt;
 <a href="x">字</a> `</a>` 和 $<x>$ 与 \(f<T>(x)\)
 
 |a|b|
@@ -219,7 +219,13 @@ fn zip_body_matches_editor_source() {
 |$|x|$|`a|b`|
 |$\|x\|$|`a\|b`|
 |**甲|乙**|
-|[x\|y](https://example.org/a|b)|\||"#;
+|[x\|y](https://example.org/a|b)|\||
+表后普通段落
+
+[链接][d]
+
+[d]: #unit:alpha
+<!-- 未闭合"#;
     let note = NoteDoc::from_markdown(src.into()).unwrap();
     let editor = note.replica().markdown().unwrap()[0]
         .blocks
@@ -236,7 +242,9 @@ fn internal_references_keep_missing_targets_and_anchor_definitions() {
     let mut note = NoteDoc::from_markdown("# target".into()).unwrap();
     let target = note.replica().markdown().unwrap()[0].id;
     let missing = shared_core::Uuid::now_v7();
-    let text = format!("[正文][a] [失效][b]\n\n[a]: #unit:{target}\n[b]: #unit:{missing}");
+    let label = "[正文][a] [失效][b] 😀==重点==";
+    let defs = format!("[a]: #unit:{target}\n[b]: #unit:{missing}");
+    let text = format!("{label}\n\n{defs}");
     note.edit_markdown(
         &WireVersion::from_vv(&note.version()).unwrap(),
         Edit::Insert {
@@ -255,11 +263,25 @@ fn internal_references_keep_missing_targets_and_anchor_definitions() {
         },
     )
     .unwrap();
-    let (md, _) = offline(&note);
+    let (md, manifest) = offline(&note);
     assert!(md.contains(&format!("<a id=\"unit:{target}\"></a>")));
     assert!(!md.contains(&format!("<a id=\"unit:{missing}\"></a>")));
-    assert!(md.contains(&format!("[正文][a] [失效][b]\n\n<a id=\"block:{def}\"></a>\n\n[a]: #unit:{target}\n[b]: #unit:{missing}")),"{md}");
+    assert!(
+        md.contains(&format!("{label}\n\n<a id=\"block:{def}\"></a>\n\n{defs}")),
+        "{md}"
+    );
     assert!(md.contains(&format!("[definition](#block:{def})")));
+    let row = &manifest["units"][1]["blocks"][0];
+    assert_eq!(row["style"]["marks"], section.blocks[0].style["marks"]);
+    let highlight = row["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["attrs"]["highlight"].is_number())
+        .unwrap();
+    let start = "[正文][a] [失效][b] 😀".encode_utf16().count();
+    assert_eq!(highlight["start"], start);
+    assert_eq!(highlight["end"], start + 2);
 }
 
 #[test]
@@ -306,4 +328,48 @@ fn generated_anchors_match_titled_and_angle_destinations() {
     for target in [format!("unit:{unit}"), format!("block:{block}")] {
         assert!(md.contains(&format!(r#"<a id="{target}"></a>"#)), "{md}");
     }
+}
+
+#[test]
+fn unused_definition_is_preserved_without_creating_an_anchor() {
+    use shared_core::markdown::Edit;
+    let mut note = NoteDoc::from_markdown("# target".into()).unwrap();
+    let unit = note.replica().markdown().unwrap()[0].id;
+    let text = format!(r#"[草稿]: #unit:{unit} "现存的页面""#);
+    note.edit_markdown(
+        &WireVersion::from_vv(&note.version()).unwrap(),
+        Edit::Insert {
+            after: Some(unit),
+            text: text.clone(),
+        },
+    )
+    .unwrap();
+    let (md, _) = offline(&note);
+    assert!(md.contains(&text));
+    assert!(!md.contains(&format!(r#"<a id="unit:{unit}">"#)));
+}
+
+#[test]
+fn table_anchor_accounts_for_delimiters_before_the_first_cell() {
+    use shared_core::markdown::Edit;
+    let mut note =
+        NoteDoc::from_markdown("|a|b|\n|---|---|\n**|　甲|乙**\n==|a|b==".into()).unwrap();
+    let section = note.replica().markdown().unwrap().remove(0);
+    let bold = section.blocks[2].id.unwrap();
+    let highlight = section.blocks[3].id.unwrap();
+    note.edit_markdown(
+        &WireVersion::from_vv(&note.version()).unwrap(),
+        Edit::Insert {
+            after: Some(section.id),
+            text: format!("[甲](#block:{bold}) [a](#block:{highlight})"),
+        },
+    )
+    .unwrap();
+    let (md, _) = offline(&note);
+    assert!(
+        md.contains(&format!(
+            "**|　<a id=\"block:{bold}\"></a>甲|乙**\n==|<a id=\"block:{highlight}\"></a>a|b=="
+        )),
+        "{md}"
+    );
 }

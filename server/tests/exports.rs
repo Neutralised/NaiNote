@@ -1588,28 +1588,19 @@ async fn markdown_zip_preserves_rich_text_assets_and_visible_order() {
                 .is_err()
         );
         assert!(index.contains(&format!("<a id=\"unit:{page}\"></a>")));
-        assert!(
-            index.contains(&format!(
-                "[首页](#unit:{page}) [删除](#unit:{hidden}) [官网](https://example.org)"
-            )),
-            "{index}"
-        );
-        for fragment in [
-            "# 课后总结",
-            "10. **概率**\n  - [x] 推导",
-            "> 引用",
-            "😀==重点== $x+1$ ``a`b``",
-            "|a|b|\n|---|---|\n|1|2|",
-            "|$|x|$|`a|b`|",
-            r"|$\|x\|$|`a\|b`|",
-            r"|\||**加粗**|",
-            "|**甲|乙**|",
-            "~~~~cpp\n```\n~~~~",
-            r"\[a^2+b^2\]",
-            "<script>bad</script>",
-        ] {
-            assert!(index.contains(fragment), "{fragment} missing in {index}");
-        }
+        // The uninterrupted text after the embedded objects must match source mode.
+        let sections = note.replica().markdown().unwrap();
+        let editor = sections
+            .iter()
+            .find(|s| s.id == id)
+            .unwrap()
+            .blocks
+            .iter()
+            .skip_while(|b| b.style["type"] != "heading")
+            .map(|b| b.markdown_source().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!editor.is_empty() && index.contains(&editor), "{index}");
         let blocks = manifest["units"][1]["blocks"].as_array().unwrap();
         let highlight = blocks
             .iter()

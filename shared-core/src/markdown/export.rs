@@ -23,10 +23,17 @@ impl Block {
                 out.push_str(anchor);
                 out.push_str("\n\n");
             } else {
-                // Only structural prefixes (table border, list/quote or
-                // heading marker) precede an inline anchor.
                 let at = if let Some(cell) = self.style["cells"][0][0].as_u64() {
-                    super::source::byte_offset(&self.text, cell as usize)?
+                    // Cell positions exclude source delimiters. Count only those
+                    // before the cell so its own inline markup stays intact.
+                    let cell = cell as usize;
+                    let markup: usize = self
+                        .delimiters
+                        .iter()
+                        .take_while(|(pos, _)| *pos < cell)
+                        .map(|(_, token)| token.len())
+                        .sum();
+                    super::source::byte_offset(&self.text, cell)? + markup
                 } else if self.style["type"] == "listItem"
                     || self.style["quoteDepth"].as_u64().unwrap_or_default() > 0
                     || (self.style["type"] == "heading"

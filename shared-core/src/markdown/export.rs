@@ -67,10 +67,10 @@ impl Block {
                     }
                 });
                 if quote && source[at..].trim_matches([' ', '\t']).is_empty() {
-                    // Leave the paragraph separator intact inside the quote.
-                    source.push('\n');
-                    source.extend_from_within(..at);
-                    source.push_str(anchor);
+                    // Keep the blank quote after the anchor to stop lazy continuation.
+                    out.push_str(&source[..at]);
+                    out.push_str(anchor);
+                    out.push('\n');
                 } else {
                     source.insert_str(at, anchor);
                 }

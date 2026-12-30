@@ -446,6 +446,20 @@ fn anchored_blank_quote_keeps_paragraphs_separate() {
 }
 
 #[test]
+fn anchored_blank_quote_does_not_pull_in_following_text() {
+    let (md, _) = exported("> 第一段\n> \n普通正文", 1);
+    let mut events = Parser::new(&md);
+    assert!(
+        events.any(|e| matches!(e, Event::End(TagEnd::BlockQuote(_)))),
+        "{md}"
+    );
+    assert!(
+        events.any(|e| matches!(e, Event::Text(t) if &*t == "普通正文")),
+        "{md}"
+    );
+}
+
+#[test]
 fn table_anchor_stays_outside_leading_inline_markup() {
     for cell in [
         "` x `",

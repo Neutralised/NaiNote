@@ -152,8 +152,9 @@ private fun PdfOriginal(note: OpenNote, model: LibraryModel) {
 
 @Composable
 private fun Library(model: LibraryModel, samples: (() -> Unit)?, account: @Composable () -> Unit) {
-    val picker = rememberLauncherForActivityResult(OpenDocument()) { uri -> uri?.let(model::importPdf) }
-    val markdownPicker = rememberLauncherForActivityResult(OpenDocument()) { uri -> uri?.let(model::importMarkdown) }
+    var creationParent by rememberSaveable { mutableStateOf<String?>(null) }
+    val picker = rememberLauncherForActivityResult(OpenDocument()) { uri -> uri?.let { model.importPdf(it, creationParent) } }
+    val markdownPicker = rememberLauncherForActivityResult(OpenDocument()) { uri -> uri?.let { model.importMarkdown(it, creationParent) } }
     var choosing by remember { mutableStateOf(false) }
     var trash by rememberSaveable { mutableStateOf(false) }
     var search by rememberSaveable { mutableStateOf("") }
@@ -190,14 +191,14 @@ private fun Library(model: LibraryModel, samples: (() -> Unit)?, account: @Compo
         }
         model.selection?.let { CopyLocal(model, it) }
         if (!trash) Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Button({ dialog = "" }, Modifier.weight(1f), enabled = !model.busy) { Text("新建笔记") }
-            OutlinedButton({ dialog = "folder" }, Modifier.weight(1f), enabled = !model.busy,
+            Button({ creationParent = model.folderId; dialog = "" }, Modifier.weight(1f), enabled = !model.busy) { Text("新建笔记") }
+            OutlinedButton({ creationParent = model.folderId; dialog = "folder" }, Modifier.weight(1f), enabled = !model.busy,
                 contentPadding = PaddingValues(horizontal = 4.dp)) { Text("新建文件夹") }
             Box(Modifier.weight(1f)) {
                 OutlinedButton({ choosing = true }, Modifier.fillMaxWidth(), enabled = !model.busy) { Text("导入文件") }
                 DropdownMenu(choosing, { choosing = false }) {
-                    DropdownMenuItem({ Text("导入 PDF") }, { choosing = false; picker.launch(arrayOf("application/pdf")) })
-                    DropdownMenuItem({ Text("导入 Markdown (.md)") }, { choosing = false; markdownPicker.launch(arrayOf("*/*")) })
+                    DropdownMenuItem({ Text("导入 PDF") }, { choosing = false; creationParent = model.folderId; picker.launch(arrayOf("application/pdf")) })
+                    DropdownMenuItem({ Text("导入 Markdown (.md)") }, { choosing = false; creationParent = model.folderId; markdownPicker.launch(arrayOf("*/*")) })
                 }
             }
         }
@@ -241,14 +242,16 @@ private fun Library(model: LibraryModel, samples: (() -> Unit)?, account: @Compo
     }
     dialog?.let { id ->
         val entry = model.entries.find { it.docId == id }
-        NameDialog(entry, id == "folder" || entry?.folder == true, { dialog = null }) { name, pages, markdown ->
+        val lost = (id.isEmpty() || id == "folder") && creationParent != null && creationParent !in folders
+        val parent = if (lost) null else creationParent
+        NameDialog(entry, id == "folder" || entry?.folder == true, lost, { dialog = null }) { name, pages, markdown ->
             dialog = null
             search = ""
             when {
-                id == "folder" -> model.createFolder(name)
+                id == "folder" -> model.createFolder(name, parent)
                 id.isNotEmpty() -> model.rename(id, name)
-                markdown -> model.createMarkdown(name)
-                else -> model.create(name, pages)
+                markdown -> model.createMarkdown(name, parent)
+                else -> model.create(name, pages, parent)
             }
         }
     }
@@ -355,7 +358,7 @@ private fun NoteRow(entry: LibraryEntry, enabled: Boolean, open: () -> Unit, ren
 }
 
 @Composable
-private fun NameDialog(entry: LibraryEntry?, folder: Boolean, dismiss: () -> Unit, confirm: (String, Int, Boolean) -> Unit) {
+private fun NameDialog(entry: LibraryEntry?, folder: Boolean, lost: Boolean, dismiss: () -> Unit, confirm: (String, Int, Boolean) -> Unit) {
     var name by rememberSaveable { mutableStateOf(entry?.name.orEmpty()) }
     var markdown by rememberSaveable { mutableStateOf(false) }
     var pages by rememberSaveable { mutableStateOf("1") }
@@ -363,6 +366,7 @@ private fun NameDialog(entry: LibraryEntry?, folder: Boolean, dismiss: () -> Uni
     val valid = remember(name) { validNoteTitle(name) }
     AlertDialog(onDismissRequest = dismiss, title = { Text(if (entry != null) "重命名" else if (folder) "新建文件夹" else "新建笔记") }, text = {
         Column {
+            if (lost) Text("原文件夹已不可用，可改在根目录创建。")
             OutlinedTextField(name, { name = it }, singleLine = true, label = { Text(if (folder) "文件夹名称" else "笔记名称") },
                 isError = name.isNotEmpty() && !valid,
                 supportingText = { Text("1–255 个字符，不能包含换行或控制字符") })
@@ -376,7 +380,7 @@ private fun NameDialog(entry: LibraryEntry?, folder: Boolean, dismiss: () -> Uni
         }
     }, confirmButton = {
         TextButton({ confirm(name, count, markdown) }, enabled = valid && (markdown || count in 1..100)) {
-            Text(if (entry == null) "创建" else "保存")
+            Text(if (lost) "在根目录创建" else if (entry == null) "创建" else "保存")
         }
     }, dismissButton = { TextButton(dismiss) { Text("取消") } })
 }

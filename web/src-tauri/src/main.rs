@@ -36,7 +36,7 @@ async fn listen_changes(
     host: Host<'_>,
     request: Request<'_>,
     reconnecting: bool,
-    changed: tauri::ipc::Channel<Option<Uuid>>,
+    changed: tauri::ipc::Channel<Option<String>>,
 ) -> Result<(), String> {
     host.listen(instance(&request)?, reconnecting, changed)
         .await

@@ -17,6 +17,7 @@ export function useSync(
   const requested = new Set<string>()
   let running = false,
     all = false,
+    directoryPending = false,
     cursor = 0,
     timer: number | undefined
   const { signal } = account.lifetime
@@ -30,15 +31,20 @@ export function useSync(
     all = true
     return drain()
   }
+  function syncDirectory() {
+    directoryPending = true
+    return drain()
+  }
   async function drain(rotate = false) {
     clearTimeout(timer)
     timer = undefined
-    if (!all && !rotate && !requested.size) return
+    if (!all && !directoryPending && !rotate && !requested.size) return
     if (running || !account.profile || !ready.value || signal.aborted || !account.online.value)
       return
     // Poll every cached note on startup and recovery. Edits and notifications
     // only need the affected bodies, even in a large account.
     const targets = all ? undefined : new Set(requested)
+    directoryPending = false
     requested.clear()
     all = false
     running = true
@@ -96,7 +102,7 @@ export function useSync(
     } finally {
       if (updated && !signal.aborted) refresh()
       running = false
-      if (all || (requested.size && timer === undefined)) void drain()
+      if (all || directoryPending || (requested.size && timer === undefined)) void drain()
     }
   }
   if (account.profile) {
@@ -113,7 +119,8 @@ export function useSync(
         if (stop.aborted) return
         try {
           await client().listen(stop, reconnecting, (id) => {
-            if (id) requested.add(id)
+            if (id === 'workspace') directoryPending = true
+            else if (id) requested.add(id)
             else all = true
             void drain()
           })
@@ -143,5 +150,5 @@ export function useSync(
       clearTimeout(timer)
     })
   }
-  return { sync, changed, message, cloud }
+  return { sync, syncDirectory, changed, message, cloud }
 }

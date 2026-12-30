@@ -1951,3 +1951,83 @@ test('move dialog follows renames and moves from another tab', async ({ page, co
   await dialog.getByText('归档').click()
   await expect(confirm).toBeDisabled()
 })
+
+async function createFolder(page: Page, title: string) {
+  await page.getByTitle('新建文件夹').click()
+  await page.getByPlaceholder('文件夹名称').fill(title)
+  await page.getByRole('button', { name: '创建', exact: true }).click()
+  await expect(page.getByTitle(`移动「${title}」`)).toBeVisible()
+}
+for (const kind of ['笔记', '文件夹', '导入']) {
+  test(`creation reports when another tab trashes the original folder (${kind})`, async ({ page, context }) => {
+    await page.goto('/')
+    await createFolder(page, '课程')
+    await page.locator('nav .entry').click()
+    const other = await context.newPage()
+    await other.goto('/')
+    const picker = kind === '导入' ? page.waitForEvent('filechooser') : undefined
+    if (picker) await page.getByTitle('导入 PDF 或 Markdown', { exact: true }).click()
+    else {
+      if (kind === '文件夹') await page.getByTitle('新建文件夹').click()
+      else await page.getByRole('button', { name: '新建笔记', exact: true }).click()
+      await page.getByPlaceholder(kind === '文件夹' ? '文件夹名称' : '未命名笔记').fill('失效目标')
+    }
+    await other.getByTitle('将「课程」移入回收站').click()
+    await expect(page.locator('aside')).toContainText('我的笔记')
+    if (picker) {
+      await (await picker).setFiles({ name: '失效目标.md', mimeType: 'text/markdown', buffer: Buffer.from('text') })
+      await expect(page.getByText(/目标文件夹不可用/)).toBeVisible()
+      await expect(page.locator('nav .entry')).toHaveCount(0)
+    } else {
+      await expect(page.getByRole('dialog')).toContainText('原文件夹已不可用')
+      await expect(page.getByRole('dialog').getByRole('textbox')).toHaveValue('失效目标')
+      await expect(page.locator('nav .entry')).toHaveCount(0)
+      await page.getByRole('button', { name: '在根目录创建' }).click()
+      await expect(page.locator('nav .entry')).toContainText('失效目标')
+    }
+  })
+}
+
+test('failed creation retries at root without reverting a remote deletion', async ({ page, context }) => {
+  await page.goto('/')
+  await createFolder(page, '课程')
+  await page.locator('nav .entry').click()
+  const other = await context.newPage()
+  await other.goto('/')
+  await page.getByRole('button', { name: '新建笔记', exact: true }).click()
+  await page.getByPlaceholder('未命名笔记').fill('保留正文')
+  await page.getByLabel('空白页数').fill('3')
+  await abortNextWrite(page)
+  await page.getByRole('button', { name: '创建', exact: true }).click()
+  await expect(page.getByText('重试保存')).toBeVisible()
+  await other.getByTitle('将「课程」移入回收站').click()
+  await expect(other.locator('nav .entry')).toHaveCount(0)
+  await page.getByText('重试保存').click()
+  await expect(page.locator('.pager')).toContainText('1 / 3')
+  await page.reload()
+  await expect(page.locator('nav .entry')).toHaveCount(1)
+  await expect(page.locator('nav .entry')).toContainText('保留正文')
+  await page.locator('nav .entry').click()
+  await expect(page.locator('.pager')).toContainText('1 / 3')
+})
+
+test('trashing an unrelated folder keeps the editor and undo for a remotely trashed note', async ({ page, context }) => {
+  await page.goto('/')
+  await createFolder(page, '无关')
+  await createFolder(page, '课程')
+  await page.locator('nav .entry').filter({ hasText: '课程' }).click()
+  await page.getByRole('button', { name: '新建笔记', exact: true }).click()
+  await page.getByRole('button', { name: '创建', exact: true }).click()
+  await appendBlank(page)
+  await expect(page.locator('.pager')).toContainText('2 / 2')
+  const other = await context.newPage()
+  await other.goto('/')
+  await other.getByTitle('将「课程」移入回收站').click()
+  await page.getByTitle('将「无关」移入回收站').click()
+  await expect(page.getByTitle('将「无关」移入回收站')).toHaveCount(0)
+  await expect(page.getByTitle('撤销')).toBeEnabled()
+  await page.getByTitle('恢复笔记').click()
+  await expect(page.getByTitle('移入回收站', { exact: true })).toBeVisible()
+  await page.getByTitle('撤销').click()
+  await expect(page.locator('.pager')).toContainText('1 / 1')
+})

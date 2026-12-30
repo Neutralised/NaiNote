@@ -276,8 +276,14 @@ fn offline_folder_move_and_rename_converge_without_recreating_children() -> Resu
     assert_eq!(b.entry(id).unwrap().parent_id, Some(inner));
     b.set_trashed(id, true)?;
     b.set_trashed(outer, true)?;
-    assert!(b.move_entry(target, Some(inner)).is_err());
+    let sibling = b.create_folder(None, "独立")?;
+    let before = b.version();
+    assert!(b.move_entry(sibling, Some(inner)).is_err());
+    assert!(b.move_entry(inner, None).is_err());
+    assert_eq!(b.version(), before);
     b.set_trashed(outer, false)?;
+    b.move_entry(sibling, Some(inner))?;
+    b.move_entry(inner, None)?;
     assert!(b.entry(id).unwrap().in_trash);
     b.set_trashed(id, false)?;
     b.move_entry(id, None)?;

@@ -277,7 +277,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
           const row = await tx.objectStore('workspace').get('local')
           if (!row?.data.length && (await tx.objectStore('notes').count()))
             throw Error('工作区快照缺失')
-          data = session.add_to_directory(row?.data ?? new Uint8Array())
+          data = session.add_to_directory(row?.data ?? new Uint8Array(), true)
         }
         const initialized =
           entry.position > 0 && (await tx.objectStore('notes').get(id))?.initialized
@@ -619,7 +619,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
         await Promise.all([workspace.put({ data, pending: true }, 'local'), tx.done])
       })
       channel.postMessage({ type: 'changed', id: 'workspace' })
-      events.sync()
+      events.syncDirectory()
     },
     async create(seed, file) {
       const asset = file && (await hash(await file.arrayBuffer()))
@@ -631,7 +631,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
         return await navigator.locks.request(name + ':workspace', { signal }, async () => {
           const row = await db.get('workspace', 'local')
           if (!row?.data.length && (await db.count('notes'))) throw Error('工作区快照缺失')
-          const data = next.add_to_directory(row?.data ?? new Uint8Array())
+          const data = next.add_to_directory(row?.data ?? new Uint8Array(), false)
           close()
           active = next
           adopted = true

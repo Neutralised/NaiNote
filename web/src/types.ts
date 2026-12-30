@@ -193,6 +193,7 @@ export interface Client {
   readonly writable: boolean
 }
 export type Events = {
+  syncDirectory: () => void
   sync: () => void
   changed: (id?: string) => void
   merge: (id: string, commit: () => Promise<View | undefined>) => Promise<boolean>

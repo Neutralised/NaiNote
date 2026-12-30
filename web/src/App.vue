@@ -90,7 +90,7 @@ const sidebar = ref(innerWidth > 850),
   pagePanel = ref(false),
   query = ref(''),
   ready = ref(false)
-const { sync, changed, message: syncMessage, cloud } = useSync(
+const { sync, syncDirectory, changed, message: syncMessage, cloud } = useSync(
   account, ready, () => client, () => current.value?.entry.id, refresh,
 )
 const page = ref(0),
@@ -431,8 +431,13 @@ function slotTitle(index: number): string {
   const name = value === def.defaultArgb ? def.label : `色位 ${index + 1} · #${argbToHex8(value)}`
   return tool.value === 'pen' && slot.value === index ? `${name}（再次点击调色）` : name
 }
-async function create(file?: File) {
-  const parent = trash.value ? null : folder.value
+const creationParent = ref<string | null>(null)
+const destinationLost = computed(() => !!creationParent.value && !folders.value.has(creationParent.value))
+function chooseFile() {
+  creationParent.value = trash.value ? null : folder.value
+  file.value?.click()
+}
+async function create(parent: string | null, file?: File) {
   if (!(await chapters.change())) return
   void run(async () => {
     const name = (file ? file.name.replace(/\.(pdf|md)$/i, '') : title.value).trim() || '未命名笔记'
@@ -468,10 +473,16 @@ async function pick() {
   const selected = file.value?.files?.[0]
   file.value!.value = ''
   if (!selected) return
+  const parent = creationParent.value
   await waitForWork()
-  create(selected)
+  if (parent && !folders.value.has(parent)) {
+    error.value = '目标文件夹不可用，请重新选择导入位置'
+    return
+  }
+  create(parent, selected)
 }
 function newNote(asFolder = false) {
+  creationParent.value = trash.value ? null : folder.value
   folderName.value = asFolder
   editingSlot.value = null
   renaming.value = ''
@@ -490,13 +501,14 @@ function rename(note: Entry) {
 async function submit() {
   if (!renaming.value && !folderName.value && !validBlankPages.value) return
   dialog.value?.close()
-  if (!renaming.value && !folderName.value) return create()
+  const parent = destinationLost.value ? null : creationParent.value
+  if (!renaming.value && !folderName.value) return create(parent)
   await waitForWork()
   void run(async () => {
     if (renaming.value)
       await client.change({ type: 'rename', id: renaming.value, title: title.value })
     else {
-      await client.change({ type: 'folder', parent: folder.value, title: title.value })
+      await client.change({ type: 'folder', parent, title: title.value })
       query.value = ''
     }
     entries.value = await client.list()
@@ -518,9 +530,12 @@ async function takeover() {
 async function toggleTrash(n: Entry) {
   if (!(await chapters.change())) return
   void run(async () => {
+    // A different tab may already have trashed the open note.
+    let parent = selected.value?.trashed ? null : selected.value?.parent
+    while (parent && parent !== n.id) parent = folders.value.get(parent)?.parent
     await client.change({ type: 'trash', id: n.id, trashed: !n.trashed })
     entries.value = await client.list()
-    if (n.id === current.value?.entry.id || (n.folder && !n.trashed && selected.value?.trashed))
+    if (!n.trashed && (n.id === current.value?.entry.id || (parent === n.id && selected.value?.trashed)))
       await home()
     status.value = '已保存到本机'
   })
@@ -901,6 +916,7 @@ onMounted(async () => {
   try {
     client = await connect(account, {
       sync,
+      syncDirectory,
       changed,
       merge,
       refresh,
@@ -963,7 +979,7 @@ onUnmounted(() => {
         </button>
         <button
           class="square"
-          @click="file?.click()"
+          @click="chooseFile"
           :disabled="navigationLocked || !ready"
           title="导入 PDF 或 Markdown"
         >
@@ -1134,7 +1150,7 @@ onUnmounted(() => {
               </div>
               <ArrowUpRight />
             </button>
-            <button :disabled="navigationLocked || !ready" @click="file?.click()">
+            <button :disabled="navigationLocked || !ready" @click="chooseFile">
               <span><Files /></span>
               <div>
                 导入 PDF 或 Markdown
@@ -1557,6 +1573,7 @@ onUnmounted(() => {
             :placeholder="folderName ? '文件夹名称' : '未命名笔记'"
           />
         </label>
+        <p v-if="!renaming && destinationLost">原文件夹已不可用，可改在根目录创建。</p>
         <label v-if="!renaming && !folderName"
           >起始内容
           <select v-model="markdownNote">
@@ -1581,7 +1598,7 @@ onUnmounted(() => {
             class="primary"
             :disabled="folderName ? !title.trim() : !renaming && !validBlankPages"
           >
-            {{ renaming ? '保存' : '创建' }}
+            {{ renaming ? '保存' : destinationLost ? '在根目录创建' : '创建' }}
           </button>
         </div>
       </form>

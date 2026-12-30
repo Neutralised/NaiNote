@@ -90,17 +90,17 @@ pub fn directory_items(data: &[u8]) -> std::result::Result<Vec<Item>, String> {
 }
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn change_directory(data: &[u8], change: &str) -> std::result::Result<Vec<u8>, String> {
-    update(data, change).map_err(|e| e.to_string())
+    update(data, change, false).map_err(|e| e.to_string())
 }
-fn update(data: &[u8], change: &str) -> Result<Vec<u8>> {
+pub(super) fn update(data: &[u8], change: &str, retry: bool) -> Result<Vec<u8>> {
     let (mut doc, cloud) = load(data)?;
     match serde_json::from_str(change)? {
         Change::Add { id, title, parent } => {
-            doc.add_note(
-                parse_id(&id)?,
-                &title,
-                parent.as_deref().map(parse_id).transpose()?,
-            )?;
+            // Only rescue a creation that already owns the writer. A fresh creation
+            // must validate its original destination before replacing that writer.
+            let parent = parent.as_deref().map(parse_id).transpose()?;
+            let parent = parent.filter(|id| !retry || doc.entry(*id).is_some_and(|e| !e.in_trash));
+            doc.add_note(parse_id(&id)?, &title, parent)?;
         }
         Change::Folder { title, parent } => {
             doc.create_folder(parent.as_deref().map(parse_id).transpose()?, &title)?;
@@ -182,6 +182,22 @@ pub fn covers(version: &str, have: &str) -> std::result::Result<bool, String> {
 mod tests {
     use super::*;
     use shared_core::{NoteDoc, Uuid, WorkspaceReplica};
+
+    #[test]
+    fn only_a_retry_can_rescue_a_note_with_a_missing_parent() -> Result<()> {
+        let mut doc = WorkspaceDoc::new()?;
+        let folder = doc.create_folder(None, "课程")?;
+        let seed = serde_json::json!({"parent":folder,"title":"复习","pages":[]});
+        let note = crate::Session::create(&seed.to_string(), 1., None)?;
+        let live = save(&doc, false)?;
+        let saved = directory_items(&note.add_to(&live, true)?)?;
+        assert_eq!(saved[1].parent, Some(folder.to_string()));
+        assert!(note.add_to(&[], false).is_err());
+        let rescued = directory_items(&note.add_to(&[], true)?)?;
+        assert_eq!(rescued[0].id, note.entry().id);
+        assert_eq!(rescued[0].parent, None);
+        Ok(())
+    }
 
     #[test]
     fn cloud_checkpoint_can_be_reopened_without_a_local_writer() -> Result<()> {

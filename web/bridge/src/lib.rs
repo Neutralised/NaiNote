@@ -594,9 +594,9 @@ impl Session {
             .advance(now, self.doc.writer_state(), &self.doc.version());
         Ok(true)
     }
-    pub fn add_to(&self, data: &[u8]) -> Result<Vec<u8>> {
+    pub fn add_to(&self, data: &[u8], retry: bool) -> Result<Vec<u8>> {
         let add = serde_json::json!({"type":"add","id":self.entry.id,"title":self.title,"parent":self.parent});
-        Ok(change_directory(data, &add.to_string())?)
+        directory::update(data, &add.to_string(), retry)
     }
     pub fn asset_keys(&self) -> Vec<String> {
         self.doc
@@ -736,8 +736,12 @@ mod browser {
     }
     #[wasm_bindgen]
     impl Session {
-        pub fn add_to_directory(&self, data: &[u8]) -> std::result::Result<Vec<u8>, String> {
-            self.add_to(data).map_err(|e| e.to_string())
+        pub fn add_to_directory(
+            &self,
+            data: &[u8],
+            retry: bool,
+        ) -> std::result::Result<Vec<u8>, String> {
+            self.add_to(data, retry).map_err(|e| e.to_string())
         }
         pub fn from_cloud(
             id: &str,

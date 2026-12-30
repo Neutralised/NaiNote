@@ -95,7 +95,7 @@ impl Store {
     }
     fn create(&mut self, session: Session, pdf: Option<(&str, &[u8])>) -> Result<String> {
         // Resolve the destination under the store lock before replacing the active writer.
-        let directory = session.add_to(&Self::directory(&self.db)?)?;
+        let directory = session.add_to(&Self::directory(&self.db)?, false)?;
         if let Some((key, data)) = pdf {
             self.publish(key, data, false)?;
         }
@@ -471,7 +471,7 @@ impl Store {
         }
         let data = match prepared {
             Some(data) => data,
-            None => session.add_to(&Self::directory(tx)?)?,
+            None => session.add_to(&Self::directory(tx)?, true)?,
         };
         tx.execute("INSERT OR REPLACE INTO workspace VALUES(1,?1,1)", [data])?;
         Ok(())
@@ -792,6 +792,47 @@ mod tests {
         let result: Value = serde_json::from_str(&store.execute("open", id, 8.).unwrap()).unwrap();
         assert_eq!(result["pages"].as_array().unwrap().len(), 2);
         assert_eq!(result["undo"], false);
+    }
+
+    #[test]
+    fn retry_creation_at_root_keeps_the_body_and_latest_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = Store::open(root.path().into()).unwrap();
+        host.execute("directory", r#"{"type":"folder","title":"课程"}"#, 1.)
+            .unwrap();
+        let list: Value = serde_json::from_str(&host.execute("list", "", 2.).unwrap()).unwrap();
+        let folder = &list[1][0]["id"];
+        let seed = json!({"title":"数学", "pages":[], "parent":folder, "blankPages":3});
+        host.db.execute_batch("CREATE TEMP TRIGGER fail BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT,'full'); END;").unwrap();
+        assert!(
+            host.execute("create", &seed.to_string(), 3.)
+                .unwrap_err()
+                .to_string()
+                .contains("SAVE:")
+        );
+        let id = host.session.as_ref().unwrap().entry().id.clone();
+        let trash = json!({"type":"trash", "id":folder, "trashed":true});
+        let data =
+            note_client::change_directory(&Store::directory(&host.db).unwrap(), &trash.to_string())
+                .unwrap();
+        host.db
+            .execute("UPDATE workspace SET data=?1", [data])
+            .unwrap();
+        host.db.execute_batch("DROP TRIGGER fail").unwrap();
+        let view: Value = serde_json::from_str(&host.execute("retry", "", 4.).unwrap()).unwrap();
+        assert_eq!(view["entry"]["id"], id);
+        drop(host);
+        let mut host = Store::open(root.path().into()).unwrap();
+        let reopened: Value =
+            serde_json::from_str(&host.execute("open", &id, 6.).unwrap()).unwrap();
+        assert_eq!(reopened["pages"].as_array().unwrap().len(), 3);
+        let entries = note_client::directory_items(&Store::directory(&host.db).unwrap()).unwrap();
+        assert!(entries.iter().any(|e| e.id == id && e.parent.is_none()));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.id == folder.as_str().unwrap() && e.trashed)
+        );
     }
 
     #[test]

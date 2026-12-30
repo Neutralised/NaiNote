@@ -719,3 +719,47 @@ test('offline folder move and rename converge, and uncached notes move without f
   expect(gets).toEqual([url])
   await b.close()
 })
+
+test('moving a folder does not poll cached bodies or lose a queued edit', async ({ page }) => {
+  await login(page, `${randomUUID()}@example.org`, true)
+  for (const name of ['甲', '乙']) {
+    const pushed = page.waitForResponse('**/docs/*/push')
+    await blank(page, name)
+    await pushed
+    await expect(page.getByText('云端已同步', { exact: true })).toBeVisible()
+  }
+  for (const title of ['来源', '目标']) {
+    const pushed = page.waitForResponse('**/workspace/push')
+    await page.getByTitle('新建文件夹').click()
+    await page.getByPlaceholder('文件夹名称').fill(title)
+    await page.getByRole('button', { name: '创建', exact: true }).click()
+    await pushed
+    await expect(page.getByText('刷新目录', { exact: true })).toBeVisible()
+  }
+  const versions: string[] = []
+  page.on('request', (req) => {
+    if (req.url().match(/\/docs\/[^/]+\/version$/)) versions.push(req.url())
+  })
+  const moved = page.waitForResponse('**/workspace/push')
+  await page.getByTitle('移动「来源」').click()
+  await page.getByRole('dialog').getByText('目标').click()
+  await page.getByText('移动到这里').click()
+  await moved
+  await expect(page.getByText('刷新目录', { exact: true })).toBeVisible()
+  expect(versions).toEqual([])
+  // Hold a directory round open while both the body and directory change.
+  const blocked = Promise.withResolvers<Route>()
+  await page.route('**/workspace/pull', blocked.resolve, { times: 1 })
+  await page.getByTitle('重命名「目标」').click()
+  await page.getByPlaceholder('文件夹名称').fill('归档')
+  await page.getByRole('button', { name: '保存', exact: true }).click()
+  const pull = await blocked.promise
+  const saved = page.waitForResponse('**/docs/*/push')
+  await addPage(page, 2)
+  await page.getByTitle('将「归档」移入回收站').click()
+  await expect(nav(page, '归档')).toHaveCount(0)
+  await pull.continue()
+  await saved
+  await expect(page.getByText('云端已同步', { exact: true })).toBeVisible()
+  expect(new Set(versions).size).toBe(1)
+})

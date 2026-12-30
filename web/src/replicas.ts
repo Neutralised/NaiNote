@@ -64,7 +64,7 @@ export function replicas(account: Account) {
         socket.onmessage = ({ data }) => {
           if (signal.aborted) return
           const message = JSON.parse(data)
-          if (message.type === 'CHANGED') notify(message.docId)
+          if (message.type === 'CHANGED') notify(message.replica === 'workspace' ? 'workspace' : message.docId)
         }
         socket.onclose = () => {
           signal.removeEventListener('abort', close)

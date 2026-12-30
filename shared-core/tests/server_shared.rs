@@ -272,6 +272,9 @@ fn jpeg_primary_image_can_be_followed_by_another_image_video_or_padding() -> Res
     let mpf = [&jpg[..2], b"\xff\xe2\x00\x06MPF\0", &jpg[2..], jpg].concat();
     let expected = (MediaType::Jpeg, 320, 240);
     assert_eq!(inspect_image(&mpf)?, expected);
+    let frame = shared_core::media::inspect_image_data(&mpf)?.jpeg.unwrap();
+    assert_eq!(frame.primary, &mpf[..mpf.len() - jpg.len()]);
+    assert_eq!((frame.precision, frame.components), (8, 3));
     for trailer in [b"\0\0\xff\xff".as_slice(), b"\0\0\0\x10ftypisom\0\0\0\0"] {
         assert_eq!(inspect_image(&[jpg, trailer].concat())?, expected);
     }
@@ -764,7 +767,7 @@ fn export_outline_preserves_visible_order_and_groups_only_surviving_descendants(
 fn export_appearances_select_states_and_place_sheared_forms() -> Result<()> {
     use shared_core::appearance::{ObjectIdentifier, Placement, page_appearances};
     let sample = include_bytes!("../../docs/assets/pdf_reference.pdf");
-    let pages = page_appearances(sample.to_vec(), [0, 1])?;
+    let pages = page_appearances(sample.to_vec(), [0, 1])?.pages;
     assert!(pages[&0].paints.is_empty() && !pages[&0].missing);
     assert_eq!(
         pages[&1].paints.iter().map(|p| p.id).collect::<Vec<_>>(),
@@ -784,7 +787,7 @@ fn export_appearances_select_states_and_place_sheared_forms() -> Result<()> {
         "<< /Type /XObject /Subtype /Form /BBox [0 0 0 0] /Length 0 >>\nstream\n\nendstream".into(),
     ], "")
     };
-    let checked = page_appearances(fixture("Yes"), [0])?;
+    let checked = page_appearances(fixture("Yes"), [0])?.pages;
     assert_eq!(
         checked[&0].paints,
         [Placement {
@@ -793,9 +796,9 @@ fn export_appearances_select_states_and_place_sheared_forms() -> Result<()> {
         }]
     );
     assert!(!checked[&0].missing);
-    let off = page_appearances(fixture("Off"), [0])?;
+    let off = page_appearances(fixture("Off"), [0])?.pages;
     assert!(off[&0].paints.is_empty() && !off[&0].missing);
-    let unknown = page_appearances(fixture("Unknown"), [0])?;
+    let unknown = page_appearances(fixture("Unknown"), [0])?.pages;
     assert!(unknown[&0].paints.is_empty() && unknown[&0].missing);
     Ok(())
 }
@@ -803,15 +806,23 @@ fn export_appearances_select_states_and_place_sheared_forms() -> Result<()> {
 #[test]
 fn export_appearances_skip_null_entries_but_reject_malformed_geometry() -> Result<()> {
     use shared_core::appearance::page_appearances;
-    let inspect = |entries: &str| {
-        let data = assemble_pdf(&[
-            "<< /Type /Catalog /Pages 2 0 R >>".into(),
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
-            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [{entries} 4 0 R] >>"),
-            "<< /Subtype /Stamp /Rect [0 0 10 10] /AP << /N 5 0 R >> >>".into(),
-            "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length 3 >>\nstream\nq Q\nendstream".into(),
-        ], "");
-        page_appearances(data, [0])
+    let inspect = |entries: &str, matrix: &str| {
+        let data = assemble_pdf(
+            &[
+                "<< /Type /Catalog /Pages 2 0 R >>".into(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [{entries} 4 0 R] >>"
+                ),
+                "<< /Subtype /Stamp /Rect [0 0 10 10] /AP << /N 5 0 R >> >>".into(),
+                format!(
+                    "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] {matrix} /Length 3 >>\nstream\nq Q\nendstream"
+                ),
+                "null".into(),
+            ],
+            "",
+        );
+        page_appearances(data, [0]).map(|pdf| pdf.pages)
     };
     for (entries, missing) in [
         ("99 0 R null", false),
@@ -821,9 +832,19 @@ fn export_appearances_skip_null_entries_but_reject_malformed_geometry() -> Resul
             true,
         ),
     ] {
-        let pages = inspect(entries)?;
+        let pages = inspect(entries, "")?;
         assert_eq!(pages[&0].paints.len(), 1, "{entries}");
         assert_eq!(pages[&0].missing, missing, "{entries}");
+    }
+    for (value, missing) in [
+        ("null", false),
+        ("6 0 R", false),
+        ("99 0 R", true),
+        ("/Bad", true),
+    ] {
+        let pages = inspect("", &format!("/Matrix {value}"))?;
+        assert_eq!(pages[&0].missing, missing, "{value}");
+        assert_eq!(pages[&0].paints.is_empty(), missing, "{value}");
     }
     Ok(())
 }

@@ -15,6 +15,19 @@ use std::{
     sync::{Arc, OnceLock, Weak},
 };
 
+fn optional_dict<'a>(
+    doc: &'a Document,
+    dict: &'a Dictionary,
+    key: &[u8],
+) -> lopdf::Result<Option<&'a Dictionary>> {
+    let Ok(raw) = dict.get(key) else {
+        return Ok(None);
+    };
+    match doc.dereference(raw)?.1 {
+        Object::Null => Ok(None),
+        value => value.as_dict().map(Some),
+    }
+}
 fn resources(doc: &Document, mut id: ObjectId) -> lopdf::Result<Dictionary> {
     let mut seen = HashSet::new();
     loop {
@@ -22,8 +35,8 @@ fn resources(doc: &Document, mut id: ObjectId) -> lopdf::Result<Dictionary> {
             return Err(lopdf::Error::ReferenceCycle(id));
         }
         let page = doc.get_dictionary(id)?;
-        if page.has(b"Resources") {
-            return page.get_deref(b"Resources", doc)?.as_dict().cloned();
+        if let Some(res) = optional_dict(doc, page, b"Resources")? {
+            return Ok(res.clone());
         }
         let Ok(parent) = page.get(b"Parent") else {
             return Ok(Dictionary::new());
@@ -33,11 +46,13 @@ fn resources(doc: &Document, mut id: ObjectId) -> lopdf::Result<Dictionary> {
 }
 fn flatten(doc: &mut Document, id: ObjectId, paints: &[Placement]) -> lopdf::Result<()> {
     let mut res = resources(doc, id)?;
-    let mut xobjects = if res.has(b"XObject") {
-        res.get_deref(b"XObject", doc)?.as_dict()?.clone()
-    } else {
-        Dictionary::new()
-    };
+    if paints.is_empty() {
+        doc.get_object_mut(id)?.as_dict_mut()?.set("Resources", res);
+        return Ok(());
+    }
+    let mut xobjects = optional_dict(doc, &res, b"XObject")?
+        .cloned()
+        .unwrap_or_default();
     let mut commands = String::from("\nQ\n");
     let mut n = 0;
     for Placement {
@@ -90,27 +105,34 @@ pub(super) fn render(
     }
     let indices = pages.keys().map(|&(index, _)| index);
     let appearances = page_appearances(bytes.clone(), indices).map_err(error)?;
-    // With automatic annotation and widget drawing disabled, pages without
-    // saved appearances can use the original mapping directly.
-    let flattened = if appearances.values().any(|page| !page.paints.is_empty()) {
-        let mut doc = Document::load_mem(&bytes).map_err(error)?;
-        let ids = doc.get_pages();
-        for (&index, page) in &appearances {
-            if page.paints.is_empty() {
-                continue;
+    // Keep the original mapping when no page or layer needs rewriting.
+    let flattened =
+        if !appearances.rewrite_pages.is_empty() || !appearances.conflicting_views.is_empty() {
+            let mut doc = Document::load_mem(&bytes).map_err(error)?;
+            // Keep the catalog state authoritative for page graphics as well as annotations.
+            for layer in appearances.conflicting_views {
+                let id = (
+                    layer.obj_number,
+                    layer.gen_number.try_into().map_err(error)?,
+                );
+                doc.get_dictionary_mut(id).map_err(error)?.remove(b"Usage");
             }
-            let id = *ids.get(&(index + 1)).ok_or(RenderError::InvalidOriginal)?;
-            flatten(&mut doc, id, &page.paints).map_err(error)?;
-        }
-        let mut file = tempfile::tempfile()?;
-        let mut writer = BufWriter::new(&mut file);
-        doc.save_to(&mut writer)?;
-        writer.rewind()?;
-        drop(writer);
-        Some(file)
-    } else {
-        None
-    };
+            if !appearances.rewrite_pages.is_empty() {
+                let ids = doc.get_pages();
+                for index in appearances.rewrite_pages {
+                    let id = *ids.get(&(index + 1)).ok_or(RenderError::InvalidOriginal)?;
+                    flatten(&mut doc, id, &appearances.pages[&index].paints).map_err(error)?;
+                }
+            }
+            let mut file = tempfile::tempfile()?;
+            let mut writer = BufWriter::new(&mut file);
+            doc.save_to(&mut writer)?;
+            writer.rewind()?;
+            drop(writer);
+            Some(file)
+        } else {
+            None
+        };
     let mut guard = NATIVE.lock();
     let pdfium = if let Some(pdfium) = PDFIUM.get() {
         pdfium
@@ -171,7 +193,7 @@ pub(super) fn render(
                 if lease.upgrade().is_none() {
                     return Err(error("export cancelled"));
                 }
-                emit(page, &png, appearances[&index].missing)?;
+                emit(page, &png, appearances.pages[&index].missing)?;
             }
             Ok(())
         })?;

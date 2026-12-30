@@ -12,13 +12,15 @@ base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
+dunce = "1"
 futures-util = "0.3"
+hayro-syntax = "0.10"
 http = "1"
 lopdf = { version = "0.38", default-features = false }
+memmap2 = "0.9"
 parking_lot = "0.12"
 pdfium-render = { version = "0.8.37", default-features = false, features = ["pdfium_latest", "sync"] }
 png = "0.17"
-memmap2 = "0.9"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -28,12 +30,14 @@ shared-core = { path = "../shared-core" }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "process", "io-util", "signal", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false }
+pdf-writer = "0.16"
 zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 loro = "1.21.1"

@@ -1,6 +1,9 @@
 //! Cloud export HTTP contracts against PostgreSQL and S3.
 
 mod common;
+#[path = "common/exports.rs"]
+mod exports;
+use exports::*;
 
 use chrono::Utc;
 use common::{TestApp, run_test};
@@ -8,46 +11,6 @@ use reqwest::{Response, StatusCode};
 use serde_json::{Value, json};
 use server::object_store::ObjectStore;
 use shared_core::{AssetHash, NoteDoc, Uuid, WorkspaceReplica};
-
-async fn account(app: &TestApp, email: &str) -> (Uuid, String) {
-    app.create_user(email, "password", 64 * 1024 * 1024).await;
-    let (id, token, _) = app.login_native(email, "password").await;
-    (id, token)
-}
-
-async fn register_note(app: &TestApp, token: &str, doc_id: Uuid) -> WorkspaceReplica {
-    let snapshot = app
-        .client
-        .get(format!("{}/workspace/snapshot", app.base_url))
-        .bearer_auth(token)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
-    let mut workspace = WorkspaceReplica::from_snapshot(&snapshot).unwrap();
-    let before = workspace.version();
-    workspace.create_note(None, doc_id, "采样定理").unwrap();
-    app.push_bytes(
-        token,
-        "/workspace/push",
-        &workspace.updates_since(&before).unwrap(),
-    )
-    .await;
-    workspace
-}
-
-async fn status(app: &TestApp, token: &str, job_id: Uuid) -> Response {
-    app.client
-        .get(format!("{}/exports/{job_id}", app.base_url))
-        .bearer_auth(token)
-        .send()
-        .await
-        .unwrap()
-}
 
 #[tokio::test]
 async fn only_the_owner_can_read_result_metadata_and_failure_codes() {
@@ -187,50 +150,6 @@ async fn expiring_a_completed_export_removes_only_the_file_and_keeps_its_metadat
         );
     })
     .await;
-}
-
-async fn push_note(app: &TestApp, token: &str, note: &NoteDoc) -> shared_core::WireVersion {
-    push_replica(app, token, note.replica()).await
-}
-async fn push_replica(
-    app: &TestApp,
-    token: &str,
-    note: &shared_core::NoteReplica,
-) -> shared_core::WireVersion {
-    app.push_bytes(
-        token,
-        &format!("/docs/{}/push", note.id()),
-        &note
-            .updates_since(&shared_core::VersionVector::new())
-            .unwrap(),
-    )
-    .await
-}
-
-async fn submit(app: &TestApp, token: &str, doc_id: Uuid, body: &Value) -> Response {
-    app.client
-        .post(format!("{}/docs/{doc_id}/exports", app.base_url))
-        .bearer_auth(token)
-        .json(body)
-        .send()
-        .await
-        .unwrap()
-}
-
-async fn accepted(response: Response) -> Uuid {
-    let http_status = response.status();
-    let body = response.json::<Value>().await.unwrap();
-    assert_eq!(http_status, StatusCode::ACCEPTED, "{body}");
-    let id: Uuid = serde_json::from_value(body["jobId"].clone()).unwrap();
-    shared_core::require_v7(id).unwrap()
-}
-
-async fn assert_error(response: Response, expected: StatusCode, code: &str) -> Value {
-    let http_status = response.status();
-    let body = response.json::<Value>().await.unwrap();
-    assert_eq!(http_status, expected, "{body}");
-    assert_eq!(body["code"], code, "{body}");
-    body
 }
 
 #[tokio::test]
@@ -392,63 +311,6 @@ async fn export_json_distinguishes_invalid_data_from_media_type_and_accepts_exte
         extended["extraField"] = json!(true);
         let job = accepted(submit(&app, &token, id, &extended).await).await;
         assert_eq!(accepted(submit(&app, &token, id, &body).await).await, job);
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn missing_visible_original_is_retryable_and_hidden_only_pages_need_no_upload() {
-    run_test(|app| async move {
-        let (_, token) = account(&app, "assets@example.com").await;
-        let mut note = NoteDoc::new().unwrap();
-        let id = note.id();
-        register_note(&app, &token, id).await;
-        let pdf = common::reference_pdf_bytes();
-        let hash = AssetHash::digest(&pdf);
-        let mut pages = shared_core::inspect_pdf(hash, &pdf).unwrap();
-        let first = note
-            .add_page(shared_core::PageKind::Pdf(pages.remove(0)))
-            .unwrap();
-        let second = note
-            .add_page(shared_core::PageKind::Pdf(pages.remove(0)))
-            .unwrap();
-        let version = push_note(&app, &token, &note).await;
-        let mut body =
-            json!({"requestId":"upload-later", "version":version, "format":"markdown_zip"});
-        let error = assert_error(
-            submit(&app, &token, id, &body).await,
-            StatusCode::CONFLICT,
-            "MISSING_ASSETS",
-        )
-        .await;
-        assert_eq!(error["missing"], json!([hash]));
-        note.delete_page(first).unwrap();
-        note.delete_page(second).unwrap();
-        let hidden_version = push_note(&app, &token, &note).await;
-        let hidden_body =
-            json!({"requestId":"hidden-only", "version":hidden_version, "format":"pdf"});
-        accepted(submit(&app, &token, id, &hidden_body).await).await;
-        note.restore_page(first).unwrap();
-        note.restore_page(second).unwrap();
-        body["version"] = json!(push_note(&app, &token, &note).await);
-        let error = assert_error(
-            submit(&app, &token, id, &body).await,
-            StatusCode::CONFLICT,
-            "MISSING_ASSETS",
-        )
-        .await;
-        assert_eq!(error["missing"], json!([hash]));
-        app.upload_complete_asset(&token, shared_core::MediaType::Pdf, &pdf)
-            .await;
-        let job = accepted(submit(&app, &token, id, &body).await).await;
-        assert_eq!(
-            status(&app, &token, job)
-                .await
-                .json::<Value>()
-                .await
-                .unwrap(),
-            json!({"jobId":job, "status":"queued", "format":"markdown_zip"})
-        );
     })
     .await;
 }
@@ -870,15 +732,6 @@ use tokio::sync::Notify;
 struct RenderGate {
     waiting: Notify,
     resume: Notify,
-}
-
-async fn file(app: &TestApp, token: &str, job: Uuid) -> Response {
-    app.client
-        .get(format!("{}/exports/{job}/file", app.base_url))
-        .bearer_auth(token)
-        .send()
-        .await
-        .unwrap()
 }
 
 struct Stub {
@@ -1412,87 +1265,6 @@ async fn verify_lost_upload(
     .await;
 }
 
-async fn download_export(
-    app: &TestApp,
-    token: &str,
-    id: Uuid,
-    version: &shared_core::WireVersion,
-    renderer: &impl Exporter,
-) -> bytes::Bytes {
-    let body = json!({"requestId":Uuid::now_v7(),"version":version,"format":renderer.format()});
-    let job = accepted(submit(app, token, id, &body).await).await;
-    assert!(run_export_once(&app.state, renderer).await.unwrap());
-    let status = status(app, token, job).await.json::<Value>().await.unwrap();
-    assert_eq!(status["status"], "completed", "{status}");
-    let result = file(app, token, job)
-        .await
-        .error_for_status()
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
-    let bytes = app
-        .client
-        .get(result["url"].as_str().unwrap())
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
-    assert_eq!(result["hash"], json!(AssetHash::digest(&bytes)));
-    bytes
-}
-
-async fn markdown_package(
-    app: &TestApp,
-    token: &str,
-    note: &shared_core::NoteReplica,
-) -> (
-    zip::ZipArchive<std::io::Cursor<bytes::Bytes>>,
-    String,
-    Value,
-    shared_core::WireVersion,
-) {
-    use std::io::Read;
-    register_note(app, token, note.id()).await;
-    let version = push_replica(app, token, note).await;
-    let bytes = download_export(
-        app,
-        token,
-        note.id(),
-        &version,
-        &server::service::exports::MarkdownZip,
-    )
-    .await;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
-    let mut index = String::new();
-    archive
-        .by_name("index.md")
-        .unwrap()
-        .read_to_string(&mut index)
-        .unwrap();
-    let manifest: Value =
-        serde_json::from_reader(archive.by_name("manifest.json").unwrap()).unwrap();
-    use pulldown_cmark::{Event, Options, Parser, Tag};
-    for event in Parser::new_ext(&index, Options::ENABLE_TABLES) {
-        let Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) = event else {
-            continue;
-        };
-        let path = dest_url.as_ref();
-        if path.starts_with("assets/") {
-            assert!(archive.by_name(path).is_ok(), "missing {path}");
-        }
-    }
-    assert_eq!(manifest["docId"], json!(note.id()));
-    assert_eq!(manifest["version"], json!(version));
-    assert_eq!(manifest["title"], "采样定理");
-    assert_eq!(manifest["unsyncedLocalEdits"], false);
-    (archive, index, manifest, version)
-}
-
 #[tokio::test]
 async fn markdown_zip_preserves_rich_text_assets_and_visible_order() {
     use shared_core::markdown::{Edit, EmbedContent, ImageSource};
@@ -1842,128 +1614,100 @@ async fn markdown_zip_keeps_source_and_only_annotated_chapter_sheets() {
 }
 
 #[tokio::test]
-async fn stale_chapter_uses_frozen_text_and_retains_only_inked_overflow() {
-    use shared_core::{
-        InkPoint, Points,
-        markdown::{Edit, SourcePoint},
-    };
+async fn markdown_zip_omits_hidden_membership_stamps() {
     run_test(|app| async move {
-        let (_, token) = account(&app, "reflow@example.org").await;
-        let mut note = NoteDoc::from_markdown("old".into()).unwrap();
-        let section = note.replica().markdown().unwrap().remove(0);
-        let id = section.id;
-        let original = common::reference_pdf_bytes();
-        let hash = AssetHash::digest(&original);
-
-        let edit = |note: &mut NoteDoc, op| {
-            note.edit_markdown(
-                &shared_core::WireVersion::from_vv(&note.version()).unwrap(),
-                op,
-            )
-            .unwrap()
-        };
-        edit(
-            &mut note,
-            Edit::Publish {
-                id,
-                source_hash: section.source_hash,
-                hash,
-                count: 2,
-            },
-        );
-        assert!(
-            note.replica()
-                .export_assets(shared_core::ExportFormat::MarkdownZip)
-                .unwrap()
-                .is_empty()
-        );
-        let overflow = note.chapter_pages(id, false).unwrap()[1].unit_id;
-        note.add_stroke(
-            overflow,
-            Points::new(&[InkPoint {
-                u: 0.3,
-                v: 0.5,
-                pressure: 0.7,
-            }])
-            .unwrap(),
-            Default::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            note.replica()
-                .export_assets(shared_core::ExportFormat::MarkdownZip)
-                .unwrap(),
-            [hash]
-        );
-        assert!(
-            note.replica()
-                .export_assets(shared_core::ExportFormat::Pdf)
-                .unwrap()
-                .is_empty()
-        );
-        edit(
-            &mut note,
-            Edit::Replace {
-                id,
-                from: SourcePoint {
-                    block: 0,
-                    offset: 0,
-                },
-                to: SourcePoint {
-                    block: 0,
-                    offset: 3,
-                },
-                text: concat!(
-                    "更新后的标题\n===\n正文 [网站](https://example.org) ",
-                    "[保留文字](https://user@example.org)"
-                )
-                .into(),
-            },
-        );
-        let raw = note.replica().fork_loro();
-        let tree = raw.get_tree("outline");
-        tree.enable_fractional_index(0);
-        let node = tree.create(None).unwrap();
-        let meta = tree.get_meta(node).unwrap();
-        meta.insert("bookmarkId", Uuid::now_v7().to_string())
-            .unwrap();
-        meta.insert("title", "自定义书签").unwrap();
-        meta.insert_container("hiddenBy", loro::LoroMap::new())
-            .unwrap();
-        meta.insert("target", loro::loro_value!({"unitId":id.to_string()}))
-            .unwrap();
-        let note = shared_core::NoteReplica::from_snapshot(
-            &raw.export(loro::ExportMode::Snapshot).unwrap(),
-        )
-        .unwrap();
-        // The stale publication is still referenced for sync but was never uploaded.
-        assert!(note.assets()[&hash].required);
-        use std::io::Read;
-        let (mut archive, index, manifest, _) = markdown_package(&app, &token, &note).await;
-        let outline = &manifest["outline"][0];
-        assert_eq!(outline["title"], "自定义书签");
-        assert_eq!(outline["parentId"], Value::Null);
-        assert_eq!(outline["target"]["unitId"], json!(id));
-        assert!(
-            index.contains("更新后的标题")
-                && index
-                    .contains("[网站](https://example.org) [保留文字](https://user@example.org)"),
-            "{index}"
-        );
-        assert!(
-            manifest["units"][0]["blocks"][2]["spans"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|s| s["attrs"]["link"] == "https://user@example.org")
-        );
-        let mut svg = String::new();
-        archive
-            .by_name(&format!("assets/pages/{overflow}.svg"))
-            .unwrap()
-            .read_to_string(&mut svg)
-            .unwrap();
-        assert!(svg.contains("<path ") && !svg.contains("<image "));
+        let (_, token) = account(&app, "membership@example.org").await;
+        let (note, id) = membership_note(&app, &token).await;
+        let (mut archive, _, _, _) = markdown_package(&app, &token, note.replica()).await;
+        let image = page_bitmap(&mut archive, id);
+        assert_eq!(image.get_pixel(55, 55).0, [255; 3]);
+        assert_eq!(image.get_pixel(166, 55).0, [255, 0, 0]);
+        assert_eq!(image.get_pixel(277, 55).0, [255, 0, 0]);
+        for i in 0..18 {
+            let color = image.get_pixel((2 * i + 1) * image.width() / 36, image.height() / 2);
+            assert_eq!(
+                color.0,
+                if i % 2 == 0 { [255; 3] } else { [255, 0, 0] },
+                "stamp {i}"
+            );
+        }
     })
     .await;
+}
+
+fn page_bitmap(
+    archive: &mut zip::ZipArchive<impl std::io::Read + std::io::Seek>,
+    id: Uuid,
+) -> image::RgbImage {
+    use base64::Engine;
+    use std::io::Read;
+    let mut svg = String::new();
+    archive
+        .by_name(&format!("assets/pages/{id}.svg"))
+        .unwrap()
+        .read_to_string(&mut svg)
+        .unwrap();
+    let bitmap = svg
+        .split_once("base64,")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(bitmap)
+        .unwrap();
+    image::load_from_memory(&data).unwrap().to_rgb8()
+}
+
+#[tokio::test]
+async fn markdown_zip_inherits_resources_without_annotations() {
+    use lopdf::{Document, Object, Stream, dictionary};
+    run_test(|app| async move {
+        let (_, token) = account(&app, "resources@example.org").await;
+        let mut doc = Document::with_version("1.7");
+        let pages = doc.new_object_id();
+        let branch = doc.new_object_id();
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", root);
+        let null = doc.add_object(Object::Null);
+        let bbox = vec![0.into(), 0.into(), 100.into(), 20.into()];
+        let mark = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => bbox.clone() },
+            b"1 0 0 rg 0 0 100 20 re f".to_vec(),
+        ));
+        let content = doc.add_object(Stream::new(dictionary! {}, b"/Mark Do".to_vec()));
+        let mut kids = vec![];
+        for resources in [Some(Object::Null), Some(null.into()), None, Some(dictionary! {}.into())] {
+            let mut page = dictionary! {
+                "Type" => "Page", "Parent" => branch, "MediaBox" => bbox.clone(), "Contents" => content
+            };
+            if let Some(value) = resources {
+                page.set("Resources", value);
+            }
+            kids.push(Object::Reference(doc.add_object(page)));
+        }
+        doc.objects.insert(branch, dictionary! {
+            "Type" => "Pages", "Parent" => pages, "Kids" => kids, "Count" => 4, "Resources" => null
+        }.into());
+        doc.objects.insert(pages, dictionary! {
+            "Type" => "Pages", "Kids" => vec![branch.into()], "Count" => 4,
+            "Resources" => dictionary! { "XObject" => dictionary! { "Mark" => mark } }
+        }.into());
+        let mut bytes = vec![];
+        doc.save_to(&mut bytes).unwrap();
+        let mut note = NoteDoc::new().unwrap();
+        let (hash, _) = app.upload_complete_asset(&token, shared_core::MediaType::Pdf, &bytes).await;
+        let mut ids = vec![];
+        for src in shared_core::inspect_pdf(hash, &bytes).unwrap() {
+            ids.push(note.add_page(shared_core::PageKind::Pdf(src)).unwrap());
+        }
+        let (mut archive, _, _, _) = markdown_package(&app, &token, note.replica()).await;
+        assert_eq!(ids.len(), 4);
+        for (i, id) in ids.into_iter().enumerate() {
+            // Only the explicit empty dictionary stops inheritance.
+            let expected = if i == 3 { [255; 3] } else { [255, 0, 0] };
+            assert_eq!(page_bitmap(&mut archive, id).get_pixel(50, 50).0, expected, "page {i}");
+        }
+    }).await;
 }

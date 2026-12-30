@@ -176,3 +176,80 @@ pub async fn markdown_package(
     assert_eq!(manifest["unsyncedLocalEdits"], false);
     (archive, index, manifest, version)
 }
+
+/// Four stamps on a single page. Only the second and fourth should be visible.
+pub async fn membership_note(app: &TestApp, token: &str) -> (NoteDoc, Uuid) {
+    use lopdf::{Document, Object, Stream, dictionary};
+    let mut doc = Document::with_version("1.7");
+    let pages = doc.new_object_id();
+    let off = doc
+        .add_object(dictionary! { "Type" => "OCG", "Name" => Object::string_literal("answers") });
+    let on = doc
+        .add_object(dictionary! { "Type" => "OCG", "Name" => Object::string_literal("questions") });
+    let props = dictionary! {
+        "OCGs" => vec![off.into(), on.into()], "D" => dictionary! { "OFF" => vec![off.into()] }
+    };
+    let root = doc.add_object(dictionary! {
+        "Type" => "Catalog", "Pages" => pages, "OCProperties" => props,
+        "URI" => dictionary! { "Base" => Object::string_literal("https://example.org/course/") }
+    });
+    doc.trailer.set("Root", root);
+    let rect = |x: i32| vec![Object::from(x), 0.into(), (x + 20).into(), 30.into()];
+    let form = dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => rect(0) };
+    let ap = doc.add_object(Stream::new(form, b"1 0 0 rg 0 0 20 30 re f".to_vec()));
+    let both = Object::Array(vec![off.into(), on.into()]);
+    let mut annots = vec![];
+    for (x, policy, members) in [
+        (0, "AnyOn", Object::Array(vec![off.into()])),
+        (20, "AnyOff", both.clone()),
+        (40, "AllOn", both),
+        (60, "AllOff", Object::Reference(off)),
+    ] {
+        let oc = doc.add_object(dictionary! { "Type" => "OCMD", "OCGs" => members, "P" => policy });
+        annots.push(doc.add_object(dictionary! {
+            "Subtype" => "Stamp", "OC" => oc, "Rect" => rect(x), "AP" => dictionary! { "N" => ap }
+        }).into());
+        if x < 40 {
+            let quads = [
+                x,
+                30,
+                x + 20,
+                30,
+                x,
+                20,
+                x + 20,
+                20,
+                x,
+                10,
+                x + 20,
+                10,
+                x,
+                0,
+                x + 20,
+                0,
+            ];
+            annots.push(doc.add_object(dictionary! {
+                "Subtype" => "Link", "OC" => oc, "Rect" => rect(x),
+                "QuadPoints" => Object::Array(quads.into_iter().map(Object::from).collect()),
+                "A" => dictionary! { "S" => "URI", "URI" => Object::string_literal("notes.html") }
+            }).into());
+        }
+    }
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages, "MediaBox" => vec![0.into(),0.into(),80.into(),30.into()],
+        "Annots" => annots, "Resources" => dictionary! {}
+    });
+    doc.objects.insert(
+        pages,
+        dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }.into(),
+    );
+    let mut bytes = vec![];
+    doc.save_to(&mut bytes).unwrap();
+    let (hash, _) = app
+        .upload_complete_asset(token, shared_core::MediaType::Pdf, &bytes)
+        .await;
+    let mut note = NoteDoc::new().unwrap();
+    let source = shared_core::inspect_pdf(hash, &bytes).unwrap().remove(0);
+    let id = note.add_page(shared_core::PageKind::Pdf(source)).unwrap();
+    (note, id)
+}

@@ -1612,3 +1612,36 @@ async fn markdown_zip_keeps_source_and_only_annotated_chapter_sheets() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn markdown_zip_omits_hidden_membership_stamps() {
+    use base64::Engine;
+    use std::io::Read;
+    run_test(|app| async move {
+        let (_, token) = account(&app, "membership@example.org").await;
+        let (note, id) = membership_note(&app, &token).await;
+        let (mut archive, _, _, _) = markdown_package(&app, &token, note.replica()).await;
+        let mut svg = String::new();
+        archive
+            .by_name(&format!("assets/pages/{id}.svg"))
+            .unwrap()
+            .read_to_string(&mut svg)
+            .unwrap();
+        let bitmap = svg
+            .split_once("base64,")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(bitmap)
+            .unwrap();
+        let image = image::load_from_memory(&data).unwrap().to_rgb8();
+        for i in 0..4 {
+            let color = image.get_pixel((2 * i + 1) * image.width() / 8, image.height() / 2);
+            assert_eq!(color.0, if i % 2 == 0 { [255; 3] } else { [255, 0, 0] });
+        }
+    })
+    .await;
+}

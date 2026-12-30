@@ -109,9 +109,37 @@ impl LayerDefaults {
         self.0.iter().map(|(&id, &on)| (id, on))
     }
     pub fn visible(&self, annot: &Dict) -> bool {
-        match annot.get_raw::<Object>(b"OC") {
-            Some(MaybeRef::Ref(r)) => self.0.get(&ObjectIdentifier::from(r)) != Some(&false),
-            _ => true,
+        let Some(oc) = annot.get::<Dict>(b"OC") else {
+            return true;
+        };
+        let enabled = |group: &Dict| {
+            group
+                .obj_id()
+                .and_then(|id| self.0.get(&id))
+                .copied()
+                .unwrap_or(true)
+        };
+        if !oc
+            .get::<Name>(b"Type")
+            .is_some_and(|name| name.as_str() == "OCMD")
+        {
+            return enabled(&oc);
+        }
+        let members = match oc.get::<Object>(b"OCGs") {
+            Some(Object::Dict(group)) => vec![enabled(&group)],
+            Some(Object::Array(groups)) => {
+                groups.filter_iter::<Dict>().map(|g| enabled(&g)).collect()
+            }
+            _ => return true,
+        };
+        if members.is_empty() {
+            return true;
+        }
+        match oc.get::<Name>(b"P").as_ref().map(|n| n.as_str()) {
+            Some("AllOn") => members.iter().all(|&on| on),
+            Some("AnyOff") => members.iter().any(|&on| !on),
+            Some("AllOff") => members.iter().all(|&on| !on),
+            _ => members.iter().any(|&on| on),
         }
     }
     pub fn saved_appearances(&self, page: &hayro_syntax::page::Page<'_>) -> PageAppearances {

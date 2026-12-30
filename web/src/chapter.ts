@@ -140,10 +140,7 @@ export async function layout(
     line.push(box)
     used += box.width
   }
-  function text(value: string, attrs: Attributes = {}) {
-    const script = attrs.sup || attrs.sub
-    const em = script ? size * 0.75 : size
-    doc.font('body').fontSize(em)
+  function linkFor(attrs: Attributes) {
     // The export position table carries original targets. Only the client
     // PDF preview uses the reader's launch policy.
     const target = typeof attrs.link === 'string' ? attrs.link : undefined
@@ -151,6 +148,18 @@ export async function layout(
     const link = options.targets ? (internal ? undefined : target) : externalLink(target)
     const destination = link ?? (internal && options.targets?.has(internal) ? internal : undefined)
     const linked = !!(destination || (!options.targets && (internal || attrs.relative)))
+    return { linked, destination }
+  }
+  function linkArea(target: string | undefined, x: number, y: number, w: number, h: number) {
+    if (!target) return
+    if (options.targets) links.push([count - 1, target, x, y, w, h])
+    else doc.link(x, y, w, h, target)
+  }
+  function text(value: string, attrs: Attributes = {}) {
+    const script = attrs.sup || attrs.sub
+    const em = script ? size * 0.75 : size
+    doc.font('body').fontSize(em)
+    const { linked, destination } = linkFor(attrs)
     let face = 'body'
     let run = '',
       length = 0
@@ -165,8 +174,7 @@ export async function layout(
         below: size * 0.3,
         paint(x, baseline) {
           if (script) baseline += attrs.sup ? -size * 0.38 : size * 0.2
-          if (options.targets && destination)
-            links.push([count - 1, destination, x, baseline - em, advance, em * 1.3])
+          linkArea(destination, x, baseline - em, advance, em * 1.3)
           const color = linked ? '#007060' : '#26312f'
           if (attrs.highlight || attrs.code)
             doc
@@ -184,7 +192,6 @@ export async function layout(
               oblique: !!attrs.italic,
               fill: true,
               stroke: !!attrs.bold || heading,
-              link: options.targets ? undefined : link,
               underline: linked || !!attrs.underline,
               strike: !!attrs.strikethrough,
             })
@@ -321,17 +328,17 @@ export async function layout(
     paint(true)
     doc.font('body')
   }
-  function equation(tex: string, display: boolean) {
+  function equation(tex: string, display: boolean, attrs: Attributes = {}) {
     if (display) flush()
-    const box = prepareEquation(tex, display)
+    const box = prepareEquation(tex, display, linkFor(attrs).destination)
     if (box) place(box)
     else {
       warnings++
-      text(tex, { code: true })
+      text(tex, { ...attrs, code: true })
     }
     if (display) flush(true)
   }
-  function prepareEquation(tex: string, display: boolean): Box | undefined {
+  function prepareEquation(tex: string, display: boolean, target?: string): Box | undefined {
     try {
       const { svg, top, w, h } = typeset(tex, display)
       const scale = Math.min(
@@ -345,6 +352,7 @@ export async function layout(
         above: -top * scale,
         below: (top + h) * scale,
         paint(x, baseline) {
+          linkArea(target, x, baseline + top * scale, w * scale, h * scale)
           if (options.math?.(doc, svg, x, baseline, scale)) return
           svgToPdf(doc as unknown as typeof PDFDocument, image, x, baseline + top * scale, {
             width: w * scale,
@@ -366,7 +374,7 @@ export async function layout(
       return
     }
     if (a.code) return text(value, a)
-    if (a.math) return equation(value, false)
+    if (a.math) return equation(value, false, a)
     text(value, a)
   }
   // Collect just one row. Paint synchronized line bands so a tall cell can

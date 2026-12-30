@@ -16,7 +16,7 @@ pub struct Form {
     pub links: Vec<Link>,
 }
 pub struct Link {
-    pub rect: [f64; 4],
+    pub regions: Vec<[f64; 4]>,
     pub target: Target,
 }
 pub enum Target {
@@ -300,6 +300,12 @@ pub fn import(
         queue: vec![],
         out,
     };
+    let base = pdf
+        .xref()
+        .get::<Src>(pdf.xref().root_id())
+        .and_then(|root| root.get::<Src>(b"URI"))
+        .and_then(|d| d.get::<hayro_syntax::object::String>(b"Base"))
+        .and_then(|s| url::Url::parse(std::str::from_utf8(s.as_bytes()).ok()?).ok());
     let mut result = HashMap::new();
     let pages = pdf.pages();
     let ids = pages
@@ -315,7 +321,7 @@ pub fn import(
             form.links = a
                 .filter_iter::<Src>()
                 .filter(|a| copier.layers.visible(a))
-                .filter_map(|a| link(&a, &ids, pdf.xref()))
+                .filter_map(|a| link(&a, &ids, pdf.xref(), base.as_ref()))
                 .collect()
         }
         result.insert(i, form);
@@ -359,7 +365,44 @@ fn named<'a>(xref: &'a XRef, key: &[u8]) -> Option<Object<'a>> {
     }
     None
 }
-fn link(a: &Src, ids: &HashMap<Id, u32>, xref: &XRef) -> Option<Link> {
+// Preserve gaps between lines without depending on the vertex order used by the producer.
+fn regions(a: &Src, rect: [f64; 4]) -> Vec<[f64; 4]> {
+    let Some(quads) = a.get::<Array>(b"QuadPoints") else {
+        return vec![rect];
+    };
+    let [x, y, r, t] = rect;
+    let mut points = quads.iter::<f64>();
+    let mut result = Vec::new();
+    while let Some(first) = points.next() {
+        let Some(second) = points.next() else {
+            return vec![rect];
+        };
+        let (mut left, mut bottom, mut right, mut top) = (first, second, first, second);
+        for _ in 1..4 {
+            let (Some(u), Some(v)) = (points.next(), points.next()) else {
+                return vec![rect];
+            };
+            left = left.min(u);
+            right = right.max(u);
+            bottom = bottom.min(v);
+            top = top.max(v);
+        }
+        let area = [
+            left.max(x.min(r)),
+            bottom.max(y.min(t)),
+            right.min(x.max(r)),
+            top.min(y.max(t)),
+        ];
+        if area[0] < area[2] && area[1] < area[3] {
+            result.push(area);
+        }
+    }
+    if result.is_empty() {
+        result.push(rect);
+    }
+    result
+}
+fn link(a: &Src, ids: &HashMap<Id, u32>, xref: &XRef, base: Option<&url::Url>) -> Option<Link> {
     if a.get::<Key>(b"Subtype")?.as_str() != "Link" || a.get::<i32>(b"F").unwrap_or(0) & 35 != 0 {
         return None;
     }
@@ -378,15 +421,13 @@ fn link(a: &Src, ids: &HashMap<Id, u32>, xref: &XRef) -> Option<Link> {
             "URI" => {
                 let s = action.get::<hayro_syntax::object::String>(b"URI")?;
                 let url = std::str::from_utf8(s.as_bytes()).ok()?;
-                let (scheme, _) = url.split_once("://")?;
-                if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-                    || url::Url::parse(url).ok()?.host().is_none()
-                {
+                let url = url::Url::options().base_url(base).parse(url).ok()?;
+                if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
                     return None;
                 }
                 return Some(Link {
-                    rect,
-                    target: Target::Url(url.to_owned()),
+                    regions: regions(a, rect),
+                    target: Target::Url(url.into()),
                 });
             }
             "GoTo" => action.get::<Object>(b"D")?,
@@ -428,7 +469,7 @@ fn link(a: &Src, ids: &HashMap<Id, u32>, xref: &XRef) -> Option<Link> {
         _ => Location::Position(None, None),
     };
     Some(Link {
-        rect,
+        regions: regions(a, rect),
         target: Target::Page(i, point),
     })
 }

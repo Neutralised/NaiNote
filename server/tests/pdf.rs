@@ -477,7 +477,7 @@ async fn mixed_pdf_preserves_order_links_and_static_appearances() {
     .await;
 }
 
-/// Adjacent content streams can split a literal string and share graphics state.
+/// Adjacent streams share text state across complete operators.
 #[tokio::test]
 async fn pdf_combines_streams_and_resolves_named_links_without_a_layout_runtime() {
     use hayro_syntax::object::{Array, Dict};
@@ -518,10 +518,10 @@ async fn pdf_combines_streams_and_resolves_named_links_without_a_layout_runtime(
         p.resources().fonts().pair(Name(b"F"), Ref::new(7));
     }
     source.type1_font(Ref::new(7)).base_font(Name(b"Helvetica"));
-    // ASCII85 of the compressed PNG Sub row "q BT /F 12 Tf 10 40 Td (Nai".
+    // ASCII85 of the compressed PNG Sub row "q BT /F 12 Tf 10 40 Td".
     // Legal whitespace makes the encoded length exceed the former ratio estimate.
     let mut encoded = vec![b' '; 37502];
-    encoded.extend_from_slice(br#"Gar7p>d#DpL0skE+QGNsTj<9M5D]75?m;h16VWpM!1/]QCB~>"#);
+    encoded.extend_from_slice(br#"Gar7p>d#DpL0skE+QGNsTj<9M5D]75?m5RNA0_In~>"#);
     {
         let mut stream = source.stream(a, &encoded);
         stream
@@ -534,7 +534,7 @@ async fn pdf_combines_streams_and_resolves_named_links_without_a_layout_runtime(
             .push()
             .dict()
             .pair(Name(b"Predictor"), 11)
-            .pair(Name(b"Columns"), 27);
+            .pair(Name(b"Columns"), 22);
     }
     {
         let mut d = source.indirect(Ref::new(10)).dict();
@@ -542,7 +542,7 @@ async fn pdf_combines_streams_and_resolves_named_links_without_a_layout_runtime(
             .pair(Name(b"Dest"), Name(b"top"));
         d.insert(Name(b"Rect")).array().items([10, 50, 30, 70]);
     }
-    source.stream(b, b"Note) Tj ET Q");
+    source.stream(b, b"(NaiNote) Tj ET Q");
     {
         let mut d = source.indirect(link).dict();
         d.pair(Name(b"Subtype"), Name(b"Link"))
@@ -586,7 +586,7 @@ async fn pdf_combines_streams_and_resolves_named_links_without_a_layout_runtime(
         let pdf = download_pdf(&app, &token, note.replica()).await;
         let page = pdf.pages()[0].raw();
         let (_, text) = render_page(&pdf, 0);
-        assert!(text.contains("Nai Note"), "{text}");
+        assert!(text.contains("NaiNote"), "{text}");
         let link = page
             .get::<Array>(b"Annots")
             .unwrap()
@@ -866,6 +866,75 @@ async fn pdf_converts_cmyk_and_excludes_trailing_jpeg_data() {
             .filter(|p| p[0] > 220 && p[1] < 35 && p[2] < 35)
             .count();
         assert!(red > 5000, "red pixels {red}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pdf_respects_membership_and_preserves_disjoint_relative_links() {
+    use hayro_syntax::object::{Array, Dict};
+    run_test(|app| async move {
+        let (_, token) = account(&app, "membership@example.org").await;
+        let (note, _) = membership_note(&app, &token).await;
+        let pdf = download_pdf(&app, &token, note.replica()).await;
+        let (pixels, _) = render_page(&pdf, 0);
+        for i in 0..4 {
+            assert_eq!(
+                pixels.get_pixel(20 + 40 * i, 30).0,
+                if i % 2 == 0 {
+                    [255; 4]
+                } else {
+                    [255, 0, 0, 255]
+                }
+            );
+        }
+        let links = pdf.pages()[0].raw().get::<Array>(b"Annots").unwrap();
+        let mut areas = vec![];
+        for link in links.iter::<Dict>() {
+            let action = link.get::<Dict>(b"A").unwrap();
+            assert_eq!(
+                action
+                    .get::<hayro_syntax::object::String>(b"URI")
+                    .unwrap()
+                    .as_bytes(),
+                b"https://example.org/course/notes.html"
+            );
+            areas.push(
+                link.get::<Array>(b"Rect")
+                    .unwrap()
+                    .iter::<f64>()
+                    .collect::<Vec<_>>(),
+            );
+        }
+        areas.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        assert_eq!(areas, [vec![20., 0., 40., 10.], vec![20., 20., 40., 30.]]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pdf_keeps_inline_formula_links() {
+    use hayro_syntax::object::{Array, Dict};
+    run_test(|app| async move {
+        let (_, token) = account(&app, "formula-link@example.org").await;
+        let note = NoteDoc::from_markdown("[$x^2$](https://example.org/math)".into()).unwrap();
+        let pdf = download_pdf(&app, &token, note.replica()).await;
+        let links = pdf.pages()[0].raw().get::<Array>(b"Annots").unwrap();
+        let link = links.iter::<Dict>().next().unwrap();
+        let action = link.get::<Dict>(b"A").unwrap();
+        assert_eq!(
+            action
+                .get::<hayro_syntax::object::String>(b"URI")
+                .unwrap()
+                .as_bytes(),
+            b"https://example.org/math"
+        );
+        let rect = link
+            .get::<Array>(b"Rect")
+            .unwrap()
+            .iter::<f64>()
+            .collect::<Vec<_>>();
+        assert!(rect[2] > rect[0] && rect[3] > rect[1]);
     })
     .await;
 }

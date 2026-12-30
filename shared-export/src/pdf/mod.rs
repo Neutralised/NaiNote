@@ -147,7 +147,7 @@ impl<W: Write> Book<W> {
         if let PageKind::Pdf(src) = &p.kind {
             let form = &self.originals[src.hash()][&src.page_index];
             let m = Matrix::from(|p| frame.source_point(src, p));
-            sheet.background(form, m, size, |i, point| {
+            sheet.background(&mut self.out, form, m, size, |i, point| {
                 let &(id, t, s) = self.first[src.hash()].get(&i)?;
                 Some(match point {
                     source::Location::Position(x, y) => {
@@ -175,7 +175,7 @@ impl<W: Write> Book<W> {
                         )
                     }
                 })
-            });
+            })?;
             if form.missing {
                 self.nav.warnings.push((self.pages.len() + 1, top));
             }
@@ -240,13 +240,13 @@ impl<W: Write> Book<W> {
             let id = ids.get(i).copied().unwrap_or_else(|| self.out.alloc());
             let mut sheet = Sheet::new();
             if let Some(form) = forms.get(&(i as u32)) {
-                sheet.background(form, m, self.paper, |_, _| None);
+                sheet.background(&mut self.out, form, m, self.paper, |_, _| None)?;
             }
             while let Some((_, target, x, y, width, height)) = links.next_if(|p| p.0 == i) {
                 let dest = if let Some(slot) = self.targets.get_mut(&target) {
                     sheet::Destination::Forward(*slot.get_or_insert_with(|| self.out.alloc()))
                 } else if shared_core::is_external_link(&target) {
-                    sheet::Destination::Uri(target)
+                    sheet::Destination::uri(&mut self.out, &target)?
                 } else {
                     continue;
                 };

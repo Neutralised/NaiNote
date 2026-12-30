@@ -29,11 +29,23 @@ pub struct Sheet {
     patterns: BTreeMap<String, PatternData>,
     pub links: Vec<([f64; 4], Destination)>,
 }
+#[derive(Clone, Copy)]
 pub enum Destination {
-    Uri(String),
+    Uri(Ref),
     Internal(Anchor),
     Rect(Ref, [f32; 4]),
     Forward(Ref),
+}
+impl Destination {
+    pub fn uri(out: &mut Output<impl Write>, url: &str) -> Result<Self> {
+        let id = out.alloc();
+        out.dict(id, |action| {
+            action
+                .pair(Name(b"S"), Name(b"URI"))
+                .pair(Name(b"URI"), pdf_writer::Str(url.as_bytes()));
+        })?;
+        Ok(Self::Uri(id))
+    }
 }
 fn rgb(color: u32) -> [f32; 3] {
     let [_, r, g, b] = color.to_be_bytes();
@@ -60,34 +72,45 @@ impl Sheet {
     }
     pub fn background(
         &mut self,
+        out: &mut Output<impl Write>,
         form: &source::Form,
         matrix: Matrix,
         size: Point,
         resolve: impl Fn(u32, source::Location) -> Option<Destination>,
-    ) {
+    ) -> Result<()> {
         self.place(form.id, matrix);
         for link in &form.links {
-            let [x, y, r, t] = link.rect;
-            let [a, b] = matrix.map([x, y]);
-            let [c, d] = matrix.map([r, t]);
-            let rect = [
-                a.min(c).max(0.),
-                b.min(d).max(0.),
-                a.max(c).min(size[0]),
-                b.max(d).min(size[1]),
-            ];
-            if rect[0] >= rect[2] || rect[1] >= rect[3] {
+            let mut areas = link
+                .regions
+                .iter()
+                .filter_map(|&[x, y, r, t]| {
+                    let [a, b] = matrix.map([x, y]);
+                    let [c, d] = matrix.map([r, t]);
+                    let rect = [
+                        a.min(c).max(0.),
+                        b.min(d).max(0.),
+                        a.max(c).min(size[0]),
+                        b.max(d).min(size[1]),
+                    ];
+                    (rect[0] < rect[2] && rect[1] < rect[3]).then_some(rect)
+                })
+                .peekable();
+            if areas.peek().is_none() {
                 continue;
             }
+            // All fragments share one action, even for a long original URL.
             let target = match &link.target {
-                source::Target::Url(url) => Destination::Uri(url.clone()),
+                source::Target::Url(url) => Destination::uri(out, url)?,
                 source::Target::Page(i, p) => {
-                    let Some(a) = resolve(*i, *p) else { continue };
-                    a
+                    let Some(dest) = resolve(*i, *p) else {
+                        continue;
+                    };
+                    dest
                 }
             };
-            self.links.push((rect, target));
+            self.links.extend(areas.map(|area| (area, target)));
         }
+        Ok(())
     }
     fn color(&mut self, color: u32) {
         let [r, g, b] = rgb(color);
@@ -239,11 +262,8 @@ impl Sheet {
                     .items(rect.map(|x| x as f32));
                 d.insert(Name(b"Border")).array().items([0, 0, 0]);
                 match dest {
-                    Destination::Uri(url) => {
-                        d.insert(Name(b"A"))
-                            .dict()
-                            .pair(Name(b"S"), Name(b"URI"))
-                            .pair(Name(b"URI"), pdf_writer::Str(url.as_bytes()));
+                    Destination::Uri(action) => {
+                        d.pair(Name(b"A"), action);
                     }
                     Destination::Internal(a) => a.write(d),
                     Destination::Rect(id, rect) => {

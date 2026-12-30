@@ -477,6 +477,46 @@ async fn mixed_pdf_preserves_order_links_and_static_appearances() {
     .await;
 }
 
+#[tokio::test]
+async fn pdf_preserves_short_filter_keys_on_a_single_content_stream() {
+    use lopdf::{Document, Object, Stream, dictionary};
+    use shared_core::{MediaType, PageKind};
+
+    let mut doc = Document::load_mem(&common::build_many_pages_pdf(1)).unwrap();
+    let page = doc.get_pages()[&1];
+    // ASCII85 of the compressed PNG Sub row "1 0 0 rg 0 0 20 20 re f".
+    let contents = doc.add_object(Stream::new(
+        dictionary! {
+            "F" => vec![Object::from("ASCII85Decode"), Object::from("FlateDecode")],
+            "DecodeParms" => Object::Null,
+            "DP" => vec![Object::Null, dictionary! { "Predictor" => 11, "Columns" => 23 }.into()]
+        },
+        br#"Gar8#HnXtTi'YlCSKLPg*s`$uhX(LIR2ZTK~>"#.to_vec(),
+    ));
+    doc.get_dictionary_mut(page)
+        .unwrap()
+        .set("Contents", contents);
+    let mut bytes = vec![];
+    doc.save_to(&mut bytes).unwrap();
+
+    run_test(|app| async move {
+        let (_, token) = account(&app, "filters@example.org").await;
+        let (hash, _) = app
+            .upload_complete_asset(&token, MediaType::Pdf, &bytes)
+            .await;
+        let src = shared_core::inspect_pdf(hash, &bytes).unwrap().remove(0);
+        let mut note = NoteDoc::new().unwrap();
+        note.add_page(PageKind::Pdf(src)).unwrap();
+        let pdf = download_pdf(&app, &token, note.replica()).await;
+        let (pixels, _) = render_page(&pdf, 0);
+        assert_eq!(
+            pixels.get_pixel(20, pixels.height() - 20).0,
+            [255, 0, 0, 255]
+        );
+    })
+    .await;
+}
+
 /// Adjacent streams share text state across complete operators.
 #[tokio::test]
 async fn pdf_combines_streams_and_resolves_named_links_without_a_layout_runtime() {

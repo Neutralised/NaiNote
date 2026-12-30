@@ -99,7 +99,7 @@ impl<W: Write> Copier<'_, W> {
             if stream
                 && matches!(
                     k.as_str(),
-                    "Length" | "Filter" | "DecodeParms" | "F" | "FFilter" | "FDecodeParms"
+                    "Length" | "Filter" | "DecodeParms" | "F" | "DP" | "FFilter" | "FDecodeParms"
                 )
             {
                 continue;
@@ -130,15 +130,28 @@ impl<W: Write> Copier<'_, W> {
     }
     fn filters(&mut self, s: &Stream, d: &mut Dict) -> Result<()> {
         // raw_data already decrypted the bytes. Keep the other filters and their aligned parameters.
-        let crypt = s.filters().iter().any(|f| matches!(f, Filter::Crypt));
-        for key in [b"Filter".as_slice(), b"DecodeParms"] {
-            if let Some(v) = s.dict().get_raw::<Object>(key) {
+        let filters = s.filters();
+        let crypt = filters.iter().any(|f| matches!(f, Filter::Crypt));
+        for (key, short) in [
+            (b"Filter".as_slice(), b"F".as_slice()),
+            (b"DecodeParms", b"DP"),
+        ] {
+            // Accept inline-image shorthand only when the parser found a filter.
+            // A regular stream's F may instead be a file specification.
+            let source = if !filters.is_empty()
+                && matches!(s.dict().get::<Object>(key), None | Some(Object::Null(_)))
+            {
+                short
+            } else {
+                key
+            };
+            if let Some(v) = s.dict().get_raw::<Object>(source) {
                 if !crypt {
                     self.copy(v, d.insert(Name(key)), 0)?
-                } else if let Some(a) = s.dict().get::<Array>(key) {
+                } else if let Some(a) = s.dict().get::<Array>(source) {
                     let mut pairs = a
                         .raw_iter()
-                        .zip(s.filters())
+                        .zip(filters.iter())
                         .filter(|(_, f)| !matches!(f, Filter::Crypt))
                         .peekable();
                     if pairs.peek().is_some() {

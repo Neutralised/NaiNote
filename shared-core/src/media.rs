@@ -124,6 +124,16 @@ fn inspect_declared_image(declared: MediaType, bytes: &[u8]) -> Result<VerifiedA
     })
 }
 
+/// Identify a previously verified original by header only. Does not validate image data.
+pub fn image_type(bytes: &[u8]) -> Result<MediaType> {
+    match imagesize::image_type(bytes) {
+        Ok(ImageType::Png) => Ok(MediaType::Png),
+        Ok(ImageType::Jpeg) => Ok(MediaType::Jpeg),
+        Ok(ImageType::Webp) => Ok(MediaType::Webp),
+        _ => Err(Error::Invalid("unsupported image format")),
+    }
+}
+
 /// Parse and verify PNG, JPEG, or WebP container structure and dimensions from complete file bytes
 /// without performing full pixel decompression.
 pub fn inspect_image(bytes: &[u8]) -> Result<(MediaType, u32, u32)> {
@@ -138,23 +148,13 @@ pub fn inspect_image(bytes: &[u8]) -> Result<(MediaType, u32, u32)> {
         });
     }
 
-    let media_type = match imagesize::image_type(bytes)
-        .map_err(|_| Error::Invalid("unsupported image format"))?
-    {
-        ImageType::Png => {
-            verify_png_structure(bytes)?;
-            MediaType::Png
-        }
-        ImageType::Jpeg => {
-            verify_jpeg_structure(bytes)?;
-            MediaType::Jpeg
-        }
-        ImageType::Webp => {
-            verify_webp_structure(bytes)?;
-            MediaType::Webp
-        }
-        _ => return Err(Error::Invalid("unsupported image format")),
-    };
+    let media_type = image_type(bytes)?;
+    match media_type {
+        MediaType::Png => verify_png_structure(bytes)?,
+        MediaType::Jpeg => verify_jpeg_structure(bytes)?,
+        MediaType::Webp => verify_webp_structure(bytes)?,
+        MediaType::Pdf => unreachable!(),
+    }
 
     let dims = imagesize::blob_size(bytes).map_err(|_| Error::Invalid("image header"))?;
     let width = u32::try_from(dims.width).map_err(|_| Error::Invalid("image dimensions"))?;

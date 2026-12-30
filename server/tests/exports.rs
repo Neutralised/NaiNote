@@ -190,6 +190,13 @@ async fn expiring_a_completed_export_removes_only_the_file_and_keeps_its_metadat
 }
 
 async fn push_note(app: &TestApp, token: &str, note: &NoteDoc) -> shared_core::WireVersion {
+    push_replica(app, token, note.replica()).await
+}
+async fn push_replica(
+    app: &TestApp,
+    token: &str,
+    note: &shared_core::NoteReplica,
+) -> shared_core::WireVersion {
     app.push_bytes(
         token,
         &format!("/docs/{}/push", note.id()),
@@ -1401,6 +1408,562 @@ async fn verify_lost_upload(
     );
     common::wait_until(Duration::from_secs(5), || async {
         app.s3.head_object(&key).await.unwrap().is_none()
+    })
+    .await;
+}
+
+async fn download_export(
+    app: &TestApp,
+    token: &str,
+    id: Uuid,
+    version: &shared_core::WireVersion,
+    renderer: &impl Exporter,
+) -> bytes::Bytes {
+    let body = json!({"requestId":Uuid::now_v7(),"version":version,"format":renderer.format()});
+    let job = accepted(submit(app, token, id, &body).await).await;
+    assert!(run_export_once(&app.state, renderer).await.unwrap());
+    let status = status(app, token, job).await.json::<Value>().await.unwrap();
+    assert_eq!(status["status"], "completed", "{status}");
+    let result = file(app, token, job)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let bytes = app
+        .client
+        .get(result["url"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(result["hash"], json!(AssetHash::digest(&bytes)));
+    bytes
+}
+
+async fn markdown_package(
+    app: &TestApp,
+    token: &str,
+    note: &shared_core::NoteReplica,
+) -> (
+    zip::ZipArchive<std::io::Cursor<bytes::Bytes>>,
+    String,
+    Value,
+    shared_core::WireVersion,
+) {
+    use std::io::Read;
+    register_note(app, token, note.id()).await;
+    let version = push_replica(app, token, note).await;
+    let bytes = download_export(
+        app,
+        token,
+        note.id(),
+        &version,
+        &server::service::exports::MarkdownZip,
+    )
+    .await;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut index = String::new();
+    archive
+        .by_name("index.md")
+        .unwrap()
+        .read_to_string(&mut index)
+        .unwrap();
+    let manifest: Value =
+        serde_json::from_reader(archive.by_name("manifest.json").unwrap()).unwrap();
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    for event in Parser::new_ext(&index, Options::ENABLE_TABLES) {
+        let Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) = event else {
+            continue;
+        };
+        let path = dest_url.as_ref();
+        if path.starts_with("assets/") {
+            assert!(archive.by_name(path).is_ok(), "missing {path}");
+        }
+    }
+    assert_eq!(manifest["docId"], json!(note.id()));
+    assert_eq!(manifest["version"], json!(version));
+    assert_eq!(manifest["title"], "采样定理");
+    assert_eq!(manifest["unsyncedLocalEdits"], false);
+    (archive, index, manifest, version)
+}
+
+#[tokio::test]
+async fn markdown_zip_preserves_rich_text_assets_and_visible_order() {
+    use shared_core::markdown::{Edit, EmbedContent, ImageSource};
+    use std::io::Read;
+    run_test(|app| async move {
+        let (_, token) = account(&app, "markdown@example.org").await;
+        let mut note = NoteDoc::new().unwrap();
+        let page = note.add_page(Default::default()).unwrap();
+        let hidden = note.add_page(Default::default()).unwrap();
+        note.delete_page(hidden).unwrap();
+        let edit = |note: &mut NoteDoc, op| {
+            note.edit_markdown(
+                &shared_core::WireVersion::from_vv(&note.version()).unwrap(),
+                op,
+            )
+            .unwrap()
+        };
+        let source = format!(
+            concat!(
+                "A\n# 课后总结\n10. **概率**\n  - [x] 推导\n> 引用\n",
+                "[首页](#unit:{}) [删除](#unit:{}) [官网](https://example.org)\n",
+                "😀==重点== $x+1$ ``a`b``\n|a|b|\n|---|---|\n|1|2|\n",
+                "|$|x|$|`a|b`|\n|\\||**加粗**|\n",
+                "|**甲|乙**|\n|$\\|x\\|$|`a\\|b`|\n",
+                "~~~~cpp\n```\n~~~~\n\\[a^2+b^2\\]\n<script>bad</script>"
+            ),
+            page, hidden
+        );
+        edit(
+            &mut note,
+            Edit::Insert {
+                after: Some(page),
+                text: source,
+            },
+        );
+        let id = note.replica().markdown().unwrap()[0].id;
+        let png = common::fixture_png_bytes();
+        let (hash, _) = app
+            .upload_complete_asset(&token, shared_core::MediaType::Png, &png)
+            .await;
+        for _ in 0..2 {
+            edit(
+                &mut note,
+                Edit::Embed {
+                    id,
+                    block: 0,
+                    offset: 1,
+                    content: EmbedContent::ImageBlock {
+                        source: ImageSource::inspect(&png).unwrap(),
+                        text: "图示".into(),
+                    },
+                },
+            );
+        }
+        edit(
+            &mut note,
+            Edit::Embed {
+                id,
+                block: 0,
+                offset: 1,
+                content: EmbedContent::InkBlock,
+            },
+        );
+        edit(
+            &mut note,
+            Edit::Draw {
+                id,
+                block: 1,
+                samples: vec![[0.2, 0.1, 0.5], [0.3, 0.2, 0.8]],
+                color: 0x80335577,
+                width: 0.01,
+            },
+        );
+        let block = note.replica().markdown().unwrap()[0].blocks[1].id.unwrap();
+        edit(
+            &mut note,
+            Edit::Insert {
+                after: Some(page),
+                text: format!("[推导](#block:{block})"),
+            },
+        );
+        let (mut archive, index, manifest, _) =
+            markdown_package(&app, &token, note.replica()).await;
+        assert_eq!(manifest["units"].as_array().unwrap().len(), 3);
+        assert!(index.contains(&format!("[推导](#block:{block})")));
+        assert!(index.contains(&format!("<a id=\"block:{block}\"></a>")));
+        assert_eq!(manifest["units"][0]["unitId"], json!(page));
+        assert_eq!(manifest["units"][1]["unitId"], json!(id));
+        assert!(!index.contains(&format!(r#"<a id="unit:{hidden}">"#)));
+        assert!(
+            archive
+                .by_name(&format!("assets/pages/{hidden}.svg"))
+                .is_err()
+        );
+        assert!(index.contains(&format!("<a id=\"unit:{page}\"></a>")));
+        // The uninterrupted text after the embedded objects must match source mode.
+        let sections = note.replica().markdown().unwrap();
+        let editor = sections
+            .iter()
+            .find(|s| s.id == id)
+            .unwrap()
+            .blocks
+            .iter()
+            .skip_while(|b| b.style["type"] != "heading")
+            .map(|b| b.markdown_source().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!editor.is_empty() && index.contains(&editor), "{index}");
+        let blocks = manifest["units"][1]["blocks"].as_array().unwrap();
+        let highlight = blocks
+            .iter()
+            .flat_map(|b| b["spans"].as_array().unwrap())
+            .find(|s| s["attrs"]["highlight"].is_number())
+            .unwrap();
+        assert_eq!(
+            (highlight["start"].as_u64(), highlight["end"].as_u64()),
+            (Some(2), Some(4))
+        );
+        let path = format!("assets/images/{hash}.png");
+        assert_eq!(index.matches(&path).count(), 2);
+        assert_eq!(
+            archive
+                .file_names()
+                .filter(|n| n.starts_with("assets/images/"))
+                .count(),
+            1
+        );
+        let mut data = vec![];
+        archive
+            .by_name(&path)
+            .unwrap()
+            .read_to_end(&mut data)
+            .unwrap();
+        assert_eq!(data, png);
+        let mut ink = String::new();
+        archive
+            .by_name(blocks[1]["path"].as_str().unwrap())
+            .unwrap()
+            .read_to_string(&mut ink)
+            .unwrap();
+        assert!(ink.contains("#335577"));
+        assert!(ink.contains(r#"width="1000" height="500" viewBox="0 0 1000 500""#));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn markdown_zip_embeds_rotated_pdf_and_static_appearances() {
+    use base64::Engine;
+    use shared_core::{InkPoint, PageKind, Pen, Points, Rotation};
+    use std::io::Read;
+    run_test(|app| async move {
+        let (_, token) = account(&app, "pages@example.org").await;
+        let pdf = common::reference_pdf_bytes();
+        let (hash, _) = app
+            .upload_complete_asset(&token, shared_core::MediaType::Pdf, &pdf)
+            .await;
+        let sources = shared_core::inspect_pdf(hash, &pdf).unwrap();
+        let mut note = NoteDoc::new().unwrap();
+        let target = note.add_page(PageKind::Pdf(sources[0].clone())).unwrap();
+        note.set_rotation(target, Rotation::Deg90).unwrap();
+        note.add_stroke(
+            target,
+            Points::new(&[InkPoint {
+                u: 0.25,
+                v: 0.15,
+                pressure: 0.5,
+            }])
+            .unwrap(),
+            Pen::default(),
+        )
+        .unwrap();
+        let forms = note.add_page(PageKind::Pdf(sources[1].clone())).unwrap();
+        let copy = note.add_page(PageKind::Pdf(sources[0].clone())).unwrap();
+        note.set_rotation(copy, Rotation::Deg90).unwrap();
+        let unrotated = note.add_page(PageKind::Pdf(sources[0].clone())).unwrap();
+        let (mut archive, index, manifest, _) =
+            markdown_package(&app, &token, note.replica()).await;
+        let read_svg = |archive: &mut zip::ZipArchive<std::io::Cursor<bytes::Bytes>>, id| {
+            let mut svg = String::new();
+            archive
+                .by_name(&format!("assets/pages/{id}.svg"))
+                .unwrap()
+                .read_to_string(&mut svg)
+                .unwrap();
+            svg
+        };
+        let copied = read_svg(&mut archive, copy);
+        assert!(!copied.contains("<path "));
+        fn bitmap(svg: &str) -> &str {
+            svg.split_once("base64,")
+                .unwrap()
+                .1
+                .split('"')
+                .next()
+                .unwrap()
+        }
+        fn decode(svg: &str) -> (png::OutputInfo, Vec<u8>) {
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(bitmap(svg))
+                .unwrap();
+            let mut reader = png::Decoder::new(data.as_slice()).read_info().unwrap();
+            let mut pixels = vec![0; reader.output_buffer_size()];
+            let info = reader.next_frame(&mut pixels).unwrap();
+            (info, pixels)
+        }
+        let normal = decode(&read_svg(&mut archive, unrotated)).0;
+        assert!(normal.width > normal.height);
+        assert_eq!(manifest["missingAppearancePages"], json!([forms]));
+        assert!(index.contains("查看原件"));
+        for id in [target, forms] {
+            let svg = read_svg(&mut archive, id);
+            assert_eq!(svg.matches("<image ").count(), 1);
+            let (info, pixels) = decode(&svg);
+            let pixel = |x: usize, y: usize| {
+                let x = x * info.width as usize / 2000;
+                let y = y * info.height as usize / 1500;
+                let start = 4 * (y * info.width as usize + x);
+                &pixels[start..start + 3]
+            };
+            if id == target {
+                assert!(info.width < info.height);
+                assert!(pixels == decode(&copied).1);
+                assert!(svg.contains("<path fill=\"#3553cd\""));
+                // Map the pen centre through the actual SVG transform into the
+                // background, independently of PNG resolution or compression.
+                let numbers = |key: &str, end: char| {
+                    svg.split_once(key)
+                        .unwrap()
+                        .1
+                        .split(end)
+                        .next()
+                        .unwrap()
+                        .split_whitespace()
+                        .map(|s| s.parse::<f64>().unwrap())
+                        .collect::<Vec<_>>()
+                };
+                let m = numbers("matrix(", ')');
+                let bounds = numbers("viewBox=\"", '"');
+                let x = (m[0] * 0.25 + m[2] * 0.15 + m[4]) / bounds[2];
+                let y = (m[1] * 0.25 + m[3] * 0.15 + m[5]) / bounds[3];
+                assert!((x - 0.8).abs() < 1e-5 && (y - 0.25).abs() < 1e-5);
+                let c = pixel((x * 2000.).round() as usize, (y * 1500.).round() as usize);
+                assert!(c[2] > 180 && c[0] < 60);
+            } else {
+                assert!(info.width > info.height);
+                assert!(pixel(1241, 590)[2] > 180 && pixel(1241, 590)[0] < 60);
+                assert!((802..870).any(|y| (1530..1610).any(|x| {
+                    let c = pixel(x, y);
+                    c[0] < 30 && c[1] > 80 && c[2] < 140
+                })));
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn markdown_zip_keeps_source_and_only_annotated_chapter_sheets() {
+    use lopdf::{Document, dictionary};
+    use shared_core::{InkPoint, Pen, Points, WireVersion, markdown::Edit};
+    use std::io::Read;
+    run_test(|app| async move {
+        let (_, token) = account(&app, "chapter@example.org").await;
+        let mut layout = Document::with_version("1.7");
+        let root = layout.new_object_id();
+        let pages = (0..2)
+            .map(|_| {
+                let page = dictionary! {
+                    "Type" => "Page",
+                    "Parent" => root,
+                    "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()]
+                };
+                layout.add_object(page).into()
+            })
+            .collect::<Vec<lopdf::Object>>();
+        let tree = dictionary! {"Type" => "Pages", "Kids" => pages, "Count" => 2};
+        layout.objects.insert(root, tree.into());
+        let catalog = layout.add_object(dictionary! {"Type" => "Catalog", "Pages" => root});
+        layout.trailer.set("Root", catalog);
+        let mut bytes = vec![];
+        layout.save_to(&mut bytes).unwrap();
+        let (hash, _) = app
+            .upload_complete_asset(&token, shared_core::MediaType::Pdf, &bytes)
+            .await;
+        let mut note = NoteDoc::from_markdown("# 独立页面".into()).unwrap();
+        let section = note.replica().markdown().unwrap().remove(0);
+        // Reflow removes the old PDF but keeps the last sheet's handwriting.
+        let publish = |note: &mut NoteDoc, hash, count| {
+            note.edit_markdown(
+                &WireVersion::from_vv(&note.version()).unwrap(),
+                Edit::Publish {
+                    id: section.id,
+                    source_hash: section.source_hash,
+                    hash,
+                    count,
+                },
+            )
+            .unwrap();
+        };
+        publish(&mut note, AssetHash::digest(b"previous layout"), 3);
+        let sheets = note.chapter_pages(section.id, false).unwrap();
+        let id = sheets[1].unit_id;
+        let overflow = sheets[2].unit_id;
+        for sheet in [id, overflow] {
+            note.add_stroke(
+                sheet,
+                Points::new(&[InkPoint {
+                    u: 0.2,
+                    v: 0.3,
+                    pressure: 0.5,
+                }])
+                .unwrap(),
+                Pen::default(),
+            )
+            .unwrap();
+        }
+        publish(&mut note, hash, 2);
+        let (mut archive, index, manifest, _) =
+            markdown_package(&app, &token, note.replica()).await;
+        assert!(index.starts_with("# 独立页面"));
+        assert!(index.contains(&format!("![章节手写批注 2](assets/pages/{id}.svg)")));
+        let section = &manifest["units"][0];
+        assert_eq!(section["standalone"], true);
+        assert_eq!(section["sheets"].as_array().unwrap().len(), 2);
+        assert_eq!(section["sheets"][0]["unitId"], json!(id));
+        assert_eq!(section["sheets"][1]["unitId"], json!(overflow));
+        assert_eq!(section["sheets"][1]["kind"], "canvasPage");
+        assert!(index.contains(&format!("![章节手写批注 3](assets/pages/{overflow}.svg)")));
+        assert_eq!(archive.len(), 4);
+        let mut svg = String::new();
+        archive
+            .by_name(section["sheets"][0]["path"].as_str().unwrap())
+            .unwrap()
+            .read_to_string(&mut svg)
+            .unwrap();
+        assert!(svg.contains("<image ") && svg.contains("<path "));
+        svg.clear();
+        archive
+            .by_name(section["sheets"][1]["path"].as_str().unwrap())
+            .unwrap()
+            .read_to_string(&mut svg)
+            .unwrap();
+        assert!(!svg.contains("<image ") && svg.contains("<path "));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stale_chapter_uses_frozen_text_and_retains_only_inked_overflow() {
+    use shared_core::{
+        InkPoint, Points,
+        markdown::{Edit, SourcePoint},
+    };
+    run_test(|app| async move {
+        let (_, token) = account(&app, "reflow@example.org").await;
+        let mut note = NoteDoc::from_markdown("old".into()).unwrap();
+        let section = note.replica().markdown().unwrap().remove(0);
+        let id = section.id;
+        let original = common::reference_pdf_bytes();
+        let hash = AssetHash::digest(&original);
+
+        let edit = |note: &mut NoteDoc, op| {
+            note.edit_markdown(
+                &shared_core::WireVersion::from_vv(&note.version()).unwrap(),
+                op,
+            )
+            .unwrap()
+        };
+        edit(
+            &mut note,
+            Edit::Publish {
+                id,
+                source_hash: section.source_hash,
+                hash,
+                count: 2,
+            },
+        );
+        assert!(
+            note.replica()
+                .export_assets(shared_core::ExportFormat::MarkdownZip)
+                .unwrap()
+                .is_empty()
+        );
+        let overflow = note.chapter_pages(id, false).unwrap()[1].unit_id;
+        note.add_stroke(
+            overflow,
+            Points::new(&[InkPoint {
+                u: 0.3,
+                v: 0.5,
+                pressure: 0.7,
+            }])
+            .unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            note.replica()
+                .export_assets(shared_core::ExportFormat::MarkdownZip)
+                .unwrap(),
+            [hash]
+        );
+        assert!(
+            note.replica()
+                .export_assets(shared_core::ExportFormat::Pdf)
+                .unwrap()
+                .is_empty()
+        );
+        edit(
+            &mut note,
+            Edit::Replace {
+                id,
+                from: SourcePoint {
+                    block: 0,
+                    offset: 0,
+                },
+                to: SourcePoint {
+                    block: 0,
+                    offset: 3,
+                },
+                text: concat!(
+                    "更新后的标题\n===\n正文 [网站](https://example.org) ",
+                    "[保留文字](https://user@example.org)"
+                )
+                .into(),
+            },
+        );
+        let raw = note.replica().fork_loro();
+        let tree = raw.get_tree("outline");
+        tree.enable_fractional_index(0);
+        let node = tree.create(None).unwrap();
+        let meta = tree.get_meta(node).unwrap();
+        meta.insert("bookmarkId", Uuid::now_v7().to_string())
+            .unwrap();
+        meta.insert("title", "自定义书签").unwrap();
+        meta.insert_container("hiddenBy", loro::LoroMap::new())
+            .unwrap();
+        meta.insert("target", loro::loro_value!({"unitId":id.to_string()}))
+            .unwrap();
+        let note = shared_core::NoteReplica::from_snapshot(
+            &raw.export(loro::ExportMode::Snapshot).unwrap(),
+        )
+        .unwrap();
+        // The stale publication is still referenced for sync but was never uploaded.
+        assert!(note.assets()[&hash].required);
+        use std::io::Read;
+        let (mut archive, index, manifest, _) = markdown_package(&app, &token, &note).await;
+        let outline = &manifest["outline"][0];
+        assert_eq!(outline["title"], "自定义书签");
+        assert_eq!(outline["parentId"], Value::Null);
+        assert_eq!(outline["target"]["unitId"], json!(id));
+        assert!(
+            index.contains("更新后的标题")
+                && index
+                    .contains("[网站](https://example.org) [保留文字](https://user@example.org)"),
+            "{index}"
+        );
+        assert!(
+            manifest["units"][0]["blocks"][2]["spans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["attrs"]["link"] == "https://user@example.org")
+        );
+        let mut svg = String::new();
+        archive
+            .by_name(&format!("assets/pages/{overflow}.svg"))
+            .unwrap()
+            .read_to_string(&mut svg)
+            .unwrap();
+        assert!(svg.contains("<path ") && !svg.contains("<image "));
     })
     .await;
 }

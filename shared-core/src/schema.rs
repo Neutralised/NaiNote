@@ -418,6 +418,17 @@ pub enum ExportUnit {
 }
 
 impl crate::NoteReplica {
+    /// Only pin inputs read by the exporter. Reflow does not consume chapter PDFs.
+    /// Ordinary pages need no stroke decoding during submission.
+    pub fn export_assets(&self, format: ExportFormat) -> Result<Vec<AssetHash>> {
+        if !self.assets().values().any(|usage| usage.required) {
+            return Ok(vec![]);
+        }
+        Ok(collect_assets(self.raw_doc(), AssetUse::Export(format))?
+            .into_keys()
+            .collect())
+    }
+
     /// Resolve all visible units from this one version, including the physical
     /// chapter layers which are separate from inline handwriting blocks.
     pub fn export_view(&self) -> Result<ExportView> {
@@ -430,13 +441,26 @@ impl crate::NoteReplica {
             if unit.get("layers").is_some() {
                 let section = crate::markdown::project_section(&unit, id(&unit, "unitId")?, false)?;
                 let mut sheets = match &section.layout {
-                    Some(layout) => crate::layout::sheets(&unit, layout, true)?,
+                    Some(layout) => {
+                        let mut pages = crate::layout::sheets(&unit, layout, true)?;
+                        if !layout.matches(&section) {
+                            // Preserve the writing coordinates, never the obsolete text.
+                            for page in &mut pages {
+                                page.kind = PageKind::Canvas(Canvas::new(page.kind.height())?);
+                            }
+                        }
+                        pages
+                    }
                     None => Vec::new(),
                 };
-                sheets.retain(|sheet| {
-                    matches!(sheet.kind, PageKind::Pdf(_))
-                        || sheet.visible_strokes().next().is_some()
-                });
+                // Interior gaps carry the original layer index if a stale chapter
+                // grows again during export. Only empty trailing sheets can go.
+                while sheets.last().is_some_and(|sheet| {
+                    matches!(sheet.kind, PageKind::Canvas(_))
+                        && sheet.visible_strokes().next().is_none()
+                }) {
+                    sheets.pop();
+                }
                 units.push(ExportUnit::Markdown { section, sheets });
                 continue;
             }
@@ -1508,11 +1532,27 @@ pub fn validate_replica(doc: &LoroDoc) -> Result<(Uuid, NoteAssets)> {
 /// Lightweight asset-reference refresh for local unit/page mutations on an already-validated
 /// document: inspects only unit headers and Markdown image blocks, skipping all `ink` stroke lists.
 pub fn extract_note_assets(doc: &LoroDoc) -> Result<NoteAssets> {
+    collect_assets(doc, AssetUse::Sync)
+}
+
+#[derive(Clone, Copy)]
+pub enum ExportFormat {
+    Pdf,
+    MarkdownZip,
+}
+enum AssetUse {
+    Sync,
+    Export(ExportFormat),
+}
+fn collect_assets(doc: &LoroDoc, purpose: AssetUse) -> Result<NoteAssets> {
     let mut assets = NoteAssets::new();
     for unit_res in maps(&doc.get_movable_list("units")) {
         let unit = unit_res?;
         let unit_id = id(&unit, "unitId")?;
         let unit_visible = child_map(&unit, "hiddenBy")?.is_empty();
+        if matches!(purpose, AssetUse::Export(_)) && !unit_visible {
+            continue;
+        }
         let fields = unit.get_value();
         match string(&fields["kind"])? {
             "pdfPage" => {
@@ -1528,7 +1568,18 @@ pub fn extract_note_assets(doc: &LoroDoc) -> Result<NoteAssets> {
                 }
             }
             "markdownSection" => {
-                if let Some(layout) = crate::layout::publication(&unit)? {
+                if let Some(layout) = crate::layout::publication(&unit)?
+                    && match purpose {
+                        AssetUse::Sync => true,
+                        AssetUse::Export(ExportFormat::Pdf) => false,
+                        AssetUse::Export(ExportFormat::MarkdownZip) => {
+                            crate::layout::has_published_ink(&unit, &layout)?
+                                && layout.matches(&crate::markdown::project_section(
+                                    &unit, unit_id, false,
+                                )?)
+                        }
+                    }
+                {
                     let usage = assets.entry(layout.hash).or_default();
                     if unit_visible {
                         usage.required = true;
@@ -1551,6 +1602,9 @@ pub fn extract_note_assets(doc: &LoroDoc) -> Result<NoteAssets> {
                         let hash = AssetHash::parse(string(&bfields["source"]["hash"])?)?;
                         let block_visible =
                             unit_visible && child_map(&block, "hiddenBy")?.is_empty();
+                        if matches!(purpose, AssetUse::Export(_)) && !block_visible {
+                            continue;
+                        }
                         let usage = assets.entry(hash).or_default();
                         if block_visible {
                             usage.required = true;

@@ -85,14 +85,13 @@ async fn freeze_and_enqueue(
         .acquire_owned()
         .await
         .map_err(|_| ApiError::Internal("CPU semaphore closed".into()))?;
+    let format = match req.format {
+        ExportFormat::MarkdownZip => shared_core::ExportFormat::MarkdownZip,
+        ExportFormat::Pdf => shared_core::ExportFormat::Pdf,
+    };
     let (snapshot, required) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let required: Vec<_> = note
-            .assets()
-            .iter()
-            .filter(|(_, usage)| usage.required)
-            .map(|(hash, _)| *hash)
-            .collect();
+        let required = note.export_assets(format)?;
         note.snapshot().map(|snapshot| (snapshot, required))
     })
     .await
@@ -156,5 +155,8 @@ pub(crate) async fn download(
     })
 }
 
+mod markdown;
+
 mod worker;
+pub use markdown::MarkdownZip;
 pub use worker::{Exporter, FrozenNote, RenderError, run_export_once, run_export_worker};

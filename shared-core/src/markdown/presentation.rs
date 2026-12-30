@@ -2,7 +2,7 @@
 use super::{Block, Projected};
 use serde_json::{Value, json};
 
-fn plain(b: &Block) -> bool {
+pub(super) fn plain(b: &Block) -> bool {
     b.kind == "textBlock" && b.style["type"] == "paragraph" && b.style["quoteDepth"] == 0
 }
 
@@ -20,13 +20,9 @@ fn cells(b: &Block) -> Option<Vec<[usize; 2]>> {
             while spans.peek().is_some_and(|s| s.end <= pos) {
                 spans.next();
             }
-            let protected = spans.peek().is_some_and(|s| {
-                s.start <= pos
-                    && (s.syntax.as_deref() == Some("escape")
-                        || s.attrs["code"] == true
-                        || s.attrs["math"] == true
-                        || s.attrs["link"].is_string())
-            });
+            let protected = spans
+                .peek()
+                .is_some_and(|s| s.start <= pos && s.protects_source());
             if !protected {
                 if pipe || start.is_some() {
                     result.push(start.map_or([pos, pos], |a| [a, end]));
@@ -119,7 +115,14 @@ pub(super) fn derive(rows: &mut [Projected]) {
     }
 }
 
-fn footnote_label(text: &str) -> Option<&str> {
+pub(super) fn alert_title(text: &str) -> bool {
+    matches!(
+        text,
+        "[!NOTE]" | "[!TIP]" | "[!IMPORTANT]" | "[!CAUTION]" | "[!WARNING]"
+    )
+}
+
+pub(super) fn footnote_label(text: &str) -> Option<&str> {
     let (label, _) = text.strip_prefix("[^")?.split_once("]:")?;
     (!label.is_empty() && !label.contains(['[', ']']) && !label.contains(char::is_whitespace))
         .then_some(label)
@@ -142,13 +145,10 @@ fn extensions(b: &mut Block, refs: &std::collections::HashMap<String, String>) {
         while spans.peek().is_some_and(|s| s.end <= pos) {
             spans.next();
         }
-        if spans.peek().is_some_and(|s| {
-            s.start <= pos
-                && (s.syntax.as_deref() == Some("escape")
-                    || s.attrs["code"] == true
-                    || s.attrs["math"] == true
-                    || s.attrs["link"].is_string())
-        }) {
+        if spans
+            .peek()
+            .is_some_and(|s| s.start <= pos && s.protects_source())
+        {
             for _ in 0..c.len_utf8() {
                 masked.push('x')
             }
@@ -164,12 +164,7 @@ fn extensions(b: &mut Block, refs: &std::collections::HashMap<String, String>) {
             marks.push(json!([offsets[a], offsets[z], key, value]));
         }
     };
-    if b.style["quoteDepth"].as_u64().unwrap_or_default() > 0
-        && matches!(
-            masked.as_str(),
-            "[!NOTE]" | "[!TIP]" | "[!IMPORTANT]" | "[!CAUTION]" | "[!WARNING]"
-        )
-    {
+    if b.style["quoteDepth"].as_u64().unwrap_or_default() > 0 && alert_title(&masked) {
         add(0, 2, "hidden", true.into());
         add(2, masked.len() - 1, "bold", true.into());
         add(masked.len() - 1, masked.len(), "hidden", true.into());

@@ -9,6 +9,7 @@ use crate::{
 use memmap2::Mmap;
 use sha2::{Digest, Sha256};
 use shared_core::{AssetHash, NoteReplica, WireVersion};
+use shared_export::Projection;
 use std::{
     collections::HashMap,
     fs::File,
@@ -46,13 +47,38 @@ pub struct FrozenNote {
     objects: Arc<dyn ObjectStore>,
 }
 
+impl From<shared_export::Error> for RenderError {
+    fn from(e: shared_export::Error) -> Self {
+        match e {
+            shared_export::Error::InvalidOriginal => Self::InvalidOriginal,
+            shared_export::Error::Output(e) => Self::Output(e),
+            other => RenderError::Render(other.to_string()),
+        }
+    }
+}
 impl FrozenNote {
+    pub(super) fn project(&self) -> Result<Projection, RenderError> {
+        Ok(Projection::new(
+            self.note
+                .export_view()
+                .map_err(|e| RenderError::Render(e.to_string()))?,
+        )?)
+    }
+
     /// After fetching originals, render the frozen input on the bounded blocking pool.
-    pub async fn render_blocking(
+    pub async fn render_blocking<T: Send + 'static>(
         self,
-        render: impl FnOnce(Self) -> Result<File, RenderError> + Send + 'static,
-    ) -> Result<File, RenderError> {
+        render: impl FnOnce(Self) -> Result<T, RenderError> + Send + 'static,
+    ) -> Result<T, RenderError> {
         run_cpu(self.cpu_permits.clone(), move || render(self)).await
+    }
+
+    /// Process one resource at a time without keeping all original files open.
+    pub(super) async fn compute<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, RenderError> + Send + 'static,
+    ) -> Result<T, RenderError> {
+        run_cpu(self.cpu_permits.clone(), work).await
     }
 
     /// Only read the exact objects pinned when this version was submitted.

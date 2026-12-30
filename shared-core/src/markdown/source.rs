@@ -632,7 +632,9 @@ impl Block {
         let mut chars = self.text.chars();
         let mut cursor = 0;
         let mut last = 0;
-        for span in &self.spans {
+        // Cache run ends so nested marks never rescan a long outer run.
+        let mut ends = [0usize; 5];
+        for (index, span) in self.spans.iter().enumerate() {
             let a = &span.attrs;
             let paren = matches!(span.syntax.as_deref(), Some("paren" | "adjacentParen"));
             let mut fence = 1;
@@ -666,7 +668,7 @@ impl Block {
                     if paren { r"\)" } else { "$" },
                 ),
             ];
-            let wanted = tags
+            let mut wanted = tags
                 .into_iter()
                 .filter(|t| t.0)
                 .map(|(_, open, close)| {
@@ -678,6 +680,16 @@ impl Block {
                     (open.to_owned(), close)
                 })
                 .collect::<Vec<_>>();
+            // A nested mark must not close and reopen its enclosing mark. Keep
+            // the active prefix even if the new tag comes first in `tags`.
+            if last == span.start {
+                for (i, tag) in active.iter().enumerate() {
+                    let Some(j) = wanted.iter().position(|item| item == tag) else {
+                        break;
+                    };
+                    wanted[i..=j].rotate_right(1);
+                }
+            }
             let common = if last == span.start {
                 active
                     .iter()
@@ -687,6 +699,31 @@ impl Block {
             } else {
                 0
             };
+            // At a shared start the longest run is the outermost. Stable
+            // ordering preserves canonical delimiters for identical ranges.
+            if wanted.len() > common + 1 {
+                wanted[common..].sort_by_key(|(tag, _)| {
+                    let (slot, key) = match tag.as_str() {
+                        "[" => (0, "link"),
+                        "**" => (1, "bold"),
+                        "*" => (2, "italic"),
+                        "~~" => (3, "strikethrough"),
+                        "==" => (4, "highlight"),
+                        _ => return std::cmp::Reverse(span.end),
+                    };
+                    let end = &mut ends[slot];
+                    if *end < span.end {
+                        *end = span.end;
+                        for next in &self.spans[index + 1..] {
+                            if next.start != *end || next.attrs[key] != a[key] {
+                                break;
+                            }
+                            *end = next.end;
+                        }
+                    }
+                    std::cmp::Reverse(*end)
+                });
+            }
             for (_, close) in active[common..].iter().rev() {
                 push(last, close);
             }
@@ -707,26 +744,48 @@ impl Block {
         tokens
     }
     pub fn markdown_source(&self) -> Option<String> {
+        Some(self.source_with_offset(None)?.0)
+    }
+    // A table cell boundary is a UTF-16 syntax offset, not a cursor position.
+    pub(super) fn source_with_offset(
+        &self,
+        cell: Option<usize>,
+    ) -> Option<(String, Option<usize>)> {
         if matches!(self.kind.as_str(), "inkBlock" | "imageBlock") {
             return None;
         }
         let mut out = String::new();
         let mut chars = self.text.chars();
         let mut pos = 0;
-        for (at, delimiter) in &self.delimiters {
-            while pos < *at {
+        let mut offset = None;
+        let mut advance = |target: usize, out: &mut String| -> Option<()> {
+            while pos < target {
+                if cell == Some(pos) {
+                    offset.get_or_insert(out.len());
+                }
                 let ch = chars.next()?;
                 out.push(ch);
                 pos += ch.len_utf16();
             }
+            if cell == Some(pos) {
+                offset.get_or_insert(out.len());
+            }
+            Some(())
+        };
+        for (at, delimiter) in &self.delimiters {
+            advance(*at, &mut out)?;
             out.push_str(delimiter);
         }
+        if let Some(cell) = cell {
+            advance(cell, &mut out)?;
+            offset?;
+        }
         out.extend(chars);
-        Some(out)
+        Some((out, offset))
     }
 }
 
-fn byte_offset(text: &str, offset: usize) -> Result<usize> {
+pub(super) fn byte_offset(text: &str, offset: usize) -> Result<usize> {
     let count = boundary(text, offset)?;
     Ok(text
         .char_indices()

@@ -3,6 +3,20 @@
 use crate::{Page, PageKind, Paper, Pattern, PdfSource, Rotation};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
+/// Paper dimensions in intrinsic page widths.
+pub const RULE_WIDTH: f64 = 0.001;
+pub const DOT_RADIUS: f64 = 0.0015;
+
+/// The first row is centered on the margin. Include the upper half of its ink.
+pub fn tile_top(pattern: Pattern, margin: f64) -> f64 {
+    let radius = if pattern == Pattern::Dotted {
+        DOT_RADIUS
+    } else {
+        RULE_WIDTH / 2.
+    };
+    (margin - radius).max(0.)
+}
+
 pub type Point = [f64; 2];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -107,7 +121,7 @@ pub enum Command<'a> {
         pattern: Pattern,
         color: u32,
         step: Point,
-        /// First grid intersection. Never extend the pattern above origin.y.
+        /// First grid intersection. Use tile_top for the fill rectangle.
         origin: Point,
     },
     Rule {

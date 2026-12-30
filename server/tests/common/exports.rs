@@ -188,8 +188,12 @@ pub async fn membership_note(app: &TestApp, token: &str) -> (NoteDoc, Uuid) {
         .add_object(dictionary! { "Type" => "OCG", "Name" => Object::string_literal("questions") });
     let teacher = doc
         .add_object(dictionary! { "Type" => "OCG", "Name" => Object::string_literal("teacher") });
+    let unlisted_off = doc.add_object(
+        dictionary! { "Type" => "OCG", "Name" => Object::string_literal("hidden extra") },
+    );
     let props = dictionary! {
-        "OCGs" => vec![off.into(), on.into(), teacher.into()], "D" => dictionary! { "OFF" => vec![off.into()] }
+        "OCGs" => vec![off.into(), on.into(), teacher.into()],
+        "D" => dictionary! { "OFF" => vec![off.into(), unlisted_off.into()] }
     };
     let root = doc.add_object(dictionary! {
         "Type" => "Catalog", "Pages" => pages, "OCProperties" => props,
@@ -219,6 +223,14 @@ pub async fn membership_note(app: &TestApp, token: &str) -> (NoteDoc, Uuid) {
     };
     let indirect = doc.add_object(Object::Array(vec!["Not".into(), off.into()]));
     let nested = dictionary! { "Type" => "OCMD", "VE" => vec![Object::from("And"), teacher.into(), indirect.into()] };
+    let and = doc.add_object(Object::from("And"));
+    let unlisted =
+        doc.add_object(dictionary! { "Type" => "OCG", "Name" => Object::string_literal("extra") });
+    let with_ve = |group: lopdf::ObjectId, ve: Object| {
+        let mut oc = membership("AnyOn", group.into());
+        oc.set("VE", ve);
+        oc
+    };
     for (x, oc) in [
         (0, membership("AnyOn", Object::Array(vec![off.into()]))),
         (20, membership("AnyOff", both.clone())),
@@ -226,43 +238,41 @@ pub async fn membership_note(app: &TestApp, token: &str) -> (NoteDoc, Uuid) {
         (60, membership("AllOff", off.into())),
         (80, answer(on)),
         (100, answer(off)),
-        (120, either(off)),
+        (120, either(unlisted_off)),
         (140, either(on)),
         (160, broken),
         (180, nested),
+        (200, with_ve(on, Object::Reference((999, 0)))),
+        (220, with_ve(on, Object::Null)),
+        (240, with_ve(on, Object::from("invalid"))),
+        (260, with_ve(on, Object::Array(vec![and.into(), on.into()]))),
+        (280, with_ve(off, Object::Null)),
+        (
+            300,
+            with_ve(off, Object::Array(vec!["And".into(), unlisted.into()])),
+        ),
     ] {
         let oc = doc.add_object(oc);
         annots.push(doc.add_object(dictionary! {
             "Subtype" => "Stamp", "OC" => oc, "Rect" => rect(x), "AP" => dictionary! { "N" => ap }
         }).into());
-        if x < 40 || matches!(x, 80 | 100) {
-            let quads = [
-                x,
-                30,
-                x + 20,
-                30,
-                x,
-                20,
-                x + 20,
-                20,
-                x,
-                10,
-                x + 20,
-                10,
-                x,
-                0,
-                x + 20,
-                0,
-            ];
-            annots.push(doc.add_object(dictionary! {
+        let quad = |y: i32| [x, y + 10, x + 20, y + 10, x, y, x + 20, y];
+        let quads = quad(20)
+            .into_iter()
+            .chain(quad(0))
+            .map(Object::from)
+            .collect();
+        annots.push(
+            doc.add_object(dictionary! {
                 "Subtype" => "Link", "OC" => oc, "Rect" => rect(x),
-                "QuadPoints" => Object::Array(quads.into_iter().map(Object::from).collect()),
+                "QuadPoints" => Object::Array(quads),
                 "A" => dictionary! { "S" => "URI", "URI" => Object::string_literal("notes.html") }
-            }).into());
-        }
+            })
+            .into(),
+        );
     }
     let page = doc.add_object(dictionary! {
-        "Type" => "Page", "Parent" => pages, "MediaBox" => vec![0.into(),0.into(),200.into(),30.into()],
+        "Type" => "Page", "Parent" => pages, "MediaBox" => vec![0.into(),0.into(),320.into(),50.into()],
         "Annots" => annots, "Resources" => dictionary! {}
     });
     doc.objects.insert(

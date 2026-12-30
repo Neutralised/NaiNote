@@ -43,6 +43,11 @@ pub fn page_appearances(
 #[derive(Default)]
 pub struct LayerDefaults(BTreeMap<ObjectIdentifier, bool>);
 
+fn is_group(dict: &Dict) -> bool {
+    dict.get::<Name>(b"Type")
+        .is_some_and(|name| name.as_str() == "OCG")
+}
+
 impl LayerDefaults {
     pub fn new(pdf: &hayro_syntax::Pdf) -> Self {
         let xref = pdf.xref();
@@ -72,8 +77,9 @@ impl LayerDefaults {
             .collect();
         for (key, on) in [(b"ON".as_slice(), true), (b"OFF", false)] {
             for id in groups(&config, key) {
-                if let Some(state) = states.get_mut(&id) {
-                    *state = on;
+                // A group omitted from the catalog list can still be explicitly disabled.
+                if states.contains_key(&id) || xref.get::<Dict>(id).as_ref().is_some_and(is_group) {
+                    states.insert(id, on);
                 }
             }
         }
@@ -121,8 +127,10 @@ impl LayerDefaults {
         let depth = depth.checked_sub(1)?;
         // A dangling reference must not terminate an And expression early.
         let mut items = expr.raw_iter();
-        let MaybeRef::NotRef(Object::Name(op)) = items.next()? else {
-            return None;
+        let op = match items.next()? {
+            MaybeRef::NotRef(Object::Name(name)) => name,
+            MaybeRef::Ref(r) => xref.get::<Name>(r.into())?,
+            _ => return None,
         };
         let mut values = items.map(|item| {
             *remaining = remaining.checked_sub(1)?;
@@ -132,7 +140,12 @@ impl LayerDefaults {
                     if let Some(&on) = self.0.get(&id) {
                         return Some(on);
                     }
-                    self.expression(&xref.get::<Array>(id)?, xref, depth, remaining)
+                    match xref.get::<Object>(id)? {
+                        Object::Array(nested) => self.expression(&nested, xref, depth, remaining),
+                        // Unlisted groups default to on, as in the legacy membership policy.
+                        Object::Dict(group) if is_group(&group) => Some(true),
+                        _ => None,
+                    }
                 }
                 MaybeRef::NotRef(Object::Array(nested)) => {
                     self.expression(&nested, xref, depth, remaining)
@@ -166,11 +179,15 @@ impl LayerDefaults {
             return enabled(&oc);
         }
         if oc.contains_key(b"VE") {
-            // A legacy policy may expose content hidden by the expression.
-            return oc
-                .get::<Array>(b"VE")
-                .and_then(|expr| self.expression(&expr, xref, 32, &mut 4096))
-                .unwrap_or(false);
+            // Only explicit null is equivalent to omission. A broken reference
+            // must not fall back to a policy that could reveal hidden content.
+            match oc.get::<Object>(b"VE") {
+                Some(Object::Null(_)) => (),
+                Some(Object::Array(expr)) => {
+                    return self.expression(&expr, xref, 32, &mut 4096).unwrap_or(false);
+                }
+                _ => return false,
+            }
         }
         let members = match oc.get::<Object>(b"OCGs") {
             Some(Object::Dict(group)) => vec![enabled(&group)],

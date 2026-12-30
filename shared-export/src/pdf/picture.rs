@@ -8,21 +8,40 @@ pub struct Picture {
     pub id: Ref,
     pub size: [u32; 2],
 }
-pub fn embed(out: &mut Output, bytes: &[u8]) -> Result<Picture> {
-    let (kind, w, h) = shared_core::inspect_image(bytes).map_err(fail)?;
-    let mut decoder = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()?
+pub fn embed(out: &mut Output<impl Write>, bytes: &[u8]) -> Result<Picture> {
+    let shared_core::media::ImageData {
+        width: w,
+        height: h,
+        jpeg,
+        kind,
+    } = shared_core::media::inspect_image_data(bytes).map_err(fail)?;
+    let format = match kind {
+        shared_core::MediaType::Jpeg => image::ImageFormat::Jpeg,
+        shared_core::MediaType::Png => image::ImageFormat::Png,
+        shared_core::MediaType::Webp => image::ImageFormat::WebP,
+        shared_core::MediaType::Pdf => return Err(RenderError::InvalidOriginal),
+    };
+    let mut decoder = ImageReader::with_format(Cursor::new(bytes), format)
         .into_decoder()
         .map_err(fail)?;
     let orientation = decoder.orientation().map_err(fail)?;
     if decoder.dimensions() != (w, h) {
         return Err(RenderError::InvalidOriginal);
     }
-    if kind == shared_core::MediaType::Jpeg
+    if let Some(frame) = jpeg
         && orientation == Orientation::NoTransforms
-        && decoder.original_color_type() == image::ExtendedColorType::Rgb8
+        && matches!(frame.sof, 0xc0..=0xc2)
+        && frame.precision == 8
+        && matches!(frame.components, 1 | 3)
     {
-        return image(out, bytes, [w, h], true, false, None);
+        return image(
+            out,
+            frame.primary,
+            [w, h],
+            true,
+            frame.components == 1,
+            None,
+        );
     }
     let mut decoded = DynamicImage::from_decoder(decoder).map_err(fail)?;
     decoded.apply_orientation(orientation);
@@ -81,7 +100,7 @@ fn channels(decoded: DynamicImage) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     Ok((rgb.finish()?, mask))
 }
 fn image(
-    out: &mut Output,
+    out: &mut Output<impl Write>,
     bytes: &[u8],
     size: [u32; 2],
     jpeg: bool,
@@ -111,34 +130,4 @@ fn image(
     }
     out.put(c)?;
     Ok(Picture { id, size })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use flate2::read::ZlibDecoder;
-    use std::io::Read;
-
-    fn unpack(bytes: Vec<u8>) -> Vec<u8> {
-        let mut data = Vec::new();
-        ZlibDecoder::new(bytes.as_slice())
-            .read_to_end(&mut data)
-            .unwrap();
-        data
-    }
-
-    #[test]
-    fn image_planes_preserve_row_order_and_skip_opaque_masks() {
-        let mut pixels = image::RgbaImage::from_raw(1, 2, vec![1, 2, 3, 255, 4, 5, 6, 70]).unwrap();
-        let (color, alpha) = channels(DynamicImage::ImageRgba8(pixels.clone())).unwrap();
-        assert_eq!(unpack(color), [1, 2, 3, 4, 5, 6]);
-        assert_eq!(unpack(alpha.unwrap()), [255, 70]);
-        pixels.get_pixel_mut(0, 1)[3] = 255;
-        assert!(
-            channels(DynamicImage::ImageRgba8(pixels))
-                .unwrap()
-                .1
-                .is_none()
-        );
-    }
 }

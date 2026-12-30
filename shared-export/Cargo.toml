@@ -4,6 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+hayro-syntax = "0.10"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+pdf-writer = "0.16"
+url = "2"
+weezl = "0.1"
 shared-core = { path = "../shared-core" }
 base64 = "0.22"
 serde_json = "1"

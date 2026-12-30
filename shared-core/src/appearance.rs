@@ -25,6 +25,7 @@ pub fn page_appearances(
 ) -> Result<BTreeMap<u32, PageAppearances>> {
     let pdf = open_pdf(data.into())?;
     let pages = pdf.pages();
+    let layers = LayerDefaults::new(&pdf);
     let mut result = BTreeMap::new();
     for index in indices {
         let page = pages
@@ -32,51 +33,129 @@ pub fn page_appearances(
             .ok_or(Error::Invalid("PDF page index"))?;
         result
             .entry(index)
-            .or_insert_with(|| saved_appearances(page));
+            .or_insert_with(|| layers.saved_appearances(page));
     }
     Ok(result)
 }
 
-/// Reuse a parsed original when the caller also needs its resources and links.
-pub fn saved_appearances(page: &hayro_syntax::page::Page<'_>) -> PageAppearances {
-    let xref = page.xref();
-    let page = page.raw();
-    let mut result = PageAppearances::default();
-    let Some(annots) = page.get::<Array<'_>>(b"Annots") else {
-        return result;
-    };
-    // A dangling reference is a PDF null, not the end of the array.
-    for entry in annots.raw_iter() {
-        let obj = match entry {
-            MaybeRef::Ref(r) => xref.get::<Object<'_>>(r.into()),
-            MaybeRef::NotRef(obj) => Some(obj),
+/// Default viewing state of the original's optional content groups.
+#[derive(Default)]
+pub struct LayerDefaults(BTreeMap<ObjectIdentifier, bool>);
+
+impl LayerDefaults {
+    pub fn new(pdf: &hayro_syntax::Pdf) -> Self {
+        let xref = pdf.xref();
+        let Some(props) = xref
+            .get::<Dict>(xref.root_id())
+            .and_then(|root| root.get::<Dict>(b"OCProperties"))
+        else {
+            return Self::default();
         };
-        let annot = match obj {
-            None | Some(Object::Null(_)) => continue,
-            Some(Object::Dict(dict)) => dict,
-            Some(_) => {
-                result.missing = true;
-                continue;
-            }
+        let config = props.get::<Dict>(b"D").unwrap_or_default();
+        let groups = |dict: &Dict, key: &[u8]| {
+            dict.get::<Array>(key)
+                .into_iter()
+                .flat_map(|a| a.raw_iter())
+                .filter_map(|v| match v {
+                    MaybeRef::Ref(id) => Some(ObjectIdentifier::from(id)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
         };
-        const INVISIBLE_OR_HIDDEN_OR_NO_VIEW: i32 = 1 | 2 | 32;
-        if annot.get::<i32>(b"F").unwrap_or(0) & INVISIBLE_OR_HIDDEN_OR_NO_VIEW != 0 {
-            continue;
-        }
-        match placement(&annot) {
-            Some(Some(p)) => result.paints.push(p),
-            Some(None) => (),
-            None => {
-                if !annot
-                    .get::<Name<'_>>(b"Subtype")
-                    .is_some_and(|name| matches!(name.as_str(), "Link" | "Popup"))
-                {
-                    result.missing = true;
+        let base = !config
+            .get::<Name>(b"BaseState")
+            .is_some_and(|n| n.as_str() == "OFF");
+        let mut states: BTreeMap<_, _> = groups(&props, b"OCGs")
+            .into_iter()
+            .map(|id| (id, base))
+            .collect();
+        for (key, on) in [(b"ON".as_slice(), true), (b"OFF", false)] {
+            for id in groups(&config, key) {
+                if let Some(state) = states.get_mut(&id) {
+                    *state = on;
                 }
             }
         }
+        let events = config.get::<Array>(b"AS");
+        for event in events.iter().flat_map(|a| a.filter_iter::<Dict>()) {
+            if !event
+                .get::<Name>(b"Event")
+                .is_some_and(|n| n.as_str() == "View")
+                || !event
+                    .get::<Array>(b"Category")
+                    .is_some_and(|a| a.filter_iter::<Name>().any(|n| n.as_str() == "View"))
+            {
+                continue;
+            }
+            let selected = if event.contains_key(b"OCGs") {
+                groups(&event, b"OCGs")
+            } else {
+                states.keys().copied().collect()
+            };
+            for id in selected {
+                let view = xref
+                    .get::<Dict>(id)
+                    .and_then(|g| g.get::<Dict>(b"Usage"))
+                    .and_then(|d| d.get::<Dict>(b"View"))
+                    .and_then(|d| d.get::<Name>(b"ViewState"));
+                if let (Some(v), Some(state)) = (view, states.get_mut(&id)) {
+                    *state = v.as_str() != "OFF";
+                }
+            }
+        }
+        Self(states)
     }
-    result
+    pub fn groups(&self) -> impl Iterator<Item = (ObjectIdentifier, bool)> + '_ {
+        self.0.iter().map(|(&id, &on)| (id, on))
+    }
+    pub fn visible(&self, annot: &Dict) -> bool {
+        match annot.get_raw::<Object>(b"OC") {
+            Some(MaybeRef::Ref(r)) => self.0.get(&ObjectIdentifier::from(r)) != Some(&false),
+            _ => true,
+        }
+    }
+    pub fn saved_appearances(&self, page: &hayro_syntax::page::Page<'_>) -> PageAppearances {
+        let xref = page.xref();
+        let page = page.raw();
+        let mut result = PageAppearances::default();
+        let Some(annots) = page.get::<Array<'_>>(b"Annots") else {
+            return result;
+        };
+        // A dangling reference is a PDF null, not the end of the array.
+        for entry in annots.raw_iter() {
+            let obj = match entry {
+                MaybeRef::Ref(r) => xref.get::<Object<'_>>(r.into()),
+                MaybeRef::NotRef(obj) => Some(obj),
+            };
+            let annot = match obj {
+                None | Some(Object::Null(_)) => continue,
+                Some(Object::Dict(dict)) => dict,
+                Some(_) => {
+                    result.missing = true;
+                    continue;
+                }
+            };
+            const INVISIBLE_OR_HIDDEN_OR_NO_VIEW: i32 = 1 | 2 | 32;
+            if !self.visible(&annot)
+                || annot.get::<i32>(b"F").unwrap_or(0) & INVISIBLE_OR_HIDDEN_OR_NO_VIEW != 0
+            {
+                continue;
+            }
+            match placement(&annot) {
+                Some(Some(p)) => result.paints.push(p),
+                Some(None) => (),
+                None => {
+                    if !annot
+                        .get::<Name<'_>>(b"Subtype")
+                        .is_some_and(|name| matches!(name.as_str(), "Link" | "Popup"))
+                    {
+                        result.missing = true;
+                    }
+                }
+            }
+        }
+        result
+    }
 }
 fn numbers<const N: usize>(dict: &Dict<'_>, key: &[u8]) -> Option<[f64; N]> {
     let array = dict.get::<Array<'_>>(key)?;

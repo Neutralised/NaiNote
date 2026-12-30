@@ -1,4 +1,5 @@
-//! Platform-independent Markdown ZIP writer for a frozen note.
+//! Platform-independent PDF and Markdown ZIP writers for frozen notes.
+pub mod pdf;
 mod projection;
 mod svg;
 mod text;

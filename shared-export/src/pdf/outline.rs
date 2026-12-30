@@ -36,7 +36,11 @@ fn add(items: &mut Vec<Item>, title: String, target: Option<Anchor>, parent: usi
     i
 }
 impl Navigation {
-    pub fn write(self, out: &mut Output, bookmarks: Vec<Bookmark>) -> Result<Option<Ref>> {
+    pub fn write(
+        self,
+        out: &mut Output<impl Write>,
+        bookmarks: Vec<Bookmark>,
+    ) -> Result<Option<Ref>> {
         let mut items = vec![Item {
             title: String::new(),
             target: None,

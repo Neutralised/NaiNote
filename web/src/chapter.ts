@@ -23,6 +23,7 @@ export function imageSize(width: number, height: number) {
 type LayoutOptions = {
   size?: [number, number]
   reflow?: boolean
+  collectNavigation?: boolean
   targets?: ReadonlySet<string>
   picture: (
     block: Paragraph,
@@ -57,7 +58,7 @@ export async function layout(
   const links: [number, string, number, number, number, number][] = []
   let index = 0
   function anchor() {
-    if (options.size) anchors[index] ??= [count - 1, margin + indent, y]
+    if (options.collectNavigation) anchors[index] ??= [count - 1, margin + indent, y]
   }
   const doc = new PDFDocument({ size: page, margin: 0, font: '' })
   doc.registerFont('body', new Uint8Array(font)).font('body')
@@ -147,9 +148,9 @@ export async function layout(
     // PDF preview uses the reader's launch policy.
     const target = typeof attrs.link === 'string' ? attrs.link : undefined
     const internal = target?.startsWith('#') ? target : undefined
-    const link = options.size ? (internal ? undefined : target) : externalLink(target)
+    const link = options.targets ? (internal ? undefined : target) : externalLink(target)
     const destination = link ?? (internal && options.targets?.has(internal) ? internal : undefined)
-    const linked = !!(destination || (!options.size && (internal || attrs.relative)))
+    const linked = !!(destination || (!options.targets && (internal || attrs.relative)))
     let face = 'body'
     let run = '',
       length = 0
@@ -164,7 +165,7 @@ export async function layout(
         below: size * 0.3,
         paint(x, baseline) {
           if (script) baseline += attrs.sup ? -size * 0.38 : size * 0.2
-          if (options.size && destination)
+          if (options.targets && destination)
             links.push([count - 1, destination, x, baseline - em, advance, em * 1.3])
           const color = linked ? '#007060' : '#26312f'
           if (attrs.highlight || attrs.code)
@@ -183,7 +184,7 @@ export async function layout(
               oblique: !!attrs.italic,
               fill: true,
               stroke: !!attrs.bold || heading,
-              link: options.size ? undefined : link,
+              link: options.targets ? undefined : link,
               underline: linked || !!attrs.underline,
               strike: !!attrs.strikethrough,
             })
@@ -463,7 +464,8 @@ export async function layout(
     size = style.level ? (30 - 2 * style.level) * 0.75 : 12
     indent = Math.min(150, (style.depth ?? 0) * 16 + (style.quoteDepth ? 16 : 0))
     if (style.type === 'setext' || style.type === 'tableDelimiter') {
-      anchor()
+      if (options.collectNavigation && anchors[i - 1]) anchors[i] = anchors[i - 1]
+      else anchor()
       continue
     }
     if (
@@ -508,7 +510,7 @@ export async function layout(
         )
       let start = 0
       let title = ''
-      const collectTitle = options.size && heading
+      const collectTitle = options.collectNavigation && heading
       const visible = (value: string, attrs: Attributes = {}) => {
         if (collectTitle) title += attrs.lineBreak ? ' ' : value
         prose(value, attrs)
@@ -520,7 +522,10 @@ export async function layout(
       }
       visible(block.text.slice(start))
       if (collectTitle) headings.push(title)
-      if (!block.text) y += size
+      if (!block.text) {
+        if (options.reflow) reserve(size)
+        y += size
+      }
     } else {
       const picture = await options.picture(block)
       const dims = 'canvas' in picture ? picture.canvas : picture

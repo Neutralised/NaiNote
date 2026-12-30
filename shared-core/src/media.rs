@@ -137,6 +137,26 @@ pub fn image_type(bytes: &[u8]) -> Result<MediaType> {
 /// Parse and verify PNG, JPEG, or WebP container structure and dimensions from complete file bytes
 /// without performing full pixel decompression.
 pub fn inspect_image(bytes: &[u8]) -> Result<(MediaType, u32, u32)> {
+    let image = inspect_image_data(bytes)?;
+    Ok((image.kind, image.width, image.height))
+}
+
+pub struct ImageData<'a> {
+    pub kind: MediaType,
+    pub width: u32,
+    pub height: u32,
+    pub jpeg: Option<JpegFrame<'a>>,
+}
+
+pub struct JpegFrame<'a> {
+    pub primary: &'a [u8],
+    pub sof: u8,
+    pub precision: u8,
+    pub components: u8,
+}
+
+/// Return primary JPEG frame metadata in the same pass as container verification.
+pub fn inspect_image_data(bytes: &[u8]) -> Result<ImageData<'_>> {
     let total_size = bytes.len() as u64;
     if total_size == 0 {
         return Err(Error::Invalid("empty image"));
@@ -149,18 +169,29 @@ pub fn inspect_image(bytes: &[u8]) -> Result<(MediaType, u32, u32)> {
     }
 
     let media_type = image_type(bytes)?;
-    match media_type {
-        MediaType::Png => verify_png_structure(bytes)?,
-        MediaType::Jpeg => verify_jpeg_structure(bytes)?,
-        MediaType::Webp => verify_webp_structure(bytes)?,
+    let jpeg = match media_type {
+        MediaType::Png => {
+            verify_png_structure(bytes)?;
+            None
+        }
+        MediaType::Jpeg => Some(verify_jpeg_structure(bytes)?),
+        MediaType::Webp => {
+            verify_webp_structure(bytes)?;
+            None
+        }
         MediaType::Pdf => unreachable!(),
-    }
+    };
 
     let dims = imagesize::blob_size(bytes).map_err(|_| Error::Invalid("image header"))?;
     let width = u32::try_from(dims.width).map_err(|_| Error::Invalid("image dimensions"))?;
     let height = u32::try_from(dims.height).map_err(|_| Error::Invalid("image dimensions"))?;
     check_dimensions(width, height)?;
-    Ok((media_type, width, height))
+    Ok(ImageData {
+        kind: media_type,
+        width,
+        height,
+        jpeg,
+    })
 }
 
 pub(crate) fn check_dimensions(width: u32, height: u32) -> Result<()> {
@@ -286,11 +317,11 @@ fn verify_png_structure(bytes: &[u8]) -> Result<()> {
 
 // Skip length-delimited segments (including EXIF/ICC) and check that every
 // start-of-scan marker is followed by entropy data. Progressive JPEG has many scans.
-fn verify_jpeg_structure(bytes: &[u8]) -> Result<()> {
+fn verify_jpeg_structure(bytes: &[u8]) -> Result<JpegFrame<'_>> {
     let mut rest = bytes
         .strip_prefix(&[0xff, 0xd8])
         .ok_or(Error::Invalid("JPEG header"))?;
-    let mut saw_frame = false;
+    let mut frame = None;
     let mut saw_scan = false;
     loop {
         if rest.first() != Some(&0xff) {
@@ -305,7 +336,15 @@ fn verify_jpeg_structure(bytes: &[u8]) -> Result<()> {
         match marker {
             // The primary image ends here. MPF gain maps, Motion Photo video
             // and alignment padding can follow its EOI.
-            0xd9 if saw_scan => return Ok(()),
+            0xd9 if saw_scan => {
+                let (sof, precision, components) = frame.ok_or(Error::Invalid("JPEG frame"))?;
+                return Ok(JpegFrame {
+                    primary: &bytes[..bytes.len() - segment.len()],
+                    sof,
+                    precision,
+                    components,
+                });
+            }
             0x00 | 0xd0..=0xd9 => return Err(Error::Invalid("unexpected JPEG marker")),
             0x01 => {
                 rest = segment;
@@ -326,10 +365,10 @@ fn verify_jpeg_structure(bytes: &[u8]) -> Result<()> {
                 if len < 11 || len != 8 + 3 * usize::from(segment[7]) {
                     return Err(Error::Invalid("JPEG frame header"));
                 }
-                saw_frame = true;
+                frame = Some((marker, segment[2], segment[7]));
             }
             0xda => {
-                if !saw_frame || len < 8 || len != 6 + 2 * usize::from(segment[2]) {
+                if frame.is_none() || len < 8 || len != 6 + 2 * usize::from(segment[2]) {
                     return Err(Error::Invalid("JPEG scan header"));
                 }
                 rest = skip_jpeg_scan(rest)?;

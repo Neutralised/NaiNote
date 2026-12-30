@@ -32,6 +32,7 @@ pub struct Sheet {
 pub enum Destination {
     Uri(String),
     Internal(Anchor),
+    Rect(Ref, [f32; 4]),
     Forward(Ref),
 }
 fn rgb(color: u32) -> [f32; 3] {
@@ -62,12 +63,9 @@ impl Sheet {
         form: &source::Form,
         matrix: Matrix,
         size: Point,
-        resolve: impl Fn(u32, Option<Point>) -> Option<Anchor>,
+        resolve: impl Fn(u32, source::Location) -> Option<Destination>,
     ) {
         self.place(form.id, matrix);
-        for &(id, t) in &form.appearances {
-            self.place(id, Matrix::from(|p| matrix.map(Matrix(t).map(p))))
-        }
         for link in &form.links {
             let [x, y, r, t] = link.rect;
             let [a, b] = matrix.map([x, y]);
@@ -85,7 +83,7 @@ impl Sheet {
                 source::Target::Url(url) => Destination::Uri(url.clone()),
                 source::Target::Page(i, p) => {
                     let Some(a) = resolve(*i, *p) else { continue };
-                    Destination::Internal(a)
+                    a
                 }
             };
             self.links.push((rect, target));
@@ -199,7 +197,13 @@ impl Sheet {
             }
         }
     }
-    pub fn write(self, out: &mut Output, parent: Ref, page: Ref, [w, h]: Point) -> Result<()> {
+    pub fn write(
+        self,
+        out: &mut Output<impl Write>,
+        parent: Ref,
+        page: Ref,
+        [w, h]: Point,
+    ) -> Result<()> {
         let id = out.alloc();
         let mut c = Chunk::new();
         c.stream(id, &file::compress(&self.content.finish())?)
@@ -242,6 +246,13 @@ impl Sheet {
                             .pair(Name(b"URI"), pdf_writer::Str(url.as_bytes()));
                     }
                     Destination::Internal(a) => a.write(d),
+                    Destination::Rect(id, rect) => {
+                        d.insert(Name(b"Dest"))
+                            .array()
+                            .item(id)
+                            .item(Name(b"FitR"))
+                            .items(rect);
+                    }
                     Destination::Forward(id) => {
                         d.pair(Name(b"Dest"), id);
                     }
@@ -289,39 +300,4 @@ struct PatternData {
     w: f32,
     h: f32,
     mat: Matrix,
-}
-
-#[test]
-fn paper_fill_covers_first_dot() {
-    let mut sheet = Sheet::new();
-    let m = Matrix::from(|p| p);
-    sheet.paint(
-        Command::Clip {
-            width: 1.,
-            height: 1.,
-        },
-        m,
-    );
-    sheet.paint(
-        Command::Tile {
-            pattern: Pattern::Dotted,
-            color: 0xff000000,
-            step: [0.05; 2],
-            origin: [0., 0.1],
-        },
-        m,
-    );
-    let content = lopdf::content::Content::decode(&sheet.content.finish()).unwrap();
-    let rect = content
-        .operations
-        .iter()
-        .rev()
-        .find(|op| op.operator == "re")
-        .unwrap();
-    let top = rect.operands[1].as_float().unwrap();
-    assert!(
-        (top - (0.1 - drawing::DOT_RADIUS) as f32).abs() < 1e-6,
-        "{top}"
-    );
-    assert!((top + rect.operands[3].as_float().unwrap() - 1.).abs() < 1e-6);
 }

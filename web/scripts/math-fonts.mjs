@@ -131,6 +131,17 @@ export function mathFonts() {
         if (op === 'scale') doc.scale(u, v ?? u)
         else doc.translate(u, v ?? 0)
       }
+      if (node.kind === 'svg') {
+        const [left, top, w, h] = a.viewBox.split(/[ ,]+/).map(Number)
+        if (node === root) doc.translate(-left, 0) // y is already the baseline.
+        else {
+          // MathJax stretches delimiters with nested, clipped SVG viewports.
+          const width = +a.width, height = +a.height
+          const fit = Math.min(width / w, height / h)
+          doc.translate(+a.x || 0, +a.y || 0).rect(0, 0, width, height).clip()
+          doc.translate((width - w * fit) / 2, (height - h * fit) / 2).scale(fit).translate(-left, -top)
+        }
+      }
       if (node.kind === 'path' && a.d) {
         if (a['data-c']) {
           const { font, bytes } = glyph(doc, a['data-c'], a.d)

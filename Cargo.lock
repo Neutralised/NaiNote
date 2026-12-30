@@ -5556,7 +5556,6 @@ dependencies = [
  "chrono",
  "clap",
  "dunce",
- "flate2",
  "futures-util",
  "hayro-syntax",
  "http",
@@ -5583,7 +5582,6 @@ dependencies = [
  "tokio-tungstenite 0.26.2",
  "tracing",
  "tracing-subscriber",
- "url",
  "uuid",
  "zip",
 ]
@@ -5686,11 +5684,17 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
+ "hayro-syntax",
+ "image",
+ "pdf-writer",
  "pulldown-cmark",
+ "serde",
  "serde_json",
  "shared-core",
  "tempfile",
  "thiserror 2.0.21",
+ "url",
+ "weezl",
  "zip",
 ]
 

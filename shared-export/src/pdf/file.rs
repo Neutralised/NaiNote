@@ -9,20 +9,22 @@ pub fn compress(data: &[u8]) -> Result<Vec<u8>> {
     encoder.write_all(data)?;
     Ok(encoder.finish()?)
 }
-pub struct Output {
-    writer: BufWriter<File>,
+pub struct Output<W: Write> {
+    writer: BufWriter<W>,
     offsets: Vec<u64>,
+    pub layers: Vec<(Ref, bool)>,
     offset: u64,
     alive: Weak<()>,
 }
-impl Output {
-    pub fn new(alive: Weak<()>) -> Result<Self> {
-        let mut writer = BufWriter::new(tempfile::tempfile()?);
+impl<W: Write> Output<W> {
+    pub fn new(writer: W, alive: Weak<()>) -> Result<Self> {
+        let mut writer = BufWriter::new(writer);
         let header = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n";
         writer.write_all(header)?;
         Ok(Self {
             writer,
             offsets: vec![0],
+            layers: vec![],
             offset: header.len() as u64,
             alive,
         })
@@ -34,7 +36,7 @@ impl Output {
     }
     pub fn put(&mut self, c: Chunk) -> Result<()> {
         if self.alive.strong_count() == 0 {
-            return Err(fail("cancelled"));
+            return Err(RenderError::Cancelled);
         }
         let mut refs = c.refs();
         let id = refs.next().unwrap();
@@ -54,7 +56,7 @@ impl Output {
         f(&mut c.indirect(id).dict());
         self.put(c)
     }
-    pub fn finish(mut self, root: Ref, title: &str) -> Result<File> {
+    pub fn finish(mut self, root: Ref, title: &str) -> Result<W> {
         let info = self.alloc();
         self.dict(info, |d| {
             d.pair(Name(b"Title"), TextStr(title));

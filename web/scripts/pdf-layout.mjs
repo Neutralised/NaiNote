@@ -6,6 +6,7 @@ const fonts = ['NotoSansSC', 'RobotoMono', 'NotoEmoji'].map((name) =>
 )
 async function render({ blocks, images, size, reflow, targets }) {
   const result = await layout(blocks, ...fonts, {
+    collectNavigation: true,
     targets: new Set(targets),
     size,
     reflow,
@@ -56,8 +57,11 @@ async function main() {
     }
   }
 }
-main().catch(() => {
-  console.error('layout failed')
+main().catch((error) => {
+  // Do not include exception messages, note text or local paths.
+  const location = error?.stack?.match(/\bat [^\n]*layout\.cjs:(\d+:\d+)/)?.[1]
+  const kind = error instanceof TypeError ? 'TypeError' : error instanceof RangeError ? 'RangeError' : 'Error'
+  console.error('layout failed', kind, location ?? '-')
   process.exitCode = 1
   process.stdin.destroy()
 })

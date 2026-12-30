@@ -272,6 +272,9 @@ fn jpeg_primary_image_can_be_followed_by_another_image_video_or_padding() -> Res
     let mpf = [&jpg[..2], b"\xff\xe2\x00\x06MPF\0", &jpg[2..], jpg].concat();
     let expected = (MediaType::Jpeg, 320, 240);
     assert_eq!(inspect_image(&mpf)?, expected);
+    let frame = shared_core::media::inspect_image_data(&mpf)?.jpeg.unwrap();
+    assert_eq!(frame.primary, &mpf[..mpf.len() - jpg.len()]);
+    assert_eq!((frame.precision, frame.components), (8, 3));
     for trailer in [b"\0\0\xff\xff".as_slice(), b"\0\0\0\x10ftypisom\0\0\0\0"] {
         assert_eq!(inspect_image(&[jpg, trailer].concat())?, expected);
     }

@@ -182,15 +182,25 @@ pub async fn membership_note(app: &TestApp, token: &str) -> (NoteDoc, Uuid) {
     use lopdf::{Document, Object, Stream, dictionary};
     let mut doc = Document::with_version("1.7");
     let pages = doc.new_object_id();
-    let off = doc
-        .add_object(dictionary! { "Type" => "OCG", "Name" => Object::string_literal("answers") });
-    let on = doc
-        .add_object(dictionary! { "Type" => "OCG", "Name" => Object::string_literal("questions") });
-    let teacher = doc
-        .add_object(dictionary! { "Type" => "OCG", "Name" => Object::string_literal("teacher") });
+    let off = doc.add_object(dictionary! {
+        "Type" => "OCG", "Name" => Object::string_literal("answers"),
+        "Usage" => dictionary! { "View" => dictionary! { "ViewState" => "ON" } }
+    });
+    let on = doc.add_object(dictionary! {
+        "Type" => "OCG", "Name" => Object::string_literal("questions"),
+        "Usage" => dictionary! { "View" => dictionary! { "ViewState" => "OFF" } }
+    });
+    let teacher = doc.add_object(dictionary! {
+        "Type" => "OCG", "Name" => Object::string_literal("teacher"),
+        "Usage" => dictionary! { "View" => dictionary! { "ViewState" => "ON" } }
+    });
+    // An untargeted View rule must not turn the answers back on.
+    let event = dictionary! { "Event" => "View", "Category" => vec![Object::from("View")] };
+    let mut targeted = event.clone();
+    targeted.set("OCGs", vec![teacher.into()]);
     let props = dictionary! {
         "OCGs" => vec![off.into(), on.into(), teacher.into()],
-        "D" => dictionary! { "OFF" => vec![off.into()] }
+        "D" => dictionary! { "OFF" => vec![off.into(),teacher.into()], "AS" => vec![event.into(),targeted.into()] }
     };
     let root = doc.add_object(dictionary! {
         "Type" => "Catalog", "Pages" => pages, "OCProperties" => props,
@@ -268,18 +278,31 @@ pub async fn membership_note(app: &TestApp, token: &str) -> (NoteDoc, Uuid) {
             doc.add_object(dictionary! {
                 "Subtype" => "Link", "OC" => oc, "Rect" => rect(x),
                 "QuadPoints" => Object::Array(quads),
+                "Dest" => if x == 20 { Object::Null } else { Object::Reference(null) },
                 "A" => dictionary! { "S" => "URI", "URI" => Object::string_literal("notes.html") }
             })
             .into(),
         );
     }
+    let content = doc.add_object(Stream::new(
+        dictionary! {},
+        b"1 0 0 rg /OC /Answer BDC 0 30 20 20 re f EMC /OC /Question BDC 20 30 20 20 re f EMC /OC /Teacher BDC 40 30 20 20 re f EMC"
+            .to_vec(),
+    ));
     let page = doc.add_object(dictionary! {
         "Type" => "Page", "Parent" => pages, "MediaBox" => vec![0.into(),0.into(),360.into(),50.into()],
-        "Annots" => annots, "Resources" => dictionary! {}
+        "Contents" => content,
+        "Annots" => annots, "Resources" => Object::Null
     });
     doc.objects.insert(
         pages,
-        dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }.into(),
+        dictionary! {
+            "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+            "Resources" => dictionary! {
+                "XObject" => null, "Properties" => dictionary! { "Answer" => off, "Question" => on, "Teacher" => teacher }
+            }
+        }
+        .into(),
     );
     let mut bytes = vec![];
     doc.save_to(&mut bytes).unwrap();

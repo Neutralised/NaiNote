@@ -223,6 +223,7 @@ pub fn combine(streams: &[Stream]) -> Result<Vec<u8>> {
         let params = s
             .dict()
             .get::<Object>(b"DecodeParms")
+            .filter(|v| !matches!(v, Object::Null(_)))
             .or_else(|| s.dict().get::<Object>(b"DP"));
         let mut array = match &params {
             Some(Object::Array(a)) => Some(a.iter::<Object>()),

@@ -563,6 +563,7 @@ async fn pdf_combines_streams_and_resolves_named_links_without_a_layout_runtime(
                 .item(Name(kind))
                 .items(coords);
         } else {
+            d.pair(Name(b"Dest"), pdf_writer::Null);
             let mut action = d.insert(Name(b"A")).dict();
             action.pair(Name(b"S"), Name(b"GoTo"));
             action
@@ -581,8 +582,7 @@ async fn pdf_combines_streams_and_resolves_named_links_without_a_layout_runtime(
             .await;
         let mut note = NoteDoc::new().unwrap();
         let src = shared_core::inspect_pdf(hash, &bytes).unwrap().remove(0);
-        note.add_page(shared_core::PageKind::Pdf(src.clone()))
-            .unwrap();
+        note.add_page(shared_core::PageKind::Pdf(src)).unwrap();
         let pdf = download_pdf(&app, &token, note.replica()).await;
         let page = pdf.pages()[0].raw();
         let (_, text) = render_page(&pdf, 0);
@@ -624,12 +624,30 @@ async fn pdf_combines_streams_and_resolves_named_links_without_a_layout_runtime(
             assert_eq!(mode.as_str(), kind);
             assert_eq!(dest.filter_iter::<f64>().collect::<Vec<_>>(), coords);
         }
+        // The same predictor via the supported short key, with the long key explicitly null.
+        let mut alternate = lopdf::Document::load_mem(&bytes).unwrap();
+        let dict = &mut alternate
+            .get_object_mut((4, 0))
+            .unwrap()
+            .as_stream_mut()
+            .unwrap()
+            .dict;
+        let params = dict.remove(b"DecodeParms").unwrap();
+        dict.set("DecodeParms", lopdf::Object::Null);
+        dict.set("DP", params);
+        let mut bytes = vec![];
+        alternate.save_to(&mut bytes).unwrap();
+        let (hash, _) = app
+            .upload_complete_asset(&token, shared_core::MediaType::Pdf, &bytes)
+            .await;
+        let src = shared_core::inspect_pdf(hash, &bytes).unwrap().remove(0);
         let mut rotated = NoteDoc::new().unwrap();
         let id = rotated.add_page(shared_core::PageKind::Pdf(src)).unwrap();
         rotated
             .set_rotation(id, shared_core::Rotation::Deg90)
             .unwrap();
         let pdf = download_pdf(&app, &token, rotated.replica()).await;
+        assert!(render_page(&pdf, 0).1.contains("NaiNote"));
         let annotations = pdf.pages()[0].raw().get::<Array>(b"Annots").unwrap();
         let points: Vec<_> = annotations
             .iter::<Dict>()
@@ -657,7 +675,7 @@ async fn pdf_combines_streams_and_resolves_named_links_without_a_layout_runtime(
 async fn pdf_preserves_layer_defaults_resource_names_and_inherited_stamp_resources() {
     use lopdf::{Document, Object, Stream, dictionary};
     use shared_core::{MediaType, PageKind, PdfSource, Rotation};
-    fn layered_pdf(visible: bool) -> Vec<u8> {
+    fn layered_pdf(visible: bool, indirect: Option<bool>) -> Vec<u8> {
         let mut doc = Document::with_version("1.7");
         let pages = doc.new_object_id();
         let layer = doc.add_object(
@@ -681,6 +699,18 @@ async fn pdf_preserves_layer_defaults_resource_names_and_inherited_stamp_resourc
             form.clone(),
             b"1 0 0 rg 0 0 20 20 re f".to_vec(),
         ));
+        let mut form = form;
+        let null = indirect.map(|indirect| {
+            if indirect {
+                Object::Reference(doc.add_object(Object::Null))
+            } else {
+                Object::Null
+            }
+        });
+        if let Some(value) = &null {
+            form.set("Resources", value.clone());
+            form.set("Matrix", value.clone());
+        }
         let ap = doc.add_object(Stream::new(form, b"/AF Do".to_vec()));
         let stamp = doc.add_object(dictionary! {
             "Type" => "Annot", "Subtype" => "Stamp", "Rect" => rect(60), "AP" => dictionary! { "N" => ap }
@@ -697,6 +727,11 @@ async fn pdf_preserves_layer_defaults_resource_names_and_inherited_stamp_resourc
             "Type" => "Page", "Parent" => pages, "MediaBox" => vec![0.into(), 0.into(), 110.into(), 20.into()],
             "Contents" => content, "Annots" => vec![stamp.into(), secret.into(), link.into()]
         });
+        if let Some(value) = null {
+            doc.get_dictionary_mut(page)
+                .unwrap()
+                .set("Resources", value);
+        }
         let resources = dictionary! { "XObject" => dictionary! { "AF" => mark }, "Properties" => dictionary! { "Answer" => layer, "Teacher" => hidden } };
         doc.objects.insert(pages, dictionary! {
             "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1, "Resources" => resources
@@ -708,8 +743,13 @@ async fn pdf_preserves_layer_defaults_resource_names_and_inherited_stamp_resourc
     run_test(|app| async move {
         let (_, token) = account(&app, "layers@example.org").await;
         let mut note = NoteDoc::new().unwrap();
-        for visible in [false, true] {
-            let bytes = layered_pdf(visible);
+        for (visible, indirect) in [
+            (false, None),
+            (false, Some(false)),
+            (false, Some(true)),
+            (true, None),
+        ] {
+            let bytes = layered_pdf(visible, indirect);
             let (hash, _) = app
                 .upload_complete_asset(&token, MediaType::Pdf, &bytes)
                 .await;
@@ -723,7 +763,7 @@ async fn pdf_preserves_layer_defaults_resource_names_and_inherited_stamp_resourc
             }
         }
         let pdf = download_pdf(&app, &token, note.replica()).await;
-        for i in 0..2 {
+        for i in 0..4 {
             let (pixels, _) = render_page(&pdf, i);
             assert_eq!(pixels.get_pixel(20, 20).0, [255, 0, 0, 255]);
             assert_eq!(pixels.get_pixel(140, 20).0, [255, 0, 0, 255]);
@@ -731,10 +771,10 @@ async fn pdf_preserves_layer_defaults_resource_names_and_inherited_stamp_resourc
             assert!(!pdf.pages()[i as usize].raw().contains_key(b"Annots"));
             assert_eq!(
                 pixels.get_pixel(80, 20).0,
-                if i == 0 { [255; 4] } else { [0, 0, 255, 255] }
+                if i != 3 { [255; 4] } else { [0, 0, 255, 255] }
             );
         }
-        let (crop, _) = render_page(&pdf, 2);
+        let (crop, _) = render_page(&pdf, 4);
         assert_eq!(crop.dimensions(), (40, 40));
         assert_eq!(crop.get_pixel(20, 20).0, [255, 0, 0, 255]);
     })
@@ -878,6 +918,9 @@ async fn pdf_respects_membership_and_preserves_disjoint_relative_links() {
         let (note, _) = membership_note(&app, &token).await;
         let pdf = download_pdf(&app, &token, note.replica()).await;
         let (pixels, _) = render_page(&pdf, 0);
+        assert_eq!(pixels.get_pixel(20, 20).0, [255; 4]);
+        assert_eq!(pixels.get_pixel(60, 20).0, [255, 0, 0, 255]);
+        assert_eq!(pixels.get_pixel(100, 20).0, [255, 0, 0, 255]);
         for i in 0..18 {
             assert_eq!(
                 pixels.get_pixel(20 + 40 * i, 50).0,

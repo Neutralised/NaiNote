@@ -1615,29 +1615,14 @@ async fn markdown_zip_keeps_source_and_only_annotated_chapter_sheets() {
 
 #[tokio::test]
 async fn markdown_zip_omits_hidden_membership_stamps() {
-    use base64::Engine;
-    use std::io::Read;
     run_test(|app| async move {
         let (_, token) = account(&app, "membership@example.org").await;
         let (note, id) = membership_note(&app, &token).await;
         let (mut archive, _, _, _) = markdown_package(&app, &token, note.replica()).await;
-        let mut svg = String::new();
-        archive
-            .by_name(&format!("assets/pages/{id}.svg"))
-            .unwrap()
-            .read_to_string(&mut svg)
-            .unwrap();
-        let bitmap = svg
-            .split_once("base64,")
-            .unwrap()
-            .1
-            .split('"')
-            .next()
-            .unwrap();
-        let data = base64::engine::general_purpose::STANDARD
-            .decode(bitmap)
-            .unwrap();
-        let image = image::load_from_memory(&data).unwrap().to_rgb8();
+        let image = page_bitmap(&mut archive, id);
+        assert_eq!(image.get_pixel(55, 55).0, [255; 3]);
+        assert_eq!(image.get_pixel(166, 55).0, [255, 0, 0]);
+        assert_eq!(image.get_pixel(277, 55).0, [255, 0, 0]);
         for i in 0..18 {
             let color = image.get_pixel((2 * i + 1) * image.width() / 36, image.height() / 2);
             assert_eq!(
@@ -1648,4 +1633,81 @@ async fn markdown_zip_omits_hidden_membership_stamps() {
         }
     })
     .await;
+}
+
+fn page_bitmap(
+    archive: &mut zip::ZipArchive<impl std::io::Read + std::io::Seek>,
+    id: Uuid,
+) -> image::RgbImage {
+    use base64::Engine;
+    use std::io::Read;
+    let mut svg = String::new();
+    archive
+        .by_name(&format!("assets/pages/{id}.svg"))
+        .unwrap()
+        .read_to_string(&mut svg)
+        .unwrap();
+    let bitmap = svg
+        .split_once("base64,")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(bitmap)
+        .unwrap();
+    image::load_from_memory(&data).unwrap().to_rgb8()
+}
+
+#[tokio::test]
+async fn markdown_zip_inherits_resources_without_annotations() {
+    use lopdf::{Document, Object, Stream, dictionary};
+    run_test(|app| async move {
+        let (_, token) = account(&app, "resources@example.org").await;
+        let mut doc = Document::with_version("1.7");
+        let pages = doc.new_object_id();
+        let branch = doc.new_object_id();
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", root);
+        let null = doc.add_object(Object::Null);
+        let bbox = vec![0.into(), 0.into(), 100.into(), 20.into()];
+        let mark = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => bbox.clone() },
+            b"1 0 0 rg 0 0 100 20 re f".to_vec(),
+        ));
+        let content = doc.add_object(Stream::new(dictionary! {}, b"/Mark Do".to_vec()));
+        let mut kids = vec![];
+        for resources in [Some(Object::Null), Some(null.into()), None, Some(dictionary! {}.into())] {
+            let mut page = dictionary! {
+                "Type" => "Page", "Parent" => branch, "MediaBox" => bbox.clone(), "Contents" => content
+            };
+            if let Some(value) = resources {
+                page.set("Resources", value);
+            }
+            kids.push(Object::Reference(doc.add_object(page)));
+        }
+        doc.objects.insert(branch, dictionary! {
+            "Type" => "Pages", "Parent" => pages, "Kids" => kids, "Count" => 4, "Resources" => null
+        }.into());
+        doc.objects.insert(pages, dictionary! {
+            "Type" => "Pages", "Kids" => vec![branch.into()], "Count" => 4,
+            "Resources" => dictionary! { "XObject" => dictionary! { "Mark" => mark } }
+        }.into());
+        let mut bytes = vec![];
+        doc.save_to(&mut bytes).unwrap();
+        let mut note = NoteDoc::new().unwrap();
+        let (hash, _) = app.upload_complete_asset(&token, shared_core::MediaType::Pdf, &bytes).await;
+        let mut ids = vec![];
+        for src in shared_core::inspect_pdf(hash, &bytes).unwrap() {
+            ids.push(note.add_page(shared_core::PageKind::Pdf(src)).unwrap());
+        }
+        let (mut archive, _, _, _) = markdown_package(&app, &token, note.replica()).await;
+        assert_eq!(ids.len(), 4);
+        for (i, id) in ids.into_iter().enumerate() {
+            // Only the explicit empty dictionary stops inheritance.
+            let expected = if i == 3 { [255; 3] } else { [255, 0, 0] };
+            assert_eq!(page_bitmap(&mut archive, id).get_pixel(50, 50).0, expected, "page {i}");
+        }
+    }).await;
 }

@@ -1,9 +1,9 @@
 //! Saved PDF annotation appearances in source-page order, before page rotation.
 use crate::{Error, Result, media::open_pdf};
-use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, Stream};
+use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Null, Object, Stream};
 use hayro_syntax::xref::XRef;
 pub use hayro_syntax::{PdfData, object::ObjectIdentifier};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, PartialEq)]
 pub struct Placement {
@@ -18,30 +18,73 @@ pub struct PageAppearances {
     pub missing: bool,
 }
 
+pub struct PdfAppearances {
+    pub pages: BTreeMap<u32, PageAppearances>,
+    /// Pages requiring static appearances or restoration of inherited resources.
+    pub rewrite_pages: Vec<u32>,
+    /// PDFium applies these ViewState hints even outside their usage application.
+    pub conflicting_views: BTreeSet<ObjectIdentifier>,
+}
+
 /// Inspect only requested zero-based pages of one original. Render with automatic
 /// annotations disabled when applying these placements.
 pub fn page_appearances(
     data: impl Into<PdfData>,
     indices: impl IntoIterator<Item = u32>,
-) -> Result<BTreeMap<u32, PageAppearances>> {
+) -> Result<PdfAppearances> {
     let pdf = open_pdf(data.into())?;
     let pages = pdf.pages();
     let layers = LayerDefaults::new(&pdf);
     let mut result = BTreeMap::new();
+    let mut rewrite_pages = Vec::new();
     for index in indices {
         let page = pages
             .get(index as usize)
             .ok_or(Error::Invalid("PDF page index"))?;
-        result
-            .entry(index)
-            .or_insert_with(|| layers.saved_appearances(page));
+        result.entry(index).or_insert_with(|| {
+            let saved = layers.saved_appearances(page);
+            if !saved.paints.is_empty()
+                || page_resources(page.raw()).is_some_and(|(node, skipped_null)| {
+                    skipped_null
+                        && node
+                            .get::<Dict>(b"Resources")
+                            .is_some_and(|d| !d.is_empty())
+                })
+            {
+                rewrite_pages.push(index);
+            }
+            saved
+        });
     }
-    Ok(result)
+    Ok(PdfAppearances {
+        pages: result,
+        rewrite_pages,
+        conflicting_views: layers.conflicting_views,
+    })
+}
+
+/// Return the resource owner and whether PDFium would stop at a nearer null.
+pub fn page_resources<'a>(page: &Dict<'a>) -> Option<(Dict<'a>, bool)> {
+    let mut node = page.clone();
+    let mut skipped_null = false;
+    for _ in 0..128 {
+        if node.contains_key(b"Resources") {
+            if node.get::<Null>(b"Resources").is_none() {
+                return Some((node, skipped_null));
+            }
+            skipped_null = true;
+        }
+        node = node.get::<Dict>(b"Parent")?;
+    }
+    None
 }
 
 /// Default viewing state of the original's optional content groups.
 #[derive(Default)]
-pub struct LayerDefaults(BTreeMap<ObjectIdentifier, bool>);
+pub struct LayerDefaults {
+    states: BTreeMap<ObjectIdentifier, bool>,
+    conflicting_views: BTreeSet<ObjectIdentifier>,
+}
 
 impl LayerDefaults {
     pub fn new(pdf: &hayro_syntax::Pdf) -> Self {
@@ -77,6 +120,7 @@ impl LayerDefaults {
                 }
             }
         }
+        let mut targets = BTreeSet::new();
         let events = config.get::<Array>(b"AS");
         for event in events.iter().flat_map(|a| a.filter_iter::<Dict>()) {
             if !event
@@ -88,26 +132,37 @@ impl LayerDefaults {
             {
                 continue;
             }
-            let selected = if event.contains_key(b"OCGs") {
-                groups(&event, b"OCGs")
-            } else {
-                states.keys().copied().collect()
+            // A usage application defaults to an empty group list (PDF 1.7, table 103).
+            targets.extend(groups(&event, b"OCGs"));
+        }
+        let mut conflicting_views = BTreeSet::new();
+        for (&id, state) in &mut states {
+            let view = xref
+                .get::<Dict>(id)
+                .and_then(|g| g.get::<Dict>(b"Usage"))
+                .and_then(|d| d.get::<Dict>(b"View"))
+                .and_then(|d| d.get::<Name>(b"ViewState"));
+            let on = match view.as_ref().map(|v| v.as_str()) {
+                Some("ON") => true,
+                Some("OFF") => false,
+                _ => continue,
             };
-            for id in selected {
-                let view = xref
-                    .get::<Dict>(id)
-                    .and_then(|g| g.get::<Dict>(b"Usage"))
-                    .and_then(|d| d.get::<Dict>(b"View"))
-                    .and_then(|d| d.get::<Name>(b"ViewState"));
-                if let (Some(v), Some(state)) = (view, states.get_mut(&id)) {
-                    *state = v.as_str() != "OFF";
-                }
+            if targets.contains(&id) {
+                *state = on;
+            } else if *state != on {
+                conflicting_views.insert(id);
             }
         }
-        Self(states)
+        Self {
+            states,
+            conflicting_views,
+        }
+    }
+    pub fn conflicting_view(&self, id: ObjectIdentifier) -> bool {
+        self.conflicting_views.contains(&id)
     }
     pub fn groups(&self) -> impl Iterator<Item = (ObjectIdentifier, bool)> + '_ {
-        self.0.iter().map(|(&id, &on)| (id, on))
+        self.states.iter().map(|(&id, &on)| (id, on))
     }
     // Evaluate the PDF array directly. Limit both nesting and work because
     // indirect subexpressions can be referenced more than once.
@@ -131,7 +186,7 @@ impl LayerDefaults {
             match item {
                 MaybeRef::Ref(r) => {
                     let id = ObjectIdentifier::from(r);
-                    if let Some(&on) = self.0.get(&id) {
+                    if let Some(&on) = self.states.get(&id) {
                         return Some(on);
                     }
                     self.expression(&xref.get::<Array>(id)?, xref, depth, remaining)
@@ -157,7 +212,7 @@ impl LayerDefaults {
         let enabled = |group: &Dict| {
             group
                 .obj_id()
-                .and_then(|id| self.0.get(&id))
+                .and_then(|id| self.states.get(&id))
                 .copied()
                 .unwrap_or(true)
         };
@@ -260,11 +315,12 @@ fn placement(annot: &Dict<'_>) -> Option<Option<Placement>> {
     let form = stream.dict();
     let [x, y, r, t] = numbers(annot, b"Rect")?;
     let [l, b, h, v] = numbers(form, b"BBox")?;
-    let [a, m, c, d, e, f] = if form.contains_key(b"Matrix") {
-        numbers(form, b"Matrix")?
-    } else {
-        [1., 0., 0., 1., 0., 0.]
-    };
+    let [a, m, c, d, e, f] =
+        if form.contains_key(b"Matrix") && form.get::<Null>(b"Matrix").is_none() {
+            numbers(form, b"Matrix")?
+        } else {
+            [1., 0., 0., 1., 0., 0.]
+        };
     // Transform all four corners: a rotated or sheared BBox is not axis aligned.
     let (mut left, mut bottom, mut right, mut top) = (
         f64::INFINITY,

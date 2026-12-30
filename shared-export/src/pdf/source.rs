@@ -3,12 +3,15 @@ use super::decode::combine;
 use super::*;
 use hayro_syntax::{
     Filter, Pdf,
-    object::{Array, Dict as Src, MaybeRef, Name as Key, Object, ObjectIdentifier as Id, Stream},
+    object::{
+        Array, Dict as Src, MaybeRef, Name as Key, Null as SrcNull, Object, ObjectIdentifier as Id,
+        Stream,
+    },
     page::Page,
     xref::XRef,
 };
 use pdf_writer::{Null, Obj, Str};
-use shared_core::appearance::LayerDefaults;
+use shared_core::appearance::{LayerDefaults, page_resources};
 
 pub struct Form {
     pub id: Ref,
@@ -101,6 +104,26 @@ impl<W: Write> Copier<'_, W> {
             {
                 continue;
             }
+            // The exported catalog already carries the effective viewing state.
+            if depth == 0
+                && k.as_str() == "Usage"
+                && src
+                    .obj_id()
+                    .is_some_and(|id| self.layers.conflicting_view(id))
+                && let Some(usage) = src.get::<Src>(b"Usage")
+            {
+                let mut out = dst.insert(Name(b"Usage")).dict();
+                for (key, value) in usage.entries() {
+                    if key.as_str() != "View" {
+                        self.copy(value, out.insert(Name(key.as_ref())), depth + 2)?;
+                    }
+                }
+                continue;
+            }
+            // An inherited appearance receives its replacement Resources below.
+            if stream && k.as_str() == "Resources" && src.get::<SrcNull>(b"Resources").is_some() {
+                continue;
+            }
             self.copy(v, dst.insert(Name(k.as_ref())), depth + 1)?
         }
         Ok(())
@@ -175,28 +198,19 @@ impl<W: Write> Copier<'_, W> {
             combine(&streams)?.into()
         };
         let saved = self.layers.saved_appearances(page);
-        let mut node = raw.clone();
-        let mut resources = None;
-        for _ in 0..128 {
-            if let Some(v) = node.get_raw::<Object>(b"Resources") {
-                let r = match v {
-                    MaybeRef::Ref(id) => self.reference(id.into()),
-                    _ => {
-                        let r = self.out.alloc();
-                        let mut c = Chunk::new();
-                        self.copy(v, c.indirect(r), 0)?;
-                        self.out.put(c)?;
-                        r
-                    }
-                };
-                resources = Some(r);
-                break;
+        let resources =
+            page_resources(raw).and_then(|(node, _)| node.get_raw::<Object>(b"Resources"));
+        let resources = match resources {
+            Some(MaybeRef::Ref(id)) => Some(self.reference(id.into())),
+            Some(value) => {
+                let r = self.out.alloc();
+                let mut c = Chunk::new();
+                self.copy(value, c.indirect(r), 0)?;
+                self.out.put(c)?;
+                Some(r)
             }
-            let Some(parent) = node.get::<Src>(b"Parent") else {
-                break;
-            };
-            node = parent;
-        }
+            None => None,
+        };
         let mut id = self.out.alloc();
         let mut c = Chunk::new();
         {
@@ -233,7 +247,8 @@ impl<W: Write> Copier<'_, W> {
                     .get::<Stream>(paint.id)
                     .ok_or(RenderError::InvalidOriginal)?;
                 let r = if let Some(res) = resources
-                    && !stream.dict().contains_key(b"Resources")
+                    && (!stream.dict().contains_key(b"Resources")
+                        || stream.dict().get::<SrcNull>(b"Resources").is_some())
                 {
                     let r = self.out.alloc();
                     let mut c = Chunk::new();
@@ -413,7 +428,10 @@ fn link(a: &Src, ids: &HashMap<Id, u32>, xref: &XRef, base: Option<&url::Url>) -
         .collect::<Vec<_>>()
         .try_into()
         .ok()?;
-    let mut dest = if let Some(d) = a.get::<Object>(b"Dest") {
+    let mut dest = if let Some(d) = a
+        .get::<Object>(b"Dest")
+        .filter(|v| !matches!(v, Object::Null(_)))
+    {
         d
     } else {
         let action = a.get::<Src>(b"A")?;

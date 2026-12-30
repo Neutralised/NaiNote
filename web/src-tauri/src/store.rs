@@ -91,10 +91,17 @@ impl Store {
         let data = &body[end + 1..];
         let key = Self::pdf_hash(data)?;
         let session = Session::create(seed, now, Some(key.clone()))?;
-        self.publish(&key, data, false)?;
+        self.create(session, Some((&key, data)))
+    }
+    fn create(&mut self, session: Session, pdf: Option<(&str, &[u8])>) -> Result<String> {
+        // Resolve the destination under the store lock before replacing the active writer.
+        let directory = session.add_to(&Self::directory(&self.db)?, false)?;
+        if let Some((key, data)) = pdf {
+            self.publish(key, data, false)?;
+        }
         self.session = Some(session);
         self.pending = true;
-        self.finish(false)
+        self.finish(false, Some(directory))
     }
     fn layout_dir(&self) -> Result<PathBuf> {
         let id = &self.session.as_ref().ok_or("no note")?.entry().id;
@@ -287,7 +294,7 @@ impl Store {
         let mut ids = Vec::new();
         if !cached.is_empty() {
             for item in note_client::directory_items(&data)? {
-                if cached.contains(&item.id) {
+                if !item.folder && cached.contains(&item.id) {
                     ids.push(item.id);
                 }
             }
@@ -379,7 +386,7 @@ impl Store {
         let tx = self.db.transaction()?;
         if !note_client::directory_items(&Self::directory(&tx)?)?
             .iter()
-            .any(|item| item.id == id)
+            .any(|item| !item.folder && item.id == id)
         {
             return Err("目录条目已移除".into());
         }
@@ -392,7 +399,7 @@ impl Store {
         self.ensure_saved()?;
         let mut titles = note_client::directory_items(&Self::directory(&local.db)?)?
             .into_iter()
-            .filter(|item| !item.trashed)
+            .filter(|item| !item.folder && !item.trashed)
             .map(|item| (item.id, item.title))
             .collect::<std::collections::HashMap<_, _>>();
         for (copied, id) in ids.iter().enumerate() {
@@ -445,19 +452,27 @@ impl Store {
             }
         }
         let tx = self.db.transaction()?;
-        Self::insert_directory(&tx, &note, asset_size)?;
+        Self::insert_directory(&tx, &note, asset_size, None)?;
         Self::insert_body(&tx, note.entry(), note.bytes(), true)?;
         tx.commit()?;
         Ok(())
     }
-    fn insert_directory(tx: &Connection, session: &Session, asset_size: Option<u64>) -> Result<()> {
+    fn insert_directory(
+        tx: &Connection,
+        session: &Session,
+        asset_size: Option<u64>,
+        prepared: Option<Vec<u8>>,
+    ) -> Result<()> {
         if let (Some(key), Some(size)) = (&session.entry().asset, asset_size) {
             tx.execute(
                 "INSERT OR REPLACE INTO assets VALUES(?1,?2)",
                 params![key, size],
             )?;
         }
-        let data = session.add_to(&Self::directory(tx)?)?;
+        let data = match prepared {
+            Some(data) => data,
+            None => session.add_to(&Self::directory(tx)?, true)?,
+        };
         tx.execute("INSERT OR REPLACE INTO workspace VALUES(1,?1,1)", [data])?;
         Ok(())
     }
@@ -492,10 +507,7 @@ impl Store {
                 tx.commit()?;
                 return Ok("null".into());
             }
-            "create" => {
-                self.session = Some(Session::create(arg, now, None)?);
-                self.pending = true;
-            }
+            "create" => return self.create(Session::create(arg, now, None)?, None),
             "close" => {
                 self.session = None;
                 self.log_bytes = 0;
@@ -541,11 +553,11 @@ impl Store {
             "retry" => (),
             _ => return Err("unknown operation".into()),
         }
-        self.finish(op == "edit")
+        self.finish(op == "edit", None)
     }
-    fn finish(&mut self, edit: bool) -> Result<String> {
+    fn finish(&mut self, edit: bool, prepared: Option<Vec<u8>>) -> Result<String> {
         if self.pending {
-            self.save().map_err(|e| format!("SAVE: {e}"))?;
+            self.save(prepared).map_err(|e| format!("SAVE: {e}"))?;
             self.pending = false;
             // The edit is already durably saved; skip failed background compaction.
             let _ = self.maybe_compact();
@@ -557,7 +569,7 @@ impl Store {
             session.view()
         }
     }
-    fn save(&mut self) -> Result<()> {
+    fn save(&mut self, prepared: Option<Vec<u8>>) -> Result<()> {
         let session = self.session.as_ref().ok_or("open a note")?;
         let entry = session.entry();
         let bytes = session.bytes();
@@ -568,7 +580,7 @@ impl Store {
                 .as_ref()
                 .map(|key| self.root.join(key).metadata().map(|m| m.len()))
                 .transpose()?;
-            Self::insert_directory(&tx, session, size)?;
+            Self::insert_directory(&tx, session, size, prepared)?;
         }
         Self::insert_body(&tx, entry, bytes, true)?;
         tx.commit()?;
@@ -780,6 +792,81 @@ mod tests {
         let result: Value = serde_json::from_str(&store.execute("open", id, 8.).unwrap()).unwrap();
         assert_eq!(result["pages"].as_array().unwrap().len(), 2);
         assert_eq!(result["undo"], false);
+    }
+
+    #[test]
+    fn retry_creation_at_root_keeps_the_body_and_latest_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = Store::open(root.path().into()).unwrap();
+        host.execute("directory", r#"{"type":"folder","title":"课程"}"#, 1.)
+            .unwrap();
+        let list: Value = serde_json::from_str(&host.execute("list", "", 2.).unwrap()).unwrap();
+        let folder = &list[1][0]["id"];
+        let seed = json!({"title":"数学", "pages":[], "parent":folder, "blankPages":3});
+        host.db.execute_batch("CREATE TEMP TRIGGER fail BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT,'full'); END;").unwrap();
+        assert!(
+            host.execute("create", &seed.to_string(), 3.)
+                .unwrap_err()
+                .to_string()
+                .contains("SAVE:")
+        );
+        let id = host.session.as_ref().unwrap().entry().id.clone();
+        let trash = json!({"type":"trash", "id":folder, "trashed":true});
+        let data =
+            note_client::change_directory(&Store::directory(&host.db).unwrap(), &trash.to_string())
+                .unwrap();
+        host.db
+            .execute("UPDATE workspace SET data=?1", [data])
+            .unwrap();
+        host.db.execute_batch("DROP TRIGGER fail").unwrap();
+        let view: Value = serde_json::from_str(&host.execute("retry", "", 4.).unwrap()).unwrap();
+        assert_eq!(view["entry"]["id"], id);
+        drop(host);
+        let mut host = Store::open(root.path().into()).unwrap();
+        let reopened: Value =
+            serde_json::from_str(&host.execute("open", &id, 6.).unwrap()).unwrap();
+        assert_eq!(reopened["pages"].as_array().unwrap().len(), 3);
+        let entries = note_client::directory_items(&Store::directory(&host.db).unwrap()).unwrap();
+        assert!(entries.iter().any(|e| e.id == id && e.parent.is_none()));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.id == folder.as_str().unwrap() && e.trashed)
+        );
+    }
+
+    #[test]
+    fn folder_moves_preserve_the_cached_body_after_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let mut host = Store::open(root.path().into()).unwrap();
+        host.execute("directory", r#"{"type":"folder","title":"课程"}"#, 1.)
+            .unwrap();
+        let list: Value = serde_json::from_str(&host.execute("list", "", 2.).unwrap()).unwrap();
+        let folder = &list[1][0]["id"];
+        let seed = json!({"title":"数学", "pages":[], "parent":folder});
+        let first: Value =
+            serde_json::from_str(&host.execute("create", &seed.to_string(), 3.).unwrap()).unwrap();
+        let list: Value = serde_json::from_str(&host.execute("list", "", 4.).unwrap()).unwrap();
+        assert_eq!(list[1][1]["parent"], *folder);
+        let id = first["entry"]["id"].as_str().unwrap();
+        let action = json!({"type":"move", "id":id, "parent":null});
+        host.execute("directory", &action.to_string(), 5.).unwrap();
+        drop(host);
+        let mut host = Store::open(root.path().into()).unwrap();
+        let list: Value = serde_json::from_str(&host.execute("list", "", 6.).unwrap()).unwrap();
+        assert_eq!(list[0].as_array().unwrap().len(), 1);
+        assert!(
+            list[1]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["id"] == id && e["parent"].is_null())
+        );
+        let trash = json!({"type":"trash", "id":folder, "trashed":true});
+        host.execute("directory", &trash.to_string(), 7.).unwrap();
+        assert!(host.execute("create", &seed.to_string(), 8.).is_err());
+        let opened: Value = serde_json::from_str(&host.execute("open", id, 9.).unwrap()).unwrap();
+        assert_eq!(opened["entry"], first["entry"]);
     }
 
     #[test]

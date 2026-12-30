@@ -51,6 +51,7 @@ struct Source {
 }
 #[derive(Deserialize)]
 struct Seed {
+    parent: Option<String>,
     title: String,
     pages: Vec<Source>,
     #[serde(rename = "blankPages", default)]
@@ -250,7 +251,8 @@ pub struct Session {
     doc: NoteDoc,
     entry: Entry,
     pending: Vec<u8>,
-    pub(crate) title: String,
+    title: String,
+    parent: Option<String>,
     // Pages whose ink must be sent again on restore. Only soft deletes have a count.
     hidden: HashMap<Uuid, Option<usize>>,
     change: Option<Change>,
@@ -260,6 +262,7 @@ pub struct Session {
 impl Session {
     pub fn create(seed: &str, now: f64, asset: Option<String>) -> Result<Self> {
         let Seed {
+            parent,
             title,
             pages,
             blank_pages,
@@ -298,17 +301,17 @@ impl Session {
             }
             doc
         };
-        Self::initial(doc, title, now)
+        Self::initial(doc, title, parent, now)
     }
     pub fn download(id: &str, data: &[u8], now: f64) -> Result<Self> {
         let doc = NoteDoc::from_snapshot(data)?;
         if doc.id() != parse_id(id)? {
             return Err("wrong note".into());
         }
-        Self::initial(doc, String::new(), now)
+        Self::initial(doc, String::new(), None, now)
     }
     pub fn duplicate(&self, title: &str, now: f64) -> Result<Self> {
-        Self::initial(self.doc.duplicate()?, title.into(), now)
+        Self::initial(self.doc.duplicate()?, title.into(), None, now)
     }
     pub fn updates(&self, version: &str) -> Result<Vec<u8>> {
         let base = shared_core::WireVersion::from_json_str(version)?.to_vv();
@@ -343,7 +346,7 @@ impl Session {
         self.entry = entry;
         Ok(true)
     }
-    fn initial(mut doc: NoteDoc, title: String, now: f64) -> Result<Self> {
+    fn initial(mut doc: NoteDoc, title: String, parent: Option<String>, now: f64) -> Result<Self> {
         let layout = doc.page_layout()?;
         let mut asset: Option<String> = None;
         for page in &layout.pages {
@@ -371,6 +374,7 @@ impl Session {
             doc,
             entry,
             pending,
+            parent,
             title,
             hidden: HashMap::new(),
             change: None,
@@ -395,6 +399,7 @@ impl Session {
             doc,
             entry,
             pending: vec![],
+            parent: None,
             title: String::new(),
             hidden,
             change: None,
@@ -589,9 +594,9 @@ impl Session {
             .advance(now, self.doc.writer_state(), &self.doc.version());
         Ok(true)
     }
-    pub fn add_to(&self, data: &[u8]) -> Result<Vec<u8>> {
-        let add = serde_json::json!({"type":"add","id":self.entry.id,"title":self.title});
-        Ok(change_directory(data, &add.to_string())?)
+    pub fn add_to(&self, data: &[u8], retry: bool) -> Result<Vec<u8>> {
+        let add = serde_json::json!({"type":"add","id":self.entry.id,"title":self.title,"parent":self.parent});
+        directory::update(data, &add.to_string(), retry)
     }
     pub fn asset_keys(&self) -> Vec<String> {
         self.doc
@@ -731,6 +736,13 @@ mod browser {
     }
     #[wasm_bindgen]
     impl Session {
+        pub fn add_to_directory(
+            &self,
+            data: &[u8],
+            retry: bool,
+        ) -> std::result::Result<Vec<u8>, String> {
+            self.add_to(data, retry).map_err(|e| e.to_string())
+        }
         pub fn from_cloud(
             id: &str,
             snapshot: &[u8],

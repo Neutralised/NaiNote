@@ -23,7 +23,7 @@ async function show() {
   dialog.value?.showModal()
   emit('visible', true)
   try {
-    notes.value = (await props.client.localNotes()).filter((n) => !n.trashed)
+    notes.value = (await props.client.localNotes()).filter((n) => !n.folder && !n.trashed)
   } catch (e) {
     error.value = String(e)
   } finally {

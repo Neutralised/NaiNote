@@ -49,6 +49,7 @@ class LibraryModel(
     internal var editor by mutableStateOf<OpenNote?>(null)
         private set
     var tools by mutableStateOf(InkTools())
+    var folderId by mutableStateOf<String?>(null)
     var entries by mutableStateOf(emptyList<LibraryEntry>())
         private set
     var busy by mutableStateOf(false)
@@ -146,6 +147,10 @@ class LibraryModel(
         }
     }
 
+    internal fun syncDirectory() {
+        if (replicas != null) requests.trySend(Unit)
+    }
+
     fun sync() {
         if (replicas == null) return
         checkAll = true
@@ -161,7 +166,7 @@ class LibraryModel(
     fun chooseLocal() {
         operation {
             val notes = openLocal().use { it.list() }
-            selection = CopySelection(notes.filterNot { it.trashed })
+            selection = CopySelection(notes.filterNot { it.folder || it.trashed })
         }
     }
 
@@ -275,24 +280,46 @@ class LibraryModel(
     }
 
     fun refresh() { change { null } }
-    fun create(name: String, pages: Int) { change { library.create(name, pages) } }
-
-    fun createMarkdown(name: String) { change(markdown = true) { library.createMarkdown(name) } }
-    fun importMarkdown(uri: Uri) { scope.launch {
-        initialRefresh?.join()
-        change(markdown = true) { library.importMarkdown(uri) }
-    } }
-
-    fun importPdf(uri: Uri) {
-        if (!scope.isActive) return
-        scope.launch {
-            initialRefresh?.join()
-            change { library.importPdf(uri) }
+    private fun directoryChange(block: suspend () -> Unit) {
+        change {
+            block()
+            syncDirectory()
+            null
         }
     }
 
-    fun rename(id: String, name: String) { change { library.rename(id, name); sync(); null } }
-    fun trash(entry: LibraryEntry) { change { library.trash(entry.docId, !entry.trashed); sync(); null } }
+    private fun destination(parent: String?): String? {
+        require(parent == null || entries.any { it.docId == parent && it.folder && !it.trashed }) {
+            "目标文件夹不可用，请重新选择"
+        }
+        return parent
+    }
+
+    fun createFolder(name: String, parent: String? = folderId) = directoryChange {
+        library.createFolder(destination(parent), name)
+    }
+    fun move(id: String, parent: String?) = directoryChange { library.move(id, destination(parent)) }
+    fun rename(id: String, name: String) = directoryChange { library.rename(id, name) }
+    fun trash(entry: LibraryEntry) = directoryChange { library.trash(entry.docId, !entry.trashed) }
+
+    fun create(name: String, pages: Int, parent: String? = folderId) {
+        change { library.create(name, pages, destination(parent)) }
+    }
+    fun createMarkdown(name: String, parent: String? = folderId) {
+        change(markdown = true) { library.createMarkdown(name, destination(parent)) }
+    }
+    fun importMarkdown(uri: Uri, parent: String? = folderId) { scope.launch {
+        initialRefresh?.join()
+        change(markdown = true) { library.importMarkdown(uri, destination(parent)) }
+    } }
+
+    fun importPdf(uri: Uri, parent: String? = folderId) {
+        if (!scope.isActive) return
+        scope.launch {
+            initialRefresh?.join()
+            change { library.importPdf(uri, destination(parent)) }
+        }
+    }
 
     fun open(entry: LibraryEntry) {
         operation {

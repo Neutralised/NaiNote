@@ -97,7 +97,7 @@ test('local originals, offline edits and pending records stay with their owner',
   await expect(page.locator('.pager')).toContainText('1 / 2')
   await signIn(page, 'a@example.org')
   await expect(menu(page)).toContainText('已登录')
-  await expect(page.locator('nav button')).toHaveCount(0)
+  await expect(page.locator('nav .entry')).toHaveCount(0)
   auth.offline = true
   await page.reload()
   await expect(menu(page)).toContainText('离线')
@@ -112,7 +112,7 @@ test('local originals, offline edits and pending records stay with their owner',
   await page.getByRole('button', { name: '取消', exact: true }).click()
   await signIn(page, 'b@example.org')
   await expect(menu(page)).toContainText('b@example.org')
-  await expect(page.locator('nav button')).toHaveCount(0)
+  await expect(page.locator('nav .entry')).toHaveCount(0)
   await expect(menu(page)).toBeEnabled()
   expect(await records(page, `nainote:user:${auth.user}`)).toEqual({
     pending: 0,
@@ -125,11 +125,11 @@ test('local originals, offline edits and pending records stay with their owner',
   await blank(page, 'B 的笔记')
   await menu(page).click()
   await page.getByText('退出登录').click()
-  await page.locator('nav button').click()
+  await page.locator('nav .entry').click()
   await expect(page.locator('.pager')).toContainText('1 / 2')
   await signIn(page, 'a@example.org', false)
   await expect(page.locator('nav')).toContainText('A 的离线编辑')
-  await expect(page.locator('nav button')).toHaveCount(1)
+  await expect(page.locator('nav .entry')).toHaveCount(1)
   const metadata = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))
   expect(metadata).not.toMatch(/only-in-memory|example password/)
 })
@@ -156,7 +156,7 @@ test('a different cookie owner or expired session stops renewal without closing 
   await page.getByPlaceholder('未命名笔记').fill('重新登录前的编辑')
   await page.getByRole('button', { name: '保存', exact: true }).click()
   await expect(page.locator('nav')).toContainText('重新登录前的编辑')
-  await expect(other.locator('nav button')).toHaveCount(0)
+  await expect(other.locator('nav .entry')).toHaveCount(0)
   await page.reload()
   await expect(menu(page)).toContainText('账号已变化')
   await expect(page.locator('nav')).toContainText('重新登录前的编辑')
@@ -206,7 +206,7 @@ test('registration and sign-in accept the same Unicode email as the server', asy
   await expect(menu(page)).toContainText('本地工作区')
   await signIn(page, email, false)
   await expect(menu(page)).toContainText('已登录')
-  await expect(page.locator('nav button')).toContainText('原账号笔记')
+  await expect(page.locator('nav .entry')).toContainText('原账号笔记')
 })
 
 test('an expired sign-in or registration grant leaves the selected workspace intact', async ({
@@ -236,13 +236,13 @@ test('an expired sign-in or registration grant leaves the selected workspace int
     for (const tab of [page, other]) {
       await expect(menu(tab)).toContainText('a@example.org')
       await expect(menu(tab)).toContainText('账号已变化，请重新登录')
-      await expect(tab.locator('nav button')).toContainText('A 的本地笔记')
+      await expect(tab.locator('nav .entry')).toContainText('A 的本地笔记')
     }
   }
   auth.offline = true
   await page.reload()
   await expect(menu(page)).toContainText('离线')
-  await expect(page.locator('nav button')).toContainText('A 的本地笔记')
+  await expect(page.locator('nav .entry')).toContainText('A 的本地笔记')
   await menu(page).click()
   await expect(page.getByRole('button', { name: 'b@example.org' })).toHaveCount(0)
 })
@@ -283,7 +283,7 @@ test('only temporary renewal failures retry on reconnect', async ({ page, contex
     await expect(menu(page)).toContainText('无法续期，请重新登录')
     const before = auth.refreshed
     await reconnect()
-    await expect(page.locator('nav button')).toHaveText([/保留本地修改/])
+    await expect(page.locator('nav .entry')).toHaveText([/保留本地修改/])
     await expect(menu(page)).toContainText('无法续期，请重新登录')
     expect(auth.refreshed).toBe(before)
   }
@@ -304,7 +304,7 @@ test('opening a cached account offline releases the previous tab writer and keep
   await signIn(page, 'b@example.org')
   await expect(menu(page)).toContainText('b@example.org')
   await blank(page, '本机缓存 B')
-  await other.locator('nav button').click()
+  await other.locator('nav .entry').click()
   await expect(other.getByText('已保存到本机')).toBeVisible()
   auth.offline = true
   await page.getByText('＋ 篇首批注').click()
@@ -313,13 +313,13 @@ test('opening a cached account offline releases the previous tab writer and keep
   await page.getByRole('button', { name: 'a@example.org', exact: true }).click()
   await expect(menu(page)).toContainText('离线')
   await expect(page.locator('nav')).toContainText('本机缓存 A')
-  await page.locator('nav button').click()
+  await page.locator('nav .entry').click()
   await expect(page.getByText('在此页编辑')).toBeVisible()
   await menu(page).click()
   await page.getByRole('button', { name: 'b@example.org', exact: true }).click()
   await expect(page.locator('nav')).toContainText('本机缓存 B')
-  await expect(page.locator('nav button')).toHaveCount(1)
-  await page.locator('nav button').click()
+  await expect(page.locator('nav .entry')).toHaveCount(1)
+  await page.locator('nav .entry').click()
   await page.getByText('编辑 Markdown', { exact: true }).click()
   await expect(page.getByLabel('即时编辑正文')).toContainText('B 的离线原稿')
 })
@@ -344,5 +344,5 @@ test('a full preference store cannot strand the editor in the previous workspace
   await menu(page).click()
   await page.getByText('退出登录').click()
   await expect(menu(page)).toContainText('无法记住工作区')
-  await expect(page.locator('nav button')).toHaveText([/仍在本地/])
+  await expect(page.locator('nav .entry')).toHaveText([/仍在本地/])
 })

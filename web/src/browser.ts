@@ -159,7 +159,6 @@ export async function connect(account: Account, events: Events): Promise<Client>
     id = '',
     release: (() => void) | undefined,
     pending: File | undefined,
-    newTitle = '',
     unsaved = false,
     logBytes = 0
   function unlock() {
@@ -254,10 +253,11 @@ export async function connect(account: Account, events: Events): Promise<Client>
     }
     return JSON.parse(next.read()) as View
   }
-  function commit(): Promise<View>
+  function commit(edit?: false, prepared?: Uint8Array): Promise<View>
   function commit(edit: true): Promise<EditResult>
-  async function commit(edit = false): Promise<EditResult> {
+  async function commit(edit = false, prepared?: Uint8Array): Promise<EditResult> {
     if (!active || !release) throw Error('本页只读')
+    const session = active
     unsaved = true
     try {
       const view: EditResult = JSON.parse(edit ? active.read_edit() : active.read()),
@@ -272,15 +272,12 @@ export async function connect(account: Account, events: Events): Promise<Client>
         const tx = db.transaction(stores, 'readwrite', {
           durability: 'strict',
         })
-        let data: Uint8Array | undefined
-        if (entry.position === 0) {
+        let data = prepared
+        if (entry.position === 0 && !data) {
           const row = await tx.objectStore('workspace').get('local')
           if (!row?.data.length && (await tx.objectStore('notes').count()))
             throw Error('工作区快照缺失')
-          data = change_directory(
-            row?.data ?? new Uint8Array(),
-            JSON.stringify({ type: 'add', id, title: newTitle }),
-          )
+          data = session.add_to_directory(row?.data ?? new Uint8Array(), true)
         }
         const initialized =
           entry.position > 0 && (await tx.objectStore('notes').get(id))?.initialized
@@ -294,7 +291,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
         if (data) operations.push(tx.objectStore('workspace').put({ data, pending: true }, 'local'))
         await Promise.all(operations)
       }
-      if (entry.position === 0)
+      if (entry.position === 0 && !prepared)
         await navigator.locks.request(name + ':workspace', { signal }, write)
       else await write()
       logBytes = entry.position === 0 ? 0 : logBytes + bytes.length
@@ -361,7 +358,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
           JSON.stringify({ type: 'add', id: entry.id, title }),
         )
         await workspace.put({ data, pending: true }, 'local')
-      } else if (!row || !items(row.data).some((item) => item.id === entry.id))
+      } else if (!row || !items(row.data).some((item) => !item.folder && item.id === entry.id))
         throw Error('目录条目已移除')
       await Promise.all([
         notes.add({ ...entry, pending: copied, initialized: !copied }, entry.id),
@@ -413,6 +410,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
           await tx.done
           const cached = new Set(notes.map((n) => n.id))
           const ids = items(row.data)
+            .filter((item) => !item.folder)
             .map((item) => item.id)
             .filter((id) => cached.has(id))
           return { row, ids }
@@ -553,7 +551,9 @@ export async function connect(account: Account, events: Events): Promise<Client>
   }
   async function copyLocal(ids: string[]) {
     return withLocal(async (local) => {
-      const notes = new Map((await list(local)).filter((n) => !n.trashed).map((n) => [n.id, n]))
+      const notes = new Map(
+        (await list(local)).filter((n) => !n.folder && !n.trashed).map((n) => [n.id, n]),
+      )
       let copied = 0
       try {
         for (const id of ids) {
@@ -611,26 +611,38 @@ export async function connect(account: Account, events: Events): Promise<Client>
     copyLocal,
     async change(action) {
       await navigator.locks.request(name + ':workspace', { signal }, async () => {
-        const tx = db.transaction('workspace', 'readwrite', { durability: 'strict' })
-        const row = await tx.store.get('local')
-        if (!row?.data.length) throw Error('工作区快照缺失')
-        const data = change_directory(row.data, JSON.stringify(action))
-        await Promise.all([tx.store.put({ data, pending: true }, 'local'), tx.done])
+        const tx = db.transaction(['workspace', 'notes'], 'readwrite', { durability: 'strict' })
+        const workspace = tx.objectStore('workspace')
+        const row = await workspace.get('local')
+        if (!row?.data.length && (await tx.objectStore('notes').count())) throw Error('工作区快照缺失')
+        const data = change_directory(row?.data ?? new Uint8Array(), JSON.stringify(action))
+        await Promise.all([workspace.put({ data, pending: true }, 'local'), tx.done])
       })
       channel.postMessage({ type: 'changed', id: 'workspace' })
-      events.sync()
+      events.syncDirectory()
     },
     async create(seed, file) {
       const asset = file && (await hash(await file.arrayBuffer()))
       signal.throwIfAborted()
       const next = Session.new_note(JSON.stringify(seed), Date.now(), asset)
-      close()
-      active = next
-      id = JSON.parse(next.read()).entry.id
-      await lock(id)
-      pending = file
-      newTitle = seed.title
-      return commit()
+      let adopted = false
+      try {
+        // A remote deletion during file inspection must not leave a permanently pending save.
+        return await navigator.locks.request(name + ':workspace', { signal }, async () => {
+          const row = await db.get('workspace', 'local')
+          if (!row?.data.length && (await db.count('notes'))) throw Error('工作区快照缺失')
+          const data = next.add_to_directory(row?.data ?? new Uint8Array(), false)
+          close()
+          active = next
+          adopted = true
+          id = JSON.parse(next.read()).entry.id
+          await lock(id)
+          pending = file
+          return commit(false, data)
+        })
+      } finally {
+        if (!adopted) next.free()
+      }
     },
     async open(key) {
       if (key === id && active && release) return JSON.parse(active.read())

@@ -16,12 +16,32 @@ struct Header {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum Change {
-    Add { id: String, title: String },
-    Rename { id: String, title: String },
-    Trash { id: String, trashed: bool },
+    Add {
+        id: String,
+        title: String,
+        parent: Option<String>,
+    },
+    Folder {
+        title: String,
+        parent: Option<String>,
+    },
+    Move {
+        id: String,
+        parent: Option<String>,
+    },
+    Rename {
+        id: String,
+        title: String,
+    },
+    Trash {
+        id: String,
+        trashed: bool,
+    },
 }
 #[derive(Serialize)]
 pub struct Item {
+    pub parent: Option<String>,
+    pub folder: bool,
     pub id: String,
     pub title: String,
     pub trashed: bool,
@@ -59,22 +79,34 @@ pub fn directory_items(data: &[u8]) -> std::result::Result<Vec<Item>, String> {
         .entries()
         .iter()
         .map(|n| Item {
-            id: n.doc_id.to_string(),
+            id: n.id.to_string(),
+            parent: n.parent_id.map(|id| id.to_string()),
+            folder: n.kind == shared_core::WorkspaceEntryKind::Folder,
             title: n.name.clone(),
-            trashed: n.trashed,
+            trashed: n.in_trash,
         })
         .collect::<Vec<_>>();
     Ok(items)
 }
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn change_directory(data: &[u8], change: &str) -> std::result::Result<Vec<u8>, String> {
-    update(data, change).map_err(|e| e.to_string())
+    update(data, change, false).map_err(|e| e.to_string())
 }
-fn update(data: &[u8], change: &str) -> Result<Vec<u8>> {
+pub(super) fn update(data: &[u8], change: &str, retry: bool) -> Result<Vec<u8>> {
     let (mut doc, cloud) = load(data)?;
     match serde_json::from_str(change)? {
-        Change::Add { id, title } => {
-            doc.add_note(parse_id(&id)?, &title)?;
+        Change::Add { id, title, parent } => {
+            // Only rescue a creation that already owns the writer. A fresh creation
+            // must validate its original destination before replacing that writer.
+            let parent = parent.as_deref().map(parse_id).transpose()?;
+            let parent = parent.filter(|id| !retry || doc.entry(*id).is_some_and(|e| !e.in_trash));
+            doc.add_note(parse_id(&id)?, &title, parent)?;
+        }
+        Change::Folder { title, parent } => {
+            doc.create_folder(parent.as_deref().map(parse_id).transpose()?, &title)?;
+        }
+        Change::Move { id, parent } => {
+            doc.move_entry(parse_id(&id)?, parent.as_deref().map(parse_id).transpose()?)?;
         }
         Change::Rename { id, title } => doc.rename(parse_id(&id)?, &title)?,
         Change::Trash { id, trashed } => doc.set_trashed(parse_id(&id)?, trashed)?,
@@ -152,6 +184,22 @@ mod tests {
     use shared_core::{NoteDoc, Uuid, WorkspaceReplica};
 
     #[test]
+    fn only_a_retry_can_rescue_a_note_with_a_missing_parent() -> Result<()> {
+        let mut doc = WorkspaceDoc::new()?;
+        let folder = doc.create_folder(None, "课程")?;
+        let seed = serde_json::json!({"parent":folder,"title":"复习","pages":[]});
+        let note = crate::Session::create(&seed.to_string(), 1., None)?;
+        let live = save(&doc, false)?;
+        let saved = directory_items(&note.add_to(&live, true)?)?;
+        assert_eq!(saved[1].parent, Some(folder.to_string()));
+        assert!(note.add_to(&[], false).is_err());
+        let rescued = directory_items(&note.add_to(&[], true)?)?;
+        assert_eq!(rescued[0].id, note.entry().id);
+        assert_eq!(rescued[0].parent, None);
+        Ok(())
+    }
+
+    #[test]
     fn cloud_checkpoint_can_be_reopened_without_a_local_writer() -> Result<()> {
         let mut server = WorkspaceReplica::new_cloud()?;
         let folder = server.create_folder(None, "课程")?;
@@ -160,7 +208,10 @@ mod tests {
         let cached = merge_directory(&[], &server.snapshot()?)?;
         let version = directory_version(&cached)?;
         assert!(directory_updates(&cached, &version)?.is_empty());
-        assert_eq!(directory_items(&cached)?[0].title, "代数");
+        let items = directory_items(&cached)?;
+        assert!(items[0].folder);
+        assert_eq!(items[1].title, "代数");
+        assert_eq!(items[1].parent, Some(items[0].id.clone()));
         let changed = change_directory(
             &cached,
             &serde_json::json!({"type":"rename","id":id,"title":"线性代数"}).to_string(),

@@ -29,14 +29,14 @@
 | 类型 | 职责 | 使用者 |
 | --- | --- | --- |
 | `WorkspaceReplica` | 恢复、合并工作区，检查目录树和永久删除标记的写入权限 | 客户端与服务端 |
-| `WorkspaceDoc` | 持有一份 `WorkspaceReplica`，核对本地写入者进度，向客户端提供平铺笔记列表 | 客户端目录会话 |
+| `WorkspaceDoc` | 持有一份 `WorkspaceReplica`，核对本地写入者进度，向客户端提供有序目录树投影 | 客户端目录会话 |
 | `NoteReplica` | 恢复、合并笔记，校验操作和文档结构，提取可见与隐藏的资源引用 | 客户端与服务端 |
 | `NoteDoc` | 持有一份 `NoteReplica`，把手势、输入、撤销和重做转为编辑操作 | 客户端编辑会话 |
 | `NoteView` | 提供指定版本的只读内容，供排版、绘制和导出使用 | 界面与导出器 |
 
 例如，笔迹的平移、旋转和缩放满足格式约束时，服务端可以保存它。暂时画不出该变换的客户端保留原始数据并提示升级。若缩放倍率为零，副本层就会拒绝这次更新。校验覆盖所有合法字段，具体规则见[合并时检查什么](./data_model.md#合并时检查什么)。
 
-`WorkspaceDoc` 保留完整目录树，平铺列表只显示笔记，按 `in_trash` 计入从上级文件夹继承的回收站状态。`NoteDoc` 组合 `NoteReplica`。副本层负责恢复、合并和资源引用，编辑会话额外负责撤销、手势和客户端视图投影。[目录会话](../shared-core/src/workspace_doc.rs) · [编辑会话](../shared-core/src/document.rs) · [历史检查](../shared-core/src/history.rs) · [文档读取](../shared-core/src/schema.rs)
+`WorkspaceDoc` 直接使用 `WorkspaceReplica` 的有序目录树投影。三端按父节点浏览文件夹，按 `in_trash` 计入从上级文件夹继承的回收站状态。`NoteDoc` 组合 `NoteReplica`。副本层负责恢复、合并和资源引用，编辑会话额外负责撤销、手势和客户端视图投影。[目录会话](../shared-core/src/workspace_doc.rs) · [编辑会话](../shared-core/src/document.rs) · [历史检查](../shared-core/src/history.rs) · [文档读取](../shared-core/src/schema.rs)
 
 ## 从界面到云端
 

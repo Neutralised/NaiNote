@@ -19,7 +19,8 @@ class CopyLocalTest {
     @Test fun retryOnlyCopiesTheFailedAndRemainingSelections() {
         val local = storage.library()
         val middle = runBlocking {
-            local.create("甲")
+            val folder = local.createFolder(null, "课程")
+            local.create("甲", parent = folder)
             val middle = local.create("乙")
             local.create("丙")
             middle.docId
@@ -38,6 +39,7 @@ class CopyLocalTest {
             idle()
             ui.onNodeWithText("复制本地笔记").performClick()
             idle()
+            ui.onNodeWithText("课程").assertDoesNotExist()
             for (title in listOf("甲", "乙", "丙")) ui.onNodeWithText(title).performClick()
             // Another window trashes the second selection while the dialog is open.
             runBlocking { local.trash(middle, true) }

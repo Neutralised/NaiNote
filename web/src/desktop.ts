@@ -66,7 +66,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
     list: async () => catalog(...(await call<[Header[], DirectoryItem[]]>('list'))),
     async change(action) {
       await call('directory', JSON.stringify(action))
-      events.sync()
+      events.syncDirectory()
     },
     async open(id) {
       if (!account.profile) return call('open', id)

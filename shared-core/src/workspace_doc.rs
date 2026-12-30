@@ -1,20 +1,10 @@
-//! Client workspace session. Only the list projection is flat, never the replica.
-
+//! Client workspace session backed by the replica's ordered tree projection.
 use crate::{
-    Error, Result, Uuid, VersionVector, WorkspaceEntryKind, WorkspaceReplica, WorkspaceWriter,
+    Error, Result, Uuid, VersionVector, WorkspaceReplica, WorkspaceTreeEntry, WorkspaceWriter,
 };
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkspaceEntry {
-    pub doc_id: Uuid,
-    pub name: String,
-    /// Includes deletion inherited from a folder in the workspace tree.
-    pub trashed: bool,
-}
 
 pub struct WorkspaceDoc {
     replica: WorkspaceReplica,
-    entries: Vec<WorkspaceEntry>,
 }
 
 impl WorkspaceDoc {
@@ -32,7 +22,7 @@ impl WorkspaceDoc {
 
     /// Preserve account changes made before the first successful bootstrap.
     pub fn adopt_local(&mut self, local: &Self) -> Result<()> {
-        self.edit(|replica| replica.adopt_entries(local.replica.view()))
+        self.replica.adopt_entries(local.replica.view())
     }
 
     /// Only a cloud checkpoint taken before the first local edit has no peer.
@@ -61,11 +51,7 @@ impl WorkspaceDoc {
     }
 
     pub fn merge_remote(&mut self, update: &[u8]) -> Result<bool> {
-        let changed = self.replica.merge_remote(update)?;
-        if changed {
-            self.entries = flat_notes(&self.replica);
-        }
-        Ok(changed)
+        self.replica.merge_remote(update)
     }
 
     /// Resume only the exact writer checkpoint held under the local storage lock.
@@ -79,8 +65,7 @@ impl WorkspaceDoc {
     }
 
     fn from_replica(replica: WorkspaceReplica) -> Self {
-        let entries = flat_notes(&replica);
-        Self { replica, entries }
+        Self { replica }
     }
 
     pub fn snapshot(&self) -> Result<Vec<u8>> {
@@ -96,56 +81,60 @@ impl WorkspaceDoc {
         (writer.peer_id(), writer.next_counter())
     }
 
-    pub fn entries(&self) -> &[WorkspaceEntry] {
-        &self.entries
+    pub fn entries(&self) -> &[WorkspaceTreeEntry] {
+        &self.replica.view().entries
     }
 
-    pub fn entry(&self, id: Uuid) -> Option<&WorkspaceEntry> {
-        self.entries.iter().find(|entry| entry.doc_id == id)
+    pub fn entry(&self, id: Uuid) -> Option<&WorkspaceTreeEntry> {
+        self.replica.view().get(id)
     }
 
     pub fn parse_title(value: &str) -> Result<&str> {
         crate::workspace::parse_entry_name(value)
     }
 
-    pub fn add_note(&mut self, id: Uuid, name: &str) -> Result<WorkspaceEntry> {
-        self.edit(|replica| replica.create_note(None, id, name))?;
-        Ok(self.entry(id).expect("new root note is visible").clone())
+    fn check_parent(&self, parent: Option<Uuid>) -> Result<()> {
+        if let Some(id) = parent
+            && self.entry(id).is_some_and(|e| e.in_trash)
+        {
+            return Err(Error::Invalid("destination is in trash"));
+        }
+        Ok(())
+    }
+
+    pub fn add_note(
+        &mut self,
+        id: Uuid,
+        name: &str,
+        parent: Option<Uuid>,
+    ) -> Result<&WorkspaceTreeEntry> {
+        self.check_parent(parent)?;
+        self.replica.create_note(parent, id, name)?;
+        Ok(self.entry(id).expect("new note is visible"))
+    }
+
+    pub fn create_folder(&mut self, parent: Option<Uuid>, name: &str) -> Result<Uuid> {
+        self.check_parent(parent)?;
+        self.replica.create_folder(parent, name)
+    }
+
+    pub fn move_entry(&mut self, id: Uuid, parent: Option<Uuid>) -> Result<()> {
+        self.check_parent(parent)?;
+        if self.entry(id).is_some_and(|e| e.in_trash) {
+            return Err(Error::Invalid("restore before moving"));
+        }
+        self.replica.move_entry(id, parent, None)
     }
 
     pub fn rename(&mut self, id: Uuid, name: &str) -> Result<()> {
-        self.entry(id).ok_or(Error::Invalid("missing note"))?;
-        self.edit(|replica| replica.rename(id, name))
+        self.replica.rename(id, name)
     }
 
     pub fn set_trashed(&mut self, id: Uuid, trashed: bool) -> Result<()> {
-        self.entry(id).ok_or(Error::Invalid("missing note"))?;
-        self.edit(|replica| {
-            if trashed {
-                replica.trash_entry(id)
-            } else {
-                replica.restore_entry(id)
-            }
-        })
+        if trashed {
+            self.replica.trash_entry(id)
+        } else {
+            self.replica.restore_entry(id)
+        }
     }
-
-    fn edit(&mut self, action: impl FnOnce(&mut WorkspaceReplica) -> Result<()>) -> Result<()> {
-        action(&mut self.replica)?;
-        self.entries = flat_notes(&self.replica);
-        Ok(())
-    }
-}
-
-fn flat_notes(replica: &WorkspaceReplica) -> Vec<WorkspaceEntry> {
-    replica
-        .view()
-        .entries
-        .iter()
-        .filter(|entry| entry.kind == WorkspaceEntryKind::Note)
-        .map(|entry| WorkspaceEntry {
-            doc_id: entry.id,
-            name: entry.name.clone(),
-            trashed: entry.in_trash,
-        })
-        .collect()
 }

@@ -128,7 +128,7 @@ impl Remote<'_> {
     async fn listen(
         &self,
         reconnecting: bool,
-        changed: tauri::ipc::Channel<Option<Uuid>>,
+        changed: tauri::ipc::Channel<Option<String>>,
     ) -> Result<(), String> {
         let mut url = reqwest::Url::parse(&self.host.origin).map_err(|_| NETWORK)?;
         let scheme = match url.scheme() {
@@ -151,8 +151,14 @@ impl Remote<'_> {
             if let Message::Text(text) = frame.map_err(|_| NETWORK)? {
                 let event: Value = serde_json::from_str(&text).map_err(|_| NETWORK)?;
                 if event["type"] == "CHANGED" {
-                    let id = serde_json::from_value(event["docId"].clone()).map_err(|_| NETWORK)?;
-                    changed.send(id).map_err(|_| STALE)?;
+                    let target = if event["replica"] == "workspace" {
+                        "workspace".to_owned()
+                    } else {
+                        serde_json::from_value::<Uuid>(event["docId"].clone())
+                            .map_err(|_| NETWORK)?
+                            .to_string()
+                    };
+                    changed.send(Some(target)).map_err(|_| STALE)?;
                 }
             }
         }
@@ -210,7 +216,7 @@ impl Accounts {
         &self,
         instance: Uuid,
         reconnecting: bool,
-        changed: tauri::ipc::Channel<Option<Uuid>>,
+        changed: tauri::ipc::Channel<Option<String>>,
     ) -> Result<(), String> {
         let remote = self.remote(instance, NETWORK)?;
         let stop = {

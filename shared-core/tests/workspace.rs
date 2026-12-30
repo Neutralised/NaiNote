@@ -6,13 +6,13 @@ fn workspace_round_trip_retains_identity_and_independent_titles() {
     let a = NoteDoc::new().unwrap().id();
     let b = NoteDoc::new().unwrap().id();
     let mut workspace = WorkspaceDoc::new().unwrap();
-    let first = workspace.add_note(a, " lesson ").unwrap();
-    assert_eq!(first.doc_id, a);
+    let first = workspace.add_note(a, " lesson ", None).unwrap();
+    assert_eq!(first.id, a);
     assert_eq!(first.name, "lesson");
-    assert!(!first.trashed);
-    workspace.add_note(b, "lesson").unwrap();
+    assert!(!first.in_trash);
+    workspace.add_note(b, "lesson", None).unwrap();
     let before = workspace.version();
-    assert!(workspace.add_note(a, "duplicate").is_err());
+    assert!(workspace.add_note(a, "duplicate", None).is_err());
     assert!(workspace.rename(b, "  ").is_err());
     assert_eq!(workspace.version(), before);
     workspace.rename(a, "math").unwrap();
@@ -27,16 +27,16 @@ fn workspace_round_trip_retains_identity_and_independent_titles() {
     assert!(
         entries
             .iter()
-            .any(|e| e.doc_id == a && e.name == "math" && !e.trashed)
+            .any(|e| e.id == a && e.name == "math" && !e.in_trash)
     );
     assert!(
         entries
             .iter()
-            .any(|e| e.doc_id == b && e.name == "lesson" && e.trashed)
+            .any(|e| e.id == b && e.name == "lesson" && e.in_trash)
     );
     assert_eq!(restored.entry(a).unwrap().name, "math");
     restored.set_trashed(b, false).unwrap();
-    assert!(restored.entries().iter().all(|e| !e.trashed));
+    assert!(restored.entries().iter().all(|e| !e.in_trash));
     assert_eq!(restored.writer().0, peer);
     assert!(restored.writer().1 > next);
 }
@@ -47,10 +47,10 @@ fn invalid_titles_do_not_advance_the_workspace() {
     let id = NoteDoc::new().unwrap().id();
     let other = NoteDoc::new().unwrap().id();
     let title = "📝".repeat(255);
-    workspace.add_note(id, &title).unwrap();
+    workspace.add_note(id, &title, None).unwrap();
     let before = workspace.version();
     for bad in ["a\nb", "a\0b", "a\t", "a\u{2028}b", &"字".repeat(256)] {
-        assert!(workspace.add_note(other, bad).is_err());
+        assert!(workspace.add_note(other, bad, None).is_err());
         assert!(workspace.rename(id, bad).is_err());
         assert_eq!(workspace.version(), before);
     }
@@ -101,10 +101,10 @@ fn legacy_workspace_resumes_only_its_exact_local_writer() -> Result<()> {
     let entries = local.entries();
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].name, "高等数学");
-    assert!(!entries[0].trashed);
+    assert!(!entries[0].in_trash);
     assert_eq!(entries[1].name, "线性代数");
-    assert!(entries[1].trashed);
-    let id = entries[1].doc_id;
+    assert!(entries[1].in_trash);
+    let id = entries[1].id;
     local.rename(id, "  代数  ")?;
     local.set_trashed(id, false)?;
     assert_eq!(local.writer().0, peer);
@@ -116,7 +116,7 @@ fn legacy_workspace_resumes_only_its_exact_local_writer() -> Result<()> {
 }
 
 #[test]
-fn flat_list_inherits_trash_and_restores_a_child_without_restoring_its_folder() -> Result<()> {
+fn tree_inherits_trash_and_restores_a_child_without_restoring_its_folder() -> Result<()> {
     let mut tree = WorkspaceReplica::new_cloud()?;
     let folder = tree.create_folder(None, "课程")?;
     let note = Uuid::now_v7();
@@ -125,14 +125,14 @@ fn flat_list_inherits_trash_and_restores_a_child_without_restoring_its_folder() 
     let writer = tree.writer_state();
     let mut local =
         WorkspaceDoc::recover(&tree.snapshot()?, writer.peer_id(), writer.next_counter())?;
-    assert_eq!(local.entries().len(), 1);
-    assert!(local.entry(note).unwrap().trashed);
-    assert!(local.entry(folder).is_none());
-    assert!(local.rename(folder, "folder").is_err());
-    assert!(local.set_trashed(folder, false).is_err());
+    assert_eq!(local.entries().len(), 2);
+    assert!(local.entry(note).unwrap().in_trash);
+    assert!(!local.entry(note).unwrap().trashed);
+    assert!(local.entry(folder).unwrap().trashed);
+    assert!(local.create_folder(Some(folder), "hidden").is_err());
     assert_eq!(local.version(), tree.version());
     local.set_trashed(note, false)?;
-    assert!(!local.entry(note).unwrap().trashed);
+    assert!(!local.entry(note).unwrap().in_trash);
     let restored = WorkspaceReplica::from_snapshot(&local.snapshot()?)?;
     assert!(restored.view().get(folder).unwrap().in_trash);
     assert_eq!(restored.view().get(note).unwrap().parent_id, None);
@@ -247,5 +247,46 @@ fn bootstrap_keeps_local_tree_without_importing_a_second_root() -> Result<()> {
             .version()
             .contains_key(&legacy.writer_state().peer_id())
     );
+    Ok(())
+}
+
+#[test]
+fn offline_folder_move_and_rename_converge_without_recreating_children() -> Result<()> {
+    let mut a = WorkspaceDoc::new()?;
+    let outer = a.create_folder(None, "课程")?;
+    let inner = a.create_folder(Some(outer), "习题")?;
+    let target = a.create_folder(None, "归档")?;
+    let id = Uuid::now_v7();
+    a.add_note(id, "数学", None)?;
+    a.move_entry(id, Some(inner))?;
+    let base = a.version();
+    assert!(a.move_entry(outer, Some(inner)).is_err());
+    assert!(a.move_entry(inner, Some(inner)).is_err());
+    assert_eq!(a.version(), base);
+    let mut b = WorkspaceDoc::from_snapshot(&a.snapshot()?)?;
+    a.move_entry(outer, Some(target))?;
+    b.rename(outer, "高数")?;
+    a.merge_remote(&b.updates_since(&base)?)?;
+    b.merge_remote(&a.updates_since(&b.version())?)?;
+    assert_eq!(a.entries(), b.entries());
+    assert_eq!(a.entries().len(), 4);
+    assert_eq!(b.entry(outer).unwrap().name, "高数");
+    assert_eq!(b.entry(outer).unwrap().parent_id, Some(target));
+    assert_eq!(b.entry(inner).unwrap().parent_id, Some(outer));
+    assert_eq!(b.entry(id).unwrap().parent_id, Some(inner));
+    b.set_trashed(id, true)?;
+    b.set_trashed(outer, true)?;
+    let sibling = b.create_folder(None, "独立")?;
+    let before = b.version();
+    assert!(b.move_entry(sibling, Some(inner)).is_err());
+    assert!(b.move_entry(inner, None).is_err());
+    assert_eq!(b.version(), before);
+    b.set_trashed(outer, false)?;
+    b.move_entry(sibling, Some(inner))?;
+    b.move_entry(inner, None)?;
+    assert!(b.entry(id).unwrap().in_trash);
+    b.set_trashed(id, false)?;
+    b.move_entry(id, None)?;
+    assert_eq!(b.entry(id).unwrap().parent_id, None);
     Ok(())
 }

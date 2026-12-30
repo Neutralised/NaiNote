@@ -67,7 +67,9 @@ internal class Workspace(
                         var reconnecting = false
                         while (isActive && currentGrant === result) {
                             try {
-                                api.listen(result, reconnecting) { id -> if (id == null) library.sync() else library.syncNote(id) }
+                                api.listen(result, if (reconnecting) library::sync else null) { id ->
+                                    if (id == null) library.syncDirectory() else library.syncNote(id)
+                                }
                             } catch (e: Exception) {
                                 ensureActive()
                                 android.util.Log.w("Workspace", "Change notifications disconnected", e)

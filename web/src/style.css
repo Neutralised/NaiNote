@@ -178,11 +178,77 @@ aside nav {
   overflow: auto;
   flex: 1;
 }
+.moving-title,
+.targets button {
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: left;
+}
+.moving-title {
+  max-height: 4.5em;
+  overflow: auto;
+  color: var(--muted);
+  margin-bottom: 10px;
+}
+.targets {
+  border-top: 1px solid var(--line);
+  margin: 10px 0;
+  padding: 8px 0;
+  max-height: 40vh;
+  overflow: auto;
+}
+.targets button {
+  width: 100%;
+  justify-content: flex-start;
+}
+.targets svg:last-child {
+  margin-left: auto;
+}
+.targets p {
+  padding: 14px;
+  color: var(--muted);
+}
+dialog[aria-label='移动到'] footer {
+  justify-content: flex-end;
+}
+aside .trail {
+  margin-top: 10px;
+}
+aside .trail + .label {
+  padding-top: 6px;
+}
 .note-row {
+  position: relative;
   display: flex;
   align-items: center;
 }
-.note-row button:first-child {
+.note-row .entry-actions {
+  display: flex;
+  position: absolute;
+  right: 3px;
+  bottom: 4px;
+  color: var(--muted);
+}
+.entry-actions svg {
+  width: 16px;
+  height: 16px;
+}
+.note-row:has(.entry-actions) .entry {
+  padding-bottom: 14px;
+}
+.note-row:has(.entry-actions) .entry span {
+  flex: 1;
+}
+.note-row:has(.entry-actions) .entry small {
+  margin-right: 96px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.note-row .entry small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.note-row .entry {
   flex: 1;
   min-width: 0;
   justify-content: flex-start;

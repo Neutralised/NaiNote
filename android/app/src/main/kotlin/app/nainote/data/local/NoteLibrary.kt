@@ -32,10 +32,11 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 data class LibraryEntry(val docId: String, val name: String, val modified: Long,
-                        val pages: Int, val pdf: Boolean, val trashed: Boolean, val cached: Boolean = true)
+                        val pages: Int, val pdf: Boolean, val trashed: Boolean, val cached: Boolean = true,
+                        val parent: String? = null, val folder: Boolean = false)
 
 private fun NoteStats.toEntry(item: DirectoryEntry) =
-    LibraryEntry(docId, item.name, modified, pages, pdf, item.trashed)
+    LibraryEntry(docId, item.name, modified, pages, pdf, item.trashed, parent = item.parent)
 
 internal class OpenedNote(
     val entry: LibraryEntry,
@@ -109,16 +110,15 @@ class NoteLibrary private constructor(
         })
 
     private fun DirectoryEntry.project(stats: NoteStats?) = stats?.toEntry(this)
-        ?: LibraryEntry(docId, name, 0, 0, false, trashed, cached = false)
+        ?: LibraryEntry(docId, name, 0, 0, false, trashed, cached = false, parent = parent, folder = folder)
 
     private fun NoteDatabase.entries() = directory(false) { session, journal ->
         val stats = journal.stats().associateBy { it.docId }
         session.entries().map { it.project(stats[it.docId]) }
-            .sortedWith(compareByDescending<LibraryEntry> { it.modified }.thenByDescending { it.docId })
     }
 
     private fun NoteDatabase.entry(id: String): LibraryEntry? = directory(false) { session, journal ->
-        session.entry(id)?.project(journal.stat(id))
+        session.entry(id)?.takeUnless { it.folder }?.project(journal.stat(id))
     }
 
     private data class Outgoing(val ids: List<String>, val position: Long, val directory: DirectoryCheckpoint?)
@@ -155,7 +155,7 @@ class NoteLibrary private constructor(
             val head = checkNotNull(journal.head(WORKSPACE))
             if (!pending && ids.isEmpty()) return@Callable Outgoing(emptyList(), head.position, null)
             journal.workspace().use { session ->
-                val live = session.entries().mapTo(mutableSetOf()) { it.docId }
+                val live = session.entries().filterNot { it.folder }.mapTo(mutableSetOf()) { it.docId }
                 Outgoing(ids.filter { it in live }, head.position,
                     if (pending) session.checkpoint() else null)
             }
@@ -252,7 +252,7 @@ class NoteLibrary private constructor(
             }
             val count = view.pages.count { !it.creationUndone && it.hiddenBy.isEmpty() }
             db.directory(false) { session, journal ->
-                check(session.entry(id) != null) { "目录条目已移除" }
+                check(session.entry(id)?.folder == false) { "目录条目已移除" }
                 if (journal.stat(id) == null) {
                     LocalNote(db, id, asset).create(core, NoteStats(id, System.currentTimeMillis(), count, asset != null))
                     journal.confirm(Initialized(id))
@@ -308,6 +308,14 @@ class NoteLibrary private constructor(
 
     suspend fun list() = access { it.entries() }
 
+    suspend fun createFolder(parent: String?, name: String) = access { db ->
+        db.directory(true) { session, _ -> session.createFolder(parent, name) }
+    }
+
+    suspend fun move(id: String, parent: String?) = access { db ->
+        db.directory(true) { session, _ -> session.moveEntry(id, parent) }
+    }
+
     suspend fun rename(id: String, name: String) = edit(id) { it.rename(id, name) }
     suspend fun trash(id: String, trashed: Boolean) = edit(id) { it.setTrashed(id, trashed) }
 
@@ -318,19 +326,19 @@ class NoteLibrary private constructor(
         }
     }
 
-    suspend fun create(name: String, pages: Int = 1): LibraryEntry = access { db ->
+    suspend fun create(name: String, pages: Int = 1, parent: String? = null): LibraryEntry = access { db ->
         require(pages in 1..100) { "请选择 1 至 100 页" }
         NoteSession().use { core ->
             repeat(pages) { core.addBlankPage() }
-            save(db, core, name, pages, null)
+            save(db, core, name, pages, null, parent)
         }
     }
 
-    suspend fun createMarkdown(name: String) = access { db ->
-        NoteSession.fromMarkdown("").use { save(db, it, name, 0, null) }
+    suspend fun createMarkdown(name: String, parent: String? = null) = access { db ->
+        NoteSession.fromMarkdown("").use { save(db, it, name, 0, null, parent) }
     }
 
-    suspend fun importMarkdown(uri: Uri): LibraryEntry = access { db ->
+    suspend fun importMarkdown(uri: Uri, parent: String? = null): LibraryEntry = access { db ->
         val display = displayName(uri) ?: uri.lastPathSegment.orEmpty()
         require(display.endsWith(".md", ignoreCase = true)) { "请选择 .md 文件" }
         val name = display.dropLast(3).trim().takeIf(::validNoteTitle) ?: "导入的 Markdown"
@@ -351,14 +359,14 @@ class NoteLibrary private constructor(
         } catch (_: java.nio.charset.CharacterCodingException) {
             throw IllegalArgumentException("请选择 UTF-8 编码的 Markdown 文件")
         }
-        NoteSession.fromMarkdown(text).use { save(db, it, name, 0, null) }
+        NoteSession.fromMarkdown(text).use { save(db, it, name, 0, null, parent) }
     }
 
-    private fun save(db: NoteDatabase, core: NoteSession, name: String, pages: Int, asset: PdfAsset?): LibraryEntry {
+    private fun save(db: NoteDatabase, core: NoteSession, name: String, pages: Int, asset: PdfAsset?, parent: String? = null): LibraryEntry {
         val id = core.writerState().docId
         val stats = NoteStats(id, System.currentTimeMillis(), pages, asset != null)
         return db.directory(true) { session, _ ->
-            val item = session.addNote(id, name)
+            val item = session.addNote(id, name, parent)
             LocalNote(db, id, asset).create(core, stats)
             stats.toEntry(item)
         }
@@ -369,7 +377,7 @@ class NoteLibrary private constructor(
             if (column >= 0 && it.moveToFirst()) it.getString(column) else null
         }
 
-    suspend fun importPdf(uri: Uri): LibraryEntry = access { db ->
+    suspend fun importPdf(uri: Uri, parent: String? = null): LibraryEntry = access { db ->
         val name = displayName(uri)?.substringBeforeLast('.')?.trim()?.takeIf(::validNoteTitle) ?: "导入的 PDF"
         stagePdf(uri) { temp, hash ->
             val target = File(files, "$hash.pdf")
@@ -391,7 +399,7 @@ class NoteLibrary private constructor(
                     val fresh = !target.exists() && !db.journal().referenced(hash)
                     Files.move(temp.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
                     try {
-                        save(db, core, name, count, PdfAsset(hash, target.length(), count))
+                        save(db, core, name, count, PdfAsset(hash, target.length(), count), parent)
                     } catch (failure: Exception) {
                         try {
                             if (fresh && !db.journal().referenced(hash)) Files.deleteIfExists(target.toPath())

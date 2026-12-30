@@ -121,7 +121,13 @@ export type EditResult = Pick<View, 'entry' | 'undo' | 'redo'> &
     | (Order & { sections: Chapter[] })
   )
 export type Source = { bounds: number[]; unit: number; rotation: number }
-export type Seed = { title: string; pages: Source[]; blankPages?: number; markdown?: string }
+export type Seed = {
+  parent: string | null
+  title: string
+  pages: Source[]
+  blankPages?: number
+  markdown?: string
+}
 export type Edit =
   | { type: 'markdown'; version: number[]; edit: ChapterEdit }
   | { type: 'add' | 'addMarkdown'; after: string | null }
@@ -139,14 +145,23 @@ export type Edit =
     }
   | ({ type: 'erase' } & EraseBatch)
 export type PenEdit = Extract<Edit, { type: 'pen' }>
-export type DirectoryItem = { id: string; title: string; trashed: boolean }
+export type DirectoryItem = {
+  parent: string | null
+  folder: boolean
+  id: string
+  title: string
+  trashed: boolean
+}
 export type Entry = DirectoryItem & {
   modified: number
   asset?: string | null
   pages?: number
 }
 export type Change =
-  { type: 'rename'; id: string; title: string } | { type: 'trash'; id: string; trashed: boolean }
+  | { type: 'folder'; parent: string | null; title: string }
+  | { type: 'move'; parent: string | null; id: string }
+  | { type: 'rename'; id: string; title: string }
+  | { type: 'trash'; id: string; trashed: boolean }
 export function catalog(headers: Header[], items: DirectoryItem[]): Entry[] {
   const byId = new Map(headers.map((h) => [h.id, h]))
   return items.map((item) => ({ modified: 0, ...byId.get(item.id), ...item }))
@@ -178,6 +193,7 @@ export interface Client {
   readonly writable: boolean
 }
 export type Events = {
+  syncDirectory: () => void
   sync: () => void
   changed: (id?: string) => void
   merge: (id: string, commit: () => Promise<View | undefined>) => Promise<boolean>

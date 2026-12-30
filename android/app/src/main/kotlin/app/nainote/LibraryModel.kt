@@ -124,6 +124,20 @@ class LibraryModel(
         else "部分附件尚未就绪，请稍后重试"
     }
 
+    private fun restore(note: OpenNote, hash: String, file: File) = scope.launch {
+        // Replacing a placeholder detaches its ink view. Let the pen lift first.
+        if (note.reader.ink.editing) {
+            snapshotFlow { !note.reader.ink.editing || editor !== note }.first { it }
+            if (editor !== note) return@launch
+        }
+        if (note.pdfHash == hash) {
+            note.file = file
+            note.pdfIssue = null
+            note.pdfRevision++
+        }
+        note.reader.restored(hash)
+    }
+
     private fun enqueue(id: String) {
         transfers.add(id)
         if (transferring) return
@@ -139,14 +153,7 @@ class LibraryModel(
                     val complete = try {
                         transfer.withLock {
                             library.syncAssets(api, next, editor?.entry?.docId == next) { hash, file ->
-                                editor?.let { note ->
-                                    if (note.pdfHash == hash) {
-                                        note.file = file
-                                        note.pdfIssue = null
-                                        note.pdfRevision++
-                                    }
-                                    note.reader.restored(hash)
-                                }
+                                editor?.let { restore(it, hash, file) }
                             }
                         }
                     } catch (e: Exception) {
@@ -154,7 +161,7 @@ class LibraryModel(
                         if (e is QuotaExceeded) quota = e.message
                         false
                     }
-                    if (editor?.entry?.docId == next) {
+                    if (editor?.entry?.docId == next && next !in transfers) {
                         quotaMessage = quota
                         pendingFiles = if (complete) null else next
                     }
@@ -201,6 +208,10 @@ class LibraryModel(
                 try {
                     library.synchronize(api, ::receive, targets, active?.entry?.docId, assets = { id, updated ->
                         val changed = references.remove(id)
+                        if ((changed || updated) && editor?.entry?.docId == id) {
+                            pendingFiles = id
+                            quotaMessage = null
+                        }
                         if (changed || updated || targets == null || triggered == null) enqueue(id)
                     }, currentSynced = { complete ->
                         checking = false

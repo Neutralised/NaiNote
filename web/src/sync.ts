@@ -49,7 +49,7 @@ export function useSync(
     return transfer(async () => {
       if (clear) return await client().clearAssets(id)
       const complete = await client().syncAssets(id, true)
-      if (id === current()) pendingFiles.value = complete ? undefined : id
+      if (id === current() && !files.has(id)) pendingFiles.value = complete ? undefined : id
       return complete
     })
   }
@@ -62,18 +62,22 @@ export function useSync(
       while (files.size && account.online.value && !signal.aborted) {
         const active = current()
         const key = active && files.has(active) ? active : files.values().next().value!
-        files.delete(key)
         let complete = false
+        let quota = ''
         try {
-          complete = await transfer(() => client().syncAssets(key, key === current()))
-          if (key === current()) quotaMessage.value = ''
+          complete = await transfer(() => {
+            files.delete(key)
+            return client().syncAssets(key, key === current())
+          })
         } catch (e) {
           if (signal.aborted) return
           const reason = e instanceof Error ? e.message : String(e)
-          if (key === current())
-            quotaMessage.value = reason.startsWith('云端空间不足') ? reason : ''
+          if (reason.startsWith('云端空间不足')) quota = reason
         }
-        if (key === current()) pendingFiles.value = complete ? undefined : key
+        if (key === current() && !files.has(key)) {
+          quotaMessage.value = quota
+          pendingFiles.value = complete ? undefined : key
+        }
       }
     } finally {
       transferring = false
@@ -144,8 +148,12 @@ export function useSync(
           const result = await client().syncNote(key)
           if (result === 'updated') updated = true
           if (result !== 'deferred') {
-            const checkFiles = references.delete(key)
-            if (checkFiles || result === 'updated' || !targets || rotate) void enqueue(key)
+            const checkFiles = references.delete(key) || result === 'updated'
+            if (checkFiles && current() === key) {
+              pendingFiles.value = key
+              quotaMessage.value = ''
+            }
+            if (checkFiles || !targets || rotate) void enqueue(key)
           }
           if (current() === key && !requested.has(key))
             state.value = result === 'deferred' ? '云端待同步' : '云端已同步'

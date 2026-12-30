@@ -1638,8 +1638,8 @@ async fn markdown_zip_omits_hidden_membership_stamps() {
             .decode(bitmap)
             .unwrap();
         let image = image::load_from_memory(&data).unwrap().to_rgb8();
-        for i in 0..16 {
-            let color = image.get_pixel((2 * i + 1) * image.width() / 32, image.height() / 2);
+        for i in 0..18 {
+            let color = image.get_pixel((2 * i + 1) * image.width() / 36, image.height() / 2);
             assert_eq!(
                 color.0,
                 if i % 2 == 0 { [255; 3] } else { [255, 0, 0] },

@@ -188,12 +188,9 @@ pub async fn membership_note(app: &TestApp, token: &str) -> (NoteDoc, Uuid) {
         .add_object(dictionary! { "Type" => "OCG", "Name" => Object::string_literal("questions") });
     let teacher = doc
         .add_object(dictionary! { "Type" => "OCG", "Name" => Object::string_literal("teacher") });
-    let unlisted_off = doc.add_object(
-        dictionary! { "Type" => "OCG", "Name" => Object::string_literal("hidden extra") },
-    );
     let props = dictionary! {
         "OCGs" => vec![off.into(), on.into(), teacher.into()],
-        "D" => dictionary! { "OFF" => vec![off.into(), unlisted_off.into()] }
+        "D" => dictionary! { "OFF" => vec![off.into()] }
     };
     let root = doc.add_object(dictionary! {
         "Type" => "Catalog", "Pages" => pages, "OCProperties" => props,
@@ -226,6 +223,8 @@ pub async fn membership_note(app: &TestApp, token: &str) -> (NoteDoc, Uuid) {
     let and = doc.add_object(Object::from("And"));
     let unlisted =
         doc.add_object(dictionary! { "Type" => "OCG", "Name" => Object::string_literal("extra") });
+    let null = doc.add_object(Object::Null);
+    let not = |value: Object| Object::Array(vec!["Not".into(), value]);
     let with_ve = |group: lopdf::ObjectId, ve: Object| {
         let mut oc = membership("AnyOn", group.into());
         oc.set("VE", ve);
@@ -238,7 +237,7 @@ pub async fn membership_note(app: &TestApp, token: &str) -> (NoteDoc, Uuid) {
         (60, membership("AllOff", off.into())),
         (80, answer(on)),
         (100, answer(off)),
-        (120, either(unlisted_off)),
+        (120, either(off)),
         (140, either(on)),
         (160, broken),
         (180, nested),
@@ -246,10 +245,13 @@ pub async fn membership_note(app: &TestApp, token: &str) -> (NoteDoc, Uuid) {
         (220, with_ve(on, Object::Null)),
         (240, with_ve(on, Object::from("invalid"))),
         (260, with_ve(on, Object::Array(vec![and.into(), on.into()]))),
-        (280, with_ve(off, Object::Null)),
+        // A missing layer state must propagate through both negations.
+        (280, with_ve(on, not(not(unlisted.into())))),
+        (300, with_ve(on, null.into())),
+        (320, with_ve(off, Object::Null)),
         (
-            300,
-            with_ve(off, Object::Array(vec!["And".into(), unlisted.into()])),
+            340,
+            with_ve(on, Object::Array(vec!["And".into(), on.into()])),
         ),
     ] {
         let oc = doc.add_object(oc);
@@ -272,7 +274,7 @@ pub async fn membership_note(app: &TestApp, token: &str) -> (NoteDoc, Uuid) {
         );
     }
     let page = doc.add_object(dictionary! {
-        "Type" => "Page", "Parent" => pages, "MediaBox" => vec![0.into(),0.into(),320.into(),50.into()],
+        "Type" => "Page", "Parent" => pages, "MediaBox" => vec![0.into(),0.into(),360.into(),50.into()],
         "Annots" => annots, "Resources" => dictionary! {}
     });
     doc.objects.insert(

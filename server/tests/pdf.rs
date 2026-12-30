@@ -878,7 +878,7 @@ async fn pdf_respects_membership_and_preserves_disjoint_relative_links() {
         let (note, _) = membership_note(&app, &token).await;
         let pdf = download_pdf(&app, &token, note.replica()).await;
         let (pixels, _) = render_page(&pdf, 0);
-        for i in 0..16 {
+        for i in 0..18 {
             assert_eq!(
                 pixels.get_pixel(20 + 40 * i, 50).0,
                 if i % 2 == 0 {
@@ -908,7 +908,7 @@ async fn pdf_respects_membership_and_preserves_disjoint_relative_links() {
             );
         }
         areas.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
-        let expected: Vec<_> = (1..16)
+        let expected: Vec<_> = (1..18)
             .step_by(2)
             .flat_map(|i| {
                 let x = f64::from(i * 20);

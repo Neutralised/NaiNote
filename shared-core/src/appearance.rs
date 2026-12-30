@@ -43,11 +43,6 @@ pub fn page_appearances(
 #[derive(Default)]
 pub struct LayerDefaults(BTreeMap<ObjectIdentifier, bool>);
 
-fn is_group(dict: &Dict) -> bool {
-    dict.get::<Name>(b"Type")
-        .is_some_and(|name| name.as_str() == "OCG")
-}
-
 impl LayerDefaults {
     pub fn new(pdf: &hayro_syntax::Pdf) -> Self {
         let xref = pdf.xref();
@@ -77,9 +72,8 @@ impl LayerDefaults {
             .collect();
         for (key, on) in [(b"ON".as_slice(), true), (b"OFF", false)] {
             for id in groups(&config, key) {
-                // A group omitted from the catalog list can still be explicitly disabled.
-                if states.contains_key(&id) || xref.get::<Dict>(id).as_ref().is_some_and(is_group) {
-                    states.insert(id, on);
+                if let Some(state) = states.get_mut(&id) {
+                    *state = on;
                 }
             }
         }
@@ -140,12 +134,7 @@ impl LayerDefaults {
                     if let Some(&on) = self.0.get(&id) {
                         return Some(on);
                     }
-                    match xref.get::<Object>(id)? {
-                        Object::Array(nested) => self.expression(&nested, xref, depth, remaining),
-                        // Unlisted groups default to on, as in the legacy membership policy.
-                        Object::Dict(group) if is_group(&group) => Some(true),
-                        _ => None,
-                    }
+                    self.expression(&xref.get::<Array>(id)?, xref, depth, remaining)
                 }
                 MaybeRef::NotRef(Object::Array(nested)) => {
                     self.expression(&nested, xref, depth, remaining)

@@ -384,12 +384,13 @@ fn table_anchor_accounts_for_delimiters_before_the_first_cell() {
 }
 
 fn anchored(src: &str, line: usize) -> String {
-    let (md, tag) = exported(NoteDoc::from_markdown(src.into()).unwrap(), line);
+    let (md, tag) = exported(src, line);
     md.replace(&tag, "@")
 }
 
-fn exported(mut note: NoteDoc, line: usize) -> (String, String) {
+fn exported(src: &str, line: usize) -> (String, String) {
     use shared_core::markdown::Edit;
+    let mut note = NoteDoc::from_markdown(src.into()).unwrap();
     let section = note.replica().markdown().unwrap().remove(0);
     let id = section.blocks[line].id.unwrap();
     note.edit_markdown(
@@ -401,10 +402,10 @@ fn exported(mut note: NoteDoc, line: usize) -> (String, String) {
     )
     .unwrap();
     let md = offline(&note).0;
-    (
-        md.split_once("[go](").unwrap().0.to_owned(),
-        format!(r#"<a id="block:{id}"></a>"#),
-    )
+    let (body, _) = md.split_once("[go](").unwrap();
+    let tag = format!(r#"<a id="block:{id}"></a>"#);
+    assert!(body.contains(&tag), "{md}");
+    (body.to_owned(), tag)
 }
 
 #[test]
@@ -424,10 +425,7 @@ fn anchors_follow_structural_prefixes_without_splitting_escapes() {
 
 #[test]
 fn anchored_alert_keeps_its_title() {
-    let (md, _) = exported(
-        NoteDoc::from_markdown("> [!NOTE]\n> 正文".into()).unwrap(),
-        0,
-    );
+    let (md, _) = exported("> [!NOTE]\n> 正文", 0);
     assert!(
         Parser::new_ext(&md, Options::ENABLE_GFM)
             .any(|e| matches!(e, Event::Start(Tag::BlockQuote(Some(_))))),
@@ -436,12 +434,45 @@ fn anchored_alert_keeps_its_title() {
 }
 
 #[test]
+fn anchored_blank_quote_keeps_paragraphs_separate() {
+    let (md, _) = exported("> 第一段\n> \n> 第二段", 1);
+    let mut events = Parser::new(&md);
+    assert!(events.any(|e| matches!(e, Event::Start(Tag::BlockQuote(_)))));
+    let paragraphs = events
+        .take_while(|e| !matches!(e, Event::End(TagEnd::BlockQuote(_))))
+        .filter(|e| matches!(e, Event::Start(Tag::Paragraph)))
+        .count();
+    assert_eq!(paragraphs, 2, "{md}");
+}
+
+#[test]
+fn table_anchor_stays_outside_leading_inline_markup() {
+    for cell in [
+        "` x `",
+        "$ x $",
+        "` `",
+        "[ ](https://a.example)[ x](https://b.example)",
+    ] {
+        let src = format!("|a|b|\n|---|---|\n|{cell}|y|");
+        assert!(anchored(&src, 2).contains(&format!("|@{cell}|y|")), "{src}");
+    }
+}
+
+#[test]
+fn definition_like_cells_stay_in_the_table() {
+    for row in ["[^1]: 备注 | y", "[d]: https://example.org|y"] {
+        let src = format!("a | b\n--- | ---\n{row}\n下一行 | z");
+        let (md, _) = exported(&src, 2);
+        let rows = Parser::new_ext(&md, Options::ENABLE_TABLES)
+            .filter(|e| matches!(e, Event::Start(Tag::TableRow)))
+            .count();
+        assert_eq!(rows, 2, "{md}");
+    }
+}
+
+#[test]
 fn targeted_empty_paragraph_preserves_table_separator() {
-    let (md, tag) = exported(
-        NoteDoc::from_markdown("|a|b|\n|---|---|\n\n正文".into()).unwrap(),
-        2,
-    );
-    assert!(md.contains(&tag));
+    let (md, _) = exported("|a|b|\n|---|---|\n\n正文", 2);
     let mut events = Parser::new_ext(&md, Options::ENABLE_TABLES);
     assert!(events.any(|e| matches!(e, Event::Start(Tag::Table(_)))));
     for e in events.by_ref() {

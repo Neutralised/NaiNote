@@ -2,7 +2,7 @@
 use super::{Block, Projected};
 use serde_json::{Value, json};
 
-fn plain(b: &Block) -> bool {
+pub(super) fn plain(b: &Block) -> bool {
     b.kind == "textBlock" && b.style["type"] == "paragraph" && b.style["quoteDepth"] == 0
 }
 
@@ -20,13 +20,9 @@ fn cells(b: &Block) -> Option<Vec<[usize; 2]>> {
             while spans.peek().is_some_and(|s| s.end <= pos) {
                 spans.next();
             }
-            let protected = spans.peek().is_some_and(|s| {
-                s.start <= pos
-                    && (s.syntax.as_deref() == Some("escape")
-                        || s.attrs["code"] == true
-                        || s.attrs["math"] == true
-                        || s.attrs["link"].is_string())
-            });
+            let protected = spans
+                .peek()
+                .is_some_and(|s| s.start <= pos && s.protects_source());
             if !protected {
                 if pipe || start.is_some() {
                     result.push(start.map_or([pos, pos], |a| [a, end]));
@@ -149,13 +145,10 @@ fn extensions(b: &mut Block, refs: &std::collections::HashMap<String, String>) {
         while spans.peek().is_some_and(|s| s.end <= pos) {
             spans.next();
         }
-        if spans.peek().is_some_and(|s| {
-            s.start <= pos
-                && (s.syntax.as_deref() == Some("escape")
-                    || s.attrs["code"] == true
-                    || s.attrs["math"] == true
-                    || s.attrs["link"].is_string())
-        }) {
+        if spans
+            .peek()
+            .is_some_and(|s| s.start <= pos && s.protects_source())
+        {
             for _ in 0..c.len_utf8() {
                 masked.push('x')
             }

@@ -1,23 +1,36 @@
 //! Navigation anchors are the only addition to the editor's text source.
 use super::{
     Block, Error, Result,
-    presentation::{alert_title, footnote_label},
+    presentation::{alert_title, footnote_label, plain},
 };
 use pulldown_cmark::Parser;
 
 impl Block {
+    fn first_cell_anchor(&self) -> Option<usize> {
+        let mut at = self.style["cells"][0][0].as_u64()? as usize;
+        // Cells trim leading whitespace. At a shared boundary source_with_offset
+        // inserts before the closing delimiter, so walk back through adjacent spans.
+        for span in self.spans.iter().rev() {
+            if span.start < at && at <= span.end && span.protects_source() {
+                at = span.start;
+            }
+        }
+        Some(at)
+    }
+
     pub fn write_export_source(&self, out: &mut String, anchor: &str) -> Result<()> {
         let cell = if anchor.is_empty() {
             None
         } else {
-            self.style["cells"][0][0].as_u64().map(|n| n as usize)
+            self.first_cell_anchor()
         };
         let (mut source, offset) = self
             .source_with_offset(cell)
             .ok_or(Error::Invalid("source offsets"))?;
         if !anchor.is_empty() {
             let quote = self.style["quoteDepth"].as_u64().unwrap_or_default() > 0;
-            let definition = source.starts_with('[')
+            let definition = plain(self)
+                && source.starts_with('[')
                 && source.contains("]:")
                 && (footnote_label(&source).is_some()
                     || Parser::new(&source)
@@ -53,7 +66,14 @@ impl Block {
                         0
                     }
                 });
-                source.insert_str(at, anchor);
+                if quote && source[at..].trim_matches([' ', '\t']).is_empty() {
+                    // Leave the paragraph separator intact inside the quote.
+                    source.push('\n');
+                    source.extend_from_within(..at);
+                    source.push_str(anchor);
+                } else {
+                    source.insert_str(at, anchor);
+                }
             }
         }
         out.push_str(&source);

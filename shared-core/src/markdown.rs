@@ -56,6 +56,15 @@ pub struct Span {
     pub syntax: Option<String>,
 }
 
+impl Span {
+    fn protects_source(&self) -> bool {
+        self.syntax.as_deref() == Some("escape")
+            || self.attrs["code"] == true
+            || self.attrs["math"] == true
+            || self.attrs["link"].is_string()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum Edit {

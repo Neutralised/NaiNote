@@ -177,7 +177,7 @@ pub async fn markdown_package(
     (archive, index, manifest, version)
 }
 
-/// Four stamps on a single page. Only the second and fourth should be visible.
+/// Only alternating stamps should be visible, including when a legacy policy disagrees.
 pub async fn membership_note(app: &TestApp, token: &str) -> (NoteDoc, Uuid) {
     use lopdf::{Document, Object, Stream, dictionary};
     let mut doc = Document::with_version("1.7");
@@ -186,8 +186,10 @@ pub async fn membership_note(app: &TestApp, token: &str) -> (NoteDoc, Uuid) {
         .add_object(dictionary! { "Type" => "OCG", "Name" => Object::string_literal("answers") });
     let on = doc
         .add_object(dictionary! { "Type" => "OCG", "Name" => Object::string_literal("questions") });
+    let teacher = doc
+        .add_object(dictionary! { "Type" => "OCG", "Name" => Object::string_literal("teacher") });
     let props = dictionary! {
-        "OCGs" => vec![off.into(), on.into()], "D" => dictionary! { "OFF" => vec![off.into()] }
+        "OCGs" => vec![off.into(), on.into(), teacher.into()], "D" => dictionary! { "OFF" => vec![off.into()] }
     };
     let root = doc.add_object(dictionary! {
         "Type" => "Catalog", "Pages" => pages, "OCProperties" => props,
@@ -199,17 +201,41 @@ pub async fn membership_note(app: &TestApp, token: &str) -> (NoteDoc, Uuid) {
     let ap = doc.add_object(Stream::new(form, b"1 0 0 rg 0 0 20 30 re f".to_vec()));
     let both = Object::Array(vec![off.into(), on.into()]);
     let mut annots = vec![];
-    for (x, policy, members) in [
-        (0, "AnyOn", Object::Array(vec![off.into()])),
-        (20, "AnyOff", both.clone()),
-        (40, "AllOn", both),
-        (60, "AllOff", Object::Reference(off)),
+    let membership = |policy: &str, members: Object| dictionary! { "Type" => "OCMD", "OCGs" => members, "P" => policy };
+    // The legacy policy sees only the teacher. Projection changes the expression result.
+    let answer = |projection: lopdf::ObjectId| {
+        let mut oc = membership("AnyOn", Object::Array(vec![teacher.into()]));
+        let not = Object::Array(vec!["Not".into(), projection.into()]);
+        oc.set("VE", vec!["And".into(), teacher.into(), not]);
+        oc
+    };
+    let either = |group: lopdf::ObjectId| {
+        dictionary! {
+            "Type" => "OCMD", "VE" => vec![Object::from("Or"),off.into(),group.into()]
+        }
+    };
+    let broken = dictionary! {
+        "Type" => "OCMD", "VE" => vec![Object::from("And"), teacher.into(), Object::Reference((999,0)), off.into()]
+    };
+    let indirect = doc.add_object(Object::Array(vec!["Not".into(), off.into()]));
+    let nested = dictionary! { "Type" => "OCMD", "VE" => vec![Object::from("And"), teacher.into(), indirect.into()] };
+    for (x, oc) in [
+        (0, membership("AnyOn", Object::Array(vec![off.into()]))),
+        (20, membership("AnyOff", both.clone())),
+        (40, membership("AllOn", both)),
+        (60, membership("AllOff", off.into())),
+        (80, answer(on)),
+        (100, answer(off)),
+        (120, either(off)),
+        (140, either(on)),
+        (160, broken),
+        (180, nested),
     ] {
-        let oc = doc.add_object(dictionary! { "Type" => "OCMD", "OCGs" => members, "P" => policy });
+        let oc = doc.add_object(oc);
         annots.push(doc.add_object(dictionary! {
             "Subtype" => "Stamp", "OC" => oc, "Rect" => rect(x), "AP" => dictionary! { "N" => ap }
         }).into());
-        if x < 40 {
+        if x < 40 || matches!(x, 80 | 100) {
             let quads = [
                 x,
                 30,
@@ -236,7 +262,7 @@ pub async fn membership_note(app: &TestApp, token: &str) -> (NoteDoc, Uuid) {
         }
     }
     let page = doc.add_object(dictionary! {
-        "Type" => "Page", "Parent" => pages, "MediaBox" => vec![0.into(),0.into(),80.into(),30.into()],
+        "Type" => "Page", "Parent" => pages, "MediaBox" => vec![0.into(),0.into(),200.into(),30.into()],
         "Annots" => annots, "Resources" => dictionary! {}
     });
     doc.objects.insert(

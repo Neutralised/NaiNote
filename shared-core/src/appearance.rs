@@ -1,6 +1,7 @@
 //! Saved PDF annotation appearances in source-page order, before page rotation.
 use crate::{Error, Result, media::open_pdf};
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, Stream};
+use hayro_syntax::xref::XRef;
 pub use hayro_syntax::{PdfData, object::ObjectIdentifier};
 use std::collections::BTreeMap;
 
@@ -108,7 +109,46 @@ impl LayerDefaults {
     pub fn groups(&self) -> impl Iterator<Item = (ObjectIdentifier, bool)> + '_ {
         self.0.iter().map(|(&id, &on)| (id, on))
     }
-    pub fn visible(&self, annot: &Dict) -> bool {
+    // Evaluate the PDF array directly. Limit both nesting and work because
+    // indirect subexpressions can be referenced more than once.
+    fn expression(
+        &self,
+        expr: &Array,
+        xref: &XRef,
+        depth: usize,
+        remaining: &mut usize,
+    ) -> Option<bool> {
+        let depth = depth.checked_sub(1)?;
+        // A dangling reference must not terminate an And expression early.
+        let mut items = expr.raw_iter();
+        let MaybeRef::NotRef(Object::Name(op)) = items.next()? else {
+            return None;
+        };
+        let mut values = items.map(|item| {
+            *remaining = remaining.checked_sub(1)?;
+            match item {
+                MaybeRef::Ref(r) => {
+                    let id = ObjectIdentifier::from(r);
+                    if let Some(&on) = self.0.get(&id) {
+                        return Some(on);
+                    }
+                    self.expression(&xref.get::<Array>(id)?, xref, depth, remaining)
+                }
+                MaybeRef::NotRef(Object::Array(nested)) => {
+                    self.expression(&nested, xref, depth, remaining)
+                }
+                _ => None,
+            }
+        });
+        let first = values.next()??;
+        match op.as_str() {
+            "Not" if values.next().is_none() => Some(!first),
+            "And" => values.try_fold(first, |a, b| Some(a & b?)),
+            "Or" => values.try_fold(first, |a, b| Some(a | b?)),
+            _ => None,
+        }
+    }
+    pub fn visible(&self, annot: &Dict, xref: &XRef) -> bool {
         let Some(oc) = annot.get::<Dict>(b"OC") else {
             return true;
         };
@@ -124,6 +164,13 @@ impl LayerDefaults {
             .is_some_and(|name| name.as_str() == "OCMD")
         {
             return enabled(&oc);
+        }
+        if oc.contains_key(b"VE") {
+            // A legacy policy may expose content hidden by the expression.
+            return oc
+                .get::<Array>(b"VE")
+                .and_then(|expr| self.expression(&expr, xref, 32, &mut 4096))
+                .unwrap_or(false);
         }
         let members = match oc.get::<Object>(b"OCGs") {
             Some(Object::Dict(group)) => vec![enabled(&group)],
@@ -164,7 +211,7 @@ impl LayerDefaults {
                 }
             };
             const INVISIBLE_OR_HIDDEN_OR_NO_VIEW: i32 = 1 | 2 | 32;
-            if !self.visible(&annot)
+            if !self.visible(&annot, xref)
                 || annot.get::<i32>(b"F").unwrap_or(0) & INVISIBLE_OR_HIDDEN_OR_NO_VIEW != 0
             {
                 continue;

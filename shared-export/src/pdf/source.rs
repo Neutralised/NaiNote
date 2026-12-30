@@ -320,7 +320,7 @@ pub fn import(
         if let Some(a) = p.raw().get::<Array>(b"Annots") {
             form.links = a
                 .filter_iter::<Src>()
-                .filter(|a| copier.layers.visible(a))
+                .filter(|a| copier.layers.visible(a, pdf.xref()))
                 .filter_map(|a| link(&a, &ids, pdf.xref(), base.as_ref()))
                 .collect()
         }

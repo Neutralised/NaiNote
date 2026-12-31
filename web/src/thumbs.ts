@@ -1,5 +1,7 @@
 import { renderPage, type Pdf } from './pdf'
 
+import type { Source } from './types'
+
 const MAX_CACHE = 24
 const cache = new Map<string, HTMLCanvasElement>()
 
@@ -8,6 +10,7 @@ type Job = {
   key: string
   pdf: Pdf | (() => Promise<Pdf>)
   pageIndex: number
+  source?: Source
   width: number
   rotation: number
   signal: AbortSignal
@@ -77,7 +80,7 @@ async function pump() {
           }
           pdf = opened.pdf
         }
-        await renderPage(pdf, job.pageIndex, job.width, offscreen, job.signal, job.rotation)
+        await renderPage(pdf, job.pageIndex, job.width, offscreen, job.signal, job.rotation, job.source)
         if (job.signal.aborted) {
           offscreen.width = 0
           offscreen.height = 0
@@ -105,8 +108,9 @@ export function requestPdfThumb(
   width: number,
   rotation: number,
   signal: AbortSignal,
+  source?: Source,
 ): Promise<HTMLCanvasElement> {
-  const key = `${docId}:${pageIndex}:${rotation}:${width}`
+  const key = `${docId}:${pageIndex}:${rotation}:${width}:${JSON.stringify(source)}`
   const hit = cache.get(key)
   if (hit) {
     putCache(key, hit)
@@ -118,7 +122,7 @@ export function requestPdfThumb(
       reject(new DOMException('Aborted', 'AbortError'))
       return
     }
-    const job: Job = { docId, key, pdf, pageIndex, width, rotation, signal, resolve, reject }
+    const job: Job = { docId, key, pdf, pageIndex, source, width, rotation, signal, resolve, reject }
     signal.addEventListener(
       'abort',
       () => {

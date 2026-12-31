@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import type { Client, Ink } from './types'
+import type { Client, Ink, Source } from './types'
 import { buildStroke, draw, pageSpace, type CachedStroke } from './ink'
 import { loadPdf, type Pdf } from './pdf'
 import { requestPdfThumb } from './thumbs'
@@ -10,6 +10,7 @@ const props = defineProps<{
   height: number
   rotation: number
   pdfIndex: number | null
+  source?: Source
   ink?: Ink[]
   deleted?: { id: string; strokes?: number }
   loadDeleted?: Client['deletedInk']
@@ -121,6 +122,7 @@ watch(
           width,
           rotation,
           ctrl.signal,
+          props.source,
         )
         if (ctrl.signal.aborted) return
         canvas.width = src.width

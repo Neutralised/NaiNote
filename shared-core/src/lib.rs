@@ -29,6 +29,7 @@ mod model;
 pub mod protocol;
 pub mod replica;
 mod schema;
+pub mod transfer;
 pub mod workspace;
 mod workspace_doc;
 

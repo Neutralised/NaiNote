@@ -95,8 +95,14 @@ impl From<WriterState> for Writer {
 /// before returning and must not re-enter the session from this callback.
 #[uniffi::export(callback_interface)]
 pub trait RemoteCommit: Send + Sync {
-    fn save(&self, version: Vec<u8>, writer: Writer, pages: u32, snapshot: Option<Vec<u8>>)
-    -> bool;
+    fn save(
+        &self,
+        version: Vec<u8>,
+        writer: Writer,
+        pages: u32,
+        snapshot: Option<Vec<u8>>,
+        assets: HashMap<String, bool>,
+    ) -> bool;
 }
 
 #[derive(uniffi::Enum)]
@@ -331,6 +337,18 @@ impl NoteSession {
         Ok(self.doc()?.snapshot()?)
     }
 
+    pub fn asset_revision(&self) -> Result<u64> {
+        Ok(self.doc()?.asset_revision())
+    }
+    pub fn asset_references(&self) -> Result<HashMap<String, bool>> {
+        Ok(self
+            .doc()?
+            .replica()
+            .assets()
+            .iter()
+            .map(|(key, usage)| (key.to_hex(), usage.required))
+            .collect())
+    }
     pub fn referenced_assets(&self) -> Result<Vec<String>> {
         Ok(self
             .doc()?
@@ -377,8 +395,10 @@ impl NoteSession {
         checkpoint: bool,
         commit: Box<dyn RemoteCommit>,
     ) -> Result<()> {
-        self.doc()?
-            .merge_with_checkpoint(&update, checkpoint, |view, version, writer, snapshot| {
+        self.doc()?.merge_with_checkpoint(
+            &update,
+            checkpoint,
+            |view, version, writer, snapshot, assets| {
                 for page in &view.pages {
                     if let PageKind::Pdf(source) = &page.kind
                         && pdf.as_deref() != Some(source.hash())
@@ -391,13 +411,18 @@ impl NoteSession {
                     writer.into(),
                     view.visible_pages().count() as u32,
                     snapshot,
+                    assets
+                        .iter()
+                        .map(|(key, usage)| (key.to_hex(), usage.required))
+                        .collect(),
                 ) {
                     return Err(CoreError::Failure {
                         reason: "remote commit failed".into(),
                     });
                 }
                 Ok(())
-            })
+            },
+        )
     }
 
     /// Import without a backing store.
@@ -760,6 +785,42 @@ pub fn versions_equal(left: Vec<u8>, right: Vec<u8>) -> Result<bool> {
         &decode_version(&left)?,
         &decode_version(&right)?,
     ))
+}
+
+/// PDFium exposes page boxes and rotation but not /UserUnit. Read the page tree
+/// once for the same private file descriptor as the renderer, without a JVM copy.
+#[uniffi::export]
+pub fn pdf_units(path: String) -> Result<Vec<f64>> {
+    let io = |_: std::io::Error| CoreError::Failure {
+        reason: "PDF unavailable".into(),
+    };
+    let file = std::fs::File::open(path).map_err(io)?;
+    if !(1..=shared_core::MAX_PDF_BYTES).contains(&file.metadata().map_err(io)?.len()) {
+        return Err(Error::Invalid("PDF length").into());
+    }
+    // SAFETY: Android passes its private, closed-for-writing original. Repairs
+    // replace the directory entry atomically and never mutate an open inode.
+    let data = Arc::new(unsafe { memmap2::Mmap::map(&file) }.map_err(io)?);
+    let pages = shared_core::inspect_pdf_data(shared_core::AssetHash::from_bytes([0; 32]), data)?;
+    Ok(pages.iter().map(PdfSource::user_unit).collect())
+}
+
+#[uniffi::export]
+pub fn asset_media(prefix: Vec<u8>, size: u64) -> Result<String> {
+    Ok(shared_core::transfer::original_media(&prefix, size)?.to_string())
+}
+
+#[uniffi::export]
+pub fn upload_plan(
+    body: String,
+    hash: String,
+    size: u64,
+    media: String,
+    resuming: bool,
+) -> Result<String> {
+    Ok(shared_core::transfer::UploadPlan::json(
+        &body, &hash, size, &media, resuming,
+    )?)
 }
 
 #[uniffi::export]

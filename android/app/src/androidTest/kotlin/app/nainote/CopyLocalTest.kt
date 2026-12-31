@@ -16,6 +16,29 @@ class CopyLocalTest {
     @get:Rule(order = 0) val storage = PreviewStorage()
     @get:Rule(order = 1) val ui = createAndroidComposeRule<ReaderPreviewActivity>()
 
+    @Test fun offlineAttachmentManagerKeepsLocalNotesAvailable() {
+        val target = storage.library()
+        runBlocking { target.create("离线课件") }
+        val model = ui.runOnIdle {
+            LibraryModel(target).also { library ->
+                library.attach { null }
+                val router = PenRouter()
+                ui.activity.setContent { LibraryScreen(library, router) }
+            }
+        }
+        try {
+            ui.waitUntil(10000) { !model.busy }
+            ui.onNodeWithText("附件管理").performClick()
+            ui.onNodeWithText("下载全部附件").performClick()
+            ui.onNodeWithText("请联网并登录后重试").performScrollTo().assertIsDisplayed()
+            ui.onNodeWithText("关闭").performClick()
+            ui.onNodeWithText("离线课件").assertIsDisplayed()
+        } finally {
+            val shutdown = ui.runOnIdle { model.shutdown() }
+            runBlocking { shutdown.join() }
+        }
+    }
+
     @Test fun retryOnlyCopiesTheFailedAndRemainingSelections() {
         val local = storage.library()
         val middle = runBlocking {

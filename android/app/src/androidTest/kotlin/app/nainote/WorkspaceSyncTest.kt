@@ -11,6 +11,9 @@ import app.nainote.core.versionAtMost
 import app.nainote.core.versionsEqual
 import app.nainote.core.decodeVersionJson
 import app.nainote.data.account.AccountApi
+import app.nainote.data.account.releaseBody
+import app.nainote.data.account.Unused
+import app.nainote.data.account.UploadResult
 import app.nainote.data.account.ReplicaApi
 import app.nainote.data.account.SyncError
 import app.nainote.data.core.ReaderSession
@@ -19,6 +22,7 @@ import app.nainote.data.core.appendStroke
 import app.nainote.feature.ink.InkPoint
 import app.nainote.feature.ink.Stroke
 import app.nainote.data.local.NoteDatabase
+import app.nainote.data.local.AssetMode
 import app.nainote.data.local.NoteLibrary
 import app.nainote.feature.reader.MarkdownSection
 import java.io.IOException
@@ -39,6 +43,12 @@ class WorkspaceSyncTest {
     private val b = "b-${UUID.randomUUID()}.db"
 
     private class Server : ReplicaApi, AutoCloseable {
+        override suspend fun quota() = error("Unexpected attachment request")
+        override suspend fun unused() = error("Unexpected attachment request")
+        override suspend fun releaseAssets(body: String) = error("Unexpected attachment request")
+        override suspend fun missing(hashes: List<String>) = error("Unexpected attachment request")
+        override suspend fun upload(hash: String, file: File, previous: String?, required: () -> Boolean, track: (String?) -> Unit) = error("Unexpected attachment request")
+        override suspend fun downloadAsset(root: File, hash: String) = error("Unexpected attachment request")
         val directory = WorkspaceSession()
         val notes = mutableMapOf<String, ByteArray>()
         override suspend fun workspace(have: ByteArray?): ByteArray? = when {
@@ -69,10 +79,17 @@ class WorkspaceSyncTest {
 
     private fun useLegacySchema(version: Int) {
         SQLiteDatabase.openDatabase(context.getDatabasePath(a).path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+            db.execSQL("DROP TABLE asset_uploads")
+            db.execSQL("ALTER TABLE asset_refs RENAME TO refs")
+            db.execSQL("CREATE TABLE asset_refs (replica TEXT NOT NULL PRIMARY KEY, hash TEXT NOT NULL)")
+            db.execSQL("INSERT INTO asset_refs SELECT replica,hash FROM refs WHERE course=1")
+            db.execSQL("DROP TABLE refs")
             if (version == 1) db.execSQL("DROP TABLE initialized")
             db.execSQL("ALTER TABLE writers RENAME TO legacy")
-            db.execSQL("CREATE TABLE writers (replica TEXT NOT NULL PRIMARY KEY, position INTEGER NOT NULL, docId TEXT NOT NULL, peerId INTEGER NOT NULL, nextCounter INTEGER NOT NULL, pendingSync INTEGER NOT NULL)")
-            db.execSQL("INSERT INTO writers SELECT replica,position,docId,peerId,nextCounter,pendingSync FROM legacy")
+            val column = if (version == 3) ", version BLOB" else ""
+            val fields = if (version == 3) ",version" else ""
+            db.execSQL("CREATE TABLE writers (replica TEXT NOT NULL PRIMARY KEY, position INTEGER NOT NULL, docId TEXT NOT NULL, peerId INTEGER NOT NULL, nextCounter INTEGER NOT NULL, pendingSync INTEGER NOT NULL$column)")
+            db.execSQL("INSERT INTO writers SELECT replica,position,docId,peerId,nextCounter,pendingSync$fields FROM legacy")
             db.execSQL("DROP TABLE legacy")
             db.version = version
         }
@@ -156,6 +173,56 @@ class WorkspaceSyncTest {
         } finally { context.deleteDatabase(a) }
     }
 
+    @Test fun v3IndexesSharedOriginalsBeforeOpeningAndPreservesConfirmation() = runBlocking {
+        val pdf = File.createTempFile("legacy", ".pdf", context.cacheDir)
+        try {
+            context.assets.open("reader.pdf").use { input -> pdf.outputStream().use { input.copyTo(it) } }
+            val uri = Uri.fromFile(pdf)
+            val layout = UUID.randomUUID().toString().toByteArray()
+            val key = java.security.MessageDigest.getInstance("SHA-256").digest(layout).toHexString()
+            val id = NoteLibrary(context, a).use { device ->
+                val id = device.importPdf(uri).docId
+                device.editBody(id) { note ->
+                    note.editMarkdown(note.version(), """{"op":"insert","after":null,"text":"排版"}""")
+                    val section = org.json.JSONArray(note.markdown()).getJSONObject(0)
+                    val publish = org.json.JSONObject().put("op", "publish").put("id", section.getString("id"))
+                        .put("sourceHash", section.getString("sourceHash")).put("hash", key).put("count", 1)
+                    note.editMarkdown(note.version(), publish.toString())
+                }
+                id
+            }
+            val legacy = File(context.filesDir, "layouts/$id/$key.pdf")
+            val directory = legacy.parentFile!!
+            directory.parentFile!!.mkdirs()
+            directory.writeText("unavailable")
+            useLegacySchema(3)
+            NoteLibrary(context, a).use { device ->
+                try { device.pendingAssets(id); fail("inaccessible directory must not complete migration") }
+                catch (_: IOException) { }
+                assertTrue(directory.delete())
+                assertTrue(directory.mkdir())
+                legacy.writeBytes(layout)
+                val pending = device.pendingAssets(id)
+                assertTrue(key in pending)
+                assertFalse(legacy.exists())
+                val migrated = File(context.filesDir, "$key.pdf")
+                assertArrayEquals(layout, migrated.readBytes())
+                migrated.delete()
+                val hash = pending.single { it != key }
+                val other = device.importPdf(uri).docId
+                assertEquals(listOf(hash), device.pendingAssets(other))
+                NoteDatabase.acquire(context, a).use { handle ->
+                    handle.db.openHelper.writableDatabase.execSQL("UPDATE asset_uploads SET confirmed=1")
+                }
+                assertTrue(device.pendingAssets(device.importPdf(uri).docId).isEmpty())
+                assertTrue(device.pendingAssets(id).isEmpty())
+            }
+        } finally {
+            pdf.delete()
+            context.deleteDatabase(a)
+        }
+    }
+
     @Test fun selectedPdfCopyHasAnIndependentFileAndHistory() = runBlocking {
         val user = UUID.randomUUID()
         val pdf = File.createTempFile("original", ".pdf", context.cacheDir)
@@ -170,7 +237,10 @@ class WorkspaceSyncTest {
                     assertNotEquals(item.docId, copy.docId)
                     assertEquals(item.name, copy.name)
                     target.rename(copy.docId, "另一个标题")
+                    assertEquals(source.pendingAssets(item.docId), target.pendingAssets(copy.docId))
                     assertTrue(target.verifyPdf(copy.docId).delete())
+                    assertTrue(target.pendingAssets(copy.docId).isEmpty())
+                    assertEquals(1, source.pendingAssets(item.docId).size)
                 }
                 assertTrue(source.verifyPdf(item.docId).isFile)
                 assertEquals(item, source.list().single { it.docId == item.docId })
@@ -471,6 +541,108 @@ class WorkspaceSyncTest {
         } finally {
             context.deleteDatabase(a)
             context.deleteDatabase(b)
+        }
+    }
+
+    @Test fun reopeningCollectsUnusedFilesBeforeTheFirstImport() = runBlocking {
+        val user = UUID.randomUUID()
+        val root = File(context.filesDir, "accounts/$user")
+        val name = "account-$user.db"
+        try {
+            val key = "ab".repeat(32)
+            val original = context.assets.open("reader.pdf").use { it.readBytes() }
+            val hash = original.inputStream().use { app.nainote.data.pdf.fingerprint(it) }
+            NoteDatabase.acquire(context, name, root).use {
+                it.db.openHelper.writableDatabase.execSQL("INSERT INTO asset_uploads VALUES (?,0,NULL),(?,0,NULL)", arrayOf(key, hash))
+            }
+            val files = listOf(key, "$key.pdf", "$key.100.part").map { File(root, it) }
+            files.forEach { it.writeText("orphan") }
+            val sample = File(root, "cd".repeat(32) + ".pdf").apply { writeBytes(original) }
+            // A superseded layout has the same digest as the incoming course.
+            sample.copyTo(File(root, "$hash.pdf"))
+            NoteLibrary(context, user).use { library ->
+                val imported = library.importPdf(Uri.fromFile(sample))
+                assertArrayEquals(original, library.verifyPdf(imported.docId).readBytes())
+            }
+            assertTrue(files.none { it.exists() })
+            assertArrayEquals(original, sample.readBytes())
+        } finally {
+            context.deleteDatabase(name)
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun realOriginalTransfer() = runBlocking {
+        val origin = InstrumentationRegistry.getArguments().getString("syncOrigin")
+        assumeTrue(origin != null)
+        val source = UUID.randomUUID()
+        val target = UUID.randomUUID()
+        val pdf = File.createTempFile("asset", ".pdf", context.cacheDir)
+        try {
+            context.assets.open("reader.pdf").use { input -> pdf.outputStream().use { input.copyTo(it) } }
+            AccountApi(checkNotNull(origin)).use { api ->
+                val grant = api.login("${UUID.randomUUID()}@example.org", "test password", true).grant
+                val remote = api.replicas(grant) { _, _ -> null }
+                val id = NoteLibrary(context, source).use { creator ->
+                    val id = creator.importPdf(Uri.fromFile(pdf)).docId
+                    creator.synchronize(remote)
+                    val key = creator.pendingAssets(id).single()
+                    val local = creator.verifyPdf(id)
+                    local.writeBytes(pdf.readBytes().copyOf(pdf.length().toInt() - 100))
+                    assertFalse(creator.syncAssets(remote, id, AssetMode.BACKGROUND) { _, _ -> fail() })
+                    assertEquals(0L, remote.quota().reserved)
+                    local.writeBytes(pdf.readBytes())
+                    var session: String? = null
+                    assertEquals(UploadResult.STOPPED, remote.upload(key, pdf, null, { false }) { session = it })
+                    assertEquals(0L, remote.quota().reserved)
+                    assertEquals(UploadResult.STOPPED, remote.upload(key, pdf, null, { session == null }) { session = it })
+                    assertNotNull(session)
+                    assertEquals(id, creator.requiredBy(key, null))
+                    assertEquals(listOf(key), creator.pendingAssets(id))
+                    kotlinx.coroutines.withTimeout(20000) {
+                        while (!creator.syncAssets(remote, id, AssetMode.BACKGROUND) { _, _ -> fail() }) kotlinx.coroutines.delay(350)
+                    }
+                    assertTrue(creator.pendingAssets(id).isEmpty())
+                    creator.importPdf(Uri.fromFile(pdf))
+                    assertEquals(0, creator.clearAssets(remote, id))
+                    assertEquals(pdf.length(), creator.verifyPdf(id).length())
+                    id
+                }
+                NoteLibrary(context, target).use { reader ->
+                    reader.synchronize(remote)
+                    reader.ensureCached(id, remote)
+                    assertTrue(reader.syncAssets(remote, id, AssetMode.BACKGROUND) { _, _ -> fail() })
+                    val hash = pdf.inputStream().use { app.nainote.data.pdf.fingerprint(it) }
+                    val temp = File(context.filesDir, "accounts/$target/$hash.${pdf.length()}.part")
+                    temp.writeBytes(pdf.readBytes().copyOf(300))
+                    assertTrue(reader.syncAssets(remote, id, AssetMode.OPEN) { key, _ -> assertEquals(hash, key) })
+                    assertFalse(temp.exists())
+                    reader.verifyPdf(id).writeBytes(byteArrayOf(1, 2, 3))
+                    assertTrue(reader.syncAssets(remote, id, AssetMode.MANUAL) { key, _ -> assertEquals(hash, key) })
+                    assertArrayEquals(pdf.readBytes(), reader.verifyPdf(id).readBytes())
+                    assertTrue(remote.quota().used >= pdf.length())
+                    assertTrue(remote.unused().isEmpty())
+                    assertFalse(remote.releaseAssets(releaseBody(listOf(Unused(hash, pdf.length(), emptyList())))))
+                    val lease = reader.open(id) { false }
+                    try { assertTrue(runCatching { reader.clearAssets(remote, id) }.exceptionOrNull() is IllegalStateException) }
+                    finally { lease.release() }
+                    assertEquals(1, reader.clearAssets(remote, id))
+                    assertTrue(runCatching { reader.verifyPdf(id) }.isFailure)
+                    assertTrue(reader.syncAssets(remote, id, AssetMode.OPEN) { key, _ -> assertEquals(hash, key) })
+                    assertEquals(pdf.length(), reader.verifyPdf(id).length())
+                    NoteDatabase.acquire(context, "account-$target.db", File(context.filesDir, "accounts/$target")).use {
+                        it.db.openHelper.writableDatabase.execSQL("UPDATE assets SET length=0, pageCount=0")
+                    }
+                    assertTrue(reader.syncAssets(remote, id, AssetMode.OPEN) { key, _ -> assertEquals(hash, key) })
+                    assertEquals(pdf.length(), reader.verifyPdf(id).length())
+                }
+            }
+        } finally {
+            pdf.delete()
+            for (user in listOf(source, target)) {
+                context.deleteDatabase("account-$user.db")
+                File(context.filesDir, "accounts/$user").deleteRecursively()
+            }
         }
     }
 

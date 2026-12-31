@@ -18,7 +18,7 @@ const blocks = shallowRef<Paragraph[]>([]),
 const historyState = ref({ undo: false, redo: false })
 const brush = ref({ pen: false, color: 0, width: 0.0045 })
 const editor = ref<InstanceType<typeof Editor>>()
-let pending: PromiseWithResolvers<boolean> | undefined,
+let pending: { promise: Promise<boolean>; resolve: (saved: boolean) => void } | undefined,
   picked: ((image?: ImageSource) => void) | undefined
 const client = {
   async image(hash: string) {
@@ -31,9 +31,13 @@ function send(owner: string, action: Intent, v: number[]) {
   if (owner !== chapterId.value || pending) return Promise.resolve(false)
   busy.value = true
   error.value = ''
-  pending = Promise.withResolvers<boolean>()
+  let resolve!: (saved: boolean) => void
+  const promise = new Promise<boolean>((done) => {
+    resolve = done
+  })
+  pending = { promise, resolve }
   NativeEditor.send(owner, JSON.stringify(v), sourceHash, JSON.stringify(action))
-  return pending.promise
+  return promise
 }
 function complete(saved: boolean, message = '') {
   error.value = message

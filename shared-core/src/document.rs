@@ -56,6 +56,7 @@ pub struct NoteDoc {
     history: UndoManager,
     gesture: Option<Gesture>,
     replica: NoteReplica,
+    asset_revision: u64,
     // Reuse the projection already parsed when accepting a snapshot or update.
     imported_view: Option<NoteView>,
 }
@@ -69,9 +70,16 @@ impl NoteDoc {
         Self {
             history: local_history(replica.raw_doc()),
             gesture: None,
+            asset_revision: 0,
             replica,
             imported_view: None,
         }
+    }
+
+    /// Session-local invalidation token, never persisted or compared between writers.
+    /// Hosts can skip serializing all references on every pen stroke.
+    pub fn asset_revision(&self) -> u64 {
+        self.asset_revision
     }
 
     pub fn replica(&self) -> &NoteReplica {
@@ -142,6 +150,7 @@ impl NoteDoc {
         Ok(Self {
             history,
             gesture: None,
+            asset_revision: 0,
             replica,
             imported_view: Some(view),
         })
@@ -161,7 +170,7 @@ impl NoteDoc {
         bytes: &[u8],
         persist: impl FnOnce(&NoteView, &VersionVector, WriterState) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        self.merge_with_checkpoint(bytes, false, |view, version, writer, _| {
+        self.merge_with_checkpoint(bytes, false, |view, version, writer, _, _| {
             persist(view, version, writer)
         })
     }
@@ -177,10 +186,12 @@ impl NoteDoc {
             &VersionVector,
             WriterState,
             Option<Vec<u8>>,
+            &crate::NoteAssets,
         ) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         self.require_idle()?;
         if let Some(view) = self.replica.merge_client_with(bytes, checkpoint, persist)? {
+            self.asset_revision += 1;
             self.imported_view = Some(view);
         }
         Ok(())
@@ -201,6 +212,7 @@ impl NoteDoc {
         })?;
         if let Some(hash) = asset {
             self.replica.require_asset(hash);
+            self.asset_revision += 1;
         }
         Ok(id)
     }
@@ -509,6 +521,7 @@ impl NoteDoc {
                     .any(|cid| schema::container_may_affect_assets(doc, cid))
                 {
                     self.replica.refresh_unit_assets()?;
+                    self.asset_revision += 1;
                 }
             }
         }
@@ -554,10 +567,15 @@ impl NoteDoc {
         self.require_idle()?;
         self.imported_view = None;
         let history = &mut self.history;
-        self.replica
+        let result = self
+            .replica
             .edit_doc(refresh_unit_assets, action, |restored| {
                 *history = local_history(restored)
-            })
+            })?;
+        if refresh_unit_assets {
+            self.asset_revision += 1;
+        }
+        Ok(result)
     }
 }
 

@@ -67,7 +67,7 @@ internal class AccountApi(val origin: String) : AutoCloseable {
     }
     fun replicas(grant: Grant, rejected: suspend (Grant, Boolean) -> Grant?): ReplicaApi =
         RemoteReplicas(http, origin, grant, rejected)
-    suspend fun listen(grant: Grant, onReconnect: (() -> Unit)?, changed: (String?) -> Unit) {
+    suspend fun listen(grant: Grant, onReconnect: (() -> Unit)?, assetReady: (String) -> Unit = {}, changed: (String?) -> Unit) {
         val url = origin.replaceFirst("http", "ws") + "/ws/v1"
         http.webSocket(url) {
             send(JSONObject().put("type", "AUTH").put("accessToken", grant.accessToken).toString())
@@ -75,6 +75,7 @@ internal class AccountApi(val origin: String) : AutoCloseable {
             for (frame in incoming) {
                 if (frame !is Frame.Text) continue
                 val message = JSONObject(frame.readText())
+                if (message.optString("type") == "ASSET_READY") assetReady(message.getString("hash"))
                 if (message.optString("type") == "CHANGED") changed(message.optString("docId").ifEmpty { null })
             }
         }

@@ -7,11 +7,18 @@ import io.ktor.client.HttpClient
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
+import java.io.File
 import java.security.MessageDigest
 import java.util.Base64
 import org.json.JSONObject
 
 internal interface ReplicaApi {
+    suspend fun quota(): Quota
+    suspend fun unused(): List<Unused>
+    suspend fun releaseAssets(body: String): Boolean
+    suspend fun missing(hashes: List<String>): Set<String>
+    suspend fun upload(hash: String, file: File, previous: String?, required: () -> Boolean, track: (String?) -> Unit): UploadResult
+    suspend fun downloadAsset(root: File, hash: String): Pair<File, Boolean>
     suspend fun workspace(have: ByteArray?): ByteArray?
     suspend fun workspaceVersion(): ByteArray
     suspend fun noteVersion(id: String): ByteArray
@@ -25,10 +32,17 @@ internal class SyncError(message: String) : Exception(message)
 internal class AuthorizationRequired : Exception("无法续期，请检查网络和登录状态")
 
 internal class RemoteReplicas(
-    private val http: HttpClient, private val origin: String, private var grant: Grant,
+    internal val http: HttpClient, private val origin: String, private var grant: Grant,
     private val rejected: suspend (Grant, Boolean) -> Grant?,
 ) : ReplicaApi {
-    private suspend fun request(path: String, configure: HttpRequestBuilder.() -> Unit = {}): HttpResponse {
+    override suspend fun quota() = remoteQuota()
+    override suspend fun unused() = remoteUnused()
+    override suspend fun releaseAssets(body: String) = remoteReleaseAssets(body)
+    override suspend fun missing(hashes: List<String>) = remoteMissing(hashes)
+    override suspend fun upload(hash: String, file: File, previous: String?, required: () -> Boolean, track: (String?) -> Unit) = remoteUpload(hash, file, previous, required, track)
+    override suspend fun downloadAsset(root: File, hash: String) = remoteDownloadAsset(root, hash)
+
+    internal suspend fun request(path: String, configure: HttpRequestBuilder.() -> Unit = {}): HttpResponse {
         repeat(2) { attempt ->
             val sent = grant
             val response = http.request("$origin/api/v1/$path") {
@@ -41,7 +55,7 @@ internal class RemoteReplicas(
         throw AuthorizationRequired()
     }
 
-    private fun digest(bytes: ByteArray): String {
+    internal fun digest(bytes: ByteArray): String {
         val sha = MessageDigest.getInstance("SHA-256").digest(bytes)
         return "sha-256=:${Base64.getEncoder().encodeToString(sha)}:"
     }

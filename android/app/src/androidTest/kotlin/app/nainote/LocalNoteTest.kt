@@ -25,7 +25,6 @@ import org.junit.Test
 
 class LocalNoteTest {
     @get:Rule val storage = PreviewStorage()
-    private val asset = PdfAsset("ab".repeat(32), 100, 1)
     private val stroke = Stroke(listOf(InkPoint(.25f, .5f, .8f)))
 
     private fun database(block: (NoteDatabase) -> Unit) {
@@ -63,7 +62,7 @@ class LocalNoteTest {
         var page = ""
         database { db ->
             for (id in listOf("a", "b")) {
-                val store = LocalNote(db, id, asset)
+                val store = LocalNote(db, id, null)
                 store.open { addPage(Paper.Blank(1.0)) }.use { core ->
                     assertNull(store.prepare(core))
                     if (id == "a") {
@@ -77,7 +76,7 @@ class LocalNoteTest {
         repeat(2) {
             database { db ->
                 val head = db.journal().head("a")!!
-                val store = LocalNote(db, "a", asset)
+                val store = LocalNote(db, "a", null)
                 store.open { fail("Reimport") }.use { core ->
                     assertEquals(head.writer(), core.writerState())
                     assertEquals(ids, core.view().pages.single().strokes.map { it.objectId })
@@ -87,7 +86,7 @@ class LocalNoteTest {
                     assertEquals(head.peerId, next.peerId)
                     assertTrue(next.nextCounter > head.nextCounter && next.pendingSync)
                 }
-                LocalNote(db, "b", asset).open { fail("Reimport") }.use { core ->
+                LocalNote(db, "b", null).open { fail("Reimport") }.use { core ->
                     assertTrue(core.view().pages.single().strokes.isEmpty())
                 }
             }
@@ -97,10 +96,10 @@ class LocalNoteTest {
     @Test fun failedSaveAndCheckpointRollBackThenRetryPreservesWriterAndSubsequentEdits() {
         val ids = mutableListOf<String>()
         database { db ->
-            val store = LocalNote(db, "a", asset)
+            val store = LocalNote(db, "a", null)
             val sql = db.openHelper.writableDatabase
             fun verifyFailureRecovery(failed: () -> Unit) {
-                LocalNote(db, "a", asset).open { fail("Reimport") }.use { previous ->
+                LocalNote(db, "a", null).open { fail("Reimport") }.use { previous ->
                     assertEquals(ids.dropLast(1), previous.view().pages.single().strokes.map { it.objectId })
                 }
                 failed()
@@ -146,7 +145,7 @@ class LocalNoteTest {
 
                 ids.add(core.appendStroke(page, stroke))
                 checkNotNull(store.prepare(core))()
-                LocalNote(db, "a", asset).open { fail("Reimport") }.use { restored ->
+                LocalNote(db, "a", null).open { fail("Reimport") }.use { restored ->
                     assertEquals(core.writerState(), restored.writerState())
                     assertEquals(ids, restored.view().pages.single().strokes.map { it.objectId })
                 }
@@ -158,7 +157,7 @@ class LocalNoteTest {
         database { db ->
             val random = Random(42)
             val ids = mutableListOf<String>()
-            val local = LocalNote(db, "a", asset)
+            val local = LocalNote(db, "a", null)
             local.open { addPage(Paper.Blank(1.0)) }.use { core ->
                 val page = core.view().pages.single().unitId
                 val delta = NoteSession.fromSnapshot(core.snapshot()).use { peer ->
@@ -176,14 +175,14 @@ class LocalNoteTest {
                 assertNull(local.prepare(core))
                 assertEquals(ids, core.view().pages.single().strokes.map { it.objectId })
             }
-            val store = LocalNote(db, "a", asset)
+            val store = LocalNote(db, "a", null)
             store.open { fail("Reimport") }.use { core ->
                 val page = core.view().pages.single()
                 assertEquals(ids, page.strokes.map { it.objectId })
                 ids.add(core.appendStroke(page.unitId, stroke))
                 checkNotNull(store.prepare(core))()
             }
-            LocalNote(db, "a", asset).open { fail("Reimport") }.use { restored ->
+            LocalNote(db, "a", null).open { fail("Reimport") }.use { restored ->
                 assertEquals(ids, restored.view().pages.single().strokes.map { it.objectId })
             }
         }
@@ -191,7 +190,7 @@ class LocalNoteTest {
 
     @Test fun damagedPayloadOrMissingTailCannotReinitializeNote() {
         database { db ->
-            val store = LocalNote(db, "a", asset)
+            val store = LocalNote(db, "a", null)
             store.open { addPage(Paper.Blank(1.0)) }.use { core ->
                 core.appendStroke(core.view().pages.single().unitId, stroke)
                 checkNotNull(store.prepare(core))()
@@ -200,7 +199,7 @@ class LocalNoteTest {
             for (sql in listOf("UPDATE updates SET bytes = zeroblob(length)", "DELETE FROM updates")) {
                 db.openHelper.writableDatabase.execSQL(sql)
                 assertThrows(IllegalStateException::class.java) {
-                    LocalNote(db, "a", asset).open { fail("Reimport") }.close()
+                    LocalNote(db, "a", null).open { fail("Reimport") }.close()
                 }
                 assertEquals(original, db.journal().head("a")!!.writer())
             }

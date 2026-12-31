@@ -305,6 +305,7 @@ impl NoteReplica {
             &VersionVector,
             WriterState,
             Option<Vec<u8>>,
+            &NoteAssets,
         ) -> std::result::Result<(), E>,
     ) -> std::result::Result<Option<NoteView>, E> {
         let Some((candidate, version, inspected)) = self.prepare_merge_candidate(bytes)? else {
@@ -318,7 +319,7 @@ impl NoteReplica {
             .then(|| candidate.export(ExportMode::Snapshot))
             .transpose()
             .map_err(Error::from)?;
-        persist(&view, &version, self.writer_at(&version), snapshot)?;
+        persist(&view, &version, self.writer_at(&version), snapshot, &assets)?;
         import_complete(&self.doc, bytes)?;
         self.assets = assets;
         Ok(Some(view))

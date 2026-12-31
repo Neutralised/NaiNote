@@ -183,11 +183,12 @@ private fun Library(model: LibraryModel, samples: (() -> Unit)?, account: @Compo
         }
         account()
         if (model.syncStatus.isNotEmpty()) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.SpaceBetween) {
                 TextButton(onClick = model::sync) { Text(model.syncStatus) }
+                AssetManager(model)
                 TextButton(onClick = model::chooseLocal, enabled = !model.busy) { Text("复制本地笔记") }
             }
-            Text("目录和笔记内容会自动同步，附件原件仅保存在本机。", style = MaterialTheme.typography.bodySmall)
+            Text("目录和正文自动同步，打开笔记时按需下载附件。", style = MaterialTheme.typography.bodySmall)
         }
         model.selection?.let { CopyLocal(model, it) }
         if (!trash) Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {

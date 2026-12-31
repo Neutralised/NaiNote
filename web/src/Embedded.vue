@@ -20,6 +20,11 @@ const picker = ref<HTMLInputElement>()
 const failure = ref('')
 const restoring = ref(false)
 const revision = ref(0)
+function assetRestored(event: Event) {
+  if (!url.value && (event as CustomEvent).detail === props.block.style.source?.hash) revision.value++
+}
+window.addEventListener('asset-restored', assetRestored)
+onUnmounted(() => window.removeEventListener('asset-restored', assetRestored))
 async function restore(file?: File) {
   const hash = props.block.style.source?.hash
   if (!hash || restoring.value || !props.writable || (!file && !props.pickImage)) return
@@ -52,7 +57,7 @@ watch(
       url.value = ''
     })
     try {
-      const bytes = await props.client.image(key)
+      const bytes = await props.client.image(key, props.block.style.source)
       if (alive) url.value = URL.createObjectURL(new Blob([bytes]))
     } catch {
       if (alive) missing.value = true

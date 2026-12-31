@@ -4,7 +4,7 @@ use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{path::PathBuf, sync::Mutex, time::Duration};
-pub use sync::NoteSync;
+pub use sync::{AssetMode, NoteSync};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -482,7 +482,7 @@ mod tests {
         assert_eq!(list(b.instance).unwrap(), "[[],[]]");
         assert!(
             accounts
-                .with_store(b.instance, |store| store.image(&digest))
+                .with_store(b.instance, |store| store.image(&digest, None))
                 .is_err()
         );
         let again = accounts.enter(Some(b.instance), open(alice)).await.unwrap();
@@ -490,7 +490,7 @@ mod tests {
         assert!(list(again.instance).unwrap().contains("Private"));
         assert_eq!(
             accounts
-                .with_store(again.instance, |store| store.image(&digest))
+                .with_store(again.instance, |store| store.image(&digest, None))
                 .unwrap(),
             bytes
         );

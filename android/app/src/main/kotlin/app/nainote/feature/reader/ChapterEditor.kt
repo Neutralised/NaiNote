@@ -69,7 +69,13 @@ internal class ChapterEditor(
     }
     private fun js(script: String) { if (!closed && ready) view.evaluateJavascript(script, null) }
     private fun fail(message: String) { js("failed(${JSONObject.quote(id)},${JSONObject.quote(message)})") }
+    init {
+        actions.reader.onImageRestored = { hash ->
+            js("window.dispatchEvent(new CustomEvent('asset-restored',{detail:${JSONObject.quote(hash)}}))")
+        }
+    }
     fun close() {
+        actions.reader.onImageRestored = null
         if (closed) return
         closed = true
         scope.cancel()

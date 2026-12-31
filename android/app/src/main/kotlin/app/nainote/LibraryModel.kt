@@ -6,9 +6,14 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import app.nainote.data.account.InvalidUpload
+import app.nainote.data.account.QuotaExceeded
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import app.nainote.data.account.ReplicaApi
 import app.nainote.data.core.ReaderSession
 import app.nainote.data.local.LibraryEntry
+import app.nainote.data.local.AssetMode
 import app.nainote.data.local.NoteLibrary
 import app.nainote.data.local.OpenedNote
 import app.nainote.feature.ink.InkTools
@@ -66,8 +71,11 @@ class LibraryModel(
     private val requested = mutableSetOf<String>()
     private var checkAll = false
     private var replicas: (() -> ReplicaApi?)? = null
-    var cloud by mutableStateOf("")
-        private set
+    private var bodyStatus by mutableStateOf("")
+    private var pendingFiles by mutableStateOf<String?>(null)
+    private var attachmentMessage by mutableStateOf<String?>(null)
+    val cloud get() = if (bodyStatus == "云端已同步" && pendingFiles != null && pendingFiles == editor?.entry?.docId)
+        attachmentMessage ?: "正文已同步，附件待同步" else bodyStatus
     private var revision = 0L
     private var deferred: Job? = null
     private suspend fun receive(id: String, bytes: ByteArray): Boolean {
@@ -86,18 +94,97 @@ class LibraryModel(
     internal var selection by mutableStateOf<CopySelection?>(null)
         private set
 
+    private val references = mutableSetOf<String>()
+    private val transfers = mutableSetOf<String>()
+    private var transferring = false
+    internal fun assetReady(hash: String) {
+        scope.launch {
+            try {
+                library.requiredBy(hash, editor?.entry?.docId)?.let(::enqueue)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                // A notification is only a hint. The next poll retries the durable index.
+            }
+        }
+    }
+
+    private val transfer = Mutex()
+    internal fun remote() = replicas?.invoke() ?: throw app.nainote.data.account.SyncError("请联网并登录后重试")
+    internal suspend fun releaseAssets(body: String): Boolean {
+        if (!remote().releaseAssets(body)) return false
+        sync()
+        return true
+    }
+    internal suspend fun manageAssets(id: String, clear: Boolean): String = transfer.withLock {
+        if (clear) {
+            val count = library.clearAssets(remote(), id)
+            if (count > 0) "已清理 $count 个本机附件" else "没有可清理的独占缓存。共用、使用中和待同步的附件会保留。"
+        } else if (library.syncAssets(remote(), id, AssetMode.MANUAL) { hash, file ->
+            editor?.let { restore(it, hash, file) }
+        }) "本篇所需附件已在本机"
+        else "部分附件尚未就绪，请稍后重试"
+    }
+
+    private fun restore(note: OpenNote, hash: String, file: File) = scope.launch {
+        // Replacing a placeholder detaches its ink view. Let the pen lift first.
+        if (note.reader.ink.editing) {
+            snapshotFlow { !note.reader.ink.editing || editor !== note }.first { it }
+            if (editor !== note) return@launch
+        }
+        if (note.pdfHash == hash) {
+            note.file = file
+            note.pdfIssue = null
+            note.pdfRevision++
+        }
+        note.reader.restored(hash)
+    }
+
+    private fun enqueue(id: String) {
+        transfers.add(id)
+        if (transferring) return
+        transferring = true
+        scope.launch {
+            try {
+                while (transfers.isNotEmpty() && isActive) {
+                    val api = replicas?.invoke() ?: break
+                    val active = editor?.entry?.docId
+                    val next = active?.takeIf { it in transfers } ?: transfers.first()
+                    transfers.remove(next)
+                    var problem: String? = null
+                    val complete = try {
+                        transfer.withLock {
+                            library.syncAssets(api, next, if (editor?.entry?.docId == next) AssetMode.OPEN else AssetMode.BACKGROUND) { hash, file ->
+                                editor?.let { restore(it, hash, file) }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        if (e is QuotaExceeded || e is InvalidUpload) problem = e.message
+                        false
+                    }
+                    if (editor?.entry?.docId == next && next !in transfers) {
+                        attachmentMessage = problem
+                        pendingFiles = if (complete) null else next
+                    }
+                }
+            } finally { transferring = false }
+        }
+    }
+
     internal fun attach(provider: () -> ReplicaApi?) {
         replicas = provider
         syncStatus = "等待登录"
-        cloud = "云端待同步"
+        bodyStatus = "云端待同步"
         scope.launch {
             initialRefresh?.join()
             var cursor = 0
+            var nextPoll = android.os.SystemClock.elapsedRealtime() + 15000
             while (isActive) {
-                val triggered = withTimeoutOrNull(15000) { requests.receive() }
+                val triggered = withTimeoutOrNull(nextPoll - android.os.SystemClock.elapsedRealtime()) { requests.receive() }
                 // Bound periodic recovery to the active note and one rotating
                 // cached note. Startup, foreground and reconnection still check all.
                 if (triggered == null) {
+                    nextPoll = android.os.SystemClock.elapsedRealtime() + 15000
                     editor?.let { requested.add(it.entry.docId) }
                     val cached = entries.filter { it.cached && it.docId != editor?.entry?.docId }
                     if (cached.isNotEmpty()) {
@@ -111,19 +198,26 @@ class LibraryModel(
                 val api = provider()
                 if (api == null) {
                     syncStatus = "目录同步已暂停"
-                    cloud = "云端待同步"
+                    bodyStatus = "云端待同步"
                     continue
                 }
                 syncStatus = "同步中…"
                 val active = editor?.takeIf { targets == null || it.entry.docId in targets }
                 var checking = active != null
-                if (checking) cloud = "云端同步中…"
+                if (checking) bodyStatus = "云端同步中…"
                 val beforeSync = revision
                 try {
-                    library.synchronize(api, ::receive, targets, active?.entry?.docId, currentSynced = { complete ->
+                    library.synchronize(api, ::receive, targets, active?.entry?.docId, assets = { id, updated ->
+                        val changed = references.remove(id)
+                        if ((changed || updated) && editor?.entry?.docId == id) {
+                            pendingFiles = id
+                            attachmentMessage = null
+                        }
+                        if (changed || updated || targets == null || triggered == null) enqueue(id)
+                    }, currentSynced = { complete ->
                         checking = false
                         if (editor === active && beforeSync == revision) {
-                            cloud = if (complete) "云端已同步" else "云端待同步"
+                            bodyStatus = if (complete) "云端已同步" else "云端待同步"
                         }
                     }) {
                         // A background read must not disable local actions or replace a newer list.
@@ -135,12 +229,12 @@ class LibraryModel(
                         val next = library.list()
                         if (busy || before !== entries) reloadWhenIdle() else entries = next
                     }
-                    if (checking && editor === active && beforeSync == revision) cloud = "云端待同步"
+                    if (checking && editor === active && beforeSync == revision) bodyStatus = "云端待同步"
                     syncStatus = "刷新目录"
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     android.util.Log.w("NoteLibrary", "Sync pending", e)
-                    if (checking && editor === active && beforeSync == revision) cloud = "云端同步失败"
+                    if (checking && editor === active && beforeSync == revision) bodyStatus = "云端同步失败"
                     syncStatus = "同步失败，点击重试"
                 }
             }
@@ -329,10 +423,11 @@ class LibraryModel(
     }
 
     private fun startEditor(entry: LibraryEntry, markdown: Boolean = false) {
-        val reader = ReaderSession {
+        val reader = ReaderSession { changed ->
             if (replicas != null) {
+                if (changed) references.add(entry.docId)
                 revision++
-                cloud = "云端待同步"
+                bodyStatus = "云端待同步"
                 syncNote(entry.docId)
             }
         }
@@ -354,7 +449,8 @@ class LibraryModel(
                     if (!scope.isActive) return@run
                     editor = OpenNote(handle.entry.copy(pages = note.sheets.size), handle.file, reader, handle.pdfHash).also { it.editOnOpen = markdown }
                     busy = false
-                    if (replicas != null) cloud = "云端待同步"
+                    if (replicas != null) bodyStatus = "云端待同步"
+                    references.add(entry.docId)
                     syncNote(entry.docId)
                 }
             } catch (e: Exception) {

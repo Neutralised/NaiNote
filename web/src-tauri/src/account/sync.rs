@@ -1,3 +1,4 @@
+mod assets;
 use super::{Accounts, STALE, Store};
 use crate::store::CopyResult;
 use futures_util::{SinkExt, StreamExt};
@@ -7,6 +8,14 @@ use serde_json::{Value, json};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+#[derive(serde::Deserialize, PartialEq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum AssetMode {
+    Background,
+    Open,
+    Manual,
+}
 
 #[derive(serde::Serialize, PartialEq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -150,7 +159,11 @@ impl Remote<'_> {
         while let Some(frame) = socket.next().await {
             if let Message::Text(text) = frame.map_err(|_| NETWORK)? {
                 let event: Value = serde_json::from_str(&text).map_err(|_| NETWORK)?;
-                if event["type"] == "CHANGED" {
+                if event["type"] == "ASSET_READY" {
+                    changed
+                        .send(Some(event["hash"].as_str().ok_or(NETWORK)?.to_string()))
+                        .map_err(|_| STALE)?;
+                } else if event["type"] == "CHANGED" {
                     let target = if event["replica"] == "workspace" {
                         "workspace".to_owned()
                     } else {
@@ -514,6 +527,108 @@ mod tests {
         let body: Value =
             serde_json::from_str(&a.open_note(x, id.parse().unwrap(), 15.).await.unwrap()).unwrap();
         assert_eq!(body["pages"].as_array().unwrap().len(), 3);
+        let pdf = include_bytes!("../../../../docs/assets/pdf_reference.pdf");
+        let seed = json!({"title":"course","pages":[{"bounds":[10,20,610,820],"unit":1,"rotation":90},{"bounds":[0,0,800,600],"unit":1,"rotation":0}]});
+        let input = [seed.to_string().as_bytes(), b"\n", pdf].concat();
+        let imported: Value =
+            serde_json::from_str(&a.with_store(x, |s| s.import_pdf(&input, 16.)).unwrap()).unwrap();
+        let course = imported["entry"]["id"].as_str().unwrap().parse().unwrap();
+        synchronize(&a, x).await;
+        synchronize(&b, y).await;
+        b.open_note(y, course, 17.).await.unwrap();
+        assert!(
+            !b.sync_assets(y, course, AssetMode::Open, |_| panic!())
+                .await
+                .unwrap()
+        );
+        let key = note_client::hash(pdf);
+        let original = a
+            .with_store(x, |s| {
+                Ok(s.upload_state(&course.to_string(), &key)?.unwrap().0)
+            })
+            .unwrap();
+        std::fs::write(&original, &pdf[..6000]).unwrap();
+        assert!(
+            !a.sync_assets(x, course, AssetMode::Background, |_| panic!())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            a.asset_management(x, "quota", None, None).await.unwrap()["reservedBytes"],
+            0
+        );
+        std::fs::write(&original, pdf).unwrap();
+        for _ in 0..30 {
+            if a.sync_assets(x, course, AssetMode::Background, |_| panic!())
+                .await
+                .unwrap()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        assert!(
+            b.sync_assets(y, course, AssetMode::Background, |_| panic!())
+                .await
+                .unwrap()
+        );
+        assert!(b.with_store(y, |s| s.asset(true)).is_err());
+        let temp = b
+            .with_store(y, |s| {
+                Ok(s.upload_state(&course.to_string(), &key)?.unwrap().0)
+            })
+            .unwrap()
+            .with_extension(format!("{}.part", pdf.len()));
+        std::fs::write(&temp, &pdf[..500]).unwrap();
+        assert!(
+            b.sync_assets(y, course, AssetMode::Open, |k| assert_eq!(k, key))
+                .await
+                .unwrap()
+        );
+        assert!(!temp.exists());
+        let cached = b
+            .with_store(y, |s| {
+                Ok(s.upload_state(&course.to_string(), &key)?.unwrap().0)
+            })
+            .unwrap();
+        std::fs::write(cached, b"bad").unwrap();
+        assert!(
+            b.sync_assets(y, course, AssetMode::Manual, |k| assert_eq!(k, key))
+                .await
+                .unwrap()
+        );
+        assert_eq!(b.with_store(y, |s| s.asset(true)).unwrap(), pdf);
+        assert!(
+            b.asset_management(y, "clear", Some(course), None)
+                .await
+                .is_err()
+        );
+        b.with_store(y, |s| s.execute("close", "", 18.)).unwrap();
+        assert!(
+            b.asset_management(y, "quota", None, None).await.unwrap()["usedBytes"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(b.asset_management(y, "unused", None, None).await.unwrap()["assets"].is_array());
+        let release = json!({"requestId":Uuid::now_v7(),"assets":[{"hash":key,"hiddenRefs":[]}]});
+        assert_eq!(
+            b.asset_management(y, "release", None, Some(release))
+                .await
+                .unwrap_err(),
+            "VERSION_CHANGED"
+        );
+        assert_eq!(
+            b.asset_management(y, "clear", Some(course), None)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            b.sync_assets(y, course, AssetMode::Open, |k| assert_eq!(k, key))
+                .await
+                .unwrap()
+        );
         b.enter(Some(y), Choice::Logout).await.unwrap();
         a.enter(Some(x), Choice::Logout).await.unwrap();
         let mut reopened = Store::open(

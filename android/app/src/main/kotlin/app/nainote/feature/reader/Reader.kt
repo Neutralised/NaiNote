@@ -187,7 +187,7 @@ private fun Pages(
     }
     val backgrounds = visibleSections.associate { section ->
         val hash = (section.sheets.first() as Page).source.hash
-        section.unitId to key(section.unitId, hash, chapters?.refreshed?.get(section.unitId)) {
+        section.unitId to key(section.unitId, hash, chapters?.reader?.restoredFiles?.get(hash), chapters?.refreshed?.get(section.unitId)) {
             chapterBackground(File(requireNotNull(chapters).directory, "$hash.pdf"), hash,
                 section.sheets.count { it is Page })
         }
@@ -375,12 +375,11 @@ private fun PageImage(pdf: OpenPdf, reads: PdfReads, page: Page, zoom: PageZoom,
         }
     }
     val base = image
-    if (error != null) {
-        Text(error!!)
+    if (error != null || base?.aligned == false) {
+        Text(error ?: "PDF 页面与记录不符，请补回正确原件")
         PaperSurface(page, zoom, ordinal, overlay)
     } else {
         if (base?.missingAppearance == true) Text("本页部分批注或表单缺少保存的外观，请查看原件")
-        if (base?.aligned == false) Text("PDF 页面尺寸或方向与记录不符，本页只读")
         Box(Modifier.fillMaxWidth().aspectRatio(base?.ratio ?: (page.space.displayWidth / page.space.displayHeight)).background(Color.White)
             .pageGestures(zoom) { x, y ->
                 if (image?.aligned == true) scope.launch(Dispatchers.Main.immediate) {

@@ -33,6 +33,11 @@ export async function connect(account: Account, events: Events): Promise<Client>
   }
   return {
     writable: true,
+    quota: () => account.authorized(() => request('asset_management', {action: 'quota'})),
+    unused: () => account.authorized(() => request('asset_management', {action: 'unused'})),
+    releaseAssets: (body) => account.authorized(() => request('asset_management', {action: 'release', body})),
+    clearAssets: (id, transfer) =>
+      transfer(() => account.authorized(() => request('asset_management', { action: 'clear', id }))),
     async sync() {
       try {
         return await account.authorized(() => request<string[]>('sync_workspace', {}))
@@ -43,9 +48,22 @@ export async function connect(account: Account, events: Events): Promise<Client>
     listen(signal, reconnecting, notify) {
       const changed = new Channel<string | null>()
       changed.onmessage = (id) => {
-        if (!signal.aborted) notify(id ?? undefined)
+        if (!signal.aborted) {
+          if (id?.length === 64) notify(undefined, id)
+          else notify(id ?? undefined)
+        }
       }
       return request<void>('listen_changes', { changed, reconnecting })
+    },
+    async requiredBy(hash, active) {
+      return (await request<string | null>('required_by', { hash, active })) ?? undefined
+    },
+    async syncAssets(id, mode) {
+      const restored = new Channel<string>()
+      restored.onmessage = (key) => {
+        if (!account.lifetime.signal.aborted) events.restored(key)
+      }
+      return account.authorized(() => request<boolean>('sync_assets', { id, mode, restored }))
     },
     async syncNote(id) {
       const result = await account.authorized(() =>
@@ -62,6 +80,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
       catalog(
         ...(JSON.parse(await request<string>('local_notes', {})) as [Header[], DirectoryItem[]]),
       ),
+    pendingAssets: (id) => call<string[]>('pending_assets', id),
     copyLocal: (ids) => request<CopyResult>('copy_local', { ids, now: Date.now() }),
     list: async () => catalog(...(await call<[Header[], DirectoryItem[]]>('list'))),
     async change(action) {
@@ -89,7 +108,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
     },
     async edit(action) {
       const result = await call<EditResult>('edit', JSON.stringify(action))
-      events.changed(result.entry.id)
+      events.changed(result.entry.id, !('appended' in result || 'changed' in result))
       return result
     },
     deletedInk: (page) => call<Ink[]>('deleted_ink', page),
@@ -111,7 +130,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
       if (!file.size || file.size > 20 * 1024 * 1024) throw Error('图片大小应在 20 MiB 以内')
       return JSON.parse(await request<string>('import_image', await file.arrayBuffer(), expected))
     },
-    image: (key) => request<ArrayBuffer>('image', { key }),
+    image: (key, expected) => request<ArrayBuffer>('image', { key, size: expected && [expected.width, expected.height] }),
     async restoreAsset(key, file) {
       if (!file.size) throw Error('PDF 文件为空')
       if (file.size > MAX_PDF_BYTES) throw Error('PDF 超过 200 MiB 上限')

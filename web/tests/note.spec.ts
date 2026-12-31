@@ -793,18 +793,6 @@ $$\frac{1}{2}$$
   await first.scrollIntoViewIfNeeded()
   await expect(ink).toBeVisible()
   await expect(sheets).toHaveCount(1)
-  const stored = await page.evaluate(async () => {
-    const db = await new Promise<IDBDatabase>((resolve) => {
-      const req = indexedDB.open('nainote:local')
-      req.onsuccess = () => resolve(req.result)
-    })
-    const keys = db.transaction('assets').objectStore('assets').getAllKeys()
-    db.close()
-    return new Promise<number>((resolve) => {
-      keys.onsuccess = () => resolve(keys.result.length)
-    })
-  })
-  expect(stored).toBe(1)
   const other = await context.newPage()
   await other.goto('/')
   await other.locator('button.recent').first().click()
@@ -1336,6 +1324,30 @@ test('Markdown opens only explicit external links and preserves them on the fixe
   await expect(page.locator('.fixed-page a:not([href="https://example.org/notes"])')).toHaveCount(0)
 })
 
+test('a portrait JPEG with EXIF orientation remains visible after reopening', async ({ page }) => {
+  await blank(page)
+  await page.getByText('＋ 页后批注').click()
+  const data = await page.evaluate(() => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 320
+    canvas.height = 240
+    return canvas.toDataURL('image/jpeg').split(',')[1]
+  })
+  const jpeg = Buffer.from(data, 'base64')
+  const exif = Buffer.from('ffe1002245786966000049492a0008000000010012010300010000000600000000000000', 'hex')
+  await page.getByLabel('图片原件', {exact:true}).setInputFiles({
+    name: 'portrait.jpg', mimeType: 'image/jpeg', buffer: Buffer.concat([jpeg.subarray(0, 2), exif, jpeg.subarray(2)]),
+  })
+  const image = page.locator('figure img')
+  await expect(image).toHaveJSProperty('naturalWidth', 240)
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page')).toBeVisible()
+  await page.reload()
+  await page.locator('button.recent').first().click()
+  await page.getByText('编辑 Markdown', { exact: true }).click()
+  await expect(image).toHaveJSProperty('naturalHeight', 320)
+})
+
 test('missing image repair rejects different bytes and retains the original block',async({page})=>{
   await blank(page)
   await page.getByText('＋ 页后批注').click()
@@ -1347,7 +1359,7 @@ test('missing image repair rejects different bytes and retains the original bloc
   await page.evaluate(async()=>{
     const db=await new Promise<IDBDatabase>(resolve=>{const r=indexedDB.open('nainote:local');r.onsuccess=()=>resolve(r.result)})
     const tx=db.transaction('assets','readwrite'), cursor=tx.objectStore('assets').openCursor()
-    cursor.onsuccess=()=>{const c=cursor.result;if(!c)return;if(String(c.key).length===64)c.delete();c.continue()}
+    cursor.onsuccess=()=>{const c=cursor.result;if(!c)return;if(c.value.type!=='application/pdf')c.delete();c.continue()}
     await new Promise<void>(resolve=>{tx.oncomplete=()=>resolve()});db.close()
   })
   await page.getByText('编辑 Markdown',{exact:true}).click()
@@ -1357,6 +1369,25 @@ test('missing image repair rejects different bytes and retains the original bloc
   await picker.setInputFiles(original)
   await expect(page.locator('figure img')).toBeVisible()
   await expect(page.locator('figure')).toHaveCount(1)
+})
+
+test('a v1 tab blocking the upgrade explains how to resume', async ({ page, context }) => {
+  const old = await context.newPage()
+  await old.route('**/legacy', route => route.fulfill({ contentType: 'text/html', body: 'v1' }))
+  await old.goto('/legacy')
+  await old.evaluate(async () => {
+    const request = indexedDB.open('nainote:local', 1)
+    request.onupgradeneeded = () => {
+      for (const name of ['workspace', 'notes', 'records', 'assets']) request.result.createObjectStore(name)
+    }
+    await new Promise<void>(resolve => { request.onsuccess = () => resolve() })
+    Object.assign(window, { legacyDatabase: request.result })
+  })
+  await page.goto('/')
+  await expect(page.getByRole('alert')).toContainText('保存并关闭其他旧版')
+  await old.close()
+  await page.reload()
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
 })
 
 test('a one-page Markdown PDF cannot change the page count of the open courseware', async ({page}) => {

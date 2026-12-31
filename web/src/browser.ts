@@ -1,4 +1,11 @@
-import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
+import {
+  openDB,
+  type DBSchema,
+  type StoreNames,
+  type IDBPTransaction,
+  type IDBPDatabase,
+} from 'idb'
+import { clearAssets, syncAssets, hash, partRange, withIdleNote } from './assets'
 import { MAX_PDF_BYTES } from './pdf'
 import init, {
   inspect_image,
@@ -105,7 +112,7 @@ export async function enter(choice: Choice, previous?: Workspace): Promise<Works
 const COMPACT_EDITS = 128
 const COMPACT_BYTES = 2 * 1024 * 1024
 
-interface Local extends DBSchema {
+export interface Local extends DBSchema {
   workspace: { key: string; value: { data: Uint8Array; pending: boolean } }
   notes: {
     key: string
@@ -116,21 +123,73 @@ interface Local extends DBSchema {
     value: { bytes: Uint8Array<ArrayBuffer>; length: number; sha: string }
   }
   assets: { key: string; value: File }
+  asset_refs: { key: string; value: { all: string[]; required: string[] }; indexes: { required: string } }
+  asset_parts: { key: [string, number]; value: { total: number; bytes: Blob } }
+  asset_uploads: {
+    key: string
+    value: { confirmed: boolean; uploadId?: string }
+  }
 }
-async function hash(data: ArrayBuffer) {
-  const digest = await crypto.subtle.digest('SHA-256', data)
-  return Array.from(new Uint8Array(digest), (v) => v.toString(16).padStart(2, '0')).join('')
-}
+
 function openStore(name: string) {
-  return openDB<Local>(name, 1, {
-    upgrade(d) {
-      d.createObjectStore('workspace')
-      d.createObjectStore('notes')
-      d.createObjectStore('records')
-      d.createObjectStore('assets')
+  const opened = Promise.withResolvers<IDBPDatabase<Local>>()
+  let blocked = false
+  openDB<Local>(name, 3, {
+    blocked() {
+      blocked = true
+      opened.reject(Error('请保存并关闭其他旧版 NaiNote 标签页，再刷新此页完成本地存储升级'))
     },
-  })
+    upgrade(d, old) {
+      if (!old) {
+        d.createObjectStore('workspace')
+        d.createObjectStore('notes')
+        d.createObjectStore('records')
+        d.createObjectStore('assets')
+      }
+      if (old === 2) d.deleteObjectStore('asset_refs')
+      else d.createObjectStore('asset_uploads')
+      d.createObjectStore('asset_refs').createIndex('required', 'required', { multiEntry: true })
+      d.createObjectStore('asset_parts')
+    },
+  }).then((db) => {
+    // IndexedDB cannot cancel an upgrade request after the blocked event.
+    if (blocked) db.close()
+    else opened.resolve(db)
+  }, opened.reject)
+  return opened.promise
 }
+
+async function indexAssets(
+  tx: IDBPTransaction<Local, StoreNames<Local>[], 'readwrite'>,
+  id: string,
+  note: Session,
+) {
+  const refs = note.referenced_assets()
+  const required = note.required_assets()
+  const uploads = tx.objectStore('asset_uploads')
+  await Promise.all([
+    tx.objectStore('asset_refs').put({ all: refs, required }, id),
+    ...refs.map(async (key) => {
+      if ((await uploads.getKey(key)) === undefined) await uploads.add({ confirmed: false }, key)
+    }),
+  ])
+}
+
+// The file store determines presence. A note acknowledgement never confirms a file.
+async function pendingAssets(db: IDBPDatabase<Local>, id: string) {
+  const tx = db.transaction(['asset_refs', 'asset_uploads', 'assets'])
+  const refs = (await tx.objectStore('asset_refs').get(id))?.all
+  if (!refs) throw Error('原件引用尚未建立')
+  const pending = await Promise.all(
+    refs.map(
+      async (key) =>
+        !(await tx.objectStore('asset_uploads').get(key))?.confirmed &&
+        (await tx.objectStore('assets').getKey(key)) !== undefined,
+    ),
+  )
+  return refs.filter((_, i) => pending[i])
+}
+
 function items(data: Uint8Array): DirectoryItem[] {
   return JSON.parse(directory(data))
 }
@@ -154,12 +213,41 @@ export async function connect(account: Account, events: Events): Promise<Client>
     db.close()
     signal.throwIfAborted()
   }
+  // Only the first tab can collect superseded layouts. Other tabs may still
+  // have an undo stack or an import that has not committed its references.
+  const lifetime = `${name}:assets`
+  await navigator.locks.request(lifetime, { ifAvailable: true }, async (lock) => {
+    if (!lock) return
+    const tx = db.transaction(['notes', 'asset_refs', 'asset_uploads', 'assets', 'asset_parts'], 'readwrite')
+    const refs = tx.objectStore('asset_refs')
+    if ((await refs.count()) !== (await tx.objectStore('notes').count())) return
+    const retained = new Set((await refs.getAll()).flatMap((row) => row.all))
+    const uploads = tx.objectStore('asset_uploads')
+    for (const key of await uploads.getAllKeys()) {
+      if (retained.has(key)) continue
+      await tx.objectStore('assets').delete(key)
+      await tx.objectStore('asset_parts').delete(partRange(key))
+      await uploads.delete(key)
+    }
+    await tx.done
+  })
+  const acquired = Promise.withResolvers<void>()
+  void navigator.locks.request(lifetime, { mode: 'shared', signal }, () => {
+    signal.throwIfAborted()
+    acquired.resolve()
+    return new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+  }).catch(acquired.reject)
+  await acquired.promise.catch((error) => {
+    db.close()
+    throw error
+  })
   const channel = new BroadcastChannel(name)
   let active: Session | undefined,
     id = '',
     release: (() => void) | undefined,
     pending: File | undefined,
     unsaved = false,
+    indexedRevision = 0n,
     logBytes = 0
   function unlock() {
     release?.()
@@ -170,7 +258,19 @@ export async function connect(account: Account, events: Events): Promise<Client>
   async function withCommit<T>(key: string, work: () => Promise<T>) {
     return await navigator.locks.request(name + ':commit:' + key, { signal }, work)
   }
-  function lock(key: string) {
+  // Keep the read lease when another tab takes over editing.
+  let endReading: (() => void) | undefined
+  async function lock(key: string) {
+    if (!endReading && account.profile) {
+      const acquired = Promise.withResolvers<void>()
+      void navigator.locks.request(`${name}:reading:${key}`, { mode: 'shared', signal }, () => {
+        const hold = Promise.withResolvers<void>()
+        endReading = hold.resolve
+        acquired.resolve()
+        return hold.promise
+      }).catch(acquired.reject)
+      await acquired.promise
+    }
     return withCommit(key, () => {
       const acquired = Promise.withResolvers<void>()
       void navigator.locks
@@ -194,6 +294,8 @@ export async function connect(account: Account, events: Events): Promise<Client>
     else if (data.type === 'changed' && (!release || id !== data.id)) events.refresh()
   }
   function releaseSession() {
+    endReading?.()
+    endReading = undefined
     unlock()
     active?.free()
     active = undefined
@@ -214,12 +316,13 @@ export async function connect(account: Account, events: Events): Promise<Client>
   )
   // Read the writer and the entire log in one consistent IndexedDB transaction.
   async function recover(store: IDBPDatabase<Local>, key: string) {
-    const tx = store.transaction(['notes', 'records'])
+    const tx = store.transaction(['notes', 'records', 'asset_refs'])
     const range = IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER])
-    const [entry, records, keys] = await Promise.all([
+    const [entry, records, keys, indexed] = await Promise.all([
       tx.objectStore('notes').get(key),
       tx.objectStore('records').getAll(range),
       tx.objectStore('records').getAllKeys(range),
+      tx.objectStore('asset_refs').getKey(key),
     ])
     if (!entry || entry.id !== key) throw Error('笔记不存在')
     if (keys.some(([, position], i) => position !== i)) throw Error('本地日志不连续')
@@ -231,6 +334,40 @@ export async function connect(account: Account, events: Events): Promise<Client>
       JSON.stringify(entry),
       records.map((r) => r.bytes),
     )
+    if (!indexed) {
+      try {
+        // Upgrade only this recovered note, outside the IndexedDB upgrade transaction.
+        const prefix = `layout:${key}:`
+        const old = await store.getAllKeys('assets', IDBKeyRange.bound(prefix, prefix + '~'))
+        for (const name of old) {
+          const digest = name.slice(prefix.length)
+          const file = await store.get('assets', name)
+          if (
+            !file ||
+            file.size > MAX_PDF_BYTES ||
+            (await hash(await file.arrayBuffer())) !== digest
+          )
+            continue
+          signal.throwIfAborted()
+          const move = store.transaction(['assets', 'asset_uploads'], 'readwrite', {
+            durability: 'strict',
+          })
+          const uploads = move.objectStore('asset_uploads')
+          if (!(await uploads.getKey(digest))) await uploads.add({ confirmed: false }, digest)
+          const files = move.objectStore('assets')
+          await Promise.all([files.put(file, digest), files.delete(name), move.done])
+        }
+        signal.throwIfAborted()
+        const index = store.transaction(['asset_refs', 'asset_uploads'], 'readwrite')
+        // A concurrent commit always supplies the newer index.
+        if (!(await index.objectStore('asset_refs').getKey(key)))
+          await indexAssets(index, key, next)
+        await index.done
+      } catch (e) {
+        next.free()
+        throw e
+      }
+    }
     const tail = records.slice(1).reduce((sum, r) => sum + r.length, 0)
     return { note: next, tail }
   }
@@ -241,16 +378,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
     active?.free()
     active = next
     id = key
-    // Undo history is session-local. Only a freshly recovered writer can prune old PDFs.
-    if (release) {
-      const prefix = `layout:${id}:`
-      const keep = new Set(next.referenced_assets())
-      const cleanup = db.transaction('assets', 'readwrite')
-      const keys = await cleanup.store.getAllKeys(IDBKeyRange.bound(prefix, prefix + '~'))
-      for (const name of keys)
-        if (!keep.has(name.slice(prefix.length))) await cleanup.store.delete(name)
-      await cleanup.done
-    }
+    indexedRevision = next.reference_revision()
     return JSON.parse(next.read()) as View
   }
   function commit(edit?: false, prepared?: Uint8Array): Promise<View>
@@ -266,7 +394,15 @@ export async function connect(account: Account, events: Events): Promise<Client>
         sha = await hash(bytes.buffer)
       // No network or crypto awaits inside a transaction. Only creation mutates the directory.
       const write = async () => {
-        const stores: ('notes' | 'records' | 'assets' | 'workspace')[] = ['notes', 'records']
+        const revision = session.reference_revision()
+        const refs =
+          entry.position === 0 || revision !== indexedRevision
+            ? session
+            : undefined
+        const stores: (
+          'notes' | 'records' | 'assets' | 'workspace' | 'asset_refs' | 'asset_uploads'
+        )[] = ['notes', 'records']
+        if (refs) stores.push('asset_refs', 'asset_uploads')
         if (entry.position === 0) stores.push('workspace')
         if (pending) stores.push('assets')
         const tx = db.transaction(stores, 'readwrite', {
@@ -286,10 +422,12 @@ export async function connect(account: Account, events: Events): Promise<Client>
           tx.objectStore('notes').put({ ...entry, pending: true, initialized }, id),
           tx.done,
         ]
+        if (refs) operations.push(indexAssets(tx, id, refs))
         if (pending && entry.asset)
           operations.push(tx.objectStore('assets').put(pending, entry.asset))
         if (data) operations.push(tx.objectStore('workspace').put({ data, pending: true }, 'local'))
         await Promise.all(operations)
+        indexedRevision = revision
       }
       if (entry.position === 0 && !prepared)
         await navigator.locks.request(name + ':workspace', { signal }, write)
@@ -324,29 +462,37 @@ export async function connect(account: Account, events: Events): Promise<Client>
         }
       }
       channel.postMessage({ type: 'changed', id })
-      events.changed(id)
+      events.changed(id, !('appended' in view || 'changed' in view))
       return view
     } catch (e) {
       throw Error('SAVE: ' + e)
     }
   }
-  async function asset(key: string, mode = 'open', name = key) {
-    const file = await db.get('assets', name)
+  async function asset(key: string, mode = 'open') {
+    const file = await db.get('assets', key)
     if (!file?.size || file.size > MAX_PDF_BYTES) throw Error('PDF 原件缺失或大小异常')
     const bytes = await file.arrayBuffer()
     if (mode !== 'open' && (await hash(bytes)) !== key) throw Error('PDF 原件校验失败')
     return bytes
   }
+  async function ensureIndex(id: string) {
+    if (!(await db.getKey('asset_refs', id))) (await recover(db, id)).note.free()
+  }
   const api = replicas(account)
+  const blocked = new Set<string>()
   async function storeInitial(note: Session, title?: string, files = new Map<string, File>()) {
     const entry: Header = JSON.parse(note.header())
     const bytes = new Uint8Array(note.update()),
       sha = await hash(bytes.buffer)
     const copied = title !== undefined
     await navigator.locks.request(name + ':workspace', { signal }, async () => {
-      const tx = db.transaction(['workspace', 'notes', 'records', 'assets'], 'readwrite', {
-        durability: 'strict',
-      })
+      const tx = db.transaction(
+        ['workspace', 'notes', 'records', 'assets', 'asset_refs', 'asset_uploads'],
+        'readwrite',
+        {
+          durability: 'strict',
+        },
+      )
       const workspace = tx.objectStore('workspace'),
         notes = tx.objectStore('notes')
       const row = await workspace.get('local')
@@ -361,6 +507,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
       } else if (!row || !items(row.data).some((item) => !item.folder && item.id === entry.id))
         throw Error('目录条目已移除')
       await Promise.all([
+        indexAssets(tx, entry.id, note),
         notes.add({ ...entry, pending: copied, initialized: !copied }, entry.id),
         tx.objectStore('records').add({ bytes, sha, length: bytes.length }, [entry.id, 0]),
         ...Array.from(files, ([key, file]) => tx.objectStore('assets').put(file, key)),
@@ -495,10 +642,18 @@ export async function connect(account: Account, events: Events): Promise<Client>
       const compact = entry.position >= COMPACT_EDITS || bytes.length + tail >= COMPACT_BYTES
       const data = compact ? new Uint8Array(note.export_snapshot()) : bytes
       if (compact) entry.position = 0
-      const record = { bytes: data, length: data.length, sha: await hash(data.buffer) }
+      const record = {
+        bytes: data,
+        length: data.length,
+        sha: await hash(data.buffer),
+      }
       async function commitRemote() {
         signal.throwIfAborted()
-        const tx = db.transaction(['notes', 'records'], 'readwrite', { durability: 'strict' })
+        const tx = db.transaction(
+          ['notes', 'records', 'asset_refs', 'asset_uploads'],
+          'readwrite',
+          { durability: 'strict' },
+        )
         const notes = tx.objectStore('notes'),
           records = tx.objectStore('records')
         const current = await notes.get(key)
@@ -515,6 +670,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
           writes.push(records.delete(IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER])))
         await Promise.all([
           ...writes,
+          indexAssets(tx, key, note),
           records.add(record, [key, entry.position]),
           notes.put({ ...entry, initialized: true, pending: current.pending }, key),
           tx.done,
@@ -523,13 +679,15 @@ export async function connect(account: Account, events: Events): Promise<Client>
         channel.postMessage({ type: 'changed', id: key })
         if (key === id && release && active) {
           active.merge_remote(bytes, now)
+          indexedRevision = active.reference_revision()
           if (compact) active.finish_compaction()
           logBytes = compact ? 0 : logBytes + record.length
           return JSON.parse(active.read()) as View
         }
       }
-      if (id === key && release) return events.merge(key, commitRemote)
-      return withCommit(key, () =>
+      // The transaction reads the merged reference index from this WASM session.
+      if (id === key && release) return await events.merge(key, commitRemote)
+      return await withCommit(key, () =>
         navigator.locks.request(name + ':' + key, { ifAvailable: true }, async (lock) => {
           if (!lock) return false // A live writer receives its own hints.
           await commitRemote()
@@ -573,21 +731,17 @@ export async function connect(account: Account, events: Events): Promise<Client>
     try {
       const copy = source.copy_note(title, Date.now())
       try {
-        const target = JSON.parse(copy.header()).id
         const files = new Map<string, File>()
         for (const hashKey of copy.referenced_assets()) {
-          for (const prefix of ['', `layout:${key}:`]) {
-            try {
-              const file = await local.get('assets', prefix + hashKey)
-              if (file && (await hash(await file.arrayBuffer())) === hashKey)
-                files.set((prefix ? `layout:${target}:` : '') + hashKey, file)
-            } catch (error) {
-              if (
-                !(error instanceof DOMException) ||
-                !['NotReadableError', 'NotFoundError'].includes(error.name)
-              )
-                throw error
-            }
+          try {
+            const file = await local.get('assets', hashKey)
+            if (file && (await hash(await file.arrayBuffer())) === hashKey) files.set(hashKey, file)
+          } catch (error) {
+            if (
+              !(error instanceof DOMException) ||
+              !['NotReadableError', 'NotFoundError'].includes(error.name)
+            )
+              throw error
           }
         }
         await storeInitial(copy, title, files)
@@ -607,14 +761,48 @@ export async function connect(account: Account, events: Events): Promise<Client>
     sync,
     syncNote,
     listen: api.listen,
+    quota: async () => (await api.request('users/me/quota')).json(),
+    unused: async () => (await api.request('assets/unused')).json(),
+    async releaseAssets(body) {
+      await api.request('assets/release', JSON.stringify(body))
+    },
+    async clearAssets(key, transfer) {
+      if (!account.profile) throw Error('请先登录')
+      // A queued check may outlive another tab's download. Probe now, then lock again at deletion.
+      await withIdleNote(db, key, () => {})
+      return transfer(async () => {
+        const indexed = new Set(await db.getAllKeys('asset_refs'))
+        for (const other of await db.getAllKeys('notes')) if (!indexed.has(other)) await ensureIndex(other)
+        return clearAssets(db, key, api.request)
+      })
+    },
     localNotes: () => withLocal(list),
     copyLocal,
+    async requiredBy(hash, active) {
+      const ids = await db.getAllKeysFromIndex('asset_refs', 'required', hash)
+      return active && ids.includes(active) ? active : ids[0]
+    },
+    async syncAssets(id, mode) {
+      await ensureIndex(id)
+      const run = () => syncAssets(db, id, mode, api.request, signal, blocked, (key) => {
+        events.restored(key)
+        channel.postMessage({ type: 'restored', hash: key })
+      })
+      return mode === 'manual' ? navigator.locks.request(`${name}:reading:${id}`, { mode: 'shared', signal }, run) : run()
+    },
+    async pendingAssets(id) {
+      await ensureIndex(id)
+      return pendingAssets(db, id)
+    },
     async change(action) {
       await navigator.locks.request(name + ':workspace', { signal }, async () => {
-        const tx = db.transaction(['workspace', 'notes'], 'readwrite', { durability: 'strict' })
+        const tx = db.transaction(['workspace', 'notes'], 'readwrite', {
+          durability: 'strict',
+        })
         const workspace = tx.objectStore('workspace')
         const row = await workspace.get('local')
-        if (!row?.data.length && (await tx.objectStore('notes').count())) throw Error('工作区快照缺失')
+        if (!row?.data.length && (await tx.objectStore('notes').count()))
+          throw Error('工作区快照缺失')
         const data = change_directory(row?.data ?? new Uint8Array(), JSON.stringify(action))
         await Promise.all([workspace.put({ data, pending: true }, 'local'), tx.done])
       })
@@ -694,15 +882,17 @@ export async function connect(account: Account, events: Events): Promise<Client>
       const note = active
       const key = await hash(pdf)
       if (!note || note !== active || !release) throw Error('当前笔记不可写')
-      const tx = db.transaction('assets', 'readwrite', { durability: 'strict' })
+      const tx = db.transaction('assets', 'readwrite', {
+        durability: 'strict',
+      })
       await Promise.all([
-        tx.store.put(new File([pdf], key, { type: 'application/pdf' }), `layout:${id}:${key}`),
+        tx.store.put(new File([pdf], key, { type: 'application/pdf' }), key),
         tx.done,
       ])
       return key
     },
     layoutAsset(key) {
-      return asset(key, 'check', `layout:${id}:${key}`)
+      return asset(key, 'check')
     },
     async importImage(file, expected) {
       if (!file.size || file.size > 20 * 1024 * 1024) throw Error('图片大小应在 20 MiB 以内')
@@ -712,11 +902,13 @@ export async function connect(account: Account, events: Events): Promise<Client>
       await db.put('assets', new File([bytes], source.hash), source.hash)
       return source
     },
-    async image(key) {
+    async image(key, expected) {
       const file = await db.get('assets', key)
       if (!file?.size || file.size > 20 * 1024 * 1024) throw Error('图片原件缺失')
       const bytes = await file.arrayBuffer()
-      if (JSON.parse(inspect_image(new Uint8Array(bytes))).hash !== key) throw Error('图片校验失败')
+      const source = JSON.parse(inspect_image(new Uint8Array(bytes)))
+      if (source.hash !== key || (expected && (source.width !== expected.width || source.height !== expected.height)))
+        throw Error('图片校验失败')
       return bytes
     },
     async restoreAsset(key, file) {
@@ -729,8 +921,12 @@ export async function connect(account: Account, events: Events): Promise<Client>
       if ((await hash(bytes)) !== key) throw Error('所选文件与 PDF 原件的 SHA-256 不一致')
       if (active !== note) throw Error('当前笔记已切换')
       // Persist exactly the bytes checked, even if the user changes the source file on disk.
-      const original = new File([bytes], `${key}.pdf`, { type: 'application/pdf' })
-      const tx = db.transaction('assets', 'readwrite', { durability: 'strict' })
+      const original = new File([bytes], `${key}.pdf`, {
+        type: 'application/pdf',
+      })
+      const tx = db.transaction('assets', 'readwrite', {
+        durability: 'strict',
+      })
       await Promise.all([tx.store.put(original, key), tx.done])
       channel.postMessage({ type: 'restored', hash: key })
       return bytes

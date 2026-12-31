@@ -45,8 +45,9 @@ export async function render(
   canvas: HTMLCanvasElement,
   signal: AbortSignal,
   extraRotation = 0,
+  source?: Source,
 ) {
-  const { page, viewport } = await renderPage(pdf, index, width, canvas, signal, extraRotation)
+  const { page, viewport } = await renderPage(pdf, index, width, canvas, signal, extraRotation, source)
   const links: Link[] = []
   let warning = false
   for (const a of await page.getAnnotations({ intent: 'display' })) {
@@ -76,11 +77,15 @@ export async function render(
   }
   return { warning, links }
 }
-function requestPage(pdf: Pdf, index: number, signal: AbortSignal) {
+async function requestPage(pdf: Pdf, index: number, signal: AbortSignal, source?: Source) {
   signal.throwIfAborted()
   if (!Number.isInteger(index) || index < 0 || index >= pdf.numPages)
     throw Error(`PDF 页码 ${index + 1} 超出原件范围（共 ${pdf.numPages} 页）`)
-  return pdf.getPage(index + 1)
+  const page = await pdf.getPage(index + 1)
+  if (source && (page.rotate !== source.rotation ||
+    source.bounds.some((value, i) => Math.abs(page.view[i] - value) >= 0.01)))
+    throw Error('PDF 页面与记录不符，请补回正确原件')
+  return page
 }
 export async function renderCrop(
   pdf: Pdf,
@@ -93,8 +98,9 @@ export async function renderCrop(
   canvas: HTMLCanvasElement,
   signal: AbortSignal,
   extraRotation = 0,
+  source?: Source,
 ) {
-  const page = await requestPage(pdf, index, signal)
+  const page = await requestPage(pdf, index, signal, source)
   const viewport = pageViewport(page, pageWidthPx, extraRotation)
   signal.throwIfAborted()
   canvas.width = Math.max(1, Math.ceil(cropW))
@@ -115,8 +121,9 @@ export async function renderPage(
   canvas: HTMLCanvasElement,
   signal: AbortSignal,
   extraRotation = 0,
+  source?: Source,
 ) {
-  const page = await requestPage(pdf, index, signal)
+  const page = await requestPage(pdf, index, signal, source)
   const viewport = pageViewport(page, width, extraRotation)
   signal.throwIfAborted()
   canvas.width = Math.max(1, Math.ceil(viewport.width))

@@ -296,6 +296,7 @@ watch(
         back.value,
         abort.signal,
         props.page.rotation,
+        props.page.source,
       )
       if (!abort.signal.aborted) {
         links.value = result.links
@@ -375,6 +376,7 @@ async function renderDetail() {
         detailPdf.value,
         abort.signal,
         rotation,
+        props.page.source,
       )
       if (!abort.signal.aborted) detailWarning.value = ''
     } catch (e) {

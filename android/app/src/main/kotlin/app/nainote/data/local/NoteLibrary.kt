@@ -11,6 +11,9 @@ import app.nainote.core.WorkspaceSession
 import app.nainote.core.validNoteTitle
 import app.nainote.core.versionAtMost
 import app.nainote.data.account.AuthorizationRequired
+import app.nainote.data.account.InvalidUpload
+import app.nainote.data.account.UploadResult
+import app.nainote.data.account.QuotaExceeded
 import app.nainote.data.account.ReplicaApi
 import app.nainote.data.account.SyncError
 import app.nainote.data.pdf.MAX_PDF_BYTES
@@ -48,6 +51,8 @@ internal class OpenedNote(
     fun release() = releaseLease()
 }
 
+internal enum class AssetMode { BACKGROUND, OPEN, MANUAL }
+
 private const val WORKSPACE = "workspace"
 
 /** One local catalog. The title belongs to the directory, never to the Loro body. */
@@ -75,6 +80,134 @@ class NoteLibrary private constructor(
             handle.value.db
         }
         block(db)
+    }
+
+    private fun ensureIndex(db: NoteDatabase, id: String): Journal {
+        val journal = db.journal()
+        val head = checkNotNull(journal.head(id)) { "本地正文缺失" }
+        if (!head.assetsIndexed) {
+            LocalNote(db, id, journal.asset(id)).open { error("本地快照缺失") }.close()
+        }
+        return journal
+    }
+
+    internal suspend fun requiredBy(hash: String, active: String?) = access { it.journal().requiredBy(hash, active) }
+
+    internal suspend fun clearAssets(api: ReplicaApi, id: String): Int = access { db ->
+        val journal = db.journal()
+        for (other in journal.unindexedNotes()) ensureIndex(db, other)
+        val available = mutableSetOf<String>()
+        for (keys in journal.cacheCandidates(id).chunked(2048)) {
+            val missing = api.missing(keys)
+            available.addAll(keys.filterNot { it in missing })
+        }
+        currentCoroutineContext().ensureActive()
+        synchronized(writers) {
+            check((database to id) !in writers) { "请先关闭正在阅读的笔记" }
+            synchronized(publication) {
+                db.runInTransaction(Callable {
+                    if (db.entry(id)?.trashed != false) return@Callable 0
+                    journal.cacheCandidates(id).count { key ->
+                        if (key !in available) return@count false
+                        val pdf = File(files, "$key.pdf")
+                        val file = if (pdf.isFile) pdf else File(files, key)
+                        file.isFile && file.delete()
+                    }
+                })
+            }
+        }
+    }
+
+    private val quotaBlocked = mutableSetOf<String>()
+    internal suspend fun syncAssets(api: ReplicaApi, id: String, mode: AssetMode,
+                                    restored: (String, File) -> Unit): Boolean = access { db ->
+        val journal = ensureIndex(db, id)
+        var complete = true
+        var failure: Exception? = null
+        val manual = mode == AssetMode.MANUAL
+        val open = mode != AssetMode.BACKGROUND
+        var capacity: Long? = null
+        val course = journal.asset(id)
+        val checked = mutableMapOf<String, Boolean>()
+        for (keys in journal.required(id).chunked(2048)) {
+            val missing = if (manual) emptySet() else api.missing(keys)
+            for (key in keys) {
+                currentCoroutineContext().ensureActive()
+                val state = journal.transfer(id, key) ?: continue
+                val pdf = File(files, "$key.pdf")
+                val local = if (pdf.isFile) pdf else File(files, key)
+                try {
+                    val available = if (!manual) local.isFile else try {
+                        local.matchesPdfHash(key)
+                    } catch (_: java.io.IOException) {
+                        false
+                    }
+                    if (key in missing) {
+                        fun track(session: String?) = journal.trackUpload(AssetUpload(key, false, session))
+                        if (state.confirmed) track(null)
+                        if (key in quotaBlocked && state.uploadId == null && local.isFile) {
+                            // Another device may have reserved this very upload.
+                            val remaining = capacity ?: api.quota().let {
+                                maxOf(it.total - it.used - it.reserved, it.reserved)
+                            }.also { capacity = it }
+                            if (remaining < local.length()) throw QuotaExceeded(local.length())
+                        }
+                        val result = if (local.isFile) api.upload(key, local, state.uploadId,
+                            { journal.transfer(id, key) != null }, ::track) else UploadResult.PENDING
+                        quotaBlocked.remove(key)
+                        when (result) {
+                            UploadResult.STOPPED -> continue
+                            UploadResult.PENDING -> { complete = false; continue }
+                            UploadResult.READY -> Unit
+                        }
+                    } else if (open && !available) {
+                        val (temp, isPdf) = api.downloadAsset(files, key)
+                        val target = if (isPdf) pdf else local
+                        val size = temp.length()
+                        val pages = if (isPdf) temp.withPdf { it.count } else 0
+                        val context = currentCoroutineContext()
+                        synchronized(publication) {
+                            context.ensureActive()
+                            if (isPdf) journal.completeAsset(key, size, pages)
+                            Files.move(temp.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+                        }
+                        withContext(Dispatchers.Main) { restored(key, target) }
+                    }
+                    // A shared layout may already exist when a course referencing it arrives.
+                    if (open && available && local == pdf && course?.hash == key && course.length == 0L) {
+                        if (!manual) check(pdf.matchesPdfHash(key))
+                        journal.completeAsset(key, pdf.length(), pdf.withPdf { it.count })
+                        withContext(Dispatchers.Main) { restored(key, pdf) }
+                    }
+                    if (manual) {
+                        checked[key] = true
+                        if (available) continue
+                    }
+                    quotaBlocked.remove(key)
+                    if (!state.confirmed || key in missing) journal.trackUpload(AssetUpload(key, true))
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    if (e is AuthorizationRequired) throw e
+                    if (e is InvalidUpload) failure = e
+                    if (e is QuotaExceeded) {
+                        quotaBlocked.add(key)
+                        failure = e
+                    }
+                    if (manual) checked[key] = false else complete = false
+                }
+            }
+        }
+        if (manual) {
+            val current = journal.required(id)
+            if (current.any { it !in checked }) throw SyncError("笔记已更新，请重新下载附件")
+            return@access current.all { checked.getValue(it) }
+        }
+        failure?.let { throw it }
+        complete
+    }
+
+    internal suspend fun pendingAssets(id: String): List<String> = access { db ->
+        ensureIndex(db, id).unconfirmed(id).filter { File(files, it).isFile || File(files, "$it.pdf").isFile }
     }
 
     // Load, edit and checkpoint under the same database transaction. A failed write
@@ -130,6 +263,7 @@ class NoteLibrary private constructor(
         targets: Set<String>? = null,
         current: String? = null,
         currentSynced: (Boolean) -> Unit = {},
+        assets: (String, Boolean) -> Unit = { _, _ -> },
         refreshed: suspend () -> Unit = {},
     ) = access { db ->
         val journal = db.journal()
@@ -176,7 +310,10 @@ class NoteLibrary private constructor(
                 val update = db.exchange(id, api)
                 currentCoroutineContext().ensureActive()
                 val complete = update == null || db.receive(id, update, receiveOpen)
-                if (id == current) withContext(Dispatchers.Main) { currentSynced(complete) }
+                withContext(Dispatchers.Main) {
+                    if (id == current) currentSynced(complete)
+                    if (complete) assets(id, update != null)
+                }
                 if (update != null && complete) withContext(Dispatchers.Main) { refreshed() }
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
@@ -278,11 +415,9 @@ class NoteLibrary private constructor(
                 val local = LocalNote(from, id, asset)
                 val copy = local.open { error("本地笔记快照缺失") }.use { it.duplicate() }
                 copy.use { note ->
-                    val target = note.writerState().docId
                     for (hash in note.referencedAssets()) {
-                        val path = if (asset?.hash == hash) "$hash.pdf" else hash
+                        val path = if (File(from.files, "$hash.pdf").isFile) "$hash.pdf" else hash
                         copyFile(File(from.files, path), File(files, path), hash)
-                        copyFile(File(from.files, "layouts/$id/$hash.pdf"), File(files, "layouts/$target/$hash.pdf"), hash)
                     }
                     save(db, note, entry.name, entry.pages, asset)
                     copied(id)

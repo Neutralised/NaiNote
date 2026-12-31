@@ -87,6 +87,7 @@ export type EraseBatch = {
 type Paper = {
   id: string
   rotation: number
+  source?: Source
   pdf: number | null
   height: number
 }
@@ -167,16 +168,28 @@ export function catalog(headers: Header[], items: DirectoryItem[]): Entry[] {
   return items.map((item) => ({ modified: 0, ...byId.get(item.id), ...item }))
 }
 export type CopyResult = { copied: number; error?: string }
+export type Quota = { quotaBytes: number; usedBytes: number; reservedBytes: number }
+export type Unused = { hash: string; size: number; hiddenRefs: { docId: string; unitId: string; blockId?: string }[] }
+export type Release = { requestId: string; assets: Pick<Unused, 'hash' | 'hiddenRefs'>[] }
+export type AssetMode = 'background' | 'open' | 'manual'
+
 export interface Client {
+  quota(): Promise<Quota>
+  unused(): Promise<{ assets: Unused[] }>
+  releaseAssets(body: Release): Promise<void>
+  clearAssets(id: string, transfer: (work: () => Promise<number>) => Promise<number>): Promise<number>
   sync(): Promise<string[]>
   syncNote(id: string): Promise<'synced' | 'updated' | 'deferred'>
-  listen(signal: AbortSignal, reconnecting: boolean, notify: (id?: string) => void): Promise<void>
+  listen(signal: AbortSignal, reconnecting: boolean, notify: (id?: string, asset?: string) => void): Promise<void>
   localNotes(): Promise<Entry[]>
+  requiredBy(hash: string, active?: string): Promise<string | undefined>
+  syncAssets(id: string, mode: AssetMode): Promise<boolean>
+  pendingAssets(id: string): Promise<string[]>
   copyLocal(ids: string[]): Promise<CopyResult>
   storeLayout(pdf: ArrayBuffer): Promise<string>
   layoutAsset(key: string): Promise<ArrayBuffer>
   importImage(file: File, expected?: string): Promise<ImageSource>
-  image(key: string): Promise<ArrayBuffer>
+  image(key: string, expected?: ImageSource): Promise<ArrayBuffer>
   change(action: Change): Promise<void>
   list(): Promise<Entry[]>
   create(seed: Seed, data?: File): Promise<View>
@@ -195,7 +208,7 @@ export interface Client {
 export type Events = {
   syncDirectory: () => void
   sync: () => void
-  changed: (id?: string) => void
+  changed: (id?: string, references?: boolean) => void
   merge: (id: string, commit: () => Promise<View | undefined>) => Promise<boolean>
   refresh: () => void
   restored: (hash: string) => void

@@ -1,4 +1,5 @@
 import { expect, test, type Page, type Route } from '@playwright/test'
+import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
@@ -450,6 +451,7 @@ test('an annotated layout remains writable without its PDF and the image referen
   const b = await browser.newPage()
   const email = `${randomUUID()}@example.org`
   await login(a, email, true)
+  await a.route('**/api/v1/uploads', (route) => route.abort())
   await blank(a, '保留批注')
   await a.getByText('＋ 页后批注').click()
   await a.getByLabel('即时编辑正文').focus()
@@ -460,7 +462,7 @@ test('an annotated layout remains writable without its PDF and the image referen
   const sheet = (page: Page) => page.locator('.fixed-page').first()
   await sheet(a).getByLabel('手写画布').click()
   await expect(sheet(a).getByLabel('已保存笔迹')).toBeVisible()
-  await expect(a.getByText('云端已同步')).toBeVisible()
+  await expect(a.getByText('正文已同步，附件待同步')).toBeVisible()
   await login(b, email)
   const uploaded: string[] = []
   b.on('request', (r) => {
@@ -762,4 +764,492 @@ test('moving a folder does not poll cached bodies or lose a queued edit', async 
   await saved
   await expect(page.getByText('云端已同步', { exact: true })).toBeVisible()
   expect(new Set(versions).size).toBe(1)
+})
+
+test('a truncated local original cannot reserve an upload before repair', async ({ page, browser }) => {
+  const email = `${randomUUID()}@example.org`
+  await login(page, email, true)
+  const path = resolve('../docs/assets/pdf_reference.pdf')
+  await page.route('**/assets/missing', route => route.abort())
+  await page.locator('input[type=file]').setInputFiles(path)
+  await expect(page.getByText('正文已同步，附件待同步')).toBeVisible()
+  await damageCachedCourse(page, 6000)
+  await page.reload()
+  await nav(page, 'pdf_reference').click()
+  await expect(page.getByRole('button', { name: /补回原件/ })).toBeVisible()
+  await page.unroute('**/assets/missing')
+  const missing = page.waitForResponse('**/assets/missing')
+  await refresh(page)
+  await missing
+  const quota = page.waitForResponse('**/users/me/quota')
+  await page.getByRole('button', { name: '附件管理' }).click()
+  expect((await (await quota).json()).reservedBytes).toBe(0)
+  await page.getByRole('button', { name: '关闭', exact: true }).click()
+  await page.getByTitle('PDF 原件').click()
+  const chooser = page.waitForEvent('filechooser')
+  await page.getByRole('dialog', { name: 'PDF 原件' }).getByText('选择原件').click()
+  await (await chooser).setFiles(path)
+  await refresh(page)
+  await expect(page.getByText('云端已同步', { exact: true })).toBeVisible({ timeout: 15000 })
+  const other = await browser.newPage()
+  await login(other, email)
+  await nav(other, 'pdf_reference').click()
+  await expect(other.getByTitle('PDF 原件')).toBeVisible()
+  await expect(other.getByTitle('PDF 原件')).not.toHaveClass(/missing/)
+  await other.close()
+})
+
+test('a migrated chapter resumes confirmed parts and refreshes an open page panel', async ({ page, browser }) => {
+  test.setTimeout(60000)
+  const email = `${randomUUID()}@example.org`
+  await login(page, email, true)
+  await blank(page, '排版迁移')
+  await page.getByText('＋ 页后批注').first().click()
+  await page.getByLabel('即时编辑正文').fill('排版迁移')
+  let puts = 0
+  page.on('request', r => { if (r.url().includes('/parts/')) puts++ })
+  await page.route('**/uploads/*/complete', route => route.abort())
+  const confirmed = page.waitForResponse(r => r.url().includes('/parts/') && r.status() === 204)
+  await page.getByText('完成编辑').click()
+  const session = (await confirmed).url().split('/parts/')[0]
+  await expect(page.getByText('正文已同步，附件待同步')).toBeVisible()
+  await page.evaluate(async () => {
+    const name = (await indexedDB.databases()).find(db => db.name?.startsWith('nainote:user:'))!.name!
+    const req = indexedDB.open(name)
+    const db = await new Promise<IDBDatabase>(resolve => { req.onsuccess = () => resolve(req.result) })
+    const tx = db.transaction(['assets', 'asset_refs'], 'readwrite')
+    const refs = tx.objectStore('asset_refs').openCursor()
+    refs.onsuccess = () => {
+      const row = refs.result!
+      const files = tx.objectStore('assets')
+      row.delete()
+      for (const hash of row.value.all) {
+        const original = files.get(hash)
+        original.onsuccess = () => {
+          files.put(original.result, `layout:${row.key}:${hash}`)
+          files.delete(hash)
+        }
+      }
+    }
+    await new Promise<void>((resolve, reject) => { tx.oncomplete = () => resolve(); tx.onabort = reject })
+    db.close()
+  })
+  const resumed = page.waitForResponse(session)
+  await page.unroute('**/uploads/*/complete')
+  await page.reload()
+  await nav(page, '排版迁移').click()
+  await page.getByTitle('下一页').click()
+  await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
+  expect((await resumed).ok()).toBeTruthy()
+  await expect(page.getByText('云端已同步', { exact: true })).toBeVisible({ timeout: 15000 })
+  expect(puts).toBe(1)
+  const b = await browser.newPage()
+  const download = Promise.withResolvers<Route>()
+  await b.route('http://127.0.0.1:9000/**', download.resolve, { times: 1 })
+  await login(b, email)
+  await nav(b, '排版迁移').click()
+  await b.getByTitle('下一页').click()
+  await b.getByTitle('页面管理', { exact: true }).click()
+  await expect(b.getByText('PDF预览失败')).toBeVisible()
+  await (await download.promise).continue()
+  await expect(b.locator('.fixed-page canvas').first()).toBeVisible()
+  await expect.poll(() => b.locator('.page-panel .thumb-box canvas').first().evaluate(c => (c as HTMLCanvasElement).width)).toBeGreaterThan(0)
+  await expect(b.getByText('PDF预览失败')).toHaveCount(0)
+  await b.close()
+})
+
+test('originals resume after lost acknowledgement and refresh a cached body without reopening', async ({
+  page: a,
+  browser,
+}) => {
+  test.setTimeout(60000)
+  const b = await browser.newPage()
+  const email = `${randomUUID()}@example.org`
+  await login(a, email, true)
+  await a.route('**/uploads/*/complete', (route) => route.abort())
+  let puts = 0
+  const part = Promise.withResolvers<Route>()
+  a.on('request', (request) => {
+    if (request.url().includes('/parts/')) puts++
+  })
+  await a.route('**/uploads/*/parts/*', part.resolve, { times: 1 })
+  await a.locator('input[type=file]').setInputFiles(resolve('../docs/assets/pdf_reference.pdf'))
+  const upload = await part.promise
+  const response = await upload.fetch()
+  expect(response.status()).toBe(204)
+  await expect(a.getByText('正文已同步，附件待同步')).toBeVisible()
+  await upload.abort()
+  await login(b, email)
+  let requests = 0
+  b.on('request', (r) => {
+    if (r.url().includes('/api/v1/assets/') && r.method() === 'GET') requests++
+  })
+  await nav(b, 'pdf_reference').click()
+  await expect(b.locator('.pager')).toContainText('1 / 2')
+  await expect(b.getByText('正文已同步，附件待同步')).toBeVisible()
+  expect(requests).toBe(0)
+  const headers: string[] = []
+  await b.route('http://127.0.0.1:9000/**', async (route) => {
+    const req = route.request()
+    expect(req.headers().authorization).toBeUndefined()
+    headers.push(req.headers().range ?? '')
+    if (headers.length === 1)
+      return route.fulfill({ status: 403, headers: { 'Access-Control-Allow-Origin': '*' } })
+    if (headers.length === 2) {
+      const data = await (await route.fetch()).body()
+      return route.fulfill({
+        status: 200,
+        body: data.subarray(0, 1111),
+        headers: { 'Access-Control-Allow-Origin': '*' },
+      })
+    }
+    await route.continue()
+  })
+  await a.unroute('**/uploads/*/complete')
+  await a.reload()
+  await expect.poll(() => headers.length, { timeout: 20000 }).toBeGreaterThanOrEqual(2)
+  await b.reload()
+  await nav(b, 'pdf_reference').click()
+  await expect.poll(() => headers, { timeout: 18000 }).toContain('bytes=1111-')
+  await expect(b.getByText('云端已同步', { exact: true })).toBeVisible({ timeout: 15000 })
+  await expect(b.getByTitle('PDF 原件')).not.toHaveClass(/missing/)
+  expect(puts).toBe(1)
+  await b.context().setOffline(true)
+  await b.reload()
+  await nav(b, 'pdf_reference').click()
+  await expect(b.locator('.pager')).toContainText('1 / 2')
+  await expect(b.getByTitle('PDF 原件')).not.toHaveClass(/missing/)
+  await b.close()
+})
+
+for (const historical of [{ status: 'ready' }, { status: 'failed', errorCode: 'INVALID_DATA' }]) {
+  test(`a missing original can be uploaded after an old ${historical.status} session`, async ({ page, browser }) => {
+    const email = `${randomUUID()}@example.org`
+    await login(page, email, true)
+    const uploadId = randomUUID()
+    await page.route('**/api/v1/uploads', route => route.fulfill({ json: { status: 'verifying', uploadId } }), { times: 1 })
+    await page.route(`**/uploads/${uploadId}`, route => route.fulfill({ json: historical }))
+    await page.locator('input[type=file]').setInputFiles(resolve('../docs/assets/pdf_reference.pdf'))
+    await expect.poll(async () => {
+      await refresh(page)
+      return page.getByText('云端已同步', { exact: true }).isVisible()
+    }, { timeout: 18000 }).toBe(true)
+    const other = await browser.newPage()
+    await login(other, email)
+    await nav(other, 'pdf_reference').click()
+    await expect(other.getByText('云端已同步', { exact: true })).toBeVisible({ timeout: 15000 })
+    await other.context().setOffline(true)
+    await other.reload()
+    await nav(other, 'pdf_reference').click()
+    await expect(other.getByTitle('PDF 原件')).toBeVisible()
+    await expect(other.getByTitle('PDF 原件')).not.toHaveClass(/missing/)
+    await other.close()
+  })
+}
+
+test('a malformed PDF stops uploading while another attachment can still sync', async ({ page }) => {
+  await login(page, `${randomUUID()}@example.org`, true)
+  const pdf = readFileSync(resolve('../docs/assets/pdf_reference.pdf')).toString('latin1')
+  const buffer = Buffer.from(pdf.replace('/Rotate 90', '/Rotate 45'), 'latin1')
+  let attempts = 0
+  page.on('request', request => {
+    if (request.url().endsWith('/uploads') && request.postDataJSON().size === buffer.length) attempts++
+  })
+  await page.locator('input[type=file]').setInputFiles({name:'invalid.pdf', mimeType:'application/pdf', buffer})
+  const error = page.getByText('附件格式无效，无法上传', { exact: true })
+  await expect.poll(async () => {
+    await refresh(page)
+    return error.isVisible()
+  }, { timeout: 15000 }).toBe(true)
+  for (let i = 0; i < 3; i++) await refresh(page)
+  const complete = page.waitForResponse('**/uploads/*/complete')
+  await page.getByText('＋ 页后批注').first().click()
+  await page.getByLabel('即时编辑正文').focus()
+  await page.keyboard.insertText('独立的章节排版')
+  await page.getByText('完成编辑').click()
+  expect((await complete).ok()).toBeTruthy()
+  expect(attempts).toBe(1)
+})
+
+async function damageCachedCourse(page: Page, size = 3) {
+  await page.evaluate(async size => {
+    const name = (await indexedDB.databases()).find(db => db.name?.startsWith('nainote:user:'))!.name!
+    const db = await new Promise<IDBDatabase>((resolve) => {
+      const req = indexedDB.open(name)
+      req.onsuccess = () => resolve(req.result)
+    })
+    const tx = db.transaction('assets', 'readwrite')
+    const cursor = tx.objectStore('assets').openCursor()
+    cursor.onsuccess = () => cursor.result!.update(new File([cursor.result!.value.slice(0, size)], 'broken.pdf'))
+    await new Promise<void>((resolve, reject) => { tx.oncomplete = () => resolve(); tx.onabort = reject })
+    db.close()
+  }, size)
+}
+
+async function pauseManualDownload(page: Page) {
+  const download = Promise.withResolvers<Route>()
+  await page.route('http://127.0.0.1:9000/**', download.resolve, { times: 1 })
+  await page.getByRole('button', { name: '下载全部附件' }).click()
+  return download.promise
+}
+
+async function startCourseRepair(a: Page, b: Page) {
+  const email = `${randomUUID()}@example.org`
+  await login(a, email, true)
+  await a.locator('input[type=file]').setInputFiles(resolve('../docs/assets/pdf_reference.pdf'))
+  await expect(a.getByText('云端已同步', { exact: true })).toBeVisible({ timeout: 15000 })
+  // Pull the remote edits together on foreground, without extra asset-ready hints.
+  await b.routeWebSocket('**/ws/v1', () => {})
+  await login(b, email)
+  await nav(b, 'pdf_reference').click()
+  await expect(b.getByText('云端已同步', { exact: true })).toBeVisible({ timeout: 15000 })
+  await b.getByRole('button', { name: '附件管理' }).click()
+  await damageCachedCourse(b)
+  return pauseManualDownload(b)
+}
+
+test('a failed download only blocks attachments the note still needs', async ({ page: a, browser }) => {
+  const b = await browser.newPage()
+  const download = await startCourseRepair(a, b)
+  await download.abort()
+  await expect(b.getByText('部分附件尚未就绪，请稍后重试')).toBeVisible()
+
+  const held = await pauseManualDownload(b)
+  await addPage(a, 3)
+  await a.getByTitle('页面管理').click()
+  // Remove both course pages, leaving the blank page at the end.
+  for (let i = 0; i < 2; i++) await a.getByTitle('删除此页').first().click()
+  await expect(a.locator('.pager')).toContainText('1 / 1')
+  await expect(a.getByText('云端已同步', { exact: true })).toBeVisible()
+  await b.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await expect(b.locator('.pager')).toContainText('1 / 1')
+  await held.abort()
+  await expect(b.getByText('本篇所需附件已在本机')).toBeVisible()
+  await b.close()
+})
+
+test('an older manual download cannot confirm a new remote attachment', async ({ page: a, browser }) => {
+  const b = await browser.newPage()
+  const download = await startCourseRepair(a, b)
+  const next = Promise.withResolvers<Route>()
+  await b.route('**/assets/missing', next.resolve, { times: 1 })
+  await a.getByText('＋ 页后批注').first().click()
+  await a.getByLabel('即时编辑正文').focus()
+  await a.keyboard.insertText('新排版')
+  await a.getByText('完成编辑').click()
+  await expect(a.locator('.fixed-page canvas').first()).toBeVisible()
+  await expect(a.getByText('云端已同步', { exact: true })).toBeVisible({ timeout: 15000 })
+  await b.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await expect(b.locator('.pager')).toContainText('/ 3', { timeout: 15000 })
+  await download.continue()
+  const check = await next.promise
+  await expect(b.getByText('笔记已更新，请重新下载附件')).toBeVisible()
+  await expect(b.getByText('正文已同步，附件待同步')).toBeVisible()
+  await check.continue()
+  await expect(b.getByText('云端已同步', { exact: true })).toBeVisible({ timeout: 15000 })
+  await b.context().setOffline(true)
+  await b.reload()
+  await nav(b, 'pdf_reference').click()
+  await b.getByTitle('下一页').click()
+  await expect(b.locator('.fixed-page canvas').first()).toBeVisible()
+  await expect(b.getByText('底图暂缺，仍可手写')).toHaveCount(0)
+  await b.close()
+})
+
+test('a quota refusal leaves Markdown and its layout usable, then fills in the missing image', async ({
+  page: a,
+  browser,
+}) => {
+  test.setTimeout(60000)
+  const email = `${randomUUID()}@example.org`
+  await login(a, email, true)
+  let refused = false
+  await a.route('**/api/v1/uploads', async (route) => {
+    if (route.request().postDataJSON().mediaType === 'image/png') {
+      // Simulate another device reserving this upload while our client only sees a refusal.
+      if (!refused) expect((await route.fetch()).ok()).toBeTruthy()
+      refused = true
+      return route.fulfill({ status: 413, json: { code: 'QUOTA_EXCEEDED' } })
+    }
+    return route.continue()
+  })
+  await blank(a, '图文同步')
+  await a.getByText('＋ 页后批注').click()
+  await a.getByLabel('即时编辑正文').focus()
+  await a.keyboard.insertText('附图')
+  await a.getByLabel('图片原件').setInputFiles(resolve('../tests/fixtures/media/sample_64x48.png'))
+  await expect(a.locator('.chapters figure img')).toBeVisible()
+  const complete = a.waitForResponse('**/uploads/*/complete')
+  await a.getByText('完成编辑').click()
+  expect((await complete).ok()).toBeTruthy()
+  expect(refused).toBeTruthy()
+  await expect(a.getByText(/云端空间不足，附件需要/)).toBeVisible({ timeout: 15000 })
+  await a.getByRole('button', { name: '附件管理' }).click()
+  await a.getByRole('button', { name: '下载全部附件' }).click()
+  await expect(a.getByText('本篇所需附件已在本机')).toBeVisible()
+  await expect(a.getByText(/云端空间不足，附件需要/)).toBeVisible()
+  await a.getByRole('button', { name: '关闭', exact: true }).click()
+  const b = await browser.newPage()
+  await login(b, email)
+  await nav(b, '图文同步').click()
+  await b.getByTitle('下一页').click()
+  await expect(b.locator('.fixed-page canvas').first()).toBeVisible({ timeout: 18000 })
+  await expect(b.getByText('底图暂缺，仍可手写')).toHaveCount(0, { timeout: 15000 })
+  await b.getByText('编辑 Markdown', { exact: true }).click()
+  await expect(b.getByText('图片原件不可用')).toBeVisible()
+  await a.route('**/users/me/quota', async route => {
+    const q = await (await route.fetch()).json()
+    expect(q.reservedBytes).toBeGreaterThan(0)
+    await route.fulfill({ json: { ...q, quotaBytes: q.usedBytes + q.reservedBytes } })
+  })
+  await a.unroute('**/api/v1/uploads')
+  await refresh(a)
+  await expect(b.locator('.chapters figure img')).toBeVisible({ timeout: 20000 })
+  await expect(b.getByText('图片原件不可用')).toHaveCount(0)
+  await b.close()
+})
+
+test('online release retains the confirmed request only until refresh or restart', async ({
+  page,
+}) => {
+  await login(page, `${randomUUID()}@example.org`, true)
+  const ref = { docId: randomUUID(), unitId: randomUUID(), blockId: randomUUID() }
+  const asset = { hash: 'ab'.repeat(32), size: 2048, hiddenRefs: [ref] }
+  const requests: { requestId: string; assets: unknown[] }[] = []
+  await page.route('**/api/v1/assets/unused', (route) =>
+    route.fulfill({ json: { assets: [asset] } }),
+  )
+  await page.route('**/api/v1/assets/release', (route) => {
+    requests.push(route.request().postDataJSON())
+    if (requests.length === 2) {
+      asset.hiddenRefs = [{ ...ref, blockId: randomUUID() }]
+      return route.fulfill({ status: 409, json: { code: 'VERSION_CHANGED' } })
+    }
+    return route.abort()
+  })
+  const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
+  const select = async () => {
+    await page.getByRole('checkbox').check()
+    await click('释放所选 (1)')
+    await click('确认释放')
+    await expect(page.getByText(/未确认释放结果/)).toBeVisible()
+  }
+  await click('附件管理')
+  await click('查看未使用附件')
+  await expect(page.getByText(new RegExp(ref.blockId))).toBeVisible()
+  await select()
+  await click('确认释放')
+  await expect(page.getByText(/引用已变化/)).toBeVisible()
+  await expect(page.getByRole('checkbox')).not.toBeChecked()
+  expect(requests[0].assets).toEqual([{ hash: asset.hash, hiddenRefs: [ref] }])
+  expect(requests[1]).toEqual(requests[0])
+  await select()
+  expect(requests[2].requestId).not.toBe(requests[0].requestId)
+  await page.reload()
+  await click('附件管理')
+  await click('查看未使用附件')
+  await expect(page.getByRole('checkbox')).not.toBeChecked()
+  expect(requests).toHaveLength(3)
+})
+
+test('manual cache clearing protects a second tab and supports offline reading after download', async ({
+  page,
+}) => {
+  test.setTimeout(60000)
+  await login(page, `${randomUUID()}@example.org`, true)
+  const ready = page.waitForResponse('**/uploads/*/complete')
+  await page.locator('input[type=file]').setInputFiles(resolve('../docs/assets/pdf_reference.pdf'))
+  await ready
+  await refresh(page)
+  await expect(page.getByText('云端已同步', { exact: true })).toBeVisible({ timeout: 18000 })
+  const other = await page.context().newPage()
+  await other.goto('/')
+  await page.locator('.brand').click()
+  const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
+  await click('附件管理')
+  // Opening a reader while the cloud check is pending must still prevent deletion.
+  const check = Promise.withResolvers<Route>()
+  await page.route('**/assets/missing', check.resolve, { times: 1 })
+  await click('清理本机已同步附件缓存')
+  const checking = await check.promise
+  await nav(other, 'pdf_reference').click()
+  await expect(other.locator('.pager')).toContainText('1 / 2')
+  await checking.continue()
+  await expect(page.getByText(/请先关闭正在阅读/)).toBeVisible()
+  await other.locator('.brand').click()
+  await expect(other.locator('header strong')).toHaveText('笔记库')
+  await damageCachedCourse(page)
+  const repaired = page.waitForResponse('http://127.0.0.1:9000/**')
+  await click('下载全部附件')
+  expect((await repaired).ok()).toBeTruthy()
+  await expect(page.getByText('本篇所需附件已在本机')).toBeVisible()
+  await click('清理本机已同步附件缓存')
+  await expect(page.getByText('已清理 1 个本机附件')).toBeVisible()
+  const held = await pauseManualDownload(page)
+  // A fresh tab starts a background check that waits for the active download.
+  const background = other.waitForResponse('**/assets/missing')
+  await other.reload()
+  await background
+  await other.getByRole('button', { name: '附件管理' }).click()
+  await other.getByRole('button', { name: '清理本机已同步附件缓存' }).click()
+  await expect(other.getByText(/等待其他标签页下载完成/)).toBeVisible()
+  await held.continue()
+  await expect(page.getByText('本篇所需附件已在本机')).toBeVisible()
+  await page.context().setOffline(true)
+  await page.reload()
+  await nav(page, 'pdf_reference').click()
+  await expect(page.getByTitle('PDF 原件')).toBeVisible()
+  await expect(page.getByTitle('PDF 原件')).not.toHaveClass(/missing/)
+})
+
+test('one download restores a course, layout and embedded image for offline use', async ({
+  page,
+}) => {
+  test.setTimeout(60000)
+  await login(page, `${randomUUID()}@example.org`, true)
+  await page.locator('input[type=file]').setInputFiles(resolve('../docs/assets/pdf_reference.pdf'))
+  await page.getByText('＋ 页后批注').first().click()
+  await page.getByLabel('即时编辑正文').focus()
+  await page.keyboard.insertText('附图')
+  await page
+    .getByLabel('图片原件')
+    .setInputFiles(resolve('../tests/fixtures/media/sample_64x48.png'))
+  const image = page.locator('.chapters figure img')
+  await expect(image).toBeVisible()
+  const uploaded = new Set<string>()
+  page.on('response', async (r) => {
+    if (r.url().endsWith('/assets/missing') && r.ok()) {
+      const { hashes } = r.request().postDataJSON()
+      if (hashes.length === 3 && !(await r.json()).missing.length)
+        hashes.forEach((key: string) => uploaded.add(key))
+    }
+  })
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
+  await expect
+    .poll(
+      async () => {
+        await refresh(page)
+        return uploaded.size
+      },
+      { timeout: 20000 },
+    )
+    .toBe(3)
+  await page.locator('.brand').click()
+  const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
+  await click('附件管理')
+  await click('清理本机已同步附件缓存')
+  await expect(page.getByText('已清理 3 个本机附件')).toBeVisible()
+  await click('下载全部附件')
+  await expect(page.getByText('本篇所需附件已在本机')).toBeVisible({ timeout: 15000 })
+  await page.context().setOffline(true)
+  await page.reload()
+  await nav(page, 'pdf_reference').click()
+  await expect(page.getByTitle('PDF 原件')).not.toHaveClass(/missing/)
+  await page.getByTitle('下一页').click()
+  await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
+  await expect(page.getByText('底图暂缺，仍可手写')).toHaveCount(0)
+  await click('编辑 Markdown')
+  await expect(image).toBeVisible()
+  await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(64)
 })

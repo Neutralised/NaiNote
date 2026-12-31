@@ -42,6 +42,41 @@ async fn listen_changes(
         .await
 }
 #[tauri::command]
+fn required_by(
+    host: Host<'_>,
+    request: Request<'_>,
+    hash: String,
+    active: Option<String>,
+) -> Result<Option<String>, String> {
+    host.with_store(instance(&request)?, |s| {
+        s.required_by(&hash, active.as_deref())
+    })
+}
+#[tauri::command]
+async fn asset_management(
+    host: Host<'_>,
+    request: Request<'_>,
+    action: String,
+    id: Option<Uuid>,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    host.asset_management(instance(&request)?, &action, id, body)
+        .await
+}
+#[tauri::command]
+async fn sync_assets(
+    host: Host<'_>,
+    request: Request<'_>,
+    id: Uuid,
+    mode: account::AssetMode,
+    restored: tauri::ipc::Channel<String>,
+) -> Result<bool, String> {
+    host.sync_assets(instance(&request)?, id, mode, |key| {
+        let _ = restored.send(key);
+    })
+    .await
+}
+#[tauri::command]
 async fn sync_note(
     host: Host<'_>,
     request: Request<'_>,
@@ -124,9 +159,14 @@ fn import_image(host: Host<'_>, request: Request<'_>) -> Result<String, String> 
     })
 }
 #[tauri::command]
-fn image(host: Host<'_>, request: Request<'_>, key: String) -> Result<Response, String> {
+fn image(
+    host: Host<'_>,
+    request: Request<'_>,
+    key: String,
+    size: Option<[u32; 2]>,
+) -> Result<Response, String> {
     host.with_store(instance(&request)?, |store| {
-        store.image(&key).map(Response::new)
+        store.image(&key, size).map(Response::new)
     })
 }
 #[tauri::command]
@@ -258,6 +298,9 @@ fn main() {
             sync_workspace,
             listen_changes,
             sync_note,
+            asset_management,
+            sync_assets,
+            required_by,
             merge_note,
             open_note,
             local_notes,

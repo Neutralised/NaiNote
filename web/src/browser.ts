@@ -213,6 +213,33 @@ export async function connect(account: Account, events: Events): Promise<Client>
     db.close()
     signal.throwIfAborted()
   }
+  // Only the first tab can collect superseded layouts. Other tabs may still
+  // have an undo stack or an import that has not committed its references.
+  const lifetime = `${name}:assets`
+  await navigator.locks.request(lifetime, { ifAvailable: true }, async (lock) => {
+    if (!lock) return
+    const tx = db.transaction(['notes', 'asset_refs', 'asset_uploads', 'assets'], 'readwrite')
+    const refs = tx.objectStore('asset_refs')
+    if ((await refs.count()) !== (await tx.objectStore('notes').count())) return
+    const retained = new Set((await refs.getAll()).flatMap((row) => row.all))
+    const uploads = tx.objectStore('asset_uploads')
+    for (const key of await uploads.getAllKeys()) {
+      if (retained.has(key)) continue
+      await tx.objectStore('assets').delete(key)
+      await uploads.delete(key)
+    }
+    await tx.done
+  })
+  const acquired = Promise.withResolvers<void>()
+  void navigator.locks.request(lifetime, { mode: 'shared', signal }, () => {
+    signal.throwIfAborted()
+    acquired.resolve()
+    return new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+  }).catch(acquired.reject)
+  await acquired.promise.catch((error) => {
+    db.close()
+    throw error
+  })
   const channel = new BroadcastChannel(name)
   let active: Session | undefined,
     id = '',
@@ -321,10 +348,13 @@ export async function connect(account: Account, events: Events): Promise<Client>
           )
             continue
           signal.throwIfAborted()
-          const move = store.transaction('assets', 'readwrite', {
+          const move = store.transaction(['assets', 'asset_uploads'], 'readwrite', {
             durability: 'strict',
           })
-          await Promise.all([move.store.put(file, digest), move.store.delete(name), move.done])
+          const uploads = move.objectStore('asset_uploads')
+          if (!(await uploads.getKey(digest))) await uploads.add({ confirmed: false }, digest)
+          const files = move.objectStore('assets')
+          await Promise.all([files.put(file, digest), files.delete(name), move.done])
         }
         signal.throwIfAborted()
         const index = store.transaction(['asset_refs', 'asset_uploads'], 'readwrite')
@@ -733,12 +763,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
     quota: async () => (await api.request('users/me/quota')).json(),
     unused: async () => (await api.request('assets/unused')).json(),
     async releaseAssets(body) {
-      const { released } = await (await api.request('assets/release', JSON.stringify(body))).json()
-      const tx = db.transaction('asset_uploads', 'readwrite')
-      for (const hash of released) {
-        if ((await tx.store.get(hash))?.confirmed) await tx.store.put({confirmed: false},hash)
-      }
-      await tx.done
+      await api.request('assets/release', JSON.stringify(body))
     },
     async clearAssets(key) {
       if (!account.profile) throw Error('请先登录')
@@ -752,12 +777,13 @@ export async function connect(account: Account, events: Events): Promise<Client>
       const ids = await db.getAllKeysFromIndex('asset_refs', 'required', hash)
       return active && ids.includes(active) ? active : ids[0]
     },
-    async syncAssets(id, download) {
+    async syncAssets(id, download, manual = false) {
       await ensureIndex(id)
-      return syncAssets(db, id, download, api.request, signal, blocked, (key) => {
+      const run = () => syncAssets(db, id, download, manual, api.request, signal, blocked, (key) => {
         events.restored(key)
         channel.postMessage({ type: 'restored', hash: key })
       })
+      return manual ? navigator.locks.request(`${name}:reading:${id}`, { mode: 'shared', signal }, run) : run()
     },
     async pendingAssets(id) {
       await ensureIndex(id)
@@ -871,11 +897,13 @@ export async function connect(account: Account, events: Events): Promise<Client>
       await db.put('assets', new File([bytes], source.hash), source.hash)
       return source
     },
-    async image(key) {
+    async image(key, expected) {
       const file = await db.get('assets', key)
       if (!file?.size || file.size > 20 * 1024 * 1024) throw Error('图片原件缺失')
       const bytes = await file.arrayBuffer()
-      if (JSON.parse(inspect_image(new Uint8Array(bytes))).hash !== key) throw Error('图片校验失败')
+      const source = JSON.parse(inspect_image(new Uint8Array(bytes)))
+      if (source.hash !== key || (expected && (source.width !== expected.width || source.height !== expected.height)))
+        throw Error('图片校验失败')
       return bytes
     },
     async restoreAsset(key, file) {

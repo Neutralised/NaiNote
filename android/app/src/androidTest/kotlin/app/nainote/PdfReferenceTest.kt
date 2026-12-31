@@ -43,6 +43,21 @@ class PdfReferenceTest {
         Unit
     }
 
+    @Test fun unitDoesNotChangeNormalizedAlignment() = reference { file, page, _ ->
+        // Preserve byte offsets in the fixture's cross-reference table.
+        val bytes = file.readBytes().toString(Charsets.ISO_8859_1)
+            .replace("/Rotate 90 ", "/UserUnit 2").toByteArray(Charsets.ISO_8859_1)
+        file.writeBytes(bytes)
+        val hash = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
+        file.withPdf { pdf ->
+            val source = pdf.source(hash, 0)
+            assertTrue(source.userUnit == 2f)
+            val old = page.copy(source = source.copy(userUnit = 1f))
+            assertTrue(pdf.renderPage(old, 320).aligned)
+            assertTrue(!pdf.renderPage(old.copy(source = source.copy(rotation = 90)), 320).aligned)
+        }
+    }
+
     @Test fun canSwitchBetweenPreviewDocuments() {
         ui.onNodeWithText("PDF 组件").performClick()
         ui.waitUntil(10000) { ui.onAllNodesWithText("第 1 页   /   2").fetchSemanticsNodes().isNotEmpty() }

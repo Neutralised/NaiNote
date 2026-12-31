@@ -11,13 +11,9 @@ import app.nainote.core.WorkspaceSession
 import app.nainote.core.validNoteTitle
 import app.nainote.core.versionAtMost
 import app.nainote.data.account.AuthorizationRequired
+import app.nainote.data.account.InvalidUpload
 import app.nainote.data.account.UploadResult
-import app.nainote.data.account.RemoteReplicas
 import app.nainote.data.account.QuotaExceeded
-import app.nainote.data.account.quota
-import app.nainote.data.account.missing
-import app.nainote.data.account.upload
-import app.nainote.data.account.downloadAsset
 import app.nainote.data.account.ReplicaApi
 import app.nainote.data.account.SyncError
 import app.nainote.data.pdf.MAX_PDF_BYTES
@@ -95,7 +91,7 @@ class NoteLibrary private constructor(
 
     internal suspend fun requiredBy(hash: String, active: String?) = access { it.journal().requiredBy(hash, active) }
 
-    internal suspend fun clearAssets(api: RemoteReplicas, id: String): Int = access { db ->
+    internal suspend fun clearAssets(api: ReplicaApi, id: String): Int = access { db ->
         val journal = db.journal()
         for (other in journal.unindexedNotes()) ensureIndex(db, other)
         val available = mutableSetOf<String>()
@@ -120,28 +116,28 @@ class NoteLibrary private constructor(
         }
     }
 
-    internal suspend fun forgetReleased(hashes: Set<String>) = access { db ->
-        db.runInTransaction {
-            for (chunk in hashes.chunked(500)) db.journal().forgetReleased(chunk)
-        }
-    }
-
     private val quotaBlocked = mutableSetOf<String>()
-    internal suspend fun syncAssets(api: RemoteReplicas, id: String, open: Boolean,
+    internal suspend fun syncAssets(api: ReplicaApi, id: String, open: Boolean, manual: Boolean = false,
                                     restored: (String, File) -> Unit): Boolean = access { db ->
         val journal = ensureIndex(db, id)
         var complete = true
-        var quotaIssue: QuotaExceeded? = null
+        var failure: Exception? = null
         var free: Long? = null
         val course = journal.asset(id)
+        val checked = mutableSetOf<String>()
         for (keys in journal.required(id).chunked(2048)) {
-            val missing = api.missing(keys)
+            val missing = if (manual) emptySet() else api.missing(keys)
             for (key in keys) {
                 currentCoroutineContext().ensureActive()
                 val state = journal.transfer(id, key) ?: continue
                 val pdf = File(files, "$key.pdf")
                 val local = if (pdf.isFile) pdf else File(files, key)
                 try {
+                    val available = if (!manual) local.isFile else try {
+                        local.matchesPdfHash(key)
+                    } catch (_: java.io.IOException) {
+                        false
+                    }
                     if (key in missing) {
                         fun track(session: String?) = journal.trackUpload(AssetUpload(key, false, session))
                         if (state.confirmed) track(null)
@@ -157,7 +153,7 @@ class NoteLibrary private constructor(
                             UploadResult.PENDING -> { complete = false; continue }
                             UploadResult.READY -> Unit
                         }
-                    } else if (open && !local.isFile) {
+                    } else if (open && !available) {
                         val (temp, isPdf) = api.downloadAsset(files, key)
                         val target = if (isPdf) pdf else local
                         val size = temp.length()
@@ -166,31 +162,36 @@ class NoteLibrary private constructor(
                         synchronized(publication) {
                             context.ensureActive()
                             if (isPdf) journal.completeAsset(key, size, pages)
-                            if (target.exists()) temp.delete()
-                            else Files.move(temp.toPath(), target.toPath(), ATOMIC_MOVE)
+                            Files.move(temp.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
                         }
                         withContext(Dispatchers.Main) { restored(key, target) }
                     }
                     // A shared layout may already exist when a course referencing it arrives.
-                    if (open && local == pdf && course?.hash == key && course.length == 0L) {
-                        check(pdf.matchesPdfHash(key))
+                    if (open && available && local == pdf && course?.hash == key && course.length == 0L) {
+                        if (!manual) check(pdf.matchesPdfHash(key))
                         journal.completeAsset(key, pdf.length(), pdf.withPdf { it.count })
                         withContext(Dispatchers.Main) { restored(key, pdf) }
+                    }
+                    if (manual) {
+                        checked.add(key)
+                        if (available) continue
                     }
                     quotaBlocked.remove(key)
                     if (!state.confirmed || key in missing) journal.trackUpload(AssetUpload(key, true))
                 } catch (e: Exception) {
                     currentCoroutineContext().ensureActive()
                     if (e is AuthorizationRequired) throw e
+                    if (e is InvalidUpload) failure = e
                     if (e is QuotaExceeded) {
                         quotaBlocked.add(key)
-                        quotaIssue = e
+                        failure = e
                     }
                     complete = false
                 }
             }
         }
-        quotaIssue?.let { throw it }
+        if (manual && complete && !checked.containsAll(journal.required(id))) throw SyncError("笔记已更新，请重新下载附件")
+        failure?.let { throw it }
         complete
     }
 

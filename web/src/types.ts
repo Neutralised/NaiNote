@@ -181,13 +181,13 @@ export interface Client {
   listen(signal: AbortSignal, reconnecting: boolean, notify: (id?: string, asset?: string) => void): Promise<void>
   localNotes(): Promise<Entry[]>
   requiredBy(hash: string, active?: string): Promise<string | undefined>
-  syncAssets(id: string, download: boolean): Promise<boolean>
+  syncAssets(id: string, download: boolean, manual?: boolean): Promise<boolean>
   pendingAssets(id: string): Promise<string[]>
   copyLocal(ids: string[]): Promise<CopyResult>
   storeLayout(pdf: ArrayBuffer): Promise<string>
   layoutAsset(key: string): Promise<ArrayBuffer>
   importImage(file: File, expected?: string): Promise<ImageSource>
-  image(key: string): Promise<ArrayBuffer>
+  image(key: string, expected?: ImageSource): Promise<ArrayBuffer>
   change(action: Change): Promise<void>
   list(): Promise<Entry[]>
   create(seed: Seed, data?: File): Promise<View>

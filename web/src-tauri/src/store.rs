@@ -67,19 +67,49 @@ impl Store {
         fs::create_dir_all(&root)?;
         let lock = File::create(root.join("writer.lock"))?;
         fs2::FileExt::try_lock_exclusive(&lock)?;
-        let db = Connection::open(root.join("notes.db"))?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY, entry TEXT NOT NULL, pending INTEGER NOT NULL);
+        let mut db = Connection::open(root.join("notes.db"))?;
+        let tx = db.transaction()?;
+        let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+        let exists = |table: &str| {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [table],
+                |row| row.get::<_, bool>(0),
+            )
+        };
+        if version == 0 && exists("notes")? {
+            tx.execute_batch(
+                "ALTER TABLE notes ADD COLUMN assets_indexed INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        if version < 2 && exists("asset_refs")? {
+            tx.execute_batch("ALTER TABLE asset_refs ADD COLUMN required INTEGER NOT NULL DEFAULT 0; UPDATE notes SET assets_indexed=0;")?;
+        }
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY, entry TEXT NOT NULL, pending INTEGER NOT NULL, assets_indexed INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS records(id TEXT, pos INTEGER, data BLOB NOT NULL, size INTEGER NOT NULL, sha TEXT NOT NULL, PRIMARY KEY(id,pos));
             CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY, data BLOB NOT NULL, pending INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS initialized(id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS assets(hash TEXT PRIMARY KEY,size INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS asset_refs(id TEXT NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(id,hash));
+            CREATE TABLE IF NOT EXISTS asset_refs(id TEXT NOT NULL,hash TEXT NOT NULL,required INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(id,hash));
             CREATE TABLE IF NOT EXISTS asset_uploads(hash TEXT PRIMARY KEY,confirmed INTEGER NOT NULL DEFAULT 0,upload_id TEXT);")?;
-        if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 0 {
-            db.execute_batch("BEGIN; ALTER TABLE notes ADD COLUMN assets_indexed INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=1; COMMIT;")?;
+        if version < 2 {
+            tx.pragma_update(None, "user_version", 2)?;
         }
-        if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 1 {
-            db.execute_batch("BEGIN; ALTER TABLE asset_refs ADD COLUMN required INTEGER NOT NULL DEFAULT 0; UPDATE notes SET assets_indexed=0; PRAGMA user_version=2; COMMIT;")?;
+        tx.commit()?;
+        // The workspace writer lock excludes imports and live undo stacks.
+        let mut orphans = db.prepare("SELECT hash FROM asset_uploads WHERE NOT EXISTS
+            (SELECT 1 FROM notes WHERE assets_indexed=0) AND hash NOT IN (SELECT hash FROM asset_refs)")?;
+        let keys = orphans
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(orphans);
+        for key in keys {
+            note_client::AssetHash::parse(&key)?;
+            let path = root.join(&key);
+            if path.is_file() && fs::remove_file(path).is_err() {
+                continue;
+            }
+            db.execute("DELETE FROM asset_uploads WHERE hash=?1", [&key])?;
         }
         Ok(Self {
             _lock: lock,
@@ -155,6 +185,10 @@ impl Store {
                 if note_client::AssetHash::parse(key).is_err() || !entry.file_type()?.is_file() {
                     continue;
                 }
+                self.db.execute(
+                    "INSERT OR IGNORE INTO asset_uploads(hash) VALUES(?1)",
+                    [key],
+                )?;
                 let target = self.root.join(key);
                 if transfer(&target, io::sink(), key, Source::Optional)? {
                     fs::remove_file(entry.path())?;
@@ -262,17 +296,6 @@ impl Store {
         self.db.execute("UPDATE asset_uploads SET confirmed=?2,upload_id=?3 WHERE hash=?1 AND (confirmed!=?2 OR upload_id IS NOT ?3)",params![key,confirmed,upload])?;
         Ok(())
     }
-    pub fn forget_released(&mut self, hashes: &[String]) -> Result<()> {
-        let tx = self.db.transaction()?;
-        for key in hashes {
-            tx.execute(
-                "UPDATE asset_uploads SET confirmed=0 WHERE hash=?1 AND confirmed=1",
-                [key],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
     pub fn register_pdf(&self, key: &str, size: u64) -> Result<()> {
         self.db.execute(
             "INSERT OR REPLACE INTO assets VALUES(?1,?2)",
@@ -325,14 +348,15 @@ impl Store {
         self.publish(&hash, data, true)?;
         Ok(serde_json::to_string(&source)?)
     }
-    pub fn image(&self, key: &str) -> Result<Vec<u8>> {
+    pub fn image(&self, key: &str, size: Option<[u32; 2]>) -> Result<Vec<u8>> {
         let hash = note_client::AssetHash::parse(key)?;
         let file = self.root.join(key);
         if file.metadata()?.len() > note_client::MAX_IMAGE_BYTES {
             return Err("image too large".into());
         }
         let bytes = fs::read(file)?;
-        if note_client::ImageSource::inspect(&bytes)?.hash != hash {
+        let source = note_client::ImageSource::inspect(&bytes)?;
+        if source.hash != hash || size.is_some_and(|s| s != [source.width, source.height]) {
             return Err("image digest mismatch".into());
         }
         Ok(bytes)
@@ -808,6 +832,27 @@ mod tests {
     use serde_json::{Value, json};
 
     #[test]
+    fn pre_sync_and_intermediate_stores_can_save_and_reopen_notes() {
+        for version in [0, 1] {
+            let root = tempfile::tempdir().unwrap();
+            let db = rusqlite::Connection::open(root.path().join("notes.db")).unwrap();
+            db.execute_batch("CREATE TABLE notes(id TEXT PRIMARY KEY, entry TEXT NOT NULL, pending INTEGER NOT NULL);").unwrap();
+            if version == 1 {
+                db.execute_batch("ALTER TABLE notes ADD COLUMN assets_indexed INTEGER NOT NULL DEFAULT 0;
+                    CREATE TABLE asset_refs(id TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY(id,hash)); PRAGMA user_version=1;").unwrap();
+            }
+            drop(db);
+            let mut store = Store::open(root.path().into()).unwrap();
+            store
+                .execute("create", r#"{"title":"迁移","pages":[]}"#, 1.)
+                .unwrap();
+            drop(store);
+            let mut store = Store::open(root.path().into()).unwrap();
+            assert!(store.execute("list", "", 2.).unwrap().contains("迁移"));
+        }
+    }
+
+    #[test]
     fn copy_selected_pdf_into_account_keeps_the_source_independent() {
         let root = tempfile::tempdir().unwrap();
         let mut source = Store::open(root.path().join("local")).unwrap();
@@ -870,13 +915,14 @@ mod tests {
         let key = source["hash"].as_str().unwrap();
         drop(host);
         let host = Store::open(folder.path().into()).unwrap();
-        assert_eq!(host.image(key).unwrap(), bytes);
+        assert_eq!(host.image(key, None).unwrap(), bytes);
+        assert!(host.image(key, Some([1, 2])).is_err());
         std::fs::write(folder.path().join(key), b"broken").unwrap();
-        assert!(host.image(key).is_err());
+        assert!(host.image(key, None).is_err());
         assert!(host.import_image(bytes, Some(&"0".repeat(64))).is_err());
-        assert!(host.image(key).is_err());
+        assert!(host.image(key, None).is_err());
         host.import_image(bytes, Some(key)).unwrap();
-        assert_eq!(host.image(key).unwrap(), bytes);
+        assert_eq!(host.image(key, None).unwrap(), bytes);
     }
 
     #[test]
@@ -903,6 +949,7 @@ mod tests {
         let legacy = folder.path().join("layouts").join(id);
         fs::create_dir_all(&legacy).unwrap();
         fs::rename(folder.path().join(&hash), legacy.join(&hash)).unwrap();
+        fs::rename(folder.path().join(&unused), legacy.join(&unused)).unwrap();
         host.db
             .execute_batch("DELETE FROM asset_refs; UPDATE notes SET assets_indexed=0;")
             .unwrap();
@@ -928,14 +975,10 @@ mod tests {
         host.execute("open", id, 4.).unwrap();
         assert_eq!(host.layout_asset(&hash).unwrap(), b"current");
         assert_eq!(host.layout_asset(&unused).unwrap(), b"obsolete");
-        assert_eq!(
-            host.db
-                .query_row("SELECT hash FROM asset_refs WHERE id=?1", [id], |r| r
-                    .get::<_, String>(0))
-                .unwrap(),
-            hash
-        );
-        assert!(folder.path().join(unused).is_file());
+        drop(host);
+        let host = Store::open(folder.path().into()).unwrap();
+        assert!(host.layout_asset(&unused).is_err());
+        assert_eq!(host.layout_asset(&hash).unwrap(), b"current");
 
         let mut target = Store::open(folder.path().join("account")).unwrap();
         let ids = [id.parse().unwrap(), uuid::Uuid::now_v7()];
@@ -988,16 +1031,7 @@ mod tests {
         store.db.execute_batch("CREATE TRIGGER fail AFTER INSERT ON asset_uploads BEGIN SELECT RAISE(ABORT, 'upload state'); END;").unwrap();
         assert!(store.receive(id, &update, 4.).is_err());
         assert_eq!(store.entry(id).unwrap().wire_version().unwrap(), base);
-        assert_eq!(
-            store
-                .db
-                .query_row("SELECT COUNT(*) FROM asset_refs WHERE id=?1", [id], |r| r
-                    .get::<_, i64>(
-                    0
-                ))
-                .unwrap(),
-            0
-        );
+        assert!(store.pending_assets(id).unwrap().is_empty());
         store.db.execute_batch("DROP TRIGGER fail").unwrap();
         store.receive(id, &update, 5.).unwrap();
         store

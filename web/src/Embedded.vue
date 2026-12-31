@@ -57,7 +57,7 @@ watch(
       url.value = ''
     })
     try {
-      const bytes = await props.client.image(key)
+      const bytes = await props.client.image(key, props.block.style.source)
       if (alive) url.value = URL.createObjectURL(new Blob([bytes]))
     } catch {
       if (alive) missing.value = true
@@ -65,15 +65,6 @@ watch(
   },
   { immediate: true },
 )
-function checkSize(event: Event) {
-  const img = event.target as HTMLImageElement
-  const source = props.block.style.source
-  if (source && (source.width !== img.naturalWidth || source.height !== img.naturalHeight)) {
-    URL.revokeObjectURL(url.value)
-    url.value = ''
-    missing.value = true
-  }
-}
 function paint() {
   const el = canvas.value
   if (!el) return
@@ -138,7 +129,6 @@ onUnmounted(() => end(false))
         :src="url"
         :alt="block.text"
         :style="{ width: block.style.widthRatio! * 100 + '%' }"
-        @load="checkSize"
         @error="missing = true"
       />
       <div v-if="missing">

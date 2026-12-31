@@ -38,19 +38,19 @@ async function upload(
 ) {
   const size = file.size
   const mediaType = asset_media(new Uint8Array(await file.slice(0, 12).arrayBuffer()), size)
-  const plan = async (response: Response) =>
-    JSON.parse(upload_plan(await response.text(), key, size, mediaType))
+  const plan = async (response: Response, resuming = false) =>
+    JSON.parse(upload_plan(await response.text(), key, size, mediaType, resuming))
   let next
   if (previous) {
     try {
-      next = await plan(await request(`uploads/${previous}`))
+      next = await plan(await request(`uploads/${previous}`), true)
     } catch (error) {
       if ((error as { status?: number }).status !== 404) throw error
     }
   }
   // A past successful session does not imply the object is still available.
-  if (!next || next.action === 'restart' || next.action === 'ready') {
-    const quotaError = () => new QuotaError(`云端空间不足，附件需要 ${size} 字节`)
+  if (!next || next.action === 'restart') {
+    const quotaError = () => new UploadError(`云端空间不足，附件需要 ${size} 字节`)
     if (blocked.has(key) && (await remaining()) < size) throw quotaError()
     try {
       next = await plan(await request('uploads', JSON.stringify({ hash: key, size, mediaType })))
@@ -79,6 +79,7 @@ async function upload(
     }
     if (next.action === 'wait') return false // ASSET_READY or the next periodic poll
   }
+  if (next.action === 'invalid') throw new UploadError('附件格式无效，无法上传')
   const confirmed = next.action === 'ready'
   await db.put('asset_uploads', { confirmed }, key)
   return confirmed
@@ -180,7 +181,7 @@ async function download(
     }
     signal.throwIfAborted()
     const tx = db.transaction(['assets', 'asset_parts'], 'readwrite')
-    if (!(await tx.objectStore('assets').getKey(key))) await tx.objectStore('assets').put(file, key)
+    await tx.objectStore('assets').put(file, key)
     await tx.objectStore('asset_parts').delete(range)
     await tx.done
     return
@@ -188,20 +189,22 @@ async function download(
   throw Error('下载地址已过期')
 }
 
-class QuotaError extends Error {}
+class UploadError extends Error {}
 
 export async function syncAssets(
   db: Database,
   id: string,
   open: boolean,
+  manual: boolean,
   request: Request,
   signal: AbortSignal,
   blocked: Set<string>,
   restored: (key: string) => void,
 ) {
   const keys = (await db.get('asset_refs', id))?.required ?? []
+  const checked = new Set<string>()
   let complete = true
-  let quota: QuotaError | undefined
+  let failure: UploadError | undefined
   let free: number | undefined
   async function remaining() {
     if (free === undefined) {
@@ -212,7 +215,7 @@ export async function syncAssets(
   }
   for (let index = 0; index < keys.length; index += 2048) {
     const hashes = keys.slice(index, index + 2048)
-    const missing = await missingAssets(request, hashes)
+    const missing = manual ? undefined : await missingAssets(request, hashes)
     for (const key of hashes) {
       try {
         const ok = await navigator.locks.request(
@@ -225,7 +228,15 @@ export async function syncAssets(
               tx.objectStore('asset_uploads').get(key),
               tx.objectStore('assets').get(key),
             ])
-            if (missing.has(key)) {
+            if (manual && file) {
+              try {
+                if ((await fileHash(file, signal)) === key) return true
+              } catch (error) {
+                signal.throwIfAborted()
+                if (!(error instanceof DOMException)) throw error
+              }
+            }
+            if (missing?.has(key)) {
               if (!(await required())) return true
               if (state?.confirmed) await db.put('asset_uploads', { confirmed: false }, key)
               return file
@@ -243,23 +254,28 @@ export async function syncAssets(
                 : false
             }
             blocked.delete(key)
-            if (!state?.confirmed) await db.put('asset_uploads', { confirmed: true }, key)
-            if (open && !file && (await required())) {
+            if (open && (manual || !file) && (await required())) {
               await download(db, key, () => request(`assets/${key}`), signal)
               restored(key)
-            }
+            } else if (manual) return false
+            if (!state?.confirmed) await db.put('asset_uploads', { confirmed: true }, key)
             return true
           },
         )
         if (!ok) complete = false
+        else if (manual) checked.add(key)
       } catch (e) {
-        if (e instanceof QuotaError) quota = e
+        if (e instanceof UploadError) failure = e
         signal.throwIfAborted()
         complete = false
       }
     }
   }
-  if (quota) throw quota
+  if (manual && complete) {
+    const latest = (await db.get('asset_refs', id))?.required
+    if (!latest || latest.some((key) => !checked.has(key))) throw Error('笔记已更新，请重新下载附件')
+  }
+  if (failure) throw failure
   return complete
 }
 async function missingAssets(request: Request, hashes: string[]) {

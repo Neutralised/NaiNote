@@ -57,12 +57,12 @@ export async function connect(account: Account, events: Events): Promise<Client>
     async requiredBy(hash, active) {
       return (await request<string | null>('required_by', { hash, active })) ?? undefined
     },
-    async syncAssets(id, download) {
+    async syncAssets(id, download, manual = false) {
       const restored = new Channel<string>()
       restored.onmessage = (key) => {
         if (!account.lifetime.signal.aborted) events.restored(key)
       }
-      return account.authorized(() => request<boolean>('sync_assets', { id, download, restored }))
+      return account.authorized(() => request<boolean>('sync_assets', { id, download, manual, restored }))
     },
     async syncNote(id) {
       const result = await account.authorized(() =>
@@ -129,7 +129,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
       if (!file.size || file.size > 20 * 1024 * 1024) throw Error('图片大小应在 20 MiB 以内')
       return JSON.parse(await request<string>('import_image', await file.arrayBuffer(), expected))
     },
-    image: (key) => request<ArrayBuffer>('image', { key }),
+    image: (key, expected) => request<ArrayBuffer>('image', { key, size: expected && [expected.width, expected.height] }),
     async restoreAsset(key, file) {
       if (!file.size) throw Error('PDF 文件为空')
       if (file.size > MAX_PDF_BYTES) throw Error('PDF 超过 200 MiB 上限')

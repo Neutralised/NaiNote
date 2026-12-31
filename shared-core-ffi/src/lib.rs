@@ -811,9 +811,15 @@ pub fn asset_media(prefix: Vec<u8>, size: u64) -> Result<String> {
 }
 
 #[uniffi::export]
-pub fn upload_plan(body: String, hash: String, size: u64, media: String) -> Result<String> {
+pub fn upload_plan(
+    body: String,
+    hash: String,
+    size: u64,
+    media: String,
+    resuming: bool,
+) -> Result<String> {
     Ok(shared_core::transfer::UploadPlan::json(
-        &body, &hash, size, &media,
+        &body, &hash, size, &media, resuming,
     )?)
 }
 

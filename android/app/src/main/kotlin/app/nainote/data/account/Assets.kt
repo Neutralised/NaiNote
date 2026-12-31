@@ -14,17 +14,18 @@ import java.io.RandomAccessFile
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal class InvalidUpload(message: String) : Exception(message)
 internal class QuotaExceeded(size: Long) : Exception("云端空间不足，附件需要 $size 字节")
 internal data class Quota(val used: Long, val reserved: Long, val total: Long)
 internal data class HiddenRef(val docId: String, val unitId: String, val blockId: String?)
 internal data class Unused(val hash: String, val size: Long, val refs: List<HiddenRef>)
 
-internal suspend fun RemoteReplicas.quota(): Quota {
+internal suspend fun RemoteReplicas.remoteQuota(): Quota {
     val q = JSONObject(request("users/me/quota").checked())
     return Quota(q.getLong("usedBytes"), q.getLong("reservedBytes"), q.getLong("quotaBytes"))
 }
 
-internal suspend fun RemoteReplicas.unused(): List<Unused> {
+internal suspend fun RemoteReplicas.remoteUnused(): List<Unused> {
     val assets = JSONObject(request("assets/unused").checked()).getJSONArray("assets")
     return List(assets.length()) { index ->
         val asset = assets.getJSONObject(index)
@@ -46,7 +47,7 @@ internal fun releaseBody(assets: List<Unused>): String {
     return JSONObject().put("requestId", java.util.UUID.randomUUID().toString()).put("assets", items).toString()
 }
 
-internal suspend fun RemoteReplicas.releaseAssets(body: String): Boolean {
+internal suspend fun RemoteReplicas.remoteReleaseAssets(body: String): Boolean {
     val response = request("assets/release") {
         method = HttpMethod.Post
         contentType(ContentType.Application.Json)
@@ -68,7 +69,7 @@ private suspend fun RemoteReplicas.postJson(path: String, body: JSONObject) = re
     setBody(body.toString())
 }.checked()
 
-internal suspend fun RemoteReplicas.missing(hashes: List<String>): Set<String> {
+internal suspend fun RemoteReplicas.remoteMissing(hashes: List<String>): Set<String> {
     val result = JSONObject(postJson("assets/missing", JSONObject().put("hashes", JSONArray(hashes))))
         .getJSONArray("missing")
     return (0 until result.length()).mapTo(mutableSetOf()) { result.getString(it) }
@@ -82,14 +83,14 @@ private fun File.media(): String = inputStream().use { input ->
 
 internal enum class UploadResult { READY, PENDING, STOPPED }
 
-internal suspend fun RemoteReplicas.upload(
+internal suspend fun RemoteReplicas.remoteUpload(
     hash: String, file: File, previous: String?, required: () -> Boolean, track: (String?) -> Unit,
 ): UploadResult {
     val size = file.length()
     val media = file.media()
-    fun parse(text: String) = JSONObject(uploadPlan(text, hash, size.toULong(), media))
-    val old = previous?.let { request("uploads/$it") }?.takeUnless { it.status.value == 404 }?.let { parse(it.checked()) }
-    var plan = if (old == null || old.getString("action") in listOf("ready", "restart")) {
+    fun parse(text: String, resuming: Boolean = false) = JSONObject(uploadPlan(text, hash, size.toULong(), media, resuming))
+    val old = previous?.let { request("uploads/$it") }?.takeUnless { it.status.value == 404 }?.let { parse(it.checked(), true) }
+    var plan = if (old == null || old.getString("action") == "restart") {
         val response = request("uploads") {
             method = HttpMethod.Post
             contentType(ContentType.Application.Json)
@@ -124,7 +125,10 @@ internal suspend fun RemoteReplicas.upload(
         if (!required()) return UploadResult.STOPPED
         plan = parse(request("uploads/$session/complete") { method = HttpMethod.Post }.checked())
     }
-    if (plan.getString("action") == "ready") return UploadResult.READY
+    when (plan.getString("action")) {
+        "ready" -> return UploadResult.READY
+        "invalid" -> throw InvalidUpload("附件格式无效，无法上传")
+    }
     track(if (plan.getString("action") == "wait") plan.getString("id") else null)
     return UploadResult.PENDING
 }
@@ -180,5 +184,5 @@ internal suspend fun RemoteReplicas.downloadFile(root: File, hash: String, metad
     throw SyncError("下载地址已过期")
 }
 
-internal suspend fun RemoteReplicas.downloadAsset(root: File, hash: String) =
+internal suspend fun RemoteReplicas.remoteDownloadAsset(root: File, hash: String) =
     downloadFile(root, hash) { request("assets/$hash").checked() }

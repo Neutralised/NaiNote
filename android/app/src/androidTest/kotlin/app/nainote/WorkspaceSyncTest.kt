@@ -11,12 +11,8 @@ import app.nainote.core.versionAtMost
 import app.nainote.core.versionsEqual
 import app.nainote.core.decodeVersionJson
 import app.nainote.data.account.AccountApi
-import app.nainote.data.account.quota
-import app.nainote.data.account.releaseAssets
 import app.nainote.data.account.releaseBody
 import app.nainote.data.account.Unused
-import app.nainote.data.account.unused
-import app.nainote.data.account.upload
 import app.nainote.data.account.UploadResult
 import app.nainote.data.account.ReplicaApi
 import app.nainote.data.account.SyncError
@@ -46,6 +42,12 @@ class WorkspaceSyncTest {
     private val b = "b-${UUID.randomUUID()}.db"
 
     private class Server : ReplicaApi, AutoCloseable {
+        override suspend fun quota() = error("Unexpected attachment request")
+        override suspend fun unused() = error("Unexpected attachment request")
+        override suspend fun releaseAssets(body: String) = error("Unexpected attachment request")
+        override suspend fun missing(hashes: List<String>) = error("Unexpected attachment request")
+        override suspend fun upload(hash: String, file: File, previous: String?, required: () -> Boolean, track: (String?) -> Unit) = error("Unexpected attachment request")
+        override suspend fun downloadAsset(root: File, hash: String) = error("Unexpected attachment request")
         val directory = WorkspaceSession()
         val notes = mutableMapOf<String, ByteArray>()
         override suspend fun workspace(have: ByteArray?): ByteArray? = when {
@@ -551,7 +553,7 @@ class WorkspaceSyncTest {
             context.assets.open("reader.pdf").use { input -> pdf.outputStream().use { input.copyTo(it) } }
             AccountApi(checkNotNull(origin)).use { api ->
                 val grant = api.login("${UUID.randomUUID()}@example.org", "test password", true).grant
-                val remote = api.replicas(grant) { _, _ -> null } as app.nainote.data.account.RemoteReplicas
+                val remote = api.replicas(grant) { _, _ -> null }
                 val id = NoteLibrary(context, source).use { creator ->
                     val id = creator.importPdf(Uri.fromFile(pdf)).docId
                     creator.synchronize(remote)
@@ -579,6 +581,9 @@ class WorkspaceSyncTest {
                     temp.writeBytes(pdf.readBytes().copyOf(300))
                     assertTrue(reader.syncAssets(remote, id, true) { key, _ -> assertEquals(hash, key) })
                     assertFalse(temp.exists())
+                    reader.verifyPdf(id).writeBytes(byteArrayOf(1, 2, 3))
+                    assertTrue(reader.syncAssets(remote, id, true, manual = true) { key, _ -> assertEquals(hash, key) })
+                    assertArrayEquals(pdf.readBytes(), reader.verifyPdf(id).readBytes())
                     assertTrue(remote.quota().used >= pdf.length())
                     assertTrue(remote.unused().isEmpty())
                     assertFalse(remote.releaseAssets(releaseBody(listOf(Unused(hash, pdf.length(), emptyList())))))

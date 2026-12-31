@@ -774,8 +774,9 @@ mod browser {
         hash: &str,
         size: u32,
         media: &str,
+        resuming: bool,
     ) -> std::result::Result<String, String> {
-        UploadPlan::json(body, hash, size.into(), media).map_err(|e| e.to_string())
+        UploadPlan::json(body, hash, size.into(), media, resuming).map_err(|e| e.to_string())
     }
     #[wasm_bindgen]
     pub fn inspect_image(bytes: &[u8]) -> std::result::Result<String, String> {

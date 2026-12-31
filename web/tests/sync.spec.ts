@@ -1,4 +1,5 @@
 import { expect, test, type Page, type Route } from '@playwright/test'
+import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
@@ -829,6 +830,70 @@ test('originals resume after lost acknowledgement and refresh a cached body with
   await b.close()
 })
 
+for (const historical of [{ status: 'ready' }, { status: 'failed', errorCode: 'INVALID_DATA' }]) {
+  test(`a missing original can be uploaded after an old ${historical.status} session`, async ({ page, browser }) => {
+    const email = `${randomUUID()}@example.org`
+    await login(page, email, true)
+    const uploadId = randomUUID()
+    await page.route('**/api/v1/uploads', route => route.fulfill({ json: { status: 'verifying', uploadId } }), { times: 1 })
+    await page.route(`**/uploads/${uploadId}`, route => route.fulfill({ json: historical }))
+    await page.locator('input[type=file]').setInputFiles(resolve('../docs/assets/pdf_reference.pdf'))
+    await expect.poll(async () => {
+      await refresh(page)
+      return page.getByText('云端已同步', { exact: true }).isVisible()
+    }, { timeout: 18000 }).toBe(true)
+    const other = await browser.newPage()
+    await login(other, email)
+    await nav(other, 'pdf_reference').click()
+    await expect(other.getByText('云端已同步', { exact: true })).toBeVisible({ timeout: 15000 })
+    await other.context().setOffline(true)
+    await other.reload()
+    await nav(other, 'pdf_reference').click()
+    await expect(other.getByTitle('PDF 原件')).toBeVisible()
+    await expect(other.getByTitle('PDF 原件')).not.toHaveClass(/missing/)
+    await other.close()
+  })
+}
+
+test('a malformed PDF stops uploading while another attachment can still sync', async ({ page }) => {
+  await login(page, `${randomUUID()}@example.org`, true)
+  const pdf = readFileSync(resolve('../docs/assets/pdf_reference.pdf')).toString('latin1')
+  const buffer = Buffer.from(pdf.replace('/Rotate 90', '/Rotate 45'), 'latin1')
+  let attempts = 0
+  page.on('request', request => {
+    if (request.url().endsWith('/uploads') && request.postDataJSON().size === buffer.length) attempts++
+  })
+  await page.locator('input[type=file]').setInputFiles({name:'invalid.pdf', mimeType:'application/pdf', buffer})
+  const error = page.getByText('附件格式无效，无法上传', { exact: true })
+  await expect.poll(async () => {
+    await refresh(page)
+    return error.isVisible()
+  }, { timeout: 15000 }).toBe(true)
+  for (let i = 0; i < 3; i++) await refresh(page)
+  const complete = page.waitForResponse('**/uploads/*/complete')
+  await page.getByText('＋ 页后批注').first().click()
+  await page.getByLabel('即时编辑正文').focus()
+  await page.keyboard.insertText('独立的章节排版')
+  await page.getByText('完成编辑').click()
+  expect((await complete).ok()).toBeTruthy()
+  expect(attempts).toBe(1)
+})
+
+async function damageCachedCourse(page: Page) {
+  await page.evaluate(async () => {
+    const name = (await indexedDB.databases()).find(db => db.name?.startsWith('nainote:user:'))!.name!
+    const db = await new Promise<IDBDatabase>((resolve) => {
+      const req = indexedDB.open(name)
+      req.onsuccess = () => resolve(req.result)
+    })
+    const tx = db.transaction('assets', 'readwrite')
+    const cursor = tx.objectStore('assets').openCursor()
+    cursor.onsuccess = () => cursor.result!.update(new File(['bad'], 'broken.pdf'))
+    await new Promise<void>((resolve, reject) => { tx.oncomplete = () => resolve(); tx.onabort = reject })
+    db.close()
+  })
+}
+
 test('an older manual download cannot confirm a new remote attachment', async ({ page: a, browser }) => {
   const email = `${randomUUID()}@example.org`
   await login(a, email, true)
@@ -843,7 +908,8 @@ test('an older manual download cannot confirm a new remote attachment', async ({
   await expect(synced).toBeVisible({ timeout: 15000 })
   await b.getByRole('button', { name: '附件管理' }).click()
   const old = Promise.withResolvers<Route>()
-  await b.route('**/assets/missing', old.resolve, { times: 1 })
+  await damageCachedCourse(b)
+  await b.route('**/api/v1/assets/*', old.resolve, { times: 1 })
   await b.getByRole('button', { name: '下载全部附件' }).click()
   const download = await old.promise
   const next = Promise.withResolvers<Route>()
@@ -858,7 +924,7 @@ test('an older manual download cannot confirm a new remote attachment', async ({
   await expect(b.locator('.pager')).toContainText('/ 3', { timeout: 15000 })
   await download.continue()
   const check = await next.promise
-  await expect(b.getByText('本篇所需附件已在本机')).toBeVisible()
+  await expect(b.getByText('笔记已更新，请重新下载附件')).toBeVisible()
   await expect(b.getByText('正文已同步，附件待同步')).toBeVisible()
   await check.continue()
   await expect(synced).toBeVisible({ timeout: 15000 })
@@ -897,6 +963,11 @@ test('a quota refusal leaves Markdown and its layout usable, then fills in the m
   expect((await complete).ok()).toBeTruthy()
   expect(refused).toBeTruthy()
   await expect(a.getByText(/云端空间不足，附件需要/)).toBeVisible({ timeout: 15000 })
+  await a.getByRole('button', { name: '附件管理' }).click()
+  await a.getByRole('button', { name: '下载全部附件' }).click()
+  await expect(a.getByText('本篇所需附件已在本机')).toBeVisible()
+  await expect(a.getByText(/云端空间不足，附件需要/)).toBeVisible()
+  await a.getByRole('button', { name: '关闭', exact: true }).click()
   const b = await browser.newPage()
   await login(b, email)
   await nav(b, '图文同步').click()
@@ -978,9 +1049,19 @@ test('manual cache clearing protects a second tab and supports offline reading a
   await expect(other.locator('header strong')).toHaveText('笔记库')
   await click('清理本机已同步附件缓存')
   await expect(page.getByText('已清理 1 个本机附件')).toBeVisible()
-  const downloaded = page.waitForResponse('http://127.0.0.1:9000/**')
+  const download = Promise.withResolvers<Route>()
+  await page.route('http://127.0.0.1:9000/**', download.resolve, {times: 1})
   await click('下载全部附件')
-  expect((await downloaded).ok()).toBeTruthy()
+  const held = await download.promise
+  await other.getByRole('button', { name: '附件管理' }).click()
+  await other.getByRole('button', { name: '清理本机已同步附件缓存' }).click()
+  await expect(other.getByText(/请先关闭正在阅读/)).toBeVisible()
+  await held.continue()
+  await expect(page.getByText('本篇所需附件已在本机')).toBeVisible()
+  await damageCachedCourse(page)
+  const repaired = page.waitForResponse('http://127.0.0.1:9000/**')
+  await click('下载全部附件')
+  expect((await repaired).ok()).toBeTruthy()
   await expect(page.getByText('本篇所需附件已在本机')).toBeVisible()
   await page.context().setOffline(true)
   await page.reload()

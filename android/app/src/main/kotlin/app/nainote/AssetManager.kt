@@ -12,9 +12,7 @@ import app.nainote.data.account.Quota
 import app.nainote.data.account.QuotaExceeded
 import app.nainote.data.account.SyncError
 import app.nainote.data.account.Unused
-import app.nainote.data.account.quota
 import app.nainote.data.account.releaseBody
-import app.nainote.data.account.unused
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -117,7 +115,7 @@ internal fun AssetManager(model: LibraryModel) {
     }, confirmButton = {
         val body = pending
         if (body != null) TextButton({ runAction {
-            if (model.releaseAssets(body, selected)) {
+            if (model.releaseAssets(body)) {
                 message = "已释放选中的云端附件"
             } else message = "引用已变化，请重新选择并确认。"
             refresh(true)

@@ -82,7 +82,7 @@ async function requestPage(pdf: Pdf, index: number, signal: AbortSignal, source?
   if (!Number.isInteger(index) || index < 0 || index >= pdf.numPages)
     throw Error(`PDF 页码 ${index + 1} 超出原件范围（共 ${pdf.numPages} 页）`)
   const page = await pdf.getPage(index + 1)
-  if (source && (page.rotate !== source.rotation || Math.abs(page.userUnit - source.unit) > 1e-6 ||
+  if (source && (page.rotate !== source.rotation ||
     source.bounds.some((value, i) => Math.abs(page.view[i] - value) >= 0.01)))
     throw Error('PDF 页面与记录不符，请补回正确原件')
   return page

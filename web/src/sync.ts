@@ -14,12 +14,12 @@ export function useSync(
   const message = ref('同步目录')
   const state = ref('云端待同步')
   const pendingFiles = ref<string>()
-  const quotaMessage = ref('')
+  const attachmentMessage = ref('')
   const cloud = computed(() =>
     !account.online.value
       ? '云端待同步'
       : state.value === '云端已同步' && pendingFiles.value && pendingFiles.value === current()
-        ? quotaMessage.value || '正文已同步，附件待同步'
+        ? attachmentMessage.value || '正文已同步，附件待同步'
         : state.value,
   )
   const requested = new Set<string>()
@@ -48,9 +48,7 @@ export function useSync(
   function manageFiles(id: string, clear: boolean) {
     return transfer(async () => {
       if (clear) return await client().clearAssets(id)
-      const complete = await client().syncAssets(id, true)
-      if (id === current() && !files.has(id)) pendingFiles.value = complete ? undefined : id
-      return complete
+      return client().syncAssets(id, true, true)
     })
   }
   async function enqueue(id?: string) {
@@ -63,7 +61,7 @@ export function useSync(
         const active = current()
         const key = active && files.has(active) ? active : files.values().next().value!
         let complete = false
-        let quota = ''
+        let problem = ''
         try {
           complete = await transfer(() => {
             files.delete(key)
@@ -72,10 +70,10 @@ export function useSync(
         } catch (e) {
           if (signal.aborted) return
           const reason = e instanceof Error ? e.message : String(e)
-          if (reason.startsWith('云端空间不足')) quota = reason
+          if (reason.startsWith('云端空间不足') || reason.startsWith('附件格式无效')) problem = reason
         }
         if (key === current() && !files.has(key)) {
-          quotaMessage.value = quota
+          attachmentMessage.value = problem
           pendingFiles.value = complete ? undefined : key
         }
       }
@@ -151,7 +149,7 @@ export function useSync(
             const checkFiles = references.delete(key) || result === 'updated'
             if (checkFiles && current() === key) {
               pendingFiles.value = key
-              quotaMessage.value = ''
+              attachmentMessage.value = ''
             }
             if (checkFiles || !targets || rotate) void enqueue(key)
           }

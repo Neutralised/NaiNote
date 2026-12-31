@@ -528,14 +528,25 @@ mod tests {
         synchronize(&a, x).await;
         synchronize(&b, y).await;
         b.open_note(y, course, 17.).await.unwrap();
-        assert!(!b.sync_assets(y, course, true, |_| panic!()).await.unwrap());
+        assert!(
+            !b.sync_assets(y, course, true, false, |_| panic!())
+                .await
+                .unwrap()
+        );
         for _ in 0..30 {
-            if a.sync_assets(x, course, false, |_| panic!()).await.unwrap() {
+            if a.sync_assets(x, course, false, false, |_| panic!())
+                .await
+                .unwrap()
+            {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
-        assert!(b.sync_assets(y, course, false, |_| panic!()).await.unwrap());
+        assert!(
+            b.sync_assets(y, course, false, false, |_| panic!())
+                .await
+                .unwrap()
+        );
         assert!(b.with_store(y, |s| s.asset(true)).is_err());
         let key = note_client::hash(pdf);
         let temp = b
@@ -546,11 +557,22 @@ mod tests {
             .with_extension(format!("{}.part", pdf.len()));
         std::fs::write(&temp, &pdf[..500]).unwrap();
         assert!(
-            b.sync_assets(y, course, true, |k| assert_eq!(k, key))
+            b.sync_assets(y, course, true, false, |k| assert_eq!(k, key))
                 .await
                 .unwrap()
         );
         assert!(!temp.exists());
+        let cached = b
+            .with_store(y, |s| {
+                Ok(s.upload_state(&course.to_string(), &key)?.unwrap().0)
+            })
+            .unwrap();
+        std::fs::write(cached, b"bad").unwrap();
+        assert!(
+            b.sync_assets(y, course, true, true, |k| assert_eq!(k, key))
+                .await
+                .unwrap()
+        );
         assert_eq!(b.with_store(y, |s| s.asset(true)).unwrap(), pdf);
         assert!(
             b.asset_management(y, "clear", Some(course), None)
@@ -579,7 +601,7 @@ mod tests {
             1
         );
         assert!(
-            b.sync_assets(y, course, true, |k| assert_eq!(k, key))
+            b.sync_assets(y, course, true, false, |k| assert_eq!(k, key))
                 .await
                 .unwrap()
         );

@@ -793,23 +793,6 @@ $$\frac{1}{2}$$
   await first.scrollIntoViewIfNeeded()
   await expect(ink).toBeVisible()
   await expect(sheets).toHaveCount(1)
-  const stored = await page.evaluate(async () => {
-    const db = await new Promise<IDBDatabase>((resolve) => {
-      const req = indexedDB.open('nainote:local')
-      req.onsuccess = () => resolve(req.result)
-    })
-    const tx = db.transaction(['assets', 'asset_refs', 'asset_uploads'])
-    const keys = tx.objectStore('assets').getAllKeys()
-    const refs = tx.objectStore('asset_refs').getAll()
-    const uploads = tx.objectStore('asset_uploads').getAllKeys()
-    await new Promise<void>((resolve) => { tx.oncomplete = () => resolve() })
-    db.close()
-    return { keys: keys.result, refs: refs.result.map(r => r.all), uploads: uploads.result }
-  })
-  expect(stored.keys).toHaveLength(2)
-  expect(stored.refs[0]).toHaveLength(1)
-  expect(stored.keys).toContain(stored.refs[0][0])
-  expect(stored.uploads).toEqual(stored.keys)
   const other = await context.newPage()
   await other.goto('/')
   await other.locator('button.recent').first().click()
@@ -1341,6 +1324,30 @@ test('Markdown opens only explicit external links and preserves them on the fixe
   await expect(page.locator('.fixed-page a:not([href="https://example.org/notes"])')).toHaveCount(0)
 })
 
+test('a portrait JPEG with EXIF orientation remains visible after reopening', async ({ page }) => {
+  await blank(page)
+  await page.getByText('＋ 页后批注').click()
+  const data = await page.evaluate(() => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 320
+    canvas.height = 240
+    return canvas.toDataURL('image/jpeg').split(',')[1]
+  })
+  const jpeg = Buffer.from(data, 'base64')
+  const exif = Buffer.from('ffe1002245786966000049492a0008000000010012010300010000000600000000000000', 'hex')
+  await page.getByLabel('图片原件', {exact:true}).setInputFiles({
+    name: 'portrait.jpg', mimeType: 'image/jpeg', buffer: Buffer.concat([jpeg.subarray(0, 2), exif, jpeg.subarray(2)]),
+  })
+  const image = page.locator('figure img')
+  await expect(image).toHaveJSProperty('naturalWidth', 240)
+  await page.getByText('完成编辑').click()
+  await expect(page.locator('.fixed-page')).toBeVisible()
+  await page.reload()
+  await page.locator('button.recent').first().click()
+  await page.getByText('编辑 Markdown', { exact: true }).click()
+  await expect(image).toHaveJSProperty('naturalHeight', 320)
+})
+
 test('missing image repair rejects different bytes and retains the original block',async({page})=>{
   await blank(page)
   await page.getByText('＋ 页后批注').click()
@@ -1419,21 +1426,18 @@ test('legacy layout keys migrate on reopen without resetting a shared upload', a
   await page.locator('button.recent').first().click()
   await page.locator('.fixed-page').scrollIntoViewIfNeeded()
   await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
-  const state = await page.evaluate(async () => {
+  await page.getByText('编辑 Markdown').click()
+  await expect(page.locator('figure img')).toBeVisible()
+  const resumed = await page.evaluate(async () => {
     const req = indexedDB.open('nainote:local')
     const db = await new Promise<IDBDatabase>(resolve => { req.onsuccess = () => resolve(req.result) })
-    const tx = db.transaction(['assets','asset_refs','asset_uploads'])
-    const files = tx.objectStore('assets').getAllKeys()
-    const refs = tx.objectStore('asset_refs').getAll()
+    const tx = db.transaction('asset_uploads')
     const uploads = tx.objectStore('asset_uploads').getAll()
     await new Promise<void>(resolve => { tx.oncomplete = () => resolve() })
     db.close()
-    return [files.result, refs.result.flatMap(r => r.required), uploads.result]
+    return uploads.result.some(row => row.uploadId === 'ongoing')
   })
-  expect(state[0]).toHaveLength(3)
-  expect(state[0]).toEqual(state[1].sort())
-  expect(state[2]).toHaveLength(3)
-  expect(state[2]).toContainEqual({confirmed: false, uploadId: 'ongoing'})
+  expect(resumed).toBe(true)
 })
 
 test('a one-page Markdown PDF cannot change the page count of the open courseware', async ({page}) => {

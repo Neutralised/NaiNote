@@ -108,8 +108,6 @@ internal interface Journal {
         WHERE r.replica=:id AND r.required=1 AND u.confirmed=1 AND u.uploadId IS NULL AND w.pendingSync=0
         AND r.hash NOT IN (SELECT hash FROM asset_refs WHERE replica<>:id)""")
     fun cacheCandidates(id: String): List<String>
-    @Query("UPDATE asset_uploads SET confirmed=0 WHERE hash IN (:hashes) AND confirmed=1")
-    fun forgetReleased(hashes: List<String>)
     @Update fun trackUpload(state: AssetUpload)
     @Insert(onConflict = OnConflictStrategy.IGNORE) fun register(asset: PdfAsset)
     @Query("UPDATE assets SET length = :length, pageCount = :pages WHERE hash = :hash AND length = 0")
@@ -150,11 +148,11 @@ internal abstract class NoteDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE writers ADD COLUMN version BLOB")
             }
         }
-        private val assetMigration = object : androidx.room.migration.Migration(3, 4) {
+        private val assetMigration = object : androidx.room.migration.Migration(3, 5) {
             override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE asset_refs RENAME TO course_refs")
-                db.execSQL("CREATE TABLE asset_refs (replica TEXT NOT NULL, hash TEXT NOT NULL, course INTEGER NOT NULL, PRIMARY KEY(replica,hash))")
-                db.execSQL("INSERT INTO asset_refs SELECT replica,hash,1 FROM course_refs")
+                db.execSQL("CREATE TABLE asset_refs (replica TEXT NOT NULL, hash TEXT NOT NULL, course INTEGER NOT NULL, required INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(replica,hash))")
+                db.execSQL("INSERT INTO asset_refs SELECT replica,hash,1,0 FROM course_refs")
                 db.execSQL("DROP TABLE course_refs")
                 db.execSQL("CREATE TABLE asset_uploads (hash TEXT NOT NULL PRIMARY KEY, confirmed INTEGER NOT NULL, uploadId TEXT)")
                 db.execSQL("INSERT INTO asset_uploads SELECT hash,0,NULL FROM assets")
@@ -174,7 +172,23 @@ internal abstract class NoteDatabase : RoomDatabase() {
             val path = context.getDatabasePath(name).path
             val db = instances.getOrPut(path) {
                 check(root.isDirectory || root.mkdirs()) { "无法创建工作区目录" }
-                Room.databaseBuilder(context.applicationContext, NoteDatabase::class.java, name).addMigrations(syncMigration, writerMigration, assetMigration, visibilityMigration).build().apply { files = root }
+                Room.databaseBuilder(context.applicationContext, NoteDatabase::class.java, name)
+                    .addMigrations(syncMigration, writerMigration, assetMigration, visibilityMigration)
+                    .addCallback(object : RoomDatabase.Callback() {
+                        // No editor or import can be using this database before its first open.
+                        override fun onOpen(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                            val unused = db.query("""SELECT hash FROM asset_uploads WHERE hash NOT IN (SELECT hash FROM asset_refs)
+                                AND NOT EXISTS (SELECT 1 FROM writers JOIN note_stats ON replica=note_stats.docId WHERE assetsIndexed=0)""").use { rows ->
+                                buildList { while (rows.moveToNext()) add(rows.getString(0)) }
+                            }
+                            for (hash in unused) {
+                                if (!hash.matches(Regex("[0-9a-f]{64}"))) continue
+                                val file = File(root, "$hash.pdf")
+                                if (!file.exists() || file.delete())
+                                    db.execSQL("DELETE FROM asset_uploads WHERE hash=?", arrayOf(hash))
+                            }
+                        }
+                    }).build().apply { files = root }
             }
             check(db.files == root) { "工作区目录不一致" }
             db.owners++
@@ -224,8 +238,10 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
             for (path in entries) {
                 val hash = path.toFile().nameWithoutExtension
                 if (!hash.matches(Regex("[0-9a-f]{64}")) || Files.size(path) !in 1L..MAX_PDF_BYTES) continue
-                if (Files.newInputStream(path).use { pdfDigest(it) } == hash)
+                if (Files.newInputStream(path).use { pdfDigest(it) } == hash) {
+                    journal.track(listOf(AssetUpload(hash)))
                     Files.move(path, files.toPath().resolve(path.fileName), ATOMIC_MOVE, REPLACE_EXISTING)
+                }
             }
         }
     }
@@ -289,8 +305,8 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
                 if (head.version != null) check(versionsEqual(version, head.version)) { "笔记版本不一致" }
                 if (!head.assetsIndexed || head.version == null) {
                     synchronized(db) {
-                        migrateLayouts(head.docId)
                         val refs = core.assetReferences()
+                        migrateLayouts(head.docId)
                         db.runInTransaction {
                             if (journal.head(id)?.position == position) {
                                 indexAssets(refs)

@@ -69,9 +69,10 @@ async fn sync_assets(
     request: Request<'_>,
     id: Uuid,
     download: bool,
+    manual: bool,
     restored: tauri::ipc::Channel<String>,
 ) -> Result<bool, String> {
-    host.sync_assets(instance(&request)?, id, download, |key| {
+    host.sync_assets(instance(&request)?, id, download, manual, |key| {
         let _ = restored.send(key);
     })
     .await
@@ -159,9 +160,14 @@ fn import_image(host: Host<'_>, request: Request<'_>) -> Result<String, String> 
     })
 }
 #[tauri::command]
-fn image(host: Host<'_>, request: Request<'_>, key: String) -> Result<Response, String> {
+fn image(
+    host: Host<'_>,
+    request: Request<'_>,
+    key: String,
+    size: Option<[u32; 2]>,
+) -> Result<Response, String> {
     host.with_store(instance(&request)?, |store| {
-        store.image(&key).map(Response::new)
+        store.image(&key, size).map(Response::new)
     })
 }
 #[tauri::command]

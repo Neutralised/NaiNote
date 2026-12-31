@@ -58,8 +58,9 @@ impl Remote<'_> {
                 .with_store(self.instance, |s| Ok(s.upload_state(id, key)?.is_some()))
         };
         let (size, media) = describe(&mut File::open(path).map_err(|_| NETWORK)?)?;
-        let parse = |body: &str| {
-            UploadPlan::parse(body, key, size, media.as_str()).map_err(|_| NETWORK.to_owned())
+        let parse = |body: &str, resuming| {
+            UploadPlan::parse(body, key, size, media.as_str(), resuming)
+                .map_err(|_| NETWORK.to_owned())
         };
         let mut plan = UploadPlan::Restart;
         if let Some(ref session) = previous {
@@ -67,10 +68,10 @@ impl Remote<'_> {
                 .send(self.get(&format!("uploads/{session}")), NETWORK)
                 .await?;
             if response.status() != StatusCode::NOT_FOUND {
-                plan = parse(&response.text().await.map_err(|_| NETWORK)?)?;
+                plan = parse(&response.text().await.map_err(|_| NETWORK)?, true)?;
             }
         }
-        if matches!(plan, UploadPlan::Restart | UploadPlan::Ready) {
+        if plan == UploadPlan::Restart {
             if self
                 .host
                 .with_store(self.instance, |s| Ok(s.quota_blocked.contains(key)))?
@@ -109,7 +110,7 @@ impl Remote<'_> {
                 })?;
                 return Err(format!("云端空间不足，附件需要 {size} 字节"));
             }
-            plan = parse(&response.text().await.map_err(|_| NETWORK)?)?;
+            plan = parse(&response.text().await.map_err(|_| NETWORK)?, false)?;
             self.host
                 .with_store(self.instance, |s| Ok(s.quota_blocked.remove(key)))?;
         }
@@ -148,10 +149,11 @@ impl Remote<'_> {
             let response = self
                 .response(self.post(&format!("uploads/{session}/complete")))
                 .await?;
-            plan = parse(&response.text().await.map_err(|_| NETWORK)?)?;
+            plan = parse(&response.text().await.map_err(|_| NETWORK)?, false)?;
         }
         let confirmed = plan == UploadPlan::Ready;
         let pending = match plan {
+            UploadPlan::Invalid => return Err("附件格式无效，无法上传".into()),
             UploadPlan::Wait { id } => Some(id.to_string()),
             _ => None,
         };
@@ -230,11 +232,7 @@ impl Remote<'_> {
             }
             return self.host.with_store(self.instance, |store| {
                 store.register_download(key, size, media == MediaType::Pdf)?;
-                if path.try_exists()? {
-                    fs::remove_file(temp)?
-                } else {
-                    fs::rename(temp, path)?
-                }
+                fs::rename(temp, path)?;
                 Ok(())
             });
         }
@@ -257,6 +255,7 @@ impl Remote<'_> {
         &self,
         id: &str,
         open: bool,
+        manual: bool,
         restored: impl Fn(String),
     ) -> Result<bool, String> {
         let keys = self
@@ -268,11 +267,16 @@ impl Remote<'_> {
         } else {
             None
         };
+        let mut checked = HashSet::new();
         let mut complete = true;
-        let mut quota = None;
+        let mut failure = None;
         let mut free = None;
         for hashes in keys.chunks(2048) {
-            let missing = self.missing_assets(hashes).await?;
+            let missing = if manual {
+                HashSet::new()
+            } else {
+                self.missing_assets(hashes).await?
+            };
             for key in hashes {
                 let Some((path, previous)) = self
                     .host
@@ -280,43 +284,62 @@ impl Remote<'_> {
                 else {
                     continue;
                 };
-                if course.as_ref() == Some(key) && path.is_file() {
-                    if let Ok((size, MediaType::Pdf)) = verify(&path, key).await {
-                        self.host
-                            .with_store(self.instance, |s| s.register_pdf(key, size))?;
-                        restored(key.clone());
-                    } else {
-                        complete = false;
-                        continue;
+                let mut available = path.is_file();
+                if available && (manual || course.as_ref() == Some(key)) {
+                    match verify(&path, key).await {
+                        Ok((size, MediaType::Pdf)) if course.as_ref() == Some(key) => {
+                            self.host
+                                .with_store(self.instance, |s| s.register_pdf(key, size))?;
+                            restored(key.clone());
+                        }
+                        Ok(_) => (),
+                        Err(_) => available = false,
                     }
+                }
+                if manual && available {
+                    checked.insert(key);
+                    continue;
                 }
                 let outcome = if missing.contains(key) {
                     self.track(key, false, previous.as_deref())?;
-                    if path.is_file() {
+                    if available {
                         self.upload(id, key, &path, previous, &mut free).await
                     } else {
                         Ok(false)
                     }
                 } else {
-                    self.track(key, true, None)?;
-                    if open && !path.is_file() {
+                    if open && !available {
                         self.download_asset(&path, key).await.map(|()| {
                             restored(key.clone());
                             true
                         })
                     } else {
+                        self.track(key, true, None)?;
                         Ok(true)
                     }
                 };
                 match outcome {
+                    Ok(true) if manual => {
+                        checked.insert(key);
+                    }
                     Ok(true) => (),
                     Err(e) if e == UNAUTHORIZED || e == STALE => return Err(e),
-                    Err(e) if e.starts_with("云端空间不足") => quota = Some(e),
+                    Err(e) if e.starts_with("云端空间不足") || e.starts_with("附件格式无效") => {
+                        failure = Some(e)
+                    }
                     _ => complete = false,
                 }
             }
         }
-        quota.map_or(Ok(complete), Err)
+        if manual && complete {
+            let current = self
+                .host
+                .with_store(self.instance, |s| s.required_assets(id))?;
+            if current.iter().any(|k| !checked.contains(k)) {
+                return Err("笔记已更新，请重新下载附件".into());
+            }
+        }
+        failure.map_or(Ok(complete), Err)
     }
 }
 impl Accounts {
@@ -356,13 +379,7 @@ impl Accounts {
                 if !response.status().is_success() {
                     return Err(NETWORK.into());
                 }
-                let result: Value = response.json().await.map_err(|_| NETWORK.to_owned())?;
-                if action == "release" {
-                    let released: Vec<String> =
-                        serde_json::from_value(result["released"].clone()).map_err(|_| NETWORK)?;
-                    self.with_store(instance, |s| s.forget_released(&released))?;
-                }
-                Ok(result)
+                response.json().await.map_err(|_| NETWORK.to_owned())
             })
             .await
             .ok_or(STALE)?
@@ -372,12 +389,13 @@ impl Accounts {
         instance: Uuid,
         id: Uuid,
         download: bool,
+        manual: bool,
         restored: impl Fn(String),
     ) -> Result<bool, String> {
         let remote = self.remote(instance, NETWORK)?;
         remote
             .tasks
-            .run_until_cancelled(remote.assets(&id.to_string(), download, restored))
+            .run_until_cancelled(remote.assets(&id.to_string(), download, manual, restored))
             .await
             .ok_or(STALE)?
     }

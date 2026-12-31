@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 struct Session {
     status: String,
+    error_code: Option<String>,
     upload_id: Option<Uuid>,
     part_size: Option<u64>,
     part_count: Option<u32>,
@@ -42,6 +43,7 @@ pub enum UploadPlan {
     Ready,
     Restart,
     Failed,
+    Invalid,
     Wait { id: Uuid },
     Send { id: Uuid, parts: Vec<Part> },
 }
@@ -53,7 +55,7 @@ pub struct Part {
 }
 
 impl UploadPlan {
-    pub fn parse(body: &str, hash: &str, size: u64, media: &str) -> Result<Self> {
+    pub fn parse(body: &str, hash: &str, size: u64, media: &str, resuming: bool) -> Result<Self> {
         let invalid = || Error::Invalid("upload response");
         let session: Session = serde_json::from_str(body).map_err(|_| invalid())?;
         let media = MediaType::parse(media)?;
@@ -61,6 +63,7 @@ impl UploadPlan {
         let layout = UploadLayout::new(media, size, DEFAULT_PART_SIZE)?;
         let id = || session.upload_id.ok_or_else(invalid);
         match session.status.as_str() {
+            "ready" if resuming => Ok(Self::Restart),
             "ready" => {
                 let asset = session.asset.ok_or_else(invalid)?;
                 if (asset.hash, asset.size, asset.media_type) != (hash, size, media) {
@@ -69,7 +72,10 @@ impl UploadPlan {
                 Ok(Self::Ready)
             }
             "cancelled" | "expired" => Ok(Self::Restart),
-            "failed" => Ok(Self::Failed),
+            "failed" => Ok(match session.error_code.as_deref() {
+                Some("INVALID_ASSET_FORMAT") => Self::Invalid,
+                _ => Self::Failed,
+            }),
             "completing" | "verifying" => Ok(Self::Wait { id: id()? }),
             "uploading" => {
                 let done = session.completed_parts.ok_or_else(invalid)?;
@@ -95,8 +101,8 @@ impl UploadPlan {
             _ => Err(invalid()),
         }
     }
-    pub fn json(body: &str, hash: &str, size: u64, media: &str) -> Result<String> {
-        serde_json::to_string(&Self::parse(body, hash, size, media)?)
+    pub fn json(body: &str, hash: &str, size: u64, media: &str, resuming: bool) -> Result<String> {
+        serde_json::to_string(&Self::parse(body, hash, size, media, resuming)?)
             .map_err(|_| Error::Invalid("upload plan"))
     }
 }
@@ -104,6 +110,26 @@ impl UploadPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn historical_success_is_not_a_receipt_and_content_errors_are_permanent() {
+        let hash = "ab".repeat(32);
+        let parse =
+            |body, resuming| UploadPlan::parse(body, &hash, 100, "application/pdf", resuming);
+        let old = r#"{"status":"ready"}"#;
+        assert_eq!(parse(old, true).unwrap(), UploadPlan::Restart);
+        assert!(parse(old, false).is_err());
+        for (code, expected) in [
+            ("INVALID_ASSET_FORMAT", UploadPlan::Invalid),
+            ("INVALID_DATA", UploadPlan::Failed),
+            ("STORAGE_ERROR", UploadPlan::Failed),
+        ] {
+            let body = serde_json::json!({"status":"failed","errorCode":code}).to_string();
+            assert_eq!(
+                UploadPlan::parse(&body, &hash, 100, "application/pdf", true).unwrap(),
+                expected
+            );
+        }
+    }
     #[test]
     fn resume_only_missing_parts_and_bind_ready_to_original() {
         let id = Uuid::now_v7();
@@ -114,6 +140,7 @@ mod tests {
                 &hash,
                 DEFAULT_PART_SIZE * 2 + 10,
                 "application/pdf",
+                false,
             )
         };
         let mut session = serde_json::json!({"uploadId":id,"status":"uploading","partSize":DEFAULT_PART_SIZE,"partCount":3,"completedParts":[2]});

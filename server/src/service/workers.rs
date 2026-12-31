@@ -340,7 +340,7 @@ async fn handle_claimed_upload(state: &Arc<AppState>, mut task: ClaimedUploadTas
     let verified_meta = match inspect_res {
         Ok(Ok(meta)) => meta,
         Ok(Err(err)) => {
-            fail_upload_permanently(state, &task, "INVALID_DATA", &err.to_string()).await;
+            fail_upload_permanently(state, &task, "INVALID_ASSET_FORMAT", &err.to_string()).await;
             return;
         }
         Err(err) => {

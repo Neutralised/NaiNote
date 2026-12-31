@@ -6,9 +6,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import app.nainote.data.account.RemoteReplicas
+import app.nainote.data.account.InvalidUpload
 import app.nainote.data.account.QuotaExceeded
-import app.nainote.data.account.releaseAssets
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import app.nainote.data.account.ReplicaApi
@@ -73,9 +72,9 @@ class LibraryModel(
     private var replicas: (() -> ReplicaApi?)? = null
     private var bodyStatus by mutableStateOf("")
     private var pendingFiles by mutableStateOf<String?>(null)
-    private var quotaMessage by mutableStateOf<String?>(null)
+    private var attachmentMessage by mutableStateOf<String?>(null)
     val cloud get() = if (bodyStatus == "云端已同步" && pendingFiles != null && pendingFiles == editor?.entry?.docId)
-        quotaMessage ?: "正文已同步，附件待同步" else bodyStatus
+        attachmentMessage ?: "正文已同步，附件待同步" else bodyStatus
     private var revision = 0L
     private var deferred: Job? = null
     private suspend fun receive(id: String, bytes: ByteArray): Boolean {
@@ -109,10 +108,9 @@ class LibraryModel(
     }
 
     private val transfer = Mutex()
-    internal fun remote() = replicas?.invoke() as? RemoteReplicas ?: throw app.nainote.data.account.SyncError("请联网并登录后重试")
-    internal suspend fun releaseAssets(body: String, selected: Set<String>): Boolean {
+    internal fun remote() = replicas?.invoke() ?: throw app.nainote.data.account.SyncError("请联网并登录后重试")
+    internal suspend fun releaseAssets(body: String): Boolean {
         if (!remote().releaseAssets(body)) return false
-        library.forgetReleased(selected)
         sync()
         return true
     }
@@ -120,7 +118,9 @@ class LibraryModel(
         if (clear) {
             val count = library.clearAssets(remote(), id)
             if (count > 0) "已清理 $count 个本机附件" else "没有可清理的独占缓存。共用、使用中和待同步的附件会保留。"
-        } else if (library.syncAssets(remote(), id, true) { _, _ -> }) "本篇所需附件已在本机"
+        } else if (library.syncAssets(remote(), id, true, manual = true) { hash, file ->
+            editor?.let { restore(it, hash, file) }
+        }) "本篇所需附件已在本机"
         else "部分附件尚未就绪，请稍后重试"
     }
 
@@ -145,11 +145,11 @@ class LibraryModel(
         scope.launch {
             try {
                 while (transfers.isNotEmpty() && isActive) {
-                    val api = replicas?.invoke() as? RemoteReplicas ?: break
+                    val api = replicas?.invoke() ?: break
                     val active = editor?.entry?.docId
                     val next = active?.takeIf { it in transfers } ?: transfers.first()
                     transfers.remove(next)
-                    var quota: String? = null
+                    var problem: String? = null
                     val complete = try {
                         transfer.withLock {
                             library.syncAssets(api, next, editor?.entry?.docId == next) { hash, file ->
@@ -158,11 +158,11 @@ class LibraryModel(
                         }
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
-                        if (e is QuotaExceeded) quota = e.message
+                        if (e is QuotaExceeded || e is InvalidUpload) problem = e.message
                         false
                     }
                     if (editor?.entry?.docId == next && next !in transfers) {
-                        quotaMessage = quota
+                        attachmentMessage = problem
                         pendingFiles = if (complete) null else next
                     }
                 }
@@ -210,7 +210,7 @@ class LibraryModel(
                         val changed = references.remove(id)
                         if ((changed || updated) && editor?.entry?.docId == id) {
                             pendingFiles = id
-                            quotaMessage = null
+                            attachmentMessage = null
                         }
                         if (changed || updated || targets == null || triggered == null) enqueue(id)
                     }, currentSynced = { complete ->

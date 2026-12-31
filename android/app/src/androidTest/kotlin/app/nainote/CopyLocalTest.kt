@@ -16,7 +16,7 @@ class CopyLocalTest {
     @get:Rule(order = 0) val storage = PreviewStorage()
     @get:Rule(order = 1) val ui = createAndroidComposeRule<ReaderPreviewActivity>()
 
-    @Test fun offlineAttachmentManagerKeepsLocalNotesAvailable() {
+    @Test fun offlineCloudToolsKeepLocalNotesAvailable() {
         val target = storage.library()
         runBlocking { target.create("离线课件") }
         val model = ui.runOnIdle {
@@ -28,6 +28,13 @@ class CopyLocalTest {
         }
         try {
             ui.waitUntil(10000) { !model.busy }
+            ui.onNodeWithText("云端导出").performClick()
+            ui.waitUntil(10000) { ui.onAllNodes(hasText("导出 PDF") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithText("导出 PDF").performClick()
+            ui.waitUntil(10000) { ui.onAllNodesWithText("请联网并登录后重试").fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithText("导出 Markdown ZIP").assertIsEnabled()
+            ui.onNodeWithText("还没有导出记录").performScrollTo().assertIsDisplayed()
+            ui.onNodeWithText("关闭").performClick()
             ui.onNodeWithText("附件管理").performClick()
             ui.onNodeWithText("下载全部附件").performClick()
             ui.onNodeWithText("请联网并登录后重试").performScrollTo().assertIsDisplayed()

@@ -109,6 +109,9 @@ class LibraryModel(
     }
 
     private val transfer = Mutex()
+    private val exchange = Mutex()
+    internal val lifetime get() = scope.coroutineContext.job
+    internal val exports = CloudExports(library, ::remote, transfer, exchange) { reloadWhenIdle() }
     internal fun remote() = replicas?.invoke() ?: throw app.nainote.data.account.SyncError("请联网并登录后重试")
     internal suspend fun releaseAssets(body: String): Boolean {
         if (!remote().releaseAssets(body)) return false
@@ -207,27 +210,29 @@ class LibraryModel(
                 if (checking) bodyStatus = "云端同步中…"
                 val beforeSync = revision
                 try {
-                    library.synchronize(api, ::receive, targets, active?.entry?.docId, assets = { id, updated ->
-                        val changed = references.remove(id)
-                        if ((changed || updated) && editor?.entry?.docId == id) {
-                            pendingFiles = id
-                            attachmentMessage = null
+                    exchange.withLock {
+                        library.synchronize(api, ::receive, targets, active?.entry?.docId, assets = { id, updated ->
+                            val changed = references.remove(id)
+                            if ((changed || updated) && editor?.entry?.docId == id) {
+                                pendingFiles = id
+                                attachmentMessage = null
+                            }
+                            if (changed || updated || targets == null || triggered == null) enqueue(id)
+                        }, currentSynced = { complete ->
+                            checking = false
+                            if (editor === active && beforeSync == revision) {
+                                bodyStatus = if (complete) "云端已同步" else "云端待同步"
+                            }
+                        }) {
+                            // A background read must not disable local actions or replace a newer list.
+                            if (busy) {
+                                refreshPending = true
+                                return@synchronize
+                            }
+                            val before = entries
+                            val next = library.list()
+                            if (busy || before !== entries) reloadWhenIdle() else entries = next
                         }
-                        if (changed || updated || targets == null || triggered == null) enqueue(id)
-                    }, currentSynced = { complete ->
-                        checking = false
-                        if (editor === active && beforeSync == revision) {
-                            bodyStatus = if (complete) "云端已同步" else "云端待同步"
-                        }
-                    }) {
-                        // A background read must not disable local actions or replace a newer list.
-                        if (busy) {
-                            refreshPending = true
-                            return@synchronize
-                        }
-                        val before = entries
-                        val next = library.list()
-                        if (busy || before !== entries) reloadWhenIdle() else entries = next
                     }
                     if (checking && editor === active && beforeSync == revision) bodyStatus = "云端待同步"
                     syncStatus = "刷新目录"

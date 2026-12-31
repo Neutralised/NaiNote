@@ -39,6 +39,7 @@ import CopyLocal from './CopyLocal.vue'
 import { connect } from '@host'
 import type { Account } from './account'
 import AccountMenu from './AccountMenu.vue'
+import ExportManager from './ExportManager.vue'
 import AssetManager from './AssetManager.vue'
 import type { Chapter, Client, DeletedSheet, Edit, EditResult, Entry, Ink, View } from './types'
 import { useEditor } from './useEditor'
@@ -91,7 +92,7 @@ const sidebar = ref(innerWidth > 850),
   pagePanel = ref(false),
   query = ref(''),
   ready = ref(false)
-const { sync, syncDirectory, changed, message: syncMessage, cloud, manageFiles } = useSync(
+const { sync, syncDirectory, changed, message: syncMessage, cloud, manageFiles, exportNote } = useSync(
   account, ready, () => client, () => current.value?.entry.id, refresh,
 )
 const page = ref(0),
@@ -1054,6 +1055,9 @@ onUnmounted(() => {
         <button :disabled="!account.online.value" @click="sync">
           <RotateCw />{{ account.online.value ? syncMessage : '目录同步已暂停' }}
         </button>
+        <ExportManager :client="client" :entries="entries" :active="current?.entry.id"
+          :start="exportNote" :disabled="navigationLocked || chapters.locked"
+          :prepare="() => chapters.change()" @visible="assetMenuOpen = $event" />
         <AssetManager :client="client" :entries="entries" :active="current?.entry.id"
           :manage="manageFiles" :disabled="navigationLocked || chapters.locked"
           :prepare="() => chapters.change()" @visible="assetMenuOpen = $event" @released="sync" />

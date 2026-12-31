@@ -1,6 +1,7 @@
 import { computed, ref, watch, onUnmounted, type Ref } from 'vue'
 import type { Account } from './account'
 import type { Client } from './types'
+import { startExport, type ExportChoice, type Submission } from './exports'
 
 // The network runs independently of the editor. A change during a round
 // schedules another comparison against the newly committed versions.
@@ -33,17 +34,34 @@ export function useSync(
   const files = new Set<string>()
   let transferring = false
   // Manual operations share the same transfer lane as polling and notifications.
-  let tail = Promise.resolve()
-  function transfer<T>(work: () => Promise<T>) {
-    const next = tail.then(() => {
-      signal.throwIfAborted()
-      return work()
-    })
-    tail = next.then(
-      () => {},
-      () => {},
-    )
-    return next
+  function queue() {
+    let tail = Promise.resolve()
+    return function enqueue<T>(work: () => Promise<T>) {
+      const next = tail.then(() => {
+        signal.throwIfAborted()
+        return work()
+      })
+      tail = next.then(
+        () => {},
+        () => {},
+      )
+      return next
+    }
+  }
+  const transfer = queue()
+  // An export and the background poll must not compete for the same incoming merge.
+  const exchange = queue()
+  async function exportNote(note: ExportChoice | Submission) {
+    // Capture the selection before an in-flight background merge can change it.
+    const version = note.version ?? (await client().exports.head(note.docId)).version
+    const repair = 'missing' in note ? note.missing : undefined
+    if (repair && !(await transfer(() => client().syncAssets(note.docId, { repair }))))
+      throw Error('部分原件不在本机或仍在上传校验，请补齐后重试')
+    try {
+      return await exchange(() => startExport(client(), { ...note, version }))
+    } finally {
+      if (!signal.aborted) refresh()
+    }
   }
   function manageFiles(id: string, clear: boolean) {
     if (clear) return client().clearAssets(id, transfer)
@@ -115,7 +133,7 @@ export function useSync(
     if (checking) state.value = '云端同步中…'
     let updated = false
     try {
-      const cached = await client().sync()
+      const cached = await exchange(() => client().sync())
       if (rotate && targets) {
         const background = cached.filter((key) => key !== id)
         if (background.length) targets.add(background[cursor++ % background.length])
@@ -142,7 +160,7 @@ export function useSync(
         last = key
         if (key === active) state.value = '云端同步中…'
         try {
-          const result = await client().syncNote(key)
+          const result = await exchange(() => client().syncNote(key))
           if (result === 'updated') updated = true
           if (result !== 'deferred') {
             const checkFiles = references.delete(key) || result === 'updated'
@@ -227,5 +245,5 @@ export function useSync(
       clearTimeout(timer)
     })
   }
-  return { sync, syncDirectory, changed, message, cloud, manageFiles }
+  return { sync, syncDirectory, changed, message, cloud, manageFiles, exportNote }
 }

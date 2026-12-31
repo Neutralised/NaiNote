@@ -125,3 +125,118 @@ test('desktop applies a closed note while the live Markdown editor is composing'
   await expect(page.getByText('云端已同步')).toBeVisible()
   expect(await pane.evaluate((el) => el.scrollTop)).toBeCloseTo(top, 0)
 })
+
+for (const format of ['pdf', 'markdown_zip']) {
+  test(`desktop submits the synchronized ${format} version and reopens the accepted job`, async ({
+    page,
+  }) => {
+    await page.addInitScript((format) => {
+      const profile = {
+        userId: '01946770-c000-7000-8000-000000000001',
+        email: 'export@example.org',
+      }
+      const note = {
+        id: '01946770-c000-7000-8000-000000000002',
+        title: '课堂',
+        pages: 1,
+        trashed: false,
+        folder: false,
+      }
+      const jobId = '01946770-c000-7000-8000-000000000003'
+      const version = { '9876543210123456789': '51' }
+      let pending = true
+      const records = () => JSON.parse(sessionStorage.getItem('history') ?? '[]')
+      Object.assign(window, {
+        __TAURI_INTERNALS__: {
+          transformCallback: () => 1,
+          async invoke(
+            command: string,
+            args: {
+              op: string
+              arg: string
+              action: string
+              id: string
+              body: { version: object; format: string; requestId: string; size: number }
+            },
+            options: { headers: Record<string, string> },
+          ) {
+            if (command === 'enter')
+              return {
+                profile,
+                instance: 'owner',
+                grant: { ...profile, expiresAt: Date.now() + 3600000 },
+              }
+            if (options.headers['x-nainote-instance'] !== 'owner') throw Error('wrong owner')
+            if (command === 'listen_changes') return new Promise(() => {})
+            if (command === 'sync_workspace') return [note.id]
+            if (command === 'sync_assets') return true
+            if (command === 'sync_note') {
+              pending = false
+              return 'synced'
+            }
+            if (command === 'notes') {
+              if (args.op === 'list') return JSON.stringify([[note], [note]])
+              if (args.op === 'export_head') return JSON.stringify({ version, pending })
+              if (args.op === 'export_list') return JSON.stringify(records())
+              if (args.op === 'export_replace') {
+                const { previous, next } = JSON.parse(args.arg)
+                if (previous && previous !== records()[0].requestId)
+                  throw Error('wrong replacement')
+                sessionStorage.setItem('history', JSON.stringify([next]))
+                return 'null'
+              }
+            }
+            if (command === 'cloud_export') {
+              if (args.action === 'submit') {
+                if (
+                  args.id !== note.id ||
+                  pending ||
+                  args.body.format !== format ||
+                  JSON.stringify(args.body.version) !== JSON.stringify(version)
+                )
+                  throw Error('wrong parameters')
+                if (args.body.requestId !== records()[0]?.requestId) throw Error('not saved')
+                if (!sessionStorage.getItem('lost')) {
+                  sessionStorage.setItem('lost', JSON.stringify(args.body))
+                  throw Error('lost response')
+                }
+                if (sessionStorage.getItem('lost') !== JSON.stringify(args.body))
+                  throw Error('changed parameters')
+                return { jobId }
+              }
+              if (args.id !== jobId || records()[0].requestId || records()[0].version)
+                throw Error('wrong job')
+              if (args.action === 'query')
+                return {
+                  jobId,
+                  format,
+                  status: 'completed',
+                  hash: 'a'.repeat(64),
+                  size: 42,
+                  mediaType: format === 'pdf' ? 'application/pdf' : 'application/zip',
+                  expiresAt: Date.now() + 86400000,
+                }
+              if (args.action === 'download' && args.body.size === 42) return '已保存至 Downloads'
+            }
+            throw Error(command)
+          },
+        },
+      })
+    }, format)
+    const open = () => page.getByRole('button', { name: '云端导出' }).click()
+    await page.goto('/')
+    await open()
+    await page
+      .getByRole('button', { name: format === 'pdf' ? '导出 PDF' : '导出 Markdown ZIP' })
+      .click()
+    await expect(page.getByRole('button', { name: '继续原请求' })).toBeVisible()
+    await page.reload()
+    await open()
+    await page.getByRole('button', { name: '继续原请求' }).click()
+    await expect(page.getByText('下载文件')).toBeVisible()
+    await page.reload()
+    await open()
+    await page.getByText('下载文件').click()
+    await expect(page.getByText('已保存至 Downloads')).toBeVisible()
+  })
+}

@@ -92,8 +92,14 @@ const sidebar = ref(innerWidth > 850),
   pagePanel = ref(false),
   query = ref(''),
   ready = ref(false)
+const recoveries = computed(() => new Set(entries.value.filter((n) => n.recovery).map((n) => n.id)))
 const { sync, syncDirectory, changed, message: syncMessage, cloud, manageFiles } = useSync(
-  account, ready, () => client, () => current.value?.entry.id, refresh,
+  account,
+  ready,
+  () => client,
+  () => current.value?.entry.id,
+  (id) => recoveries.value.has(id),
+  refresh,
 )
 const page = ref(0),
   zoom = ref(100),
@@ -175,7 +181,6 @@ const trash = ref(false),
   renaming = ref('')
 const purgeTarget = ref<string>()
 const discardDialog = ref<HTMLDialogElement>()
-const recoveries = computed(() => entries.value.filter((n) => n.recovery))
 const selected = computed(() => entries.value.find((n) => n.id === current.value?.entry.id))
 const folder = ref<string | null>(null)
 const folders = computed(
@@ -543,10 +548,10 @@ async function saveRecovery() {
   await run(async () => {
     const id = await client.saveRecovery(copy.id)
     entries.value = await client.list()
+    await show(await client.open(id))
     trash.value = false
     enter(null)
     void sync()
-    await show(await client.open(id))
   })
 }
 async function discardRecovery() {
@@ -1103,7 +1108,7 @@ onUnmounted(() => {
       <button class="bin" :disabled="frozen" @click="switchList">
         <Trash2 />
         {{ trash ? '返回笔记列表' : '回收站' }}
-        <small v-if="!trash && recoveries.length">{{ recoveries.length }} 份恢复副本</small>
+        <small v-if="!trash && recoveries.size">{{ recoveries.size }} 份恢复副本</small>
       </button>
       <AccountMenu
         :account="account"
@@ -1117,7 +1122,7 @@ onUnmounted(() => {
         <button :disabled="writing" title="切换侧栏" @click="sidebar = !sidebar">
           <PanelLeft />
         </button>
-        <strong v-if="selected?.recovery">云端已永久删除 · 本机恢复副本 · {{ selected.title }}</strong>
+        <strong v-if="selected?.recovery">云端已永久删除 · 本机恢复副本 · 修改仅存本机 · {{ selected.title }}</strong>
         <strong v-else>{{ selected?.title ?? (current ? '云端已永久删除，修改仅保存在本机' : '笔记库') }}</strong>
         <template v-if="selected?.recovery">
           <button :disabled="navigationLocked || !writable" @click="saveRecovery">另存为新笔记</button>

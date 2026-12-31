@@ -444,11 +444,21 @@ test('offline ink survives a missing final version and a lost purge response wit
   await check
   await expect(nav(b, '离线手稿')).toHaveCount(0)
   await b.unroute('**/docs/*/version')
+  await b.clock.install()
   await b.reload()
   await expect(b.locator('.bin')).toContainText('1 份恢复副本')
+  await expect(b.getByText('刷新目录')).toBeVisible()
+  const pulls: string[] = []
+  b.on('request', (req) => {
+    if (req.url().endsWith('/workspace/pull')) pulls.push(req.url())
+  })
   await b.locator('.bin').click()
   await nav(b, '离线手稿').click()
   await expect(b.getByLabel('已保存笔迹')).toBeVisible()
+  await expect(b.locator('header strong')).toContainText('修改仅存本机')
+  await addPage(b, 2)
+  await b.clock.fastForward(1000) // Pass the editor sync debounce without triggering the poll.
+  expect(pulls).toEqual([])
   await b.getByText('丢弃副本').click()
   await b.getByRole('dialog').getByText('取消').click()
   await expect(nav(b, '离线手稿')).toHaveCount(1)
@@ -456,6 +466,7 @@ test('offline ink survives a missing final version and a lost purge response wit
   const saved = b.waitForResponse('**/docs/*/push')
   await b.getByText('另存为新笔记').click()
   expect((await saved).url()).not.toBe(original)
+  await expect(b.locator('.pager')).toContainText('/ 2')
   await expect(b.getByLabel('已保存笔迹')).toBeVisible()
   await b.locator('.bin').click()
   await nav(b, '离线手稿').click()

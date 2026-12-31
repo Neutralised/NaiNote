@@ -8,9 +8,14 @@ export function useSync(
   account: Account,
   ready: Ref<boolean>,
   client: () => Client,
-  current: () => string | undefined,
+  selected: () => string | undefined,
+  isRecovery: (id: string) => boolean,
   refresh: () => void,
 ) {
+  function current() {
+    const id = selected()
+    return id && !isRecovery(id) ? id : undefined
+  }
   const message = ref('同步目录')
   const state = ref('云端待同步')
   const pendingFiles = ref<string>()
@@ -82,7 +87,7 @@ export function useSync(
   }
   const references = new Set<string>()
   function changed(id = current(), checkFiles = true) {
-    if (!account.profile || signal.aborted || !id) return
+    if (!account.profile || signal.aborted || !id || isRecovery(id)) return
     if (checkFiles) references.add(id)
     requested.add(id)
     if (current() === id) state.value = '云端待同步'

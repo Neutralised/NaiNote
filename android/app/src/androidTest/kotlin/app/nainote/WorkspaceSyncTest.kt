@@ -22,6 +22,7 @@ import app.nainote.data.core.appendStroke
 import app.nainote.feature.ink.InkPoint
 import app.nainote.feature.ink.Stroke
 import app.nainote.data.local.NoteDatabase
+import app.nainote.data.local.AssetMode
 import app.nainote.data.local.NoteLibrary
 import app.nainote.feature.reader.MarkdownSection
 import java.io.IOException
@@ -543,6 +544,27 @@ class WorkspaceSyncTest {
         }
     }
 
+    @Test fun reopeningCollectsOnlyUnreferencedOriginalsAndDownloadParts() {
+        val user = UUID.randomUUID()
+        val root = File(context.filesDir, "accounts/$user")
+        val name = "account-$user.db"
+        try {
+            val key = "ab".repeat(32)
+            NoteDatabase.acquire(context, name, root).use {
+                it.db.openHelper.writableDatabase.execSQL("INSERT INTO asset_uploads VALUES (?,0,NULL)", arrayOf(key))
+            }
+            val files = listOf(key, "$key.pdf", "$key.100.part").map { File(root, it) }
+            files.forEach { it.writeText("orphan") }
+            val sample = File(root, "cd".repeat(32) + ".pdf").apply { writeText("sample") }
+            NoteDatabase.acquire(context, name, root).use { it.db.openHelper.writableDatabase }
+            assertTrue(files.none { it.exists() })
+            assertEquals("sample", sample.readText())
+        } finally {
+            context.deleteDatabase(name)
+            root.deleteRecursively()
+        }
+    }
+
     @Test fun realOriginalTransfer() = runBlocking {
         val origin = InstrumentationRegistry.getArguments().getString("syncOrigin")
         assumeTrue(origin != null)
@@ -558,13 +580,20 @@ class WorkspaceSyncTest {
                     val id = creator.importPdf(Uri.fromFile(pdf)).docId
                     creator.synchronize(remote)
                     val key = creator.pendingAssets(id).single()
+                    val local = creator.verifyPdf(id)
+                    local.writeBytes(pdf.readBytes().copyOf(pdf.length().toInt() - 100))
+                    assertFalse(creator.syncAssets(remote, id, AssetMode.BACKGROUND) { _, _ -> fail() })
+                    assertEquals(0L, remote.quota().reserved)
+                    local.writeBytes(pdf.readBytes())
                     var session: String? = null
                     assertEquals(UploadResult.STOPPED, remote.upload(key, pdf, null, { false }) { session = it })
+                    assertEquals(0L, remote.quota().reserved)
+                    assertEquals(UploadResult.STOPPED, remote.upload(key, pdf, null, { session == null }) { session = it })
                     assertNotNull(session)
                     assertEquals(id, creator.requiredBy(key, null))
                     assertEquals(listOf(key), creator.pendingAssets(id))
                     kotlinx.coroutines.withTimeout(20000) {
-                        while (!creator.syncAssets(remote, id, false) { _, _ -> fail() }) kotlinx.coroutines.delay(350)
+                        while (!creator.syncAssets(remote, id, AssetMode.BACKGROUND) { _, _ -> fail() }) kotlinx.coroutines.delay(350)
                     }
                     assertTrue(creator.pendingAssets(id).isEmpty())
                     creator.importPdf(Uri.fromFile(pdf))
@@ -575,14 +604,14 @@ class WorkspaceSyncTest {
                 NoteLibrary(context, target).use { reader ->
                     reader.synchronize(remote)
                     reader.ensureCached(id, remote)
-                    assertTrue(reader.syncAssets(remote, id, false) { _, _ -> fail() })
+                    assertTrue(reader.syncAssets(remote, id, AssetMode.BACKGROUND) { _, _ -> fail() })
                     val hash = pdf.inputStream().use { app.nainote.data.pdf.fingerprint(it) }
                     val temp = File(context.filesDir, "accounts/$target/$hash.${pdf.length()}.part")
                     temp.writeBytes(pdf.readBytes().copyOf(300))
-                    assertTrue(reader.syncAssets(remote, id, true) { key, _ -> assertEquals(hash, key) })
+                    assertTrue(reader.syncAssets(remote, id, AssetMode.OPEN) { key, _ -> assertEquals(hash, key) })
                     assertFalse(temp.exists())
                     reader.verifyPdf(id).writeBytes(byteArrayOf(1, 2, 3))
-                    assertTrue(reader.syncAssets(remote, id, true, manual = true) { key, _ -> assertEquals(hash, key) })
+                    assertTrue(reader.syncAssets(remote, id, AssetMode.MANUAL) { key, _ -> assertEquals(hash, key) })
                     assertArrayEquals(pdf.readBytes(), reader.verifyPdf(id).readBytes())
                     assertTrue(remote.quota().used >= pdf.length())
                     assertTrue(remote.unused().isEmpty())
@@ -592,12 +621,12 @@ class WorkspaceSyncTest {
                     finally { lease.release() }
                     assertEquals(1, reader.clearAssets(remote, id))
                     assertTrue(runCatching { reader.verifyPdf(id) }.isFailure)
-                    assertTrue(reader.syncAssets(remote, id, true) { key, _ -> assertEquals(hash, key) })
+                    assertTrue(reader.syncAssets(remote, id, AssetMode.OPEN) { key, _ -> assertEquals(hash, key) })
                     assertEquals(pdf.length(), reader.verifyPdf(id).length())
                     NoteDatabase.acquire(context, "account-$target.db", File(context.filesDir, "accounts/$target")).use {
                         it.db.openHelper.writableDatabase.execSQL("UPDATE assets SET length=0, pageCount=0")
                     }
-                    assertTrue(reader.syncAssets(remote, id, true) { key, _ -> assertEquals(hash, key) })
+                    assertTrue(reader.syncAssets(remote, id, AssetMode.OPEN) { key, _ -> assertEquals(hash, key) })
                     assertEquals(pdf.length(), reader.verifyPdf(id).length())
                 }
             }

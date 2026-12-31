@@ -181,10 +181,14 @@ internal abstract class NoteDatabase : RoomDatabase() {
                                 AND NOT EXISTS (SELECT 1 FROM writers JOIN note_stats ON replica=note_stats.docId WHERE assetsIndexed=0)""").use { rows ->
                                 buildList { while (rows.moveToNext()) add(rows.getString(0)) }
                             }
+                            if (unused.isEmpty()) return
+                            val part = Regex("""[0-9a-f]{64}\.[0-9]+\.part""")
+                            val parts = root.listFiles { _, name -> part.matches(name) }
+                                ?.groupBy { it.name.substringBefore('.') } ?: return
                             for (hash in unused) {
                                 if (!hash.matches(Regex("[0-9a-f]{64}"))) continue
-                                val file = File(root, "$hash.pdf")
-                                if (!file.exists() || file.delete())
+                                val files = listOf(File(root, "$hash.pdf"), File(root, hash)) + parts[hash].orEmpty()
+                                if (files.all { !it.exists() || it.delete() })
                                     db.execSQL("DELETE FROM asset_uploads WHERE hash=?", arrayOf(hash))
                             }
                         }

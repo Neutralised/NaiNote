@@ -68,11 +68,10 @@ async fn sync_assets(
     host: Host<'_>,
     request: Request<'_>,
     id: Uuid,
-    download: bool,
-    manual: bool,
+    mode: account::AssetMode,
     restored: tauri::ipc::Channel<String>,
 ) -> Result<bool, String> {
-    host.sync_assets(instance(&request)?, id, download, manual, |key| {
+    host.sync_assets(instance(&request)?, id, mode, |key| {
         let _ = restored.send(key);
     })
     .await

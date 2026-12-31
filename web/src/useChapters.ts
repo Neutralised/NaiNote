@@ -46,6 +46,12 @@ export function useChapters(
     },
     { flush: 'sync' },
   )
+  function refreshLayout(hash: string) {
+    for (const chapter of view.value?.sections ?? []) {
+      if (chapter.layout?.hash === hash)
+        state.refreshed.set(chapter.id, (state.refreshed.get(chapter.id) ?? 0) + 1)
+    }
+  }
   const find = (id: string) => view.value?.sections.find((s) => s.id === id && !s.deleted)
   const locked = computed(() => state.switching || !!state.working)
   watch(
@@ -98,7 +104,7 @@ export function useChapters(
         }))
       )
         throw Error('排版未保存，请重试')
-      if (hash === s.layout?.hash) state.refreshed.set(id, (state.refreshed.get(id) ?? 0) + 1)
+      if (hash === s.layout?.hash) refreshLayout(hash)
       if (result.warnings) state.issues.set(id, `${result.warnings} 处公式无法排版，已显示源码`)
       return true
     } catch (error) {
@@ -185,6 +191,6 @@ export function useChapters(
       if (target && state.active) editor?.focus()
     }
   }
-  return reactive({ state, locked, change, generate, attach, flush, idle, remove })
+  return reactive({ state, locked, change, generate, refreshLayout, attach, flush, idle, remove })
 }
 export type ChaptersSession = ReturnType<typeof useChapters>

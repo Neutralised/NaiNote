@@ -51,6 +51,8 @@ internal class OpenedNote(
     fun release() = releaseLease()
 }
 
+internal enum class AssetMode { BACKGROUND, OPEN, MANUAL }
+
 private const val WORKSPACE = "workspace"
 
 /** One local catalog. The title belongs to the directory, never to the Loro body. */
@@ -117,12 +119,14 @@ class NoteLibrary private constructor(
     }
 
     private val quotaBlocked = mutableSetOf<String>()
-    internal suspend fun syncAssets(api: ReplicaApi, id: String, open: Boolean, manual: Boolean = false,
+    internal suspend fun syncAssets(api: ReplicaApi, id: String, mode: AssetMode,
                                     restored: (String, File) -> Unit): Boolean = access { db ->
         val journal = ensureIndex(db, id)
         var complete = true
         var failure: Exception? = null
-        var free: Long? = null
+        val manual = mode == AssetMode.MANUAL
+        val open = mode != AssetMode.BACKGROUND
+        var capacity: Long? = null
         val course = journal.asset(id)
         val checked = mutableSetOf<String>()
         for (keys in journal.required(id).chunked(2048)) {
@@ -141,8 +145,11 @@ class NoteLibrary private constructor(
                     if (key in missing) {
                         fun track(session: String?) = journal.trackUpload(AssetUpload(key, false, session))
                         if (state.confirmed) track(null)
-                        if (key in quotaBlocked && local.isFile) {
-                            val remaining = free ?: api.quota().let { it.total - it.used - it.reserved }.also { free = it }
+                        if (key in quotaBlocked && state.uploadId == null && local.isFile) {
+                            // Another device may have reserved this very upload.
+                            val remaining = capacity ?: api.quota().let {
+                                maxOf(it.total - it.used - it.reserved, it.reserved)
+                            }.also { capacity = it }
                             if (remaining < local.length()) throw QuotaExceeded(local.length())
                         }
                         val result = if (local.isFile) api.upload(key, local, state.uploadId,

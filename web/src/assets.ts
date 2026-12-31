@@ -1,5 +1,5 @@
 import type { IDBPDatabase } from 'idb'
-import type { DirectoryItem } from './types'
+import type { AssetMode, DirectoryItem } from './types'
 import type { Local } from './browser'
 import type { replicas } from './replicas'
 import { FileDigest, asset_media, upload_plan, directory } from '../pkg/note_client'
@@ -34,7 +34,7 @@ async function upload(
   previous: string | undefined,
   required: () => Promise<boolean>,
   blocked: Set<string>,
-  remaining: () => Promise<number>,
+  uploadCapacity: () => Promise<number>,
 ) {
   const size = file.size
   const mediaType = asset_media(new Uint8Array(await file.slice(0, 12).arrayBuffer()), size)
@@ -49,9 +49,12 @@ async function upload(
     }
   }
   // A past successful session does not imply the object is still available.
-  if (!next || next.action === 'restart') {
+  const create = !next || next.action === 'restart'
+  if (create) {
     const quotaError = () => new UploadError(`云端空间不足，附件需要 ${size} 字节`)
-    if (blocked.has(key) && (await remaining()) < size) throw quotaError()
+    if (blocked.has(key) && (await uploadCapacity()) < size) throw quotaError()
+    if ((await fileHash(file, signal)) !== key) return false
+    if (!(await required())) return true
     try {
       next = await plan(await request('uploads', JSON.stringify({ hash: key, size, mediaType })))
       blocked.delete(key)
@@ -65,7 +68,7 @@ async function upload(
     const id = next.id
     if (id !== previous) await db.put('asset_uploads', { confirmed: false, uploadId: id }, key)
     if (next.action === 'send') {
-      if ((await fileHash(file, signal)) !== key) return false
+      if (!create && next.parts.length && (await fileHash(file, signal)) !== key) return false
       for (const { number, offset, length } of next.parts) {
         if (!(await required())) return true
         await request(
@@ -85,6 +88,8 @@ async function upload(
   return confirmed
 }
 
+export const partRange = (key: string) => IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER])
+
 // Keep only verified contiguous offsets. Signed URLs are never persisted.
 async function download(
   db: Database,
@@ -92,7 +97,7 @@ async function download(
   metadata: () => Promise<Response>,
   signal: AbortSignal,
 ) {
-  const range = IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER])
+  const range = partRange(key)
   for (let attempt = 0; attempt < 2; attempt++) {
     const { hash: expected, size, mediaType, url } = await (await metadata()).json()
     const address = new URL(url)
@@ -194,24 +199,25 @@ class UploadError extends Error {}
 export async function syncAssets(
   db: Database,
   id: string,
-  open: boolean,
-  manual: boolean,
+  mode: AssetMode,
   request: Request,
   signal: AbortSignal,
   blocked: Set<string>,
   restored: (key: string) => void,
 ) {
   const keys = (await db.get('asset_refs', id))?.required ?? []
+  const manual = mode === 'manual'
   const checked = new Set<string>()
   let complete = true
   let failure: UploadError | undefined
-  let free: number | undefined
-  async function remaining() {
-    if (free === undefined) {
+  let capacity: number | undefined
+  async function uploadCapacity() {
+    if (capacity === undefined) {
       const q = await (await request('users/me/quota')).json()
-      free = q.quotaBytes - q.usedBytes - q.reservedBytes
+      // A matching session on another device already reserved its entire size.
+      capacity = Math.max(q.quotaBytes - q.usedBytes - q.reservedBytes, q.reservedBytes)
     }
-    return free
+    return capacity
   }
   for (let index = 0; index < keys.length; index += 2048) {
     const hashes = keys.slice(index, index + 2048)
@@ -249,19 +255,21 @@ export async function syncAssets(
                     state?.uploadId,
                     required,
                     blocked,
-                    remaining,
+                    uploadCapacity,
                   )
                 : false
             }
             blocked.delete(key)
-            if (open && (manual || !file) && (await required())) {
+            if (mode !== 'background' && (manual || !file)) {
+              if (!(await required())) return
               await download(db, key, () => request(`assets/${key}`), signal)
               restored(key)
-            } else if (manual) return false
+            }
             if (!state?.confirmed) await db.put('asset_uploads', { confirmed: true }, key)
             return true
           },
         )
+        if (ok === undefined) continue
         if (!ok) complete = false
         else if (manual) checked.add(key)
       } catch (e) {

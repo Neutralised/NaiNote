@@ -51,7 +51,7 @@ impl Remote<'_> {
         key: &str,
         path: &Path,
         previous: Option<String>,
-        free: &mut Option<u64>,
+        capacity: &mut Option<u64>,
     ) -> Result<bool, String> {
         let required = || {
             self.host
@@ -71,12 +71,13 @@ impl Remote<'_> {
                 plan = parse(&response.text().await.map_err(|_| NETWORK)?, true)?;
             }
         }
-        if plan == UploadPlan::Restart {
+        let create = plan == UploadPlan::Restart;
+        if create {
             if self
                 .host
                 .with_store(self.instance, |s| Ok(s.quota_blocked.contains(key)))?
             {
-                if free.is_none() {
+                if capacity.is_none() {
                     let q: Value = self
                         .response(self.get("users/me/quota"))
                         .await?
@@ -84,15 +85,24 @@ impl Remote<'_> {
                         .await
                         .map_err(|_| NETWORK)?;
                     let bytes = |field: &str| q[field].as_u64().ok_or(NETWORK);
-                    *free = Some(
+                    // A matching session may already be included in reserved bytes.
+                    let reserved = bytes("reservedBytes")?;
+                    *capacity = Some(
                         bytes("quotaBytes")?
                             .saturating_sub(bytes("usedBytes")?)
-                            .saturating_sub(bytes("reservedBytes")?),
+                            .saturating_sub(reserved)
+                            .max(reserved),
                     );
                 }
-                if free.is_some_and(|bytes| bytes < size) {
+                if capacity.is_some_and(|bytes| bytes < size) {
                     return Err(format!("云端空间不足，附件需要 {size} 字节"));
                 }
+            }
+            if verify(path, key).await? != (size, media) {
+                return Err(NETWORK.into());
+            }
+            if !required()? {
+                return Ok(true);
             }
             let request = self
                 .post("uploads")
@@ -116,7 +126,9 @@ impl Remote<'_> {
         }
         if let UploadPlan::Send { id: session, parts } = plan {
             self.track(key, false, Some(&session.to_string()))?;
-            verify(path, key).await?;
+            if !create && !parts.is_empty() {
+                verify(path, key).await?;
+            }
             let mut file = File::open(path).map_err(|_| NETWORK)?;
             for part in parts {
                 if !required()? {
@@ -254,13 +266,14 @@ impl Remote<'_> {
     async fn assets(
         &self,
         id: &str,
-        open: bool,
-        manual: bool,
+        mode: AssetMode,
         restored: impl Fn(String),
     ) -> Result<bool, String> {
         let keys = self
             .host
             .with_store(self.instance, |s| s.required_assets(id))?;
+        let manual = mode == AssetMode::Manual;
+        let open = mode != AssetMode::Background;
         let course = if open {
             self.host
                 .with_store(self.instance, |s| s.unregistered_course(id))?
@@ -270,7 +283,7 @@ impl Remote<'_> {
         let mut checked = HashSet::new();
         let mut complete = true;
         let mut failure = None;
-        let mut free = None;
+        let mut capacity = None;
         for hashes in keys.chunks(2048) {
             let missing = if manual {
                 HashSet::new()
@@ -303,7 +316,7 @@ impl Remote<'_> {
                 let outcome = if missing.contains(key) {
                     self.track(key, false, previous.as_deref())?;
                     if available {
-                        self.upload(id, key, &path, previous, &mut free).await
+                        self.upload(id, key, &path, previous, &mut capacity).await
                     } else {
                         Ok(false)
                     }
@@ -388,14 +401,13 @@ impl Accounts {
         &self,
         instance: Uuid,
         id: Uuid,
-        download: bool,
-        manual: bool,
+        mode: AssetMode,
         restored: impl Fn(String),
     ) -> Result<bool, String> {
         let remote = self.remote(instance, NETWORK)?;
         remote
             .tasks
-            .run_until_cancelled(remote.assets(&id.to_string(), download, manual, restored))
+            .run_until_cancelled(remote.assets(&id.to_string(), mode, restored))
             .await
             .ok_or(STALE)?
     }

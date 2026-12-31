@@ -90,20 +90,26 @@ internal suspend fun RemoteReplicas.remoteUpload(
     val media = file.media()
     fun parse(text: String, resuming: Boolean = false) = JSONObject(uploadPlan(text, hash, size.toULong(), media, resuming))
     val old = previous?.let { request("uploads/$it") }?.takeUnless { it.status.value == 404 }?.let { parse(it.checked(), true) }
-    var plan = if (old == null || old.getString("action") == "restart") {
+    val create = old == null || old.getString("action") == "restart"
+    if (create || (old.getString("action") == "send" && old.getJSONArray("parts").length() > 0)) {
+        check(file.matchesPdfHash(hash) && file.length() == size && file.media() == media)
+    }
+    var plan = if (create) {
+        if (!required()) return UploadResult.STOPPED
         val response = request("uploads") {
             method = HttpMethod.Post
             contentType(ContentType.Application.Json)
             setBody(JSONObject().put("hash", hash).put("size", size).put("mediaType", media).toString())
         }
-        if (response.status.value == 413 && JSONObject(response.bodyAsText()).optString("code") == "QUOTA_EXCEEDED")
+        if (response.status.value == 413 && JSONObject(response.bodyAsText()).optString("code") == "QUOTA_EXCEEDED") {
+            if (previous != null) track(null)
             throw QuotaExceeded(size)
+        }
         parse(response.checked())
     } else old
     if (plan.getString("action") == "send") {
         val session = plan.getString("id")
         track(session)
-        check(file.matchesPdfHash(hash))
         val parts = plan.getJSONArray("parts")
         RandomAccessFile(file, "r").use { input ->
             for (i in 0 until parts.length()) {

@@ -171,6 +171,8 @@ export type CopyResult = { copied: number; error?: string }
 export type Quota = { quotaBytes: number; usedBytes: number; reservedBytes: number }
 export type Unused = { hash: string; size: number; hiddenRefs: { docId: string; unitId: string; blockId?: string }[] }
 export type Release = { requestId: string; assets: Pick<Unused, 'hash' | 'hiddenRefs'>[] }
+export type AssetMode = 'background' | 'open' | 'manual'
+
 export interface Client {
   quota(): Promise<Quota>
   unused(): Promise<{ assets: Unused[] }>
@@ -181,7 +183,7 @@ export interface Client {
   listen(signal: AbortSignal, reconnecting: boolean, notify: (id?: string, asset?: string) => void): Promise<void>
   localNotes(): Promise<Entry[]>
   requiredBy(hash: string, active?: string): Promise<string | undefined>
-  syncAssets(id: string, download: boolean, manual?: boolean): Promise<boolean>
+  syncAssets(id: string, mode: AssetMode): Promise<boolean>
   pendingAssets(id: string): Promise<string[]>
   copyLocal(ids: string[]): Promise<CopyResult>
   storeLayout(pdf: ArrayBuffer): Promise<string>

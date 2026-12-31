@@ -103,10 +103,30 @@ impl Store {
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(orphans);
+        let mut parts = std::collections::HashMap::<String, Vec<PathBuf>>::new();
+        if !keys.is_empty() {
+            for entry in fs::read_dir(&root)? {
+                let path = entry?.path();
+                let Some((key, size)) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_suffix(".part"))
+                    .and_then(|n| n.split_once('.'))
+                else {
+                    continue;
+                };
+                if size.parse::<u64>().is_ok() {
+                    parts.entry(key.to_owned()).or_default().push(path);
+                }
+            }
+        }
         for key in keys {
             note_client::AssetHash::parse(&key)?;
-            let path = root.join(&key);
-            if path.is_file() && fs::remove_file(path).is_err() {
+            let mut files = parts.remove(&key).unwrap_or_default();
+            files.push(root.join(&key));
+            if files.into_iter().any(|path| {
+                fs::remove_file(path).is_err_and(|e| e.kind() != io::ErrorKind::NotFound)
+            }) {
                 continue;
             }
             db.execute("DELETE FROM asset_uploads WHERE hash=?1", [&key])?;
@@ -975,8 +995,14 @@ mod tests {
         host.execute("open", id, 4.).unwrap();
         assert_eq!(host.layout_asset(&hash).unwrap(), b"current");
         assert_eq!(host.layout_asset(&unused).unwrap(), b"obsolete");
+        let stale = folder.path().join(format!("{unused}.42.part"));
+        let active = folder.path().join(format!("{hash}.42.part"));
+        fs::write(&stale, b"partial").unwrap();
+        fs::write(&active, b"partial").unwrap();
         drop(host);
         let host = Store::open(folder.path().into()).unwrap();
+        assert!(!stale.exists());
+        assert_eq!(fs::read(active).unwrap(), b"partial");
         assert!(host.layout_asset(&unused).is_err());
         assert_eq!(host.layout_asset(&hash).unwrap(), b"current");
 

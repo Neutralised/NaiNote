@@ -57,12 +57,12 @@ export async function connect(account: Account, events: Events): Promise<Client>
     async requiredBy(hash, active) {
       return (await request<string | null>('required_by', { hash, active })) ?? undefined
     },
-    async syncAssets(id, download, manual = false) {
+    async syncAssets(id, mode) {
       const restored = new Channel<string>()
       restored.onmessage = (key) => {
         if (!account.lifetime.signal.aborted) events.restored(key)
       }
-      return account.authorized(() => request<boolean>('sync_assets', { id, download, manual, restored }))
+      return account.authorized(() => request<boolean>('sync_assets', { id, mode, restored }))
     },
     async syncNote(id) {
       const result = await account.authorized(() =>

@@ -766,6 +766,98 @@ test('moving a folder does not poll cached bodies or lose a queued edit', async 
   expect(new Set(versions).size).toBe(1)
 })
 
+test('a truncated local original cannot reserve an upload before repair', async ({ page, browser }) => {
+  const email = `${randomUUID()}@example.org`
+  await login(page, email, true)
+  const path = resolve('../docs/assets/pdf_reference.pdf')
+  await page.route('**/assets/missing', route => route.abort())
+  await page.locator('input[type=file]').setInputFiles(path)
+  await expect(page.getByText('正文已同步，附件待同步')).toBeVisible()
+  await damageCachedCourse(page, 6000)
+  await page.reload()
+  await nav(page, 'pdf_reference').click()
+  await expect(page.getByRole('button', { name: /补回原件/ })).toBeVisible()
+  await page.unroute('**/assets/missing')
+  const missing = page.waitForResponse('**/assets/missing')
+  await refresh(page)
+  await missing
+  const quota = page.waitForResponse('**/users/me/quota')
+  await page.getByRole('button', { name: '附件管理' }).click()
+  expect((await (await quota).json()).reservedBytes).toBe(0)
+  await page.getByRole('button', { name: '关闭', exact: true }).click()
+  await page.getByTitle('PDF 原件').click()
+  const chooser = page.waitForEvent('filechooser')
+  await page.getByRole('dialog', { name: 'PDF 原件' }).getByText('选择原件').click()
+  await (await chooser).setFiles(path)
+  await refresh(page)
+  await expect(page.getByText('云端已同步', { exact: true })).toBeVisible({ timeout: 15000 })
+  const other = await browser.newPage()
+  await login(other, email)
+  await nav(other, 'pdf_reference').click()
+  await expect(other.getByTitle('PDF 原件')).toBeVisible()
+  await expect(other.getByTitle('PDF 原件')).not.toHaveClass(/missing/)
+  await other.close()
+})
+
+test('a migrated chapter resumes confirmed parts and refreshes an open page panel', async ({ page, browser }) => {
+  test.setTimeout(60000)
+  const email = `${randomUUID()}@example.org`
+  await login(page, email, true)
+  await blank(page, '排版迁移')
+  await page.getByText('＋ 页后批注').first().click()
+  await page.getByLabel('即时编辑正文').fill('排版迁移')
+  let puts = 0
+  page.on('request', r => { if (r.url().includes('/parts/')) puts++ })
+  await page.route('**/uploads/*/complete', route => route.abort())
+  const confirmed = page.waitForResponse(r => r.url().includes('/parts/') && r.status() === 204)
+  await page.getByText('完成编辑').click()
+  const session = (await confirmed).url().split('/parts/')[0]
+  await expect(page.getByText('正文已同步，附件待同步')).toBeVisible()
+  await page.evaluate(async () => {
+    const name = (await indexedDB.databases()).find(db => db.name?.startsWith('nainote:user:'))!.name!
+    const req = indexedDB.open(name)
+    const db = await new Promise<IDBDatabase>(resolve => { req.onsuccess = () => resolve(req.result) })
+    const tx = db.transaction(['assets', 'asset_refs'], 'readwrite')
+    const refs = tx.objectStore('asset_refs').openCursor()
+    refs.onsuccess = () => {
+      const row = refs.result!
+      const files = tx.objectStore('assets')
+      row.delete()
+      for (const hash of row.value.all) {
+        const original = files.get(hash)
+        original.onsuccess = () => {
+          files.put(original.result, `layout:${row.key}:${hash}`)
+          files.delete(hash)
+        }
+      }
+    }
+    await new Promise<void>((resolve, reject) => { tx.oncomplete = () => resolve(); tx.onabort = reject })
+    db.close()
+  })
+  const resumed = page.waitForResponse(session)
+  await page.unroute('**/uploads/*/complete')
+  await page.reload()
+  await nav(page, '排版迁移').click()
+  await page.getByTitle('下一页').click()
+  await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
+  expect((await resumed).ok()).toBeTruthy()
+  await expect(page.getByText('云端已同步', { exact: true })).toBeVisible({ timeout: 15000 })
+  expect(puts).toBe(1)
+  const b = await browser.newPage()
+  const download = Promise.withResolvers<Route>()
+  await b.route('http://127.0.0.1:9000/**', download.resolve, { times: 1 })
+  await login(b, email)
+  await nav(b, '排版迁移').click()
+  await b.getByTitle('下一页').click()
+  await b.getByTitle('页面管理', { exact: true }).click()
+  await expect(b.getByText('PDF预览失败')).toBeVisible()
+  await (await download.promise).continue()
+  await expect(b.locator('.fixed-page canvas').first()).toBeVisible()
+  await expect.poll(() => b.locator('.page-panel .thumb-box canvas').first().evaluate(c => (c as HTMLCanvasElement).width)).toBeGreaterThan(0)
+  await expect(b.getByText('PDF预览失败')).toHaveCount(0)
+  await b.close()
+})
+
 test('originals resume after lost acknowledgement and refresh a cached body without reopening', async ({
   page: a,
   browser,
@@ -879,8 +971,8 @@ test('a malformed PDF stops uploading while another attachment can still sync', 
   expect(attempts).toBe(1)
 })
 
-async function damageCachedCourse(page: Page) {
-  await page.evaluate(async () => {
+async function damageCachedCourse(page: Page, size = 3) {
+  await page.evaluate(async size => {
     const name = (await indexedDB.databases()).find(db => db.name?.startsWith('nainote:user:'))!.name!
     const db = await new Promise<IDBDatabase>((resolve) => {
       const req = indexedDB.open(name)
@@ -888,10 +980,10 @@ async function damageCachedCourse(page: Page) {
     })
     const tx = db.transaction('assets', 'readwrite')
     const cursor = tx.objectStore('assets').openCursor()
-    cursor.onsuccess = () => cursor.result!.update(new File(['bad'], 'broken.pdf'))
+    cursor.onsuccess = () => cursor.result!.update(new File([cursor.result!.value.slice(0, size)], 'broken.pdf'))
     await new Promise<void>((resolve, reject) => { tx.oncomplete = () => resolve(); tx.onabort = reject })
     db.close()
-  })
+  }, size)
 }
 
 test('an older manual download cannot confirm a new remote attachment', async ({ page: a, browser }) => {
@@ -945,8 +1037,10 @@ test('a quota refusal leaves Markdown and its layout usable, then fills in the m
   const email = `${randomUUID()}@example.org`
   await login(a, email, true)
   let refused = false
-  await a.route('**/api/v1/uploads', (route) => {
+  await a.route('**/api/v1/uploads', async (route) => {
     if (route.request().postDataJSON().mediaType === 'image/png') {
+      // Simulate another device reserving this upload while our client only sees a refusal.
+      if (!refused) expect((await route.fetch()).ok()).toBeTruthy()
       refused = true
       return route.fulfill({ status: 413, json: { code: 'QUOTA_EXCEEDED' } })
     }
@@ -976,6 +1070,11 @@ test('a quota refusal leaves Markdown and its layout usable, then fills in the m
   await expect(b.getByText('底图暂缺，仍可手写')).toHaveCount(0, { timeout: 15000 })
   await b.getByText('编辑 Markdown', { exact: true }).click()
   await expect(b.getByText('图片原件不可用')).toBeVisible()
+  await a.route('**/users/me/quota', async route => {
+    const q = await (await route.fetch()).json()
+    expect(q.reservedBytes).toBeGreaterThan(0)
+    await route.fulfill({ json: { ...q, quotaBytes: q.usedBytes + q.reservedBytes } })
+  })
   await a.unroute('**/api/v1/uploads')
   await refresh(a)
   await expect(b.locator('.chapters figure img')).toBeVisible({ timeout: 20000 })

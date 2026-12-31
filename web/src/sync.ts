@@ -48,7 +48,7 @@ export function useSync(
   function manageFiles(id: string, clear: boolean) {
     return transfer(async () => {
       if (clear) return await client().clearAssets(id)
-      return client().syncAssets(id, true, true)
+      return client().syncAssets(id, 'manual')
     })
   }
   async function enqueue(id?: string) {
@@ -65,7 +65,7 @@ export function useSync(
         try {
           complete = await transfer(() => {
             files.delete(key)
-            return client().syncAssets(key, key === current())
+            return client().syncAssets(key, key === current() ? 'open' : 'background')
           })
         } catch (e) {
           if (signal.aborted) return

@@ -4,7 +4,7 @@ use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{path::PathBuf, sync::Mutex, time::Duration};
-pub use sync::NoteSync;
+pub use sync::{AssetMode, NoteSync};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 

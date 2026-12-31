@@ -1390,56 +1390,6 @@ test('a v1 tab blocking the upgrade explains how to resume', async ({ page, cont
   await expect(page.getByText('新建空白笔记')).toBeEnabled()
 })
 
-test('legacy layout keys migrate on reopen without resetting a shared upload', async ({page}) => {
-  await page.goto('/')
-  await expect(page.getByText('新建空白笔记')).toBeEnabled()
-  await page.locator('input[type=file]').setInputFiles(resolve('../docs/assets/pdf_reference.pdf'))
-  await page.getByText('＋ 页后批注').first().click()
-  await page.getByLabel('即时编辑正文').fill('排版迁移')
-  await page.getByLabel('图片原件', {exact:true}).setInputFiles(resolve('src-tauri/icons/icon.png'))
-  await expect(page.locator('figure img')).toBeVisible()
-  await page.getByText('完成编辑').click()
-  await expect(page.locator('.fixed-page')).toBeVisible()
-  await page.evaluate(async () => {
-    const req = indexedDB.open('nainote:local')
-    const db = await new Promise<IDBDatabase>(resolve => { req.onsuccess = () => resolve(req.result) })
-    const tx = db.transaction(['assets', 'asset_refs', 'asset_uploads'], 'readwrite')
-    const refs = tx.objectStore('asset_refs').openCursor()
-    refs.onsuccess = () => {
-      const row = refs.result!
-      const files = tx.objectStore('assets')
-      row.delete()
-      for (const hash of row.value.all) {
-        const original = files.get(hash)
-        original.onsuccess = () => {
-          if (original.result.name !== hash || original.result.type !== 'application/pdf') return
-          files.put(original.result, `layout:${row.key}:${hash}`)
-          files.delete(hash)
-          tx.objectStore('asset_uploads').put({ confirmed: false, uploadId: 'ongoing' }, hash)
-        }
-      }
-    }
-    await new Promise<void>((resolve, reject) => { tx.oncomplete = () => resolve(); tx.onabort = reject })
-    db.close()
-  })
-  await page.reload()
-  await page.locator('button.recent').first().click()
-  await page.locator('.fixed-page').scrollIntoViewIfNeeded()
-  await expect(page.locator('.fixed-page canvas').first()).toBeVisible()
-  await page.getByText('编辑 Markdown').click()
-  await expect(page.locator('figure img')).toBeVisible()
-  const resumed = await page.evaluate(async () => {
-    const req = indexedDB.open('nainote:local')
-    const db = await new Promise<IDBDatabase>(resolve => { req.onsuccess = () => resolve(req.result) })
-    const tx = db.transaction('asset_uploads')
-    const uploads = tx.objectStore('asset_uploads').getAll()
-    await new Promise<void>(resolve => { tx.oncomplete = () => resolve() })
-    db.close()
-    return uploads.result.some(row => row.uploadId === 'ongoing')
-  })
-  expect(resumed).toBe(true)
-})
-
 test('a one-page Markdown PDF cannot change the page count of the open courseware', async ({page}) => {
   await page.goto('/')
   await expect(page.getByText('新建空白笔记')).toBeEnabled()

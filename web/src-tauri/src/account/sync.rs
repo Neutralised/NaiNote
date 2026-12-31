@@ -9,6 +9,14 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[derive(serde::Deserialize, PartialEq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum AssetMode {
+    Background,
+    Open,
+    Manual,
+}
+
 #[derive(serde::Serialize, PartialEq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum NoteSync {
@@ -529,12 +537,29 @@ mod tests {
         synchronize(&b, y).await;
         b.open_note(y, course, 17.).await.unwrap();
         assert!(
-            !b.sync_assets(y, course, true, false, |_| panic!())
+            !b.sync_assets(y, course, AssetMode::Open, |_| panic!())
                 .await
                 .unwrap()
         );
+        let key = note_client::hash(pdf);
+        let original = a
+            .with_store(x, |s| {
+                Ok(s.upload_state(&course.to_string(), &key)?.unwrap().0)
+            })
+            .unwrap();
+        std::fs::write(&original, &pdf[..6000]).unwrap();
+        assert!(
+            !a.sync_assets(x, course, AssetMode::Background, |_| panic!())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            a.asset_management(x, "quota", None, None).await.unwrap()["reservedBytes"],
+            0
+        );
+        std::fs::write(&original, pdf).unwrap();
         for _ in 0..30 {
-            if a.sync_assets(x, course, false, false, |_| panic!())
+            if a.sync_assets(x, course, AssetMode::Background, |_| panic!())
                 .await
                 .unwrap()
             {
@@ -543,12 +568,11 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
         assert!(
-            b.sync_assets(y, course, false, false, |_| panic!())
+            b.sync_assets(y, course, AssetMode::Background, |_| panic!())
                 .await
                 .unwrap()
         );
         assert!(b.with_store(y, |s| s.asset(true)).is_err());
-        let key = note_client::hash(pdf);
         let temp = b
             .with_store(y, |s| {
                 Ok(s.upload_state(&course.to_string(), &key)?.unwrap().0)
@@ -557,7 +581,7 @@ mod tests {
             .with_extension(format!("{}.part", pdf.len()));
         std::fs::write(&temp, &pdf[..500]).unwrap();
         assert!(
-            b.sync_assets(y, course, true, false, |k| assert_eq!(k, key))
+            b.sync_assets(y, course, AssetMode::Open, |k| assert_eq!(k, key))
                 .await
                 .unwrap()
         );
@@ -569,7 +593,7 @@ mod tests {
             .unwrap();
         std::fs::write(cached, b"bad").unwrap();
         assert!(
-            b.sync_assets(y, course, true, true, |k| assert_eq!(k, key))
+            b.sync_assets(y, course, AssetMode::Manual, |k| assert_eq!(k, key))
                 .await
                 .unwrap()
         );
@@ -601,7 +625,7 @@ mod tests {
             1
         );
         assert!(
-            b.sync_assets(y, course, true, false, |k| assert_eq!(k, key))
+            b.sync_assets(y, course, AssetMode::Open, |k| assert_eq!(k, key))
                 .await
                 .unwrap()
         );

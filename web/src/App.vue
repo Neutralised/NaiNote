@@ -341,6 +341,7 @@ function recoverPdf(id: string, file?: File, mode: 'check' | 'recover' = file ||
 }
 let restoredAsset: string | undefined
 function restored(hash: string) {
+  chapters.refreshLayout(hash)
   window.dispatchEvent(new CustomEvent('asset-restored', {detail:hash}))
   if (current.value?.entry.asset !== hash) return
   if (frozen.value) {
@@ -1459,7 +1460,7 @@ onUnmounted(() => {
               <div v-for="d in removed" :key="d.id" class="panel-item deleted">
                 <template v-if="'blocks' in d">
                   <div class="panel-jump">
-                    <PageThumb v-if="d.layout" :doc-id="d.layout.hash" :height="842 / 595"
+                    <PageThumb v-if="d.layout" :key="chapters.state.refreshed.get(d.id)" :doc-id="d.layout.hash" :height="842 / 595"
                       :rotation="0" :pdf-index="0" :deleted="d" :load-deleted="client.deletedInk"
                       :load-layout="client.layoutAsset" :root-el="panelList" />
                     <div class="panel-meta">

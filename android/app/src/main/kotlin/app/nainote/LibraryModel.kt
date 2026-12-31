@@ -13,6 +13,7 @@ import kotlinx.coroutines.sync.withLock
 import app.nainote.data.account.ReplicaApi
 import app.nainote.data.core.ReaderSession
 import app.nainote.data.local.LibraryEntry
+import app.nainote.data.local.AssetMode
 import app.nainote.data.local.NoteLibrary
 import app.nainote.data.local.OpenedNote
 import app.nainote.feature.ink.InkTools
@@ -118,7 +119,7 @@ class LibraryModel(
         if (clear) {
             val count = library.clearAssets(remote(), id)
             if (count > 0) "已清理 $count 个本机附件" else "没有可清理的独占缓存。共用、使用中和待同步的附件会保留。"
-        } else if (library.syncAssets(remote(), id, true, manual = true) { hash, file ->
+        } else if (library.syncAssets(remote(), id, AssetMode.MANUAL) { hash, file ->
             editor?.let { restore(it, hash, file) }
         }) "本篇所需附件已在本机"
         else "部分附件尚未就绪，请稍后重试"
@@ -152,7 +153,7 @@ class LibraryModel(
                     var problem: String? = null
                     val complete = try {
                         transfer.withLock {
-                            library.syncAssets(api, next, editor?.entry?.docId == next) { hash, file ->
+                            library.syncAssets(api, next, if (editor?.entry?.docId == next) AssetMode.OPEN else AssetMode.BACKGROUND) { hash, file ->
                                 editor?.let { restore(it, hash, file) }
                             }
                         }

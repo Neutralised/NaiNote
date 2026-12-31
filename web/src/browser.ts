@@ -5,7 +5,7 @@ import {
   type IDBPTransaction,
   type IDBPDatabase,
 } from 'idb'
-import { clearAssets, syncAssets, hash } from './assets'
+import { clearAssets, syncAssets, hash, partRange } from './assets'
 import { MAX_PDF_BYTES } from './pdf'
 import init, {
   inspect_image,
@@ -218,7 +218,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
   const lifetime = `${name}:assets`
   await navigator.locks.request(lifetime, { ifAvailable: true }, async (lock) => {
     if (!lock) return
-    const tx = db.transaction(['notes', 'asset_refs', 'asset_uploads', 'assets'], 'readwrite')
+    const tx = db.transaction(['notes', 'asset_refs', 'asset_uploads', 'assets', 'asset_parts'], 'readwrite')
     const refs = tx.objectStore('asset_refs')
     if ((await refs.count()) !== (await tx.objectStore('notes').count())) return
     const retained = new Set((await refs.getAll()).flatMap((row) => row.all))
@@ -226,6 +226,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
     for (const key of await uploads.getAllKeys()) {
       if (retained.has(key)) continue
       await tx.objectStore('assets').delete(key)
+      await tx.objectStore('asset_parts').delete(partRange(key))
       await uploads.delete(key)
     }
     await tx.done
@@ -777,13 +778,13 @@ export async function connect(account: Account, events: Events): Promise<Client>
       const ids = await db.getAllKeysFromIndex('asset_refs', 'required', hash)
       return active && ids.includes(active) ? active : ids[0]
     },
-    async syncAssets(id, download, manual = false) {
+    async syncAssets(id, mode) {
       await ensureIndex(id)
-      const run = () => syncAssets(db, id, download, manual, api.request, signal, blocked, (key) => {
+      const run = () => syncAssets(db, id, mode, api.request, signal, blocked, (key) => {
         events.restored(key)
         channel.postMessage({ type: 'restored', hash: key })
       })
-      return manual ? navigator.locks.request(`${name}:reading:${id}`, { mode: 'shared', signal }, run) : run()
+      return mode === 'manual' ? navigator.locks.request(`${name}:reading:${id}`, { mode: 'shared', signal }, run) : run()
     },
     async pendingAssets(id) {
       await ensureIndex(id)

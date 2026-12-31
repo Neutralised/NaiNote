@@ -100,7 +100,7 @@ fun LibraryScreen(model: LibraryModel, router: PenRouter, samples: (() -> Unit)?
                         }
                         Text(note.entry.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.titleMedium)
-                        if (model.recovering) Text("本机恢复副本", style = MaterialTheme.typography.labelMedium)
+                        if (model.recovering) Text("恢复副本 · 修改仅存本机", style = MaterialTheme.typography.labelMedium)
                         else if (model.cloud.isNotEmpty()) TextButton(onClick = model::sync) { Text(model.cloud) }
                         if (note.pdfHash != null) PdfOriginal(note, model)
                     }

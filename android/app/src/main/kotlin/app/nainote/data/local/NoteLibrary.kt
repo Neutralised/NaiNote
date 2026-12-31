@@ -34,6 +34,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.withLock
 
 data class LibraryEntry(val docId: String, val name: String, val modified: Long,
                         val pages: Int, val pdf: Boolean, val trashed: Boolean, val cached: Boolean = true,
@@ -267,27 +268,31 @@ class NoteLibrary private constructor(
         else session.entry(id)?.takeUnless { it.folder }?.project(journal.stat(id))
     }
 
-    internal suspend fun preparePurge(api: ReplicaApi, id: String): PurgePreview {
-        synchronize(api, targets = emptySet())
-        return access { db ->
-            val (version, entries) = db.directory(false) { session, journal ->
-                check(journal.head(WORKSPACE)?.pendingSync == false) { "请先同步目录" }
-                checkNotNull(journal.checkpointVersion(WORKSPACE)) to session.entries()
-            }
-            purgePreview(id, version, entries) { note ->
-                try {
-                    api.noteVersion(note)
-                } catch (deleted: DocPurged) {
-                    currentCoroutineContext().ensureActive()
-                    db.verifyPurge(note, deleted.finalVersion)
-                    throw deleted
-                }
+    private suspend fun <T> syncAccess(block: suspend (NoteDatabase) -> T) = access { db ->
+        db.syncMutex.withLock { block(db) }
+    }
+
+    internal suspend fun preparePurge(api: ReplicaApi, id: String): PurgePreview = syncAccess { db ->
+        // Record removed bodies, but leave unrelated final-version checks to the next poll.
+        db.syncDirectory(api, emptySet(), null) {}
+        val (version, entries) = db.directory(false) { session, journal ->
+            check(journal.head(WORKSPACE)?.pendingSync == false) { "请先同步目录" }
+            checkNotNull(journal.checkpointVersion(WORKSPACE)) to session.entries()
+        }
+        purgePreview(id, version, entries) { note ->
+            try {
+                api.noteVersion(note)
+            } catch (deleted: DocPurged) {
+                currentCoroutineContext().ensureActive()
+                db.verifyPurge(note, deleted.finalVersion)
+                throw deleted
             }
         }
     }
 
     private fun Journal.removeBody(id: String, retained: Boolean) {
-        check(removeRecovery(id, retained) == 1) { "恢复副本不存在" }
+        // An older cache can predate the recovery table. Only explicit discard may remove a kept copy.
+        if (retained || recovery(id) != null) check(removeRecovery(id, retained) == 1) { "恢复副本不存在" }
         removeInitialized(id)
         prune(id, Long.MAX_VALUE)
         removeCheckpoint(id)
@@ -327,7 +332,7 @@ class NoteLibrary private constructor(
                     val keep = !versionAtMost(checkNotNull(head.version), finalVersion) ||
                         (database to id) in writers || records.pendingFiles(id).isNotEmpty()
                     if (keep || live != null) {
-                        records.markRecovery(Recovery(id, previous?.title ?: checkNotNull(live).name, keep))
+                        records.markRecovery(Recovery(id, previous?.title ?: live?.name ?: "恢复的笔记", keep))
                     } else records.removeBody(id, false)
                 }
             }
@@ -337,22 +342,16 @@ class NoteLibrary private constructor(
     private data class Outgoing(val ids: List<String>, val removed: List<String>, val position: Long, val directory: DirectoryCheckpoint?)
 
     // Network waits never hold a Room transaction. Reread the latest local checkpoint after pulling.
-    internal suspend fun synchronize(
-        api: ReplicaApi,
-        receiveOpen: suspend (String, ByteArray) -> Boolean = { _, _ -> false },
-        targets: Set<String>? = null,
-        current: String? = null,
-        currentSynced: (Boolean) -> Unit = {},
-        assets: (String, Boolean) -> Unit = { _, _ -> },
-        refreshed: suspend () -> Unit = {},
-    ) = access { db ->
-        val journal = db.journal()
-        val have = db.runInTransaction(Callable {
+    private suspend fun NoteDatabase.syncDirectory(
+        api: ReplicaApi, targets: Set<String>?, current: String?, refreshed: suspend () -> Unit,
+    ): Outgoing {
+        val journal = journal()
+        val have = runInTransaction(Callable {
             if (journal.initialized(WORKSPACE)) checkNotNull(journal.checkpointVersion(WORKSPACE)) else null
         })
         val remote = api.workspace(have)
         currentCoroutineContext().ensureActive()
-        val outgoing = db.runInTransaction(Callable {
+        val outgoing = runInTransaction(Callable {
             val pending = journal.head(WORKSPACE)?.pendingSync == true
             var titles = emptyMap<String, String>()
             if (remote != null) {
@@ -393,6 +392,20 @@ class NoteLibrary private constructor(
             }
             journal.acknowledge(WORKSPACE, outgoing.position)
         }
+        return outgoing
+    }
+
+    internal suspend fun synchronize(
+        api: ReplicaApi,
+        receiveOpen: suspend (String, ByteArray) -> Boolean = { _, _ -> false },
+        targets: Set<String>? = null,
+        current: String? = null,
+        currentSynced: (Boolean) -> Unit = {},
+        assets: (String, Boolean) -> Unit = { _, _ -> },
+        refreshed: suspend () -> Unit = {},
+    ) = syncAccess { db ->
+        val outgoing = db.syncDirectory(api, targets, current, refreshed)
+        val journal = db.journal()
         var failure: Exception? = null
         for (id in outgoing.removed + outgoing.ids) {
             currentCoroutineContext().ensureActive()

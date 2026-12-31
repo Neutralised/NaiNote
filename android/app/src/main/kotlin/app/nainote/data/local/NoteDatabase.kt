@@ -2,6 +2,7 @@ package app.nainote.data.local
 
 import android.content.Context
 import androidx.room.*
+import kotlinx.coroutines.sync.Mutex
 import app.nainote.core.NoteSession
 import app.nainote.core.Writer
 import app.nainote.core.RemoteCommit
@@ -130,6 +131,8 @@ internal interface Journal {
 @Database(entities = [Checkpoint::class, UpdateRecord::class, Head::class, PdfAsset::class, AssetRef::class, AssetUpload::class, NoteStats::class, Initialized::class, Recovery::class],
     version = 6, exportSchema = false)
 internal abstract class NoteDatabase : RoomDatabase() {
+    // Serialize network exchanges across all handles of this account, without blocking local edits.
+    val syncMutex = Mutex()
     abstract fun journal(): Journal
     lateinit var files: java.io.File
         private set

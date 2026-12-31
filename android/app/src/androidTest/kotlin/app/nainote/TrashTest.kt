@@ -77,7 +77,7 @@ class TrashTest {
                 ui.onNodeWithText("丢弃副本").performClick()
                 ui.onNodeWithText("取消").performClick()
                 ui.onNodeWithText("习题").performClick()
-                waitFor("本机恢复副本")
+                waitFor("恢复副本 · 修改仅存本机")
                 assertEquals(2, model.editor?.entry?.pages)
             } finally {
                 val shutdown = ui.runOnIdle { model.shutdown() }

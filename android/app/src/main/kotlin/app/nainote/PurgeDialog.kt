@@ -20,6 +20,7 @@ internal fun PurgeDialog(model: LibraryModel, id: String, online: Boolean, dismi
     val scope = rememberCoroutineScope()
     var preview by remember { mutableStateOf<PurgePreview?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var uncertain by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     fun perform(confirmed: PurgePreview?) {
         if (busy || !online) return
@@ -32,12 +33,14 @@ internal fun PurgeDialog(model: LibraryModel, id: String, online: Boolean, dismi
                     message = ""
                 } else if (model.purge(confirmed)) dismiss()
                 else {
+                    uncertain = false
                     preview = null
                     message = "目录或笔记已变化。请刷新删除范围，重新确认。"
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                message = if (confirmed != null) "未确认删除结果。可重试同一请求，或关闭后查看同步结果。"
+                uncertain = confirmed != null
+                message = if (uncertain) "未确认删除结果。可重试同一请求，或关闭后查看同步结果。"
                     else if (e is SyncError) e.message.orEmpty() else "无法核对删除范围，请联网后刷新。"
             } finally { busy = false }
         }
@@ -58,9 +61,9 @@ internal fun PurgeDialog(model: LibraryModel, id: String, online: Boolean, dismi
         TextButton({ perform(preview) }, enabled = !busy && online) {
             Text(when {
                 preview == null -> "刷新删除范围"
-                message.isNotEmpty() && !busy -> "重试同一请求"
+                uncertain -> "重试同一请求"
                 else -> "确认彻底删除"
-            }, color = MaterialTheme.colorScheme.error)
+            }, color = if (preview == null) LocalContentColor.current else MaterialTheme.colorScheme.error)
         }
     }, dismissButton = { TextButton(dismiss, enabled = !busy) { Text("取消") } })
 }

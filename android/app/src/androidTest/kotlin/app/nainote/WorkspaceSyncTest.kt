@@ -28,7 +28,9 @@ import app.nainote.feature.reader.MarkdownSection
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -572,6 +574,49 @@ class WorkspaceSyncTest {
             context.deleteDatabase(name)
             root.deleteRecursively()
         }
+    }
+
+    @Test fun purgePreviewWaitsForSyncAndSkipsUnrelatedFinalVersions() = runBlocking {
+        try {
+            Server().use { server ->
+                NoteLibrary(context, a).use { library ->
+                    val old = library.create("已删除").docId
+                    val target = library.create("待确认").docId
+                    library.trash(target, true)
+                    library.synchronize(server)
+                    // A body request can return 410 before the directory has the tombstone.
+                    val entered = CompletableDeferred<Unit>()
+                    val resume = CompletableDeferred<Unit>()
+                    val deleted = object : ReplicaApi by server {
+                        override suspend fun noteVersion(id: String): ByteArray {
+                            if (id != old) return server.noteVersion(id)
+                            entered.complete(Unit)
+                            resume.await()
+                            throw app.nainote.data.account.DocPurged(server.noteVersion(id))
+                        }
+                    }
+                    val syncing = async { library.synchronize(deleted) }
+                    withTimeout(10000) { entered.await() }
+                    val unavailable = object : ReplicaApi by server {
+                        override suspend fun noteVersion(id: String): ByteArray {
+                            if (id == old) throw IOException("finalVersion unavailable")
+                            return server.noteVersion(id)
+                        }
+                    }
+                    withContext(Dispatchers.IO) {
+                        // Start on the library's dispatcher so the first suspension is the shared lock.
+                        val preview = async(start = CoroutineStart.UNDISPATCHED) {
+                            library.preparePurge(unavailable, target)
+                        }
+                        try { assertFalse(preview.isCompleted) } finally { resume.complete(Unit) }
+                        syncing.await()
+                        assertEquals(listOf("笔记 · 待确认"), preview.await().rows)
+                    }
+                    assertTrue(runCatching { library.synchronize(unavailable) }.exceptionOrNull() is IOException)
+                    assertEquals(listOf("笔记 · 待确认"), library.preparePurge(unavailable, target).rows)
+                }
+            }
+        } finally { context.deleteDatabase(a) }
     }
 
     @Test fun purgeRecoversClosedOfflineEditsAndAnUnsentOriginalAfterRestart() = runBlocking {

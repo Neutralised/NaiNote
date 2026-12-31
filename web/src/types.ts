@@ -154,6 +154,7 @@ export type DirectoryItem = {
   trashed: boolean
 }
 export type Entry = DirectoryItem & {
+  recovery?: boolean
   modified: number
   asset?: string | null
   pages?: number
@@ -173,7 +174,19 @@ export type Unused = { hash: string; size: number; hiddenRefs: { docId: string; 
 export type Release = { requestId: string; assets: Pick<Unused, 'hash' | 'hiddenRefs'>[] }
 export type AssetMode = 'background' | 'open' | 'manual'
 
+export type Version = Record<string, string>
+export type PurgeRequest = {
+  requestId: string
+  targetId: string
+  workspaceVersion: Version
+  members: { id: string; parentId: string | null; kind: 'note' | 'folder'; version?: Version }[]
+}
 export interface Client {
+  directorySnapshot(): Promise<{ items: DirectoryItem[]; version: Version }>
+  noteVersion(id: string): Promise<Version>
+  purge(body: PurgeRequest): Promise<void>
+  saveRecovery(id: string): Promise<string>
+  discardRecovery(id: string): Promise<void>
   quota(): Promise<Quota>
   unused(): Promise<{ assets: Unused[] }>
   releaseAssets(body: Release): Promise<void>

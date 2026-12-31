@@ -275,7 +275,7 @@ test('trashing an uncached note skips download and remote purge keeps the open e
   expect(downloads).toEqual([])
   await b.close()
 
-  // Purge is a server operation outside the directory UI.
+  // Issue the purge from another device while the writer stays open.
   const session = await request.post('/api/v1/auth/login', {
     data: {
       email,
@@ -300,6 +300,212 @@ test('trashing an uncached note skips download and remote purge keeps the open e
   await addPage(a, 2)
   await expect(nav(a, '跨端删除')).toHaveCount(0)
   await expect(a.locator('header strong')).toContainText('云端已永久删除')
+})
+
+test('purge freezes the subtree and versions, rejects edits and retries only the confirmed request', async ({
+  page: a,
+  browser,
+}) => {
+  const email = `${randomUUID()}@example.org`
+  const b = await browser.newPage()
+  await login(a, email, true)
+  await a.getByTitle('新建文件夹').click()
+  await a.getByPlaceholder('文件夹名称').fill('课程')
+  await a.getByRole('button', { name: '创建', exact: true }).click()
+  await nav(a, '课程').click()
+  await blank(a, '课后习题')
+  await expect(a.getByText('云端已同步')).toBeVisible()
+  await login(b, email)
+  await nav(b, '课程').click()
+  await nav(b, '课后习题').click()
+  await expect(b.getByText('云端已同步')).toBeVisible()
+  await a.context().setOffline(true)
+  await a.getByRole('button', { name: '根目录' }).click()
+  await a.getByTitle('将「课程」移入回收站').click()
+  await a.locator('.bin').click()
+  const remove = a.getByTitle('彻底删除「课程」')
+  await expect(remove).toBeDisabled()
+  const requests: string[] = []
+  await a.route('**/workspace/purge', async (route) => {
+    requests.push(route.request().postData()!)
+    if (requests.length === 2) {
+      expect((await route.fetch()).status()).toBe(200)
+      return route.abort()
+    }
+    await route.continue()
+  })
+  await addPage(b, 2)
+  await expect(b.getByText('云端已同步')).toBeVisible()
+  await a.context().setOffline(false)
+  await expect(a.getByText('刷新目录')).toBeVisible()
+  expect(requests).toHaveLength(0)
+  await nav(a, '课程').click()
+  await a.locator('.bin').click()
+  await nav(a, '课程').click()
+  await nav(a, '课后习题').click()
+  await expect(a.locator('.pager')).toContainText('/ 2')
+  await a.getByRole('button', { name: '根目录' }).click()
+  await a.getByTitle('将「课程」移入回收站').click()
+  await a.locator('.bin').click()
+  await remove.click()
+  const dialog = a.getByRole('dialog', { name: '彻底删除' })
+  await expect(dialog.getByRole('listitem')).toHaveText(['课程', '课程 / 课后习题'])
+  await addPage(b, 3)
+  await expect(b.getByText('云端已同步')).toBeVisible()
+  await dialog.getByText('确认彻底删除').click()
+  await expect(dialog).toContainText('已变化')
+  await dialog.getByRole('button', { name: '刷新删除范围' }).click()
+  await dialog.getByText('确认彻底删除').click()
+  await dialog.getByRole('button', { name: '重试同一请求' }).click()
+  await expect(dialog).not.toBeVisible()
+  await expect(a.getByText('回收站为空')).toBeVisible()
+  expect(requests).toHaveLength(3)
+  const [stale, fresh] = requests.map((body) => JSON.parse(body))
+  expect(stale.requestId).not.toBe(fresh.requestId)
+  expect(stale.members[1].version).not.toEqual(fresh.members[1].version)
+  expect(fresh.members[1].parentId).toBe(fresh.targetId)
+  expect(requests[1]).toBe(requests[2])
+  await b.close()
+})
+
+test('offline ink survives a missing final version and a lost purge response without replay or resurrection', async ({
+  page: a,
+  browser,
+}) => {
+  const email = `${randomUUID()}@example.org`
+  const b = await browser.newPage()
+  await login(a, email, true)
+  const push = a.waitForResponse('**/docs/*/push')
+  await blank(a, '离线手稿')
+  const original = (await push).url()
+  await login(b, email)
+  await nav(b, '离线手稿').click()
+  await expect(b.getByText('云端已同步')).toBeVisible()
+  await b.context().setOffline(true)
+  await b.getByLabel('手写画布').click({ position: { x: 240, y: 140 } })
+  await expect(b.getByLabel('已保存笔迹')).toBeVisible()
+  await b.locator('.brand').click()
+  await a.getByTitle('移入回收站').click()
+  await a.locator('.bin').click()
+  await a.getByTitle('彻底删除「离线手稿」').click()
+  let purges = 0
+  await a.route('**/workspace/purge', async (route) => {
+    purges++
+    expect((await route.fetch()).ok()).toBeTruthy()
+    await route.abort()
+  })
+  await a.getByText('确认彻底删除').click()
+  await expect(a.getByRole('button', { name: '重试同一请求' })).toBeVisible()
+  await a.reload()
+  await expect(a.getByText('刷新目录')).toBeVisible()
+  await a.locator('.bin').click()
+  await expect(a.getByText('回收站为空')).toBeVisible()
+  expect(purges).toBe(1)
+  const uploads: string[] = []
+  b.on('request', (req) => {
+    if (req.url().endsWith('/push')) uploads.push(req.url())
+  })
+  await b.route('**/docs/*/version', (route) =>
+    route.fulfill({ status: 410, json: { code: 'DOC_PURGED' } }),
+  )
+  const check = b.waitForResponse('**/docs/*/version')
+  await b.context().setOffline(false)
+  await check
+  await expect(nav(b, '离线手稿')).toHaveCount(0)
+  await b.unroute('**/docs/*/version')
+  await b.reload()
+  await expect(b.locator('.bin')).toContainText('1 份恢复副本')
+  await b.locator('.bin').click()
+  await nav(b, '离线手稿').click()
+  await expect(b.getByLabel('已保存笔迹')).toBeVisible()
+  await b.getByText('丢弃副本').click()
+  await b.getByRole('dialog').getByText('取消').click()
+  await expect(nav(b, '离线手稿')).toHaveCount(1)
+  expect(uploads).toEqual([])
+  const saved = b.waitForResponse('**/docs/*/push')
+  await b.getByText('另存为新笔记').click()
+  expect((await saved).url()).not.toBe(original)
+  await expect(b.getByLabel('已保存笔迹')).toBeVisible()
+  await b.locator('.bin').click()
+  await nav(b, '离线手稿').click()
+  await b.getByText('丢弃副本').click()
+  await b.getByText('确认丢弃').click()
+  await expect(b.getByText('回收站为空')).toBeVisible()
+  await b.reload()
+  await nav(b, '离线手稿').click()
+  await expect(b.getByLabel('已保存笔迹')).toBeVisible()
+  await b.close()
+})
+
+test('a pending PDF alone protects a closed recovery copy and its original across accounts', async ({
+  page: a,
+  browser,
+}) => {
+  const email = `${randomUUID()}@example.org`
+  await login(a, email, true)
+  await a.route('**/api/v1/uploads', (route) => route.abort())
+  await a.locator('input[type=file]').setInputFiles(resolve('../docs/assets/pdf_reference.pdf'))
+  await expect(a.getByText('正文已同步，附件待同步')).toBeVisible()
+  await a.locator('.brand').click()
+  await a.context().setOffline(true)
+  const b = await browser.newPage()
+  await login(b, email)
+  await b.getByTitle('将「pdf_reference」移入回收站').click()
+  await b.locator('.bin').click()
+  await b.getByTitle('彻底删除「pdf_reference」').click()
+  await b.getByText('确认彻底删除').click()
+  await expect(b.getByText('回收站为空')).toBeVisible()
+  await b.close()
+  await a.context().setOffline(false)
+  await expect(a.locator('.bin')).toContainText('1 份恢复副本')
+  await login(a, `${randomUUID()}@example.org`, true)
+  await a.locator('.bin').click()
+  await expect(a.getByText('回收站为空')).toBeVisible()
+  await login(a, email)
+  await a.locator('.bin').click()
+  await nav(a, 'pdf_reference').click()
+  await expect(a.getByTitle('PDF 原件')).not.toHaveClass(/missing/)
+  await a.getByText('另存为新笔记').click()
+  await expect(a.getByText('正文已同步，附件待同步')).toBeVisible()
+  await expect(a.getByTitle('PDF 原件')).not.toHaveClass(/missing/)
+})
+
+test('a recovery without its PDF keeps the page, ink and original repair prompt', async ({
+  page: a,
+  browser,
+}) => {
+  const email = `${randomUUID()}@example.org`
+  await login(a, email, true)
+  await a.route('**/api/v1/uploads', (route) => route.abort())
+  await a.locator('input[type=file]').setInputFiles(resolve('../docs/assets/pdf_reference.pdf'))
+  await expect(a.getByText('正文已同步，附件待同步')).toBeVisible()
+  const b = await browser.newPage()
+  await login(b, email)
+  await nav(b, 'pdf_reference').click()
+  const missing = b.getByRole('button', { name: /补回原件/ })
+  await expect(missing).toBeVisible()
+  await b.context().setOffline(true)
+  await b.getByTitle('压感笔').click()
+  const sheet = b.locator('.sheet').first()
+  await sheet.getByLabel('手写画布').click({ position: { x: 200, y: 120 } })
+  await expect(sheet.getByLabel('已保存笔迹')).toBeVisible()
+  await b.locator('.brand').click()
+  await a.getByTitle('移入回收站').click()
+  await a.locator('.bin').click()
+  await a.getByTitle('彻底删除「pdf_reference」').click()
+  await a.getByText('确认彻底删除').click()
+  await expect(a.locator('nav')).toContainText('本机恢复副本')
+  await b.context().setOffline(false)
+  await expect(b.locator('.bin')).toContainText('1 份恢复副本')
+  await b.locator('.bin').click()
+  await nav(b, 'pdf_reference').click()
+  await expect(missing).toBeVisible()
+  await expect(sheet.getByLabel('已保存笔迹')).toBeVisible()
+  await b.getByText('另存为新笔记').click()
+  await expect(b.locator('.pager')).toContainText('/ 2')
+  await expect(missing).toBeVisible()
+  await expect(sheet.getByLabel('已保存笔迹')).toBeVisible()
+  await b.close()
 })
 
 test('batch copy preserves embedded images and chapter backgrounds under the new note ID', async ({

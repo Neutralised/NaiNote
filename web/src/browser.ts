@@ -30,7 +30,7 @@ import {
   type View,
   type EditResult,
 } from './types'
-import { replicas } from './replicas'
+import { DocPurged, replicas } from './replicas'
 import type { Account, Choice, Grant, Renewal, Workspace } from './account'
 
 async function auth(action: string, body: object, signal?: AbortSignal) {
@@ -118,6 +118,7 @@ export interface Local extends DBSchema {
     key: string
     value: Header & { pending: boolean; initialized?: boolean }
   }
+  recovery: { key: string; value: { title: string; keep: boolean } }
   records: {
     key: [string, number]
     value: { bytes: Uint8Array<ArrayBuffer>; length: number; sha: string }
@@ -134,12 +135,14 @@ export interface Local extends DBSchema {
 function openStore(name: string) {
   const opened = Promise.withResolvers<IDBPDatabase<Local>>()
   let blocked = false
-  openDB<Local>(name, 3, {
+  openDB<Local>(name, 4, {
     blocked() {
       blocked = true
       opened.reject(Error('请保存并关闭其他旧版 NaiNote 标签页，再刷新此页完成本地存储升级'))
     },
     upgrade(d, old) {
+      d.createObjectStore('recovery')
+      if (old >= 3) return
       if (!old) {
         d.createObjectStore('workspace')
         d.createObjectStore('notes')
@@ -176,8 +179,10 @@ async function indexAssets(
 }
 
 // The file store determines presence. A note acknowledgement never confirms a file.
-async function pendingAssets(db: IDBPDatabase<Local>, id: string) {
-  const tx = db.transaction(['asset_refs', 'asset_uploads', 'assets'])
+async function pendingAssets(
+  tx: IDBPTransaction<Local, StoreNames<Local>[], 'readonly' | 'readwrite'>,
+  id: string,
+) {
   const refs = (await tx.objectStore('asset_refs').get(id))?.all
   if (!refs) throw Error('原件引用尚未建立')
   const pending = await Promise.all(
@@ -194,13 +199,21 @@ function items(data: Uint8Array): DirectoryItem[] {
   return JSON.parse(directory(data))
 }
 async function list(db: IDBPDatabase<Local>) {
-  const tx = db.transaction(['notes', 'workspace'])
-  const [headers, row] = await Promise.all([
+  const tx = db.transaction(['notes', 'workspace', 'recovery'])
+  const [headers, row, ids, copies] = await Promise.all([
     tx.objectStore('notes').getAll(),
     tx.objectStore('workspace').get('local'),
+    tx.objectStore('recovery').getAllKeys(),
+    tx.objectStore('recovery').getAll(),
   ])
   if (!row?.data.length && headers.length) throw Error('工作区快照缺失')
-  return catalog(headers, items(row?.data ?? new Uint8Array()))
+  const directory = items(row?.data ?? new Uint8Array())
+  const removed = new Set(ids)
+  const visible = directory.filter((n) => !removed.has(n.id))
+  const retained = copies.flatMap(({ title, keep }, i) =>
+    keep ? [{ id: ids[i], title, parent: null, trashed: true, folder: false, recovery: true }] : [],
+  )
+  return catalog(headers, [...visible, ...retained])
 }
 export async function connect(account: Account, events: Events): Promise<Client> {
   if (!navigator.locks || !crypto.subtle) throw Error('请通过 HTTPS 或 localhost 使用本地笔记')
@@ -519,13 +532,75 @@ export async function connect(account: Account, events: Events): Promise<Client>
   }
   async function download(key: string) {
     if (!validId(key)) throw Error('本机笔记不存在')
-    const bytes = await api.snapshot(key)
+    const bytes = await fromLiveNote(key, api.snapshot(key))
     signal.throwIfAborted()
     const note = Session.from_cloud(key, bytes, Date.now())
     try {
       await storeInitial(note)
     } finally {
       note.free()
+    }
+  }
+  // The original log and asset references stay in place. Once retained, a copy
+  // can only be removed by the user, even if a shared file finishes uploading.
+  async function removeBody(
+    tx: IDBPTransaction<Local, StoreNames<Local>[], 'readwrite'>,
+    key: string,
+  ) {
+    await Promise.all([
+      tx.objectStore('records').delete(IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER])),
+      tx.objectStore('notes').delete(key),
+      tx.objectStore('asset_refs').delete(key),
+      tx.objectStore('recovery').delete(key),
+    ])
+  }
+  async function verifyPurge(key: string, finalVersion: string) {
+    if (!(await db.getKey('notes', key))) return
+    await ensureIndex(key)
+    await navigator.locks.request(`${name}:reading:${key}`, { ifAvailable: true }, async (idle) => {
+      const tx = db.transaction(
+        ['workspace', 'notes', 'records', 'asset_refs', 'asset_uploads', 'assets', 'recovery'],
+        'readwrite',
+        { durability: 'strict' },
+      )
+      const copies = tx.objectStore('recovery')
+      const previous = await copies.get(key)
+      const header = await tx.objectStore('notes').get(key)
+      if (!header || previous?.keep) return
+      const row = await tx.objectStore('workspace').get('local')
+      if (!row?.data.length) throw Error('工作区快照缺失')
+      const live = items(row.data).find((n) => n.id === key)
+      // A reader can still own a draft, a queued gesture or an unsaved edit.
+      const covered = covers(finalVersion, note_version(JSON.stringify(header)))
+      const keep = !covered || !idle || (await pendingAssets(tx, key)).length > 0
+      if (keep || live) {
+        await copies.put({ title: previous?.title ?? live?.title ?? '恢复的笔记', keep }, key)
+      } else await removeBody(tx, key)
+      await tx.done
+    })
+    events.refresh()
+    channel.postMessage({ type: 'changed', id: 'workspace' })
+  }
+  // Downloads, confirmation previews and ordinary sync may all observe the
+  // tombstone before the directory does. They must stop using that note ID.
+  async function fromLiveNote<T>(key: string, request: Promise<T>) {
+    try {
+      return await request
+    } catch (error) {
+      if (error instanceof DocPurged) {
+        events.syncDirectory()
+        await verifyPurge(key, error.finalVersion)
+      }
+      throw error
+    }
+  }
+  async function checkRemoved(key: string) {
+    try {
+      await api.version(`docs/${key}`)
+      throw Error('暂时无法核对最终版本，已保留本机数据')
+    } catch (e) {
+      if (!(e instanceof DocPurged)) throw e
+      await verifyPurge(key, e.finalVersion)
     }
   }
   async function sync() {
@@ -535,15 +610,16 @@ export async function connect(account: Account, events: Events): Promise<Client>
       const have = before && directory_version(before.data)
       const remote = await api.pull('workspace', have)
       // No network I/O inside the directory lock. Re-read after pull to retain concurrent edits.
-      const { row, ids } = await navigator.locks.request(
+      const { row, ids, removed } = await navigator.locks.request(
         name + ':workspace',
         { signal },
         async () => {
-          const tx = db.transaction(['workspace', 'notes'], 'readwrite', {
+          const tx = db.transaction(['workspace', 'notes', 'recovery'], 'readwrite', {
             durability: 'strict',
           })
           const store = tx.objectStore('workspace')
           let row = await store.get('local')
+          const previous = row?.data
           const notes = await tx.objectStore('notes').getAll()
           if (!row?.data.length && notes.length) throw Error('工作区快照缺失')
           if (remote) {
@@ -554,13 +630,31 @@ export async function connect(account: Account, events: Events): Promise<Client>
             await store.put(row, 'local')
           }
           if (!row) throw Error('工作区快照缺失')
+          const live = new Set(
+            items(row.data)
+              .filter((item) => !item.folder)
+              .map((item) => item.id),
+          )
+          const copies = tx.objectStore('recovery')
+          const retained = new Set(await copies.getAllKeys())
+          const ids: string[] = [],
+            removed: string[] = []
+          let titles: Map<string, string> | undefined
+          for (const { id } of notes) {
+            if (live.has(id) && !retained.has(id)) {
+              ids.push(id)
+              continue
+            }
+            const copy = await copies.get(id)
+            if (copy?.keep) continue
+            if (!copy) {
+              titles ??= new Map(items(previous ?? new Uint8Array()).map((n) => [n.id, n.title]))
+              await copies.put({ title: titles.get(id) ?? '恢复的笔记', keep: false }, id)
+            }
+            removed.push(id)
+          }
           await tx.done
-          const cached = new Set(notes.map((n) => n.id))
-          const ids = items(row.data)
-            .filter((item) => !item.folder)
-            .map((item) => item.id)
-            .filter((id) => cached.has(id))
-          return { row, ids }
+          return { row, ids, removed }
         },
       )
       if (remote) {
@@ -577,6 +671,15 @@ export async function connect(account: Account, events: Events): Promise<Client>
           await tx.store.put({ ...current, pending: false }, 'local')
         await tx.done
       }
+      for (const key of removed) {
+        try {
+          await checkRemoved(key)
+        } catch (error) {
+          signal.throwIfAborted()
+          // Retry this durable candidate on the next directory poll. Other notes can still sync.
+          console.warn('暂时无法核对最终版本，已保留本机数据', error)
+        }
+      }
       // The tab holding a live writer is responsible for its network exchange.
       // Never hold a writer lock across HTTP for a closed note.
       const held = new Set((await navigator.locks.query()).held?.map((lock) => lock.name))
@@ -591,6 +694,15 @@ export async function connect(account: Account, events: Events): Promise<Client>
     )
   }
   async function exchange(key: string): ReturnType<Client['syncNote']> {
+    try {
+      if (await db.getKey('recovery', key)) return 'deferred'
+      return await fromLiveNote(key, exchangeLive(key))
+    } catch (error) {
+      if (!(error instanceof DocPurged)) throw error
+      return 'deferred'
+    }
+  }
+  async function exchangeLive(key: string): ReturnType<Client['syncNote']> {
     const path = `docs/${key}`
     let remote = await api.version(path)
     const header = await db.get('notes', key)
@@ -650,12 +762,13 @@ export async function connect(account: Account, events: Events): Promise<Client>
       async function commitRemote() {
         signal.throwIfAborted()
         const tx = db.transaction(
-          ['notes', 'records', 'asset_refs', 'asset_uploads'],
+          ['notes', 'records', 'asset_refs', 'asset_uploads', 'recovery'],
           'readwrite',
           { durability: 'strict' },
         )
         const notes = tx.objectStore('notes'),
           records = tx.objectStore('records')
+        if (await tx.objectStore('recovery').getKey(key)) return
         const current = await notes.get(key)
         if (
           !current ||
@@ -758,6 +871,46 @@ export async function connect(account: Account, events: Events): Promise<Client>
       return !!release
     },
     list: () => list(db),
+    async directorySnapshot() {
+      const row = await db.get('workspace', 'local')
+      if (!row || row.pending) throw Error('请先同步目录')
+      return { items: items(row.data), version: JSON.parse(directory_version(row.data)) }
+    },
+    async noteVersion(key) {
+      const version = await fromLiveNote(key, api.version(`docs/${key}`))
+      covers(version, '{}')
+      return JSON.parse(version)
+    },
+    async purge(body) {
+      await api.request('workspace/purge', JSON.stringify(body))
+    },
+    async saveRecovery(key) {
+      const copy = await db.get('recovery', key)
+      if (!copy?.keep) throw Error('恢复副本不存在')
+      const { note } = await recover(db, key)
+      try {
+        const next = note.copy_note(copy.title, Date.now())
+        try {
+          await storeInitial(next, copy.title)
+          return JSON.parse(next.header()).id
+        } finally {
+          next.free()
+        }
+      } finally {
+        note.free()
+      }
+    },
+    async discardRecovery(key) {
+      await withIdleNote(db, key, async () => {
+        const tx = db.transaction(['notes', 'records', 'asset_refs', 'recovery'], 'readwrite', {
+          durability: 'strict',
+        })
+        if (!(await tx.objectStore('recovery').get(key))?.keep) throw Error('恢复副本不存在')
+        await removeBody(tx, key)
+        await tx.done
+      })
+      channel.postMessage({ type: 'changed', id: 'workspace' })
+    },
     sync,
     syncNote,
     listen: api.listen,
@@ -779,10 +932,14 @@ export async function connect(account: Account, events: Events): Promise<Client>
     localNotes: () => withLocal(list),
     copyLocal,
     async requiredBy(hash, active) {
-      const ids = await db.getAllKeysFromIndex('asset_refs', 'required', hash)
+      const removed = new Set(await db.getAllKeys('recovery'))
+      const ids = (await db.getAllKeysFromIndex('asset_refs', 'required', hash)).filter(
+        (key) => !removed.has(key),
+      )
       return active && ids.includes(active) ? active : ids[0]
     },
     async syncAssets(id, mode) {
+      if (await db.getKey('recovery', id)) return false
       await ensureIndex(id)
       const run = () => syncAssets(db, id, mode, api.request, signal, blocked, (key) => {
         events.restored(key)
@@ -792,7 +949,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
     },
     async pendingAssets(id) {
       await ensureIndex(id)
-      return pendingAssets(db, id)
+      return pendingAssets(db.transaction(['asset_refs', 'asset_uploads', 'assets']), id)
     },
     async change(action) {
       await navigator.locks.request(name + ':workspace', { signal }, async () => {

@@ -33,6 +33,11 @@ export async function connect(account: Account, events: Events): Promise<Client>
   }
   return {
     writable: true,
+    directorySnapshot: () => call('directory_snapshot'),
+    noteVersion: (id) => account.authorized(() => request('note_version', { id })),
+    purge: (body) => account.authorized(() => request('purge_workspace', { body })),
+    saveRecovery: (id) => call<string>('save_recovery', id),
+    discardRecovery: (id) => call<void>('discard_recovery', id),
     quota: () => account.authorized(() => request('asset_management', {action: 'quota'})),
     unused: () => account.authorized(() => request('asset_management', {action: 'unused'})),
     releaseAssets: (body) => account.authorized(() => request('asset_management', {action: 'release', body})),
@@ -67,8 +72,12 @@ export async function connect(account: Account, events: Events): Promise<Client>
     },
     async syncNote(id) {
       const result = await account.authorized(() =>
-        request<'synced' | 'updated' | 'merge'>('sync_note', { id, now: Date.now() }),
+        request<'synced' | 'updated' | 'merge' | 'purged'>('sync_note', { id, now: Date.now() }),
       )
+      if (result === 'purged') {
+        events.syncDirectory()
+        return 'deferred'
+      }
       if (result !== 'merge') return result
       const merged = await events.merge(id, async () => {
         const view = await request<string | null>('merge_note', { id, now: Date.now() })

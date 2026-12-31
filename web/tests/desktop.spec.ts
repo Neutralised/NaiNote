@@ -125,3 +125,91 @@ test('desktop applies a closed note while the live Markdown editor is composing'
   await expect(page.getByText('云端已同步')).toBeVisible()
   expect(await pane.evaluate((el) => el.scrollTop)).toBeCloseTo(top, 0)
 })
+
+test('desktop refreshes a stale purge confirmation and displays the retained local copy', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const profile = { userId: crypto.randomUUID(), email: 'desktop@example.org' }
+    const note = {
+      id: crypto.randomUUID(),
+      title: '草稿',
+      parent: null,
+      folder: false,
+      trashed: true,
+    }
+    const workspaceVersion = { '18446744073709551614': '9' }
+    let stale: string | undefined
+    let recovery = false
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        transformCallback: () => 1,
+        async invoke(
+          command: string,
+          args: { op: string; id: string; body: import('../src/types').PurgeRequest },
+        ) {
+          switch (command) {
+            case 'enter':
+              return {
+                instance: 'test',
+                profile,
+                grant: { ...profile, expiresAt: Date.now() + 600000 },
+              }
+            case 'listen_changes':
+              return new Promise(() => {})
+            case 'sync_workspace':
+              return recovery ? [] : [note.id]
+            case 'sync_note':
+              return 'synced'
+            case 'sync_assets':
+              return true
+            case 'notes':
+              if (args.op === 'list')
+                return JSON.stringify([[{ id: note.id, pages: 1 }], [{ ...note, recovery }]])
+              if (args.op === 'directory_snapshot')
+                return JSON.stringify({ items: [note], version: workspaceVersion })
+              break
+            case 'note_version':
+              if (args.id === note.id) return { '42': stale ? '2' : '1' }
+              break
+            case 'purge_workspace': {
+              const { requestId, targetId, members, workspaceVersion: confirmed } = args.body
+              const [member] = members
+              if (
+                targetId !== note.id ||
+                confirmed['18446744073709551614'] !== '9' ||
+                members.length !== 1 ||
+                member.kind !== 'note' ||
+                member.id !== note.id ||
+                member.parentId !== null ||
+                member.version?.['42'] !== (stale ? '2' : '1') ||
+                !requestId ||
+                requestId === stale
+              )
+                throw Error('invalid purge request')
+              if (!stale) {
+                stale = requestId
+                throw 'VERSION_CHANGED'
+              }
+              recovery = true
+              return
+            }
+          }
+          throw Error(command)
+        },
+      },
+    })
+  })
+  await page.goto('/')
+  await page.locator('.bin').click()
+  await page.getByTitle('彻底删除「草稿」').click()
+  const dialog = page.getByRole('dialog', { name: '彻底删除' })
+  await expect(dialog.getByRole('listitem')).toHaveText('草稿')
+  await dialog.getByText('确认彻底删除').click()
+  await expect(dialog).toContainText('重新确认')
+  await dialog.getByRole('button', { name: '刷新删除范围' }).click()
+  await dialog.getByText('确认彻底删除').click()
+  await expect(dialog).not.toBeVisible()
+  await expect(page.locator('nav .entry')).toContainText('本机恢复副本')
+  await expect(page.getByTitle('彻底删除「草稿」')).toHaveCount(0)
+})

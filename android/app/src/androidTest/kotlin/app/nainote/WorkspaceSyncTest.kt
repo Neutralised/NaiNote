@@ -43,6 +43,7 @@ class WorkspaceSyncTest {
     private val b = "b-${UUID.randomUUID()}.db"
 
     private class Server : ReplicaApi, AutoCloseable {
+        override suspend fun purge(body: String) = error("Unexpected purge")
         override suspend fun quota() = error("Unexpected attachment request")
         override suspend fun unused() = error("Unexpected attachment request")
         override suspend fun releaseAssets(body: String) = error("Unexpected attachment request")
@@ -79,6 +80,7 @@ class WorkspaceSyncTest {
 
     private fun useLegacySchema(version: Int) {
         SQLiteDatabase.openDatabase(context.getDatabasePath(a).path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+            db.execSQL("DROP TABLE recovery")
             db.execSQL("DROP TABLE asset_uploads")
             db.execSQL("ALTER TABLE asset_refs RENAME TO refs")
             db.execSQL("CREATE TABLE asset_refs (replica TEXT NOT NULL PRIMARY KEY, hash TEXT NOT NULL)")
@@ -569,6 +571,84 @@ class WorkspaceSyncTest {
         } finally {
             context.deleteDatabase(name)
             root.deleteRecursively()
+        }
+    }
+
+    @Test fun purgeRecoversClosedOfflineEditsAndAnUnsentOriginalAfterRestart() = runBlocking {
+        val origin = InstrumentationRegistry.getArguments().getString("syncOrigin")
+        assumeTrue(origin != null)
+        val user = UUID.randomUUID()
+        val pdf = File.createTempFile("local-only", ".pdf", context.cacheDir)
+        try {
+            context.assets.open("reader.pdf").use { input -> pdf.outputStream().use { input.copyTo(it) } }
+            AccountApi(checkNotNull(origin)).use { api ->
+                val grant = api.login("${UUID.randomUUID()}@example.org", "test password", true).grant
+                val remote = api.replicas(grant) { _, _ -> null }
+                val ids = NoteLibrary(context, user).use { device ->
+                    val folder = device.createFolder(null, "课程")
+                    val clean = device.create("已同步", 1, folder).docId
+                    val edited = device.create("离线编辑", 1, folder).docId
+                    val course = device.importPdf(Uri.fromFile(pdf), folder).docId
+                    device.synchronize(remote)
+                    NoteLibrary(context, b).use { other ->
+                        other.synchronize(remote)
+                        other.trash(folder, true)
+                        val stale = other.preparePurge(remote, folder)
+                        assertEquals(4, stale.rows.size)
+                        assertTrue(stale.rows.contains("笔记 · 课程 / 离线编辑"))
+                        other.trash(edited, false)
+                        other.synchronize(remote)
+                        assertFalse(remote.purge(stale.body))
+                        other.trash(folder, false)
+                        other.move(edited, folder)
+                        other.trash(folder, true)
+                        val confirmed = other.preparePurge(remote, folder)
+                        device.editBody(edited) { it.addBlankPage() }
+                        assertTrue(remote.purge(confirmed.body))
+                        assertTrue(remote.purge(confirmed.body))
+                        other.synchronize(remote)
+                        assertTrue(other.list().isEmpty())
+                    }
+                    val unavailable = object : ReplicaApi by remote {
+                        override suspend fun noteVersion(id: String): ByteArray = throw IOException("offline")
+                    }
+                    assertTrue(runCatching { device.synchronize(unavailable) }.exceptionOrNull() is IOException)
+                    assertArrayEquals(pdf.readBytes(), device.verifyPdf(course).readBytes())
+                    Triple(clean, edited, course)
+                }
+                val (clean, edited, course) = ids
+                val saved = NoteLibrary(context, user).use { device ->
+                    device.synchronize(remote, targets = emptySet())
+                    val copies = device.list()
+                    assertEquals(setOf(edited, course), copies.map { it.docId }.toSet())
+                    assertTrue(copies.all { it.recovery })
+                    assertTrue(runCatching { device.pendingAssets(clean) }.isFailure)
+                    assertEquals(1, device.pendingAssets(course).size)
+                    device.editBody(edited) { assertEquals(2, it.pageLayout().size) }
+                    val copy = device.saveRecovery(course)
+                    assertNotEquals(course, copy.docId)
+                    device.discardRecovery(course)
+                    device.synchronize(remote)
+                    copy.docId
+                }
+                NoteLibrary(context, user).use { device ->
+                    assertArrayEquals(pdf.readBytes(), device.verifyPdf(saved).readBytes())
+                    val copy = device.saveRecovery(edited)
+                    assertEquals(2, copy.pages)
+                    assertNotEquals(edited, copy.docId)
+                    device.discardRecovery(edited)
+                    assertTrue(device.list().none { it.recovery })
+                }
+                NoteLibrary(context, b).use { other ->
+                    other.synchronize(remote)
+                    assertEquals(saved, other.list().single().docId)
+                }
+            }
+        } finally {
+            context.deleteDatabase("account-$user.db")
+            context.deleteDatabase(b)
+            File(context.filesDir, "accounts/$user").deleteRecursively()
+            pdf.delete()
         }
     }
 

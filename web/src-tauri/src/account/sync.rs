@@ -23,8 +23,10 @@ pub enum NoteSync {
     Synced,
     Updated,
     Merge,
+    Purged,
 }
 
+const PURGED: &str = "云端已永久删除，请刷新目录";
 const UNAVAILABLE: &str = "正文尚未下载，请检查网络和登录状态后重试";
 const UNAUTHORIZED: &str = "REPLICA_UNAUTHORIZED";
 const NETWORK: &str = "同步请求失败，请稍后重试";
@@ -62,6 +64,20 @@ impl Remote<'_> {
             }
             // The account controller owns the renewal timer and bounded retry.
             return Err(UNAUTHORIZED.into());
+        }
+        if response.status() == StatusCode::GONE
+            && let Some(path) = response.url().path().strip_prefix("/api/v1/docs/")
+            && let Some((id, _)) = path.split_once('/')
+        {
+            let id: Uuid = id.parse().map_err(|_| NETWORK)?;
+            let body: Value = response.json().await.map_err(|_| NETWORK)?;
+            if body["code"] != "DOC_PURGED" {
+                return Err(failure.into());
+            }
+            let version = body["finalVersion"].to_string();
+            self.host
+                .with_store(self.instance, |s| s.verify_purge(&id.to_string(), &version))?;
+            return Err(PURGED.into());
         }
         Ok(response)
     }
@@ -193,6 +209,18 @@ impl Remote<'_> {
             self.host
                 .with_store(self.instance, |s| s.confirm_directory(&data))?;
         }
+        // A failed check leaves the candidate intact for the next poll. Never
+        // upload an orphan or block unrelated bodies on its final version.
+        for id in self
+            .host
+            .with_store(self.instance, |s| s.unchecked_deletions())?
+        {
+            match self.version(self.get(&format!("docs/{id}/version"))).await {
+                Err(e) if e == UNAUTHORIZED || e == STALE => return Err(e),
+                Err(e) if e == PURGED => (),
+                _ => eprintln!("暂时无法核对最终版本，已保留本机数据"),
+            }
+        }
         Ok(ids)
     }
     async fn download(&self, id: Uuid, now: f64) -> Result<(), String> {
@@ -250,11 +278,15 @@ impl Accounts {
     // or closed the target while the HTTP request was in flight.
     pub async fn sync_note(&self, instance: Uuid, id: Uuid, now: f64) -> Result<NoteSync, String> {
         let remote = self.remote(instance, NETWORK)?;
-        let data = remote
+        let data = match remote
             .tasks
             .run_until_cancelled(remote.note(&id.to_string()))
             .await
-            .ok_or(STALE)??;
+            .ok_or(STALE)?
+        {
+            Err(e) if e == PURGED => return Ok(NoteSync::Purged),
+            result => result?,
+        };
         let mut guard = self.active.lock().unwrap();
         let owner = guard
             .as_mut()
@@ -290,6 +322,31 @@ impl Accounts {
             .store
             .receive(&id.to_string(), &bytes, now)
             .map_err(|e| e.to_string())
+    }
+    pub async fn note_version(&self, instance: Uuid, id: Uuid) -> Result<Value, String> {
+        let remote = self.remote(instance, NETWORK)?;
+        let path = format!("docs/{id}/version");
+        let version = remote
+            .tasks
+            .run_until_cancelled(remote.version(remote.get(&path)))
+            .await
+            .ok_or(STALE)??;
+        covers(&version, "{}")?;
+        serde_json::from_str(&version).map_err(|_| NETWORK.into())
+    }
+    pub async fn purge(&self, instance: Uuid, body: Value) -> Result<(), String> {
+        let remote = self.remote(instance, NETWORK)?;
+        let request = remote.post("workspace/purge").json(&body);
+        let response = remote
+            .tasks
+            .run_until_cancelled(remote.send(request, NETWORK))
+            .await
+            .ok_or(STALE)??;
+        match response.status() {
+            StatusCode::OK => Ok(()),
+            StatusCode::CONFLICT => Err("VERSION_CHANGED".into()),
+            _ => Err(NETWORK.into()),
+        }
     }
     pub async fn synchronize(&self, instance: Uuid) -> Result<Vec<String>, String> {
         let remote = self.remote(instance, NETWORK)?;
@@ -344,6 +401,117 @@ mod tests {
                 host.merge_note(instance, id, 10.).unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the local sync server on port 3000"]
+    async fn purge_recovers_offline_text_and_pending_pdf_without_recreating_the_original() {
+        let root = tempfile::tempdir().unwrap();
+        let host = Accounts::new(root.path().to_owned(), "http://127.0.0.1:3000").unwrap();
+        let session = host
+            .enter(
+                None,
+                Choice::Register {
+                    email: format!("{}@example.org", Uuid::now_v7()),
+                    password: "windows test password".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let instance = session.instance;
+        let op = |action: &str, arg: &str| -> Value {
+            serde_json::from_str(
+                &host
+                    .with_store(instance, |s| s.execute(action, arg, 1.))
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let folder = json!({"type":"folder","title":"课程"});
+        op("directory", &folder.to_string());
+        let target = op("list", "")[1][0]["id"].clone();
+        let seed = json!({"title":"讲义","parent":target,"pages":[{"bounds":[10,20,610,820],"unit":1,"rotation":90}]});
+        let pdf = include_bytes!("../../../../docs/assets/pdf_reference.pdf");
+        let input = [seed.to_string().as_bytes(), b"\n", pdf].concat();
+        let course: Value = serde_json::from_str(
+            &host
+                .with_store(instance, |s| s.import_pdf(&input, 1.))
+                .unwrap(),
+        )
+        .unwrap();
+        let course = course["entry"]["id"].as_str().unwrap();
+        let clean = op(
+            "create",
+            &json!({"title":"已同步", "parent":target, "pages":[]}).to_string(),
+        );
+        let clean = clean["entry"]["id"].as_str().unwrap();
+        let body = op(
+            "create",
+            &json!({"title":"草稿", "parent":target, "pages":[]}).to_string(),
+        );
+        let draft = body["entry"]["id"].as_str().unwrap();
+        op(
+            "directory",
+            &json!({"type":"trash","id":target,"trashed":true}).to_string(),
+        );
+        synchronize(&host, instance).await;
+        let mut members = vec![json!({"id":target,"parentId":null,"kind":"folder"})];
+        for id in [course, clean, draft] {
+            let version = host
+                .note_version(instance, id.parse().unwrap())
+                .await
+                .unwrap();
+            members.push(json!({"kind":"note","id":id,"version":version,"parentId":target}));
+        }
+        let request = json!({"requestId":Uuid::now_v7(),"members":members,"targetId":target,
+            "workspaceVersion":op("directory_snapshot", "")["version"]});
+        op(
+            "edit",
+            &json!({"type":"markdown", "version":body["entry"]["version"],
+            "edit":{"op":"insert","after":body["pages"][0]["id"],"text":"离线文字"}})
+            .to_string(),
+        );
+        op("close", "");
+        host.purge(instance, request.clone()).await.unwrap();
+        host.purge(instance, request).await.unwrap();
+        // The body endpoint may report the deletion before the workspace pull.
+        assert_eq!(
+            host.sync_note(instance, draft.parse().unwrap(), 2.)
+                .await
+                .unwrap(),
+            NoteSync::Purged
+        );
+        assert!(host.synchronize(instance).await.unwrap().is_empty());
+        let list = op("list", "");
+        assert_eq!(list[0].as_array().unwrap().len(), 2);
+        assert!(
+            list[1]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["recovery"] == true)
+        );
+        assert!(!host.with_store(instance, |s| s.cached(clean)).unwrap());
+        assert!(
+            op("open", draft)["sections"]
+                .to_string()
+                .contains("离线文字")
+        );
+        let saved = op("save_recovery", draft);
+        assert_ne!(saved, draft);
+        op("close", "");
+        op("discard_recovery", draft);
+        assert!(
+            op("open", saved.as_str().unwrap())["sections"]
+                .to_string()
+                .contains("离线文字")
+        );
+        let saved_pdf = op("save_recovery", course);
+        op("discard_recovery", course);
+        op("open", saved_pdf.as_str().unwrap());
+        assert_eq!(host.with_store(instance, |s| s.asset(true)).unwrap(), pdf);
+        assert_eq!(host.synchronize(instance).await.unwrap().len(), 2);
+        host.enter(Some(instance), Choice::Logout).await.unwrap();
     }
 
     #[tokio::test]

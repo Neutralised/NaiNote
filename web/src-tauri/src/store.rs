@@ -1,3 +1,4 @@
+mod recovery;
 use note_client::{Entry, Session, hash};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -86,14 +87,15 @@ impl Store {
             tx.execute_batch("ALTER TABLE asset_refs ADD COLUMN required INTEGER NOT NULL DEFAULT 0; UPDATE notes SET assets_indexed=0;")?;
         }
         tx.execute_batch("CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY, entry TEXT NOT NULL, pending INTEGER NOT NULL, assets_indexed INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS recovery(id TEXT PRIMARY KEY,title TEXT NOT NULL,keep INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS records(id TEXT, pos INTEGER, data BLOB NOT NULL, size INTEGER NOT NULL, sha TEXT NOT NULL, PRIMARY KEY(id,pos));
             CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY, data BLOB NOT NULL, pending INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS initialized(id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS assets(hash TEXT PRIMARY KEY,size INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS asset_refs(id TEXT NOT NULL,hash TEXT NOT NULL,required INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(id,hash));
             CREATE TABLE IF NOT EXISTS asset_uploads(hash TEXT PRIMARY KEY,confirmed INTEGER NOT NULL DEFAULT 0,upload_id TEXT);")?;
-        if version < 2 {
-            tx.pragma_update(None, "user_version", 2)?;
+        if version < 3 {
+            tx.pragma_update(None, "user_version", 3)?;
         }
         tx.commit()?;
         // The workspace writer lock excludes imports and live undo stacks.
@@ -239,7 +241,7 @@ impl Store {
         self.ensure_index(id)?;
         let mut query = self
             .db
-            .prepare("SELECT hash FROM asset_refs WHERE id=?1 AND required=1")?;
+            .prepare("SELECT hash FROM asset_refs WHERE id=?1 AND required=1 AND id NOT IN (SELECT id FROM recovery)")?;
         Ok(query
             .query_map([id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
@@ -260,7 +262,7 @@ impl Store {
         let mut stmt = self.db.prepare(
             "SELECT r.hash FROM asset_refs r
             JOIN notes n ON n.id=r.id JOIN asset_uploads u ON u.hash=r.hash
-            WHERE r.id=?1 AND r.required=1 AND n.pending=0 AND u.confirmed=1 AND u.upload_id IS NULL
+            WHERE r.id=?1 AND r.id NOT IN (SELECT id FROM recovery) AND r.required=1 AND n.pending=0 AND u.confirmed=1 AND u.upload_id IS NULL
             AND r.hash NOT IN (SELECT hash FROM asset_refs WHERE id<>?1)",
         )?;
         Ok(stmt
@@ -291,7 +293,7 @@ impl Store {
         Ok(count)
     }
     pub fn required_by(&self, key: &str, active: Option<&str>) -> Result<Option<String>> {
-        Ok(self.db.query_row("SELECT id FROM asset_refs WHERE hash=?1 AND required=1 ORDER BY id=?2 DESC LIMIT 1",params![key,active],|row|row.get(0)).optional()?)
+        Ok(self.db.query_row("SELECT id FROM asset_refs WHERE hash=?1 AND required=1 AND id NOT IN (SELECT id FROM recovery) ORDER BY id=?2 DESC LIMIT 1",params![key,active],|row|row.get(0)).optional()?)
     }
     pub fn unregistered_course(&self, id: &str) -> Result<Option<String>> {
         if let Some(key) = self.entry(id)?.asset
@@ -306,7 +308,7 @@ impl Store {
         Ok(None)
     }
     pub fn upload_state(&self, id: &str, key: &str) -> Result<Option<(PathBuf, Option<String>)>> {
-        let row=self.db.query_row("SELECT upload_id FROM asset_refs JOIN asset_uploads USING(hash) WHERE id=?1 AND hash=?2 AND required=1",params![id,key],|r|r.get(0)).optional()?;
+        let row=self.db.query_row("SELECT upload_id FROM asset_refs JOIN asset_uploads USING(hash) WHERE id=?1 AND hash=?2 AND required=1 AND id NOT IN (SELECT id FROM recovery)",params![id,key],|r|r.get(0)).optional()?;
         Ok(row.map(|upload| (self.root.join(key), upload)))
     }
     pub fn track_asset(&mut self, key: &str, confirmed: bool, upload: Option<&str>) -> Result<()> {
@@ -331,7 +333,10 @@ impl Store {
     }
     fn pending_assets(&self, id: &str) -> Result<Vec<String>> {
         self.ensure_index(id)?;
-        let mut query = self.db.prepare("SELECT hash FROM asset_refs JOIN asset_uploads USING(hash) WHERE id=?1 AND confirmed=0")?;
+        let mut query = self.db.prepare(
+            "SELECT hash FROM asset_refs LEFT JOIN asset_uploads USING(hash)
+             WHERE id=?1 AND coalesce(confirmed,0)=0",
+        )?;
         let mut pending = Vec::new();
         for row in query.query_map([id], |r| r.get::<_, String>(0))? {
             let hash = row?;
@@ -509,32 +514,25 @@ impl Store {
     // Read both the outbound directory and cached note IDs under one store lock.
     pub fn reconcile(&mut self, remote: Option<&[u8]>) -> Result<(Option<Vec<u8>>, Vec<String>)> {
         let tx = self.db.transaction()?;
-        let mut data = Self::directory(&tx)?;
+        let previous = Self::directory(&tx)?;
         let pending: bool = tx
             .query_row("SELECT pending FROM workspace WHERE id=1", [], |r| r.get(0))
             .optional()?
             .unwrap_or(false);
-        if let Some(bytes) = remote {
-            data = note_client::merge_directory(&data, bytes)?;
+        let merged;
+        let data = if let Some(bytes) = remote {
+            merged = note_client::merge_directory(&previous, bytes)?;
             tx.execute(
                 "INSERT OR REPLACE INTO workspace VALUES(1,?1,?2)",
-                params![data, pending],
+                params![merged, pending],
             )?;
-        }
-        let cached = tx
-            .prepare("SELECT id FROM notes")?
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<std::collections::HashSet<String>>>()?;
-        let mut ids = Vec::new();
-        if !cached.is_empty() {
-            for item in note_client::directory_items(&data)? {
-                if !item.folder && cached.contains(&item.id) {
-                    ids.push(item.id);
-                }
-            }
-        }
+            &merged
+        } else {
+            &previous
+        };
+        let ids = Self::reconcile_cached(&tx, &previous, data)?;
         tx.commit()?;
-        Ok((pending.then_some(data), ids))
+        Ok((pending.then(|| data.clone()), ids))
     }
     pub fn confirm_directory(&self, data: &[u8]) -> Result<()> {
         self.db.execute(
@@ -681,9 +679,12 @@ impl Store {
                 asset_size = Some(target.metadata()?.len());
             }
         }
+        self.insert_copy(&note, asset_size)
+    }
+    fn insert_copy(&mut self, note: &Session, asset_size: Option<u64>) -> Result<()> {
         let tx = self.db.transaction()?;
         Self::index_assets(&tx, &note.entry().id, note.assets())?;
-        Self::insert_directory(&tx, &note, asset_size, None)?;
+        Self::insert_directory(&tx, note, asset_size, None)?;
         Self::insert_body(&tx, note.entry(), note.bytes(), true)?;
         tx.commit()?;
         Ok(())
@@ -724,13 +725,12 @@ impl Store {
         }
         match op {
             "pending_assets" => return Ok(serde_json::to_string(&self.pending_assets(arg)?)?),
-            "list" => {
-                let mut stmt = self.db.prepare("SELECT entry FROM notes")?;
-                let entries = stmt
-                    .query_map([], |r| r.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                let directory = note_client::directory(&Self::directory(&self.db)?)?;
-                return Ok(format!("[[{}],{}]", entries.join(","), directory));
+            "list" => return self.catalog(),
+            "directory_snapshot" => return self.directory_snapshot(),
+            "save_recovery" => return self.save_recovery(arg, now),
+            "discard_recovery" => {
+                self.remove_body(arg, true)?;
+                return Ok("null".into());
             }
             "directory" => {
                 let tx = self.db.transaction()?;
@@ -965,6 +965,11 @@ mod tests {
         let hash = host.store_layout(b"current").unwrap();
         let publish = json!({"type":"markdown", "version":view["entry"]["version"],"edit":{"op":"publish","id":section["id"],"sourceHash":section["sourceHash"],"hash":hash,"count":1}});
         host.execute("edit", &publish.to_string(), 3.).unwrap();
+        assert_eq!(host.pending_assets(id).unwrap(), [hash.clone()]);
+        // A missing acknowledgement row cannot authorize deleting the only local file.
+        host.db
+            .execute("DELETE FROM asset_uploads WHERE hash=?1", [&hash])
+            .unwrap();
         assert_eq!(host.pending_assets(id).unwrap(), [hash.clone()]);
         let legacy = folder.path().join("layouts").join(id);
         fs::create_dir_all(&legacy).unwrap();

@@ -95,6 +95,22 @@ fn merge_note(
     host.merge_note(instance(&request)?, id, now)
 }
 #[tauri::command]
+async fn note_version(
+    host: Host<'_>,
+    request: Request<'_>,
+    id: Uuid,
+) -> Result<serde_json::Value, String> {
+    host.note_version(instance(&request)?, id).await
+}
+#[tauri::command]
+async fn purge_workspace(
+    host: Host<'_>,
+    request: Request<'_>,
+    body: serde_json::Value,
+) -> Result<(), String> {
+    host.purge(instance(&request)?, body).await
+}
+#[tauri::command]
 async fn sync_workspace(host: Host<'_>, request: Request<'_>) -> Result<Vec<String>, String> {
     host.synchronize(instance(&request)?).await
 }
@@ -296,6 +312,8 @@ fn main() {
             renew,
             notes,
             sync_workspace,
+            note_version,
+            purge_workspace,
             listen_changes,
             sync_note,
             asset_management,

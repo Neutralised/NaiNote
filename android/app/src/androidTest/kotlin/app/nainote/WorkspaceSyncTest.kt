@@ -544,21 +544,28 @@ class WorkspaceSyncTest {
         }
     }
 
-    @Test fun reopeningCollectsOnlyUnreferencedOriginalsAndDownloadParts() {
+    @Test fun reopeningCollectsUnusedFilesBeforeTheFirstImport() = runBlocking {
         val user = UUID.randomUUID()
         val root = File(context.filesDir, "accounts/$user")
         val name = "account-$user.db"
         try {
             val key = "ab".repeat(32)
+            val original = context.assets.open("reader.pdf").use { it.readBytes() }
+            val hash = original.inputStream().use { app.nainote.data.pdf.fingerprint(it) }
             NoteDatabase.acquire(context, name, root).use {
-                it.db.openHelper.writableDatabase.execSQL("INSERT INTO asset_uploads VALUES (?,0,NULL)", arrayOf(key))
+                it.db.openHelper.writableDatabase.execSQL("INSERT INTO asset_uploads VALUES (?,0,NULL),(?,0,NULL)", arrayOf(key, hash))
             }
             val files = listOf(key, "$key.pdf", "$key.100.part").map { File(root, it) }
             files.forEach { it.writeText("orphan") }
-            val sample = File(root, "cd".repeat(32) + ".pdf").apply { writeText("sample") }
-            NoteDatabase.acquire(context, name, root).use { it.db.openHelper.writableDatabase }
+            val sample = File(root, "cd".repeat(32) + ".pdf").apply { writeBytes(original) }
+            // A superseded layout has the same digest as the incoming course.
+            sample.copyTo(File(root, "$hash.pdf"))
+            NoteLibrary(context, user).use { library ->
+                val imported = library.importPdf(Uri.fromFile(sample))
+                assertArrayEquals(original, library.verifyPdf(imported.docId).readBytes())
+            }
             assertTrue(files.none { it.exists() })
-            assertEquals("sample", sample.readText())
+            assertArrayEquals(original, sample.readBytes())
         } finally {
             context.deleteDatabase(name)
             root.deleteRecursively()

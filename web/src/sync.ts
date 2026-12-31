@@ -46,10 +46,8 @@ export function useSync(
     return next
   }
   function manageFiles(id: string, clear: boolean) {
-    return transfer(async () => {
-      if (clear) return await client().clearAssets(id)
-      return client().syncAssets(id, 'manual')
-    })
+    if (clear) return client().clearAssets(id, transfer)
+    return transfer(() => client().syncAssets(id, 'manual'))
   }
   async function enqueue(id?: string) {
     if (!id || signal.aborted) return
@@ -70,7 +68,8 @@ export function useSync(
         } catch (e) {
           if (signal.aborted) return
           const reason = e instanceof Error ? e.message : String(e)
-          if (reason.startsWith('云端空间不足') || reason.startsWith('附件格式无效')) problem = reason
+          if (reason.startsWith('云端空间不足') || reason.startsWith('附件格式无效'))
+            problem = reason
         }
         if (key === current() && !files.has(key)) {
           attachmentMessage.value = problem

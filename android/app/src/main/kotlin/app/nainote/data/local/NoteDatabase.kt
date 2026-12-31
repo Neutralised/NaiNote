@@ -175,7 +175,6 @@ internal abstract class NoteDatabase : RoomDatabase() {
                 Room.databaseBuilder(context.applicationContext, NoteDatabase::class.java, name)
                     .addMigrations(syncMigration, writerMigration, assetMigration, visibilityMigration)
                     .addCallback(object : RoomDatabase.Callback() {
-                        // No editor or import can be using this database before its first open.
                         override fun onOpen(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                             val unused = db.query("""SELECT hash FROM asset_uploads WHERE hash NOT IN (SELECT hash FROM asset_refs)
                                 AND NOT EXISTS (SELECT 1 FROM writers JOIN note_stats ON replica=note_stats.docId WHERE assetsIndexed=0)""").use { rows ->
@@ -192,7 +191,11 @@ internal abstract class NoteDatabase : RoomDatabase() {
                                     db.execSQL("DELETE FROM asset_uploads WHERE hash=?", arrayOf(hash))
                             }
                         }
-                    }).build().apply { files = root }
+                    }).build().apply {
+                        files = root
+                        // Finish onOpen cleanup before an import or copy can publish files.
+                        openHelper.writableDatabase
+                    }
             }
             check(db.files == root) { "工作区目录不一致" }
             db.owners++

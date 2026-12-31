@@ -986,24 +986,51 @@ async function damageCachedCourse(page: Page, size = 3) {
   }, size)
 }
 
-test('an older manual download cannot confirm a new remote attachment', async ({ page: a, browser }) => {
+async function pauseManualDownload(page: Page) {
+  const download = Promise.withResolvers<Route>()
+  await page.route('http://127.0.0.1:9000/**', download.resolve, { times: 1 })
+  await page.getByRole('button', { name: '下载全部附件' }).click()
+  return download.promise
+}
+
+async function startCourseRepair(a: Page, b: Page) {
   const email = `${randomUUID()}@example.org`
   await login(a, email, true)
   await a.locator('input[type=file]').setInputFiles(resolve('../docs/assets/pdf_reference.pdf'))
   await expect(a.getByText('云端已同步', { exact: true })).toBeVisible({ timeout: 15000 })
-  const b = await browser.newPage()
   // Pull the remote edits together on foreground, without extra asset-ready hints.
   await b.routeWebSocket('**/ws/v1', () => {})
   await login(b, email)
   await nav(b, 'pdf_reference').click()
-  const synced = b.getByText('云端已同步', { exact: true })
-  await expect(synced).toBeVisible({ timeout: 15000 })
+  await expect(b.getByText('云端已同步', { exact: true })).toBeVisible({ timeout: 15000 })
   await b.getByRole('button', { name: '附件管理' }).click()
-  const old = Promise.withResolvers<Route>()
   await damageCachedCourse(b)
-  await b.route('**/api/v1/assets/*', old.resolve, { times: 1 })
-  await b.getByRole('button', { name: '下载全部附件' }).click()
-  const download = await old.promise
+  return pauseManualDownload(b)
+}
+
+test('a failed download only blocks attachments the note still needs', async ({ page: a, browser }) => {
+  const b = await browser.newPage()
+  const download = await startCourseRepair(a, b)
+  await download.abort()
+  await expect(b.getByText('部分附件尚未就绪，请稍后重试')).toBeVisible()
+
+  const held = await pauseManualDownload(b)
+  await addPage(a, 3)
+  await a.getByTitle('页面管理').click()
+  // Remove both course pages, leaving the blank page at the end.
+  for (let i = 0; i < 2; i++) await a.getByTitle('删除此页').first().click()
+  await expect(a.locator('.pager')).toContainText('1 / 1')
+  await expect(a.getByText('云端已同步', { exact: true })).toBeVisible()
+  await b.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await expect(b.locator('.pager')).toContainText('1 / 1')
+  await held.abort()
+  await expect(b.getByText('本篇所需附件已在本机')).toBeVisible()
+  await b.close()
+})
+
+test('an older manual download cannot confirm a new remote attachment', async ({ page: a, browser }) => {
+  const b = await browser.newPage()
+  const download = await startCourseRepair(a, b)
   const next = Promise.withResolvers<Route>()
   await b.route('**/assets/missing', next.resolve, { times: 1 })
   await a.getByText('＋ 页后批注').first().click()
@@ -1019,7 +1046,7 @@ test('an older manual download cannot confirm a new remote attachment', async ({
   await expect(b.getByText('笔记已更新，请重新下载附件')).toBeVisible()
   await expect(b.getByText('正文已同步，附件待同步')).toBeVisible()
   await check.continue()
-  await expect(synced).toBeVisible({ timeout: 15000 })
+  await expect(b.getByText('云端已同步', { exact: true })).toBeVisible({ timeout: 15000 })
   await b.context().setOffline(true)
   await b.reload()
   await nav(b, 'pdf_reference').click()
@@ -1137,34 +1164,41 @@ test('manual cache clearing protects a second tab and supports offline reading a
   await expect(page.getByText('云端已同步', { exact: true })).toBeVisible({ timeout: 18000 })
   const other = await page.context().newPage()
   await other.goto('/')
-  await nav(other, 'pdf_reference').click()
-  await expect(other.locator('.pager')).toContainText('1 / 2')
   await page.locator('.brand').click()
   const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
   await click('附件管理')
+  // Opening a reader while the cloud check is pending must still prevent deletion.
+  const check = Promise.withResolvers<Route>()
+  await page.route('**/assets/missing', check.resolve, { times: 1 })
   await click('清理本机已同步附件缓存')
+  const checking = await check.promise
+  await nav(other, 'pdf_reference').click()
+  await expect(other.locator('.pager')).toContainText('1 / 2')
+  await checking.continue()
   await expect(page.getByText(/请先关闭正在阅读/)).toBeVisible()
   await other.locator('.brand').click()
   await expect(other.locator('header strong')).toHaveText('笔记库')
-  await click('清理本机已同步附件缓存')
-  await expect(page.getByText('已清理 1 个本机附件')).toBeVisible()
-  const download = Promise.withResolvers<Route>()
-  await page.route('http://127.0.0.1:9000/**', download.resolve, {times: 1})
-  await click('下载全部附件')
-  const held = await download.promise
-  await other.getByRole('button', { name: '附件管理' }).click()
-  await other.getByRole('button', { name: '清理本机已同步附件缓存' }).click()
-  await expect(other.getByText(/请先关闭正在阅读/)).toBeVisible()
-  await held.continue()
-  await expect(page.getByText('本篇所需附件已在本机')).toBeVisible()
   await damageCachedCourse(page)
   const repaired = page.waitForResponse('http://127.0.0.1:9000/**')
   await click('下载全部附件')
   expect((await repaired).ok()).toBeTruthy()
   await expect(page.getByText('本篇所需附件已在本机')).toBeVisible()
+  await click('清理本机已同步附件缓存')
+  await expect(page.getByText('已清理 1 个本机附件')).toBeVisible()
+  const held = await pauseManualDownload(page)
+  // A fresh tab starts a background check that waits for the active download.
+  const background = other.waitForResponse('**/assets/missing')
+  await other.reload()
+  await background
+  await other.getByRole('button', { name: '附件管理' }).click()
+  await other.getByRole('button', { name: '清理本机已同步附件缓存' }).click()
+  await expect(other.getByText(/等待其他标签页下载完成/)).toBeVisible()
+  await held.continue()
+  await expect(page.getByText('本篇所需附件已在本机')).toBeVisible()
   await page.context().setOffline(true)
   await page.reload()
   await nav(page, 'pdf_reference').click()
+  await expect(page.getByTitle('PDF 原件')).toBeVisible()
   await expect(page.getByTitle('PDF 原件')).not.toHaveClass(/missing/)
 })
 

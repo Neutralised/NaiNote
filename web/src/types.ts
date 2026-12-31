@@ -177,7 +177,7 @@ export interface Client {
   quota(): Promise<Quota>
   unused(): Promise<{ assets: Unused[] }>
   releaseAssets(body: Release): Promise<void>
-  clearAssets(id: string): Promise<number>
+  clearAssets(id: string, transfer: (work: () => Promise<number>) => Promise<number>): Promise<number>
   sync(): Promise<string[]>
   syncNote(id: string): Promise<'synced' | 'updated' | 'deferred'>
   listen(signal: AbortSignal, reconnecting: boolean, notify: (id?: string, asset?: string) => void): Promise<void>

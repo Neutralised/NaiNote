@@ -128,7 +128,7 @@ class NoteLibrary private constructor(
         val open = mode != AssetMode.BACKGROUND
         var capacity: Long? = null
         val course = journal.asset(id)
-        val checked = mutableSetOf<String>()
+        val checked = mutableMapOf<String, Boolean>()
         for (keys in journal.required(id).chunked(2048)) {
             val missing = if (manual) emptySet() else api.missing(keys)
             for (key in keys) {
@@ -180,7 +180,7 @@ class NoteLibrary private constructor(
                         withContext(Dispatchers.Main) { restored(key, pdf) }
                     }
                     if (manual) {
-                        checked.add(key)
+                        checked[key] = true
                         if (available) continue
                     }
                     quotaBlocked.remove(key)
@@ -193,11 +193,15 @@ class NoteLibrary private constructor(
                         quotaBlocked.add(key)
                         failure = e
                     }
-                    complete = false
+                    if (manual) checked[key] = false else complete = false
                 }
             }
         }
-        if (manual && complete && !checked.containsAll(journal.required(id))) throw SyncError("笔记已更新，请重新下载附件")
+        if (manual) {
+            val current = journal.required(id)
+            if (current.any { it !in checked }) throw SyncError("笔记已更新，请重新下载附件")
+            return@access current.all { checked.getValue(it) }
+        }
         failure?.let { throw it }
         complete
     }

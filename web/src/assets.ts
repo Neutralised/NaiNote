@@ -88,7 +88,8 @@ async function upload(
   return confirmed
 }
 
-export const partRange = (key: string) => IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER])
+export const partRange = (key: string) =>
+  IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER])
 
 // Keep only verified contiguous offsets. Signed URLs are never persisted.
 async function download(
@@ -207,7 +208,7 @@ export async function syncAssets(
 ) {
   const keys = (await db.get('asset_refs', id))?.required ?? []
   const manual = mode === 'manual'
-  const checked = new Set<string>()
+  const checked = new Map<string, boolean>()
   let complete = true
   let failure: UploadError | undefined
   let capacity: number | undefined
@@ -270,18 +271,21 @@ export async function syncAssets(
           },
         )
         if (ok === undefined) continue
-        if (!ok) complete = false
-        else if (manual) checked.add(key)
+        if (manual) checked.set(key, ok)
+        else if (!ok) complete = false
       } catch (e) {
         if (e instanceof UploadError) failure = e
         signal.throwIfAborted()
-        complete = false
+        if (manual) checked.set(key, false)
+        else complete = false
       }
     }
   }
-  if (manual && complete) {
+  if (manual) {
     const latest = (await db.get('asset_refs', id))?.required
-    if (!latest || latest.some((key) => !checked.has(key))) throw Error('笔记已更新，请重新下载附件')
+    if (!latest || latest.some((key) => !checked.has(key)))
+      throw Error('笔记已更新，请重新下载附件')
+    return latest.every((key) => checked.get(key))
   }
   if (failure) throw failure
   return complete
@@ -292,6 +296,13 @@ async function missingAssets(request: Request, hashes: string[]) {
   return new Set<string>(result.missing)
 }
 
+export function withIdleNote<T>(db: Database, id: string, work: () => T) {
+  return navigator.locks.request(`${db.name}:reading:${id}`, { ifAvailable: true }, (lock) => {
+    if (!lock) throw Error('请先关闭正在阅读的笔记，或等待其他标签页下载完成')
+    return work()
+  })
+}
+
 export async function clearAssets(db: Database, id: string, request: Request) {
   const keys = (await db.get('asset_refs', id))?.required ?? []
   const available = new Set<string>()
@@ -300,48 +311,43 @@ export async function clearAssets(db: Database, id: string, request: Request) {
     const missing = await missingAssets(request, hashes)
     for (const hash of hashes) if (!missing.has(hash)) available.add(hash)
   }
-  return navigator.locks.request(
-    `${db.name}:reading:${id}`,
-    { ifAvailable: true },
-    async (lock) => {
-      if (!lock) throw Error('请先关闭正在阅读的笔记')
-      const tx = db.transaction(
-        ['workspace', 'notes', 'assets', 'asset_refs', 'asset_uploads'],
-        'readwrite',
+  return withIdleNote(db, id, async () => {
+    const tx = db.transaction(
+      ['workspace', 'notes', 'assets', 'asset_refs', 'asset_uploads'],
+      'readwrite',
+    )
+    const row = await tx.objectStore('workspace').get('local')
+    if (
+      !row ||
+      !(JSON.parse(directory(row.data)) as DirectoryItem[]).some(
+        (n) => n.id === id && !n.trashed && !n.folder,
       )
-      const row = await tx.objectStore('workspace').get('local')
+    )
+      return 0
+    const notes = tx.objectStore('notes')
+    const refs = tx.objectStore('asset_refs')
+    if ((await notes.get(id))?.pending || (await notes.count()) !== (await refs.count())) return 0
+    const required = new Set((await refs.get(id))?.required)
+    let cursor = await refs.openCursor()
+    while (cursor) {
+      if (cursor.key !== id) for (const hash of cursor.value.all) available.delete(hash)
+      cursor = await cursor.continue()
+    }
+    const assets = tx.objectStore('assets')
+    let count = 0
+    for (const hash of available) {
+      const state = await tx.objectStore('asset_uploads').get(hash)
       if (
-        !row ||
-        !(JSON.parse(directory(row.data)) as DirectoryItem[]).some(
-          (n) => n.id === id && !n.trashed && !n.folder,
-        )
-      )
-        return 0
-      const notes = tx.objectStore('notes')
-      const refs = tx.objectStore('asset_refs')
-      if ((await notes.get(id))?.pending || (await notes.count()) !== (await refs.count())) return 0
-      const required = new Set((await refs.get(id))?.required)
-      let cursor = await refs.openCursor()
-      while (cursor) {
-        if (cursor.key !== id) for (const hash of cursor.value.all) available.delete(hash)
-        cursor = await cursor.continue()
+        required.has(hash) &&
+        state?.confirmed &&
+        !state.uploadId &&
+        (await assets.getKey(hash))
+      ) {
+        await assets.delete(hash)
+        count++
       }
-      const assets = tx.objectStore('assets')
-      let count = 0
-      for (const hash of available) {
-        const state = await tx.objectStore('asset_uploads').get(hash)
-        if (
-          required.has(hash) &&
-          state?.confirmed &&
-          !state.uploadId &&
-          (await assets.getKey(hash))
-        ) {
-          await assets.delete(hash)
-          count++
-        }
-      }
-      await tx.done
-      return count
-    },
-  )
+    }
+    await tx.done
+    return count
+  })
 }

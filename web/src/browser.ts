@@ -5,7 +5,7 @@ import {
   type IDBPTransaction,
   type IDBPDatabase,
 } from 'idb'
-import { clearAssets, syncAssets, hash, partRange } from './assets'
+import { clearAssets, syncAssets, hash, partRange, withIdleNote } from './assets'
 import { MAX_PDF_BYTES } from './pdf'
 import init, {
   inspect_image,
@@ -766,11 +766,15 @@ export async function connect(account: Account, events: Events): Promise<Client>
     async releaseAssets(body) {
       await api.request('assets/release', JSON.stringify(body))
     },
-    async clearAssets(key) {
+    async clearAssets(key, transfer) {
       if (!account.profile) throw Error('请先登录')
-      const indexed = new Set(await db.getAllKeys('asset_refs'))
-      for (const other of await db.getAllKeys('notes')) if (!indexed.has(other)) await ensureIndex(other)
-      return clearAssets(db, key, api.request)
+      // A queued check may outlive another tab's download. Probe now, then lock again at deletion.
+      await withIdleNote(db, key, () => {})
+      return transfer(async () => {
+        const indexed = new Set(await db.getAllKeys('asset_refs'))
+        for (const other of await db.getAllKeys('notes')) if (!indexed.has(other)) await ensureIndex(other)
+        return clearAssets(db, key, api.request)
+      })
     },
     localNotes: () => withLocal(list),
     copyLocal,

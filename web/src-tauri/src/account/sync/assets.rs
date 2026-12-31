@@ -2,7 +2,7 @@ use super::*;
 use note_client::{MediaType, UploadPlan, original_media};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
@@ -280,7 +280,7 @@ impl Remote<'_> {
         } else {
             None
         };
-        let mut checked = HashSet::new();
+        let mut checked = HashMap::new();
         let mut complete = true;
         let mut failure = None;
         let mut capacity = None;
@@ -310,7 +310,7 @@ impl Remote<'_> {
                     }
                 }
                 if manual && available {
-                    checked.insert(key);
+                    checked.insert(key, true);
                     continue;
                 }
                 let outcome = if missing.contains(key) {
@@ -332,25 +332,26 @@ impl Remote<'_> {
                     }
                 };
                 match outcome {
-                    Ok(true) if manual => {
-                        checked.insert(key);
-                    }
-                    Ok(true) => (),
                     Err(e) if e == UNAUTHORIZED || e == STALE => return Err(e),
                     Err(e) if e.starts_with("云端空间不足") || e.starts_with("附件格式无效") => {
                         failure = Some(e)
                     }
+                    result if manual => {
+                        checked.insert(key, result == Ok(true));
+                    }
+                    Ok(true) => (),
                     _ => complete = false,
                 }
             }
         }
-        if manual && complete {
+        if manual {
             let current = self
                 .host
                 .with_store(self.instance, |s| s.required_assets(id))?;
-            if current.iter().any(|k| !checked.contains(k)) {
+            if current.iter().any(|k| !checked.contains_key(k)) {
                 return Err("笔记已更新，请重新下载附件".into());
             }
+            return Ok(current.iter().all(|k| checked[k]));
         }
         failure.map_or(Ok(complete), Err)
     }

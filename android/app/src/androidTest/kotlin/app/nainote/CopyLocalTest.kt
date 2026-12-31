@@ -3,6 +3,7 @@ package app.nainote
 import androidx.activity.compose.setContent
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import app.nainote.data.local.ExportRecord
 import app.nainote.data.local.NoteLibrary
 import app.nainote.feature.ink.PenRouter
 import java.io.File
@@ -18,7 +19,11 @@ class CopyLocalTest {
 
     @Test fun offlineCloudToolsKeepLocalNotesAvailable() {
         val target = storage.library()
-        runBlocking { target.create("离线课件") }
+        runBlocking {
+            val note = target.create("离线课件")
+            target.replaceExport(null, ExportRecord(UUID.randomUUID().toString(), note.docId, note.name,
+                "markdown_zip", 1, target.exportHead(note.docId, false).version))
+        }
         val model = ui.runOnIdle {
             LibraryModel(target).also { library ->
                 library.attach { null }
@@ -32,7 +37,10 @@ class CopyLocalTest {
             ui.waitUntil(10000) { ui.onAllNodes(hasText("导出 PDF") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
             ui.onNodeWithText("导出 PDF").performClick()
             ui.waitUntil(10000) { ui.onAllNodesWithText("请联网并登录后重试").fetchSemanticsNodes().isNotEmpty() }
-            ui.onNodeWithText("导出 Markdown ZIP").assertIsEnabled()
+            ui.onNodeWithText("导出 Markdown ZIP").assertIsNotEnabled()
+            ui.onNodeWithText("放弃请求").performScrollTo().performClick()
+            ui.onNodeWithText("确认").performClick()
+            ui.waitUntil(10000) { ui.onAllNodes(hasText("导出 Markdown ZIP") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
             ui.onNodeWithText("还没有导出记录").performScrollTo().assertIsDisplayed()
             ui.onNodeWithText("关闭").performClick()
             ui.onNodeWithText("附件管理").performClick()

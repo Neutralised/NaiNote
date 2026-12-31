@@ -34,6 +34,8 @@ import app.nainote.feature.reader.MarkdownSection
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -388,6 +390,25 @@ class WorkspaceSyncTest {
         } finally { opened.release() }
     }
 
+    @Test fun exportWaitsForAClosingWriterButRejectsAnActiveEditor() = runBlocking {
+        try {
+            NoteLibrary(context, a).use { library ->
+                val id = library.create("课堂").docId
+                val editor = library.open(id) { false }
+                try {
+                    library.exportHead(id, false)
+                    fail("An open editor should prevent export")
+                } catch (e: SyncError) {
+                    assertEquals("请先保存并关闭正在编辑的笔记", e.message)
+                } finally { editor.release() }
+                val closing = library.open(id) { true }
+                val head = async(start = CoroutineStart.UNDISPATCHED) { library.exportHead(id, false) }
+                try { assertFalse(head.isCompleted) } finally { closing.release() }
+                assertEquals("课堂", withTimeout(5000) { head.await() }.title)
+            }
+        } finally { context.deleteDatabase(a) }
+    }
+
     @Test fun exportRecoveryRetainsTheFirstVersionUntilAcceptanceThenOnlyQueriesTheJob() = runBlocking {
         try {
             Server().use { server ->
@@ -404,7 +425,6 @@ class WorkspaceSyncTest {
                         return when (sends.size) {
                             2 -> Submission.Accepted(job)
                             3 -> Submission.Changed
-                            4 -> Submission.Missing(listOf("a".repeat(64)))
                             else -> Submission.Accepted(UUID.randomUUID().toString())
                         }
                     }
@@ -440,20 +460,73 @@ class WorkspaceSyncTest {
                     assertEquals(ExportStatus.Running, tasks.status(row))
                     assertEquals(2, sends.size)
                     val choice = ExportChoice(id, "课堂", ExportFormat.MARKDOWN)
-                    val old = ExportRecord("old", id, "课堂", "markdown_zip", 1, library.exportVersion(id, false))
+                    val old = ExportRecord("old", id, "课堂", "markdown_zip", 1, library.exportHead(id, false).version)
                     library.replaceExport(null, old)
                     try { tasks.submit(old); fail() } catch (_: SyncError) { }
                     assertEquals(2, sends.size)
+                    library.trash(id, true)
+                    try { tasks.start(choice.copy(previous = old.id)); fail() } catch (_: SyncError) { }
+                    tasks.remove(old)
+                    assertEquals(job, tasks.list().single().id)
+                    library.trash(id, false)
+                    library.rename(id, "改名后的课堂")
+                    library.replaceExport(null, old)
                     val conflict = checkNotNull(tasks.start(choice.copy(previous = old.id)))
                     assertEquals("markdown_zip", sends.last().getString("format"))
                     assertNotEquals(old.id, sends.last().getString("requestId"))
-                    val missing = checkNotNull(tasks.start(conflict))
-                    assertEquals(listOf("a".repeat(64)), missing.missing)
-                    assertNull(tasks.start(missing))
+                    assertEquals("改名后的课堂", conflict.title)
+                    assertNull(tasks.start(conflict))
                     assertEquals(2, tasks.list().size)
                 }
             }
         } finally { context.deleteDatabase(a); context.deleteDatabase(b) }
+    }
+
+    @Test fun repairUploadsTheMissingCourseAndWaitsForVerification() = runBlocking {
+        val user = UUID.randomUUID()
+        val pdf = File.createTempFile("repair", ".pdf", context.cacheDir)
+        try {
+            context.assets.open("reader.pdf").use { input -> pdf.outputStream().use { input.copyTo(it) } }
+            Server().use { server ->
+                NoteLibrary(context, user).use { library ->
+                    val entry = library.importPdf(Uri.fromFile(pdf))
+                    val key = library.pendingAssets(entry.docId).single()
+                    var uploaded = false
+                    var ready = false
+                    val remote = object : ReplicaApi by server {
+                        override suspend fun submitExport(docId: String, body: String): Submission {
+                            if (!ready) return Submission.Missing(listOf(key))
+                            return Submission.Accepted(UUID.randomUUID().toString())
+                        }
+                        override suspend fun missing(hashes: List<String>): Set<String> {
+                            assertEquals(listOf(key), hashes)
+                            ready = uploaded
+                            return if (ready) emptySet() else setOf(key)
+                        }
+                        override suspend fun upload(hash: String, file: File, previous: String?, required: () -> Boolean, track: (String?) -> Unit): UploadResult {
+                            assertTrue(required())
+                            assertEquals(key, hash)
+                            assertArrayEquals(pdf.readBytes(), file.readBytes())
+                            uploaded = true
+                            track(UUID.randomUUID().toString())
+                            return UploadResult.PENDING
+                        }
+                    }
+                    val tasks = CloudExports(library, { remote }, Mutex(), Mutex()) {}
+                    val missing = checkNotNull(tasks.start(ExportChoice(entry.docId, entry.name, ExportFormat.PDF)))
+                    assertEquals(listOf(key), missing.missing)
+                    assertEquals(key, missing.course)
+                    assertNull(tasks.start(missing))
+                    assertTrue(ready)
+                    assertTrue(library.pendingAssets(entry.docId).isEmpty())
+                    assertNull(tasks.list().single().version)
+                }
+            }
+        } finally {
+            pdf.delete()
+            context.deleteDatabase("account-$user.db")
+            File(context.filesDir, "accounts/$user").deleteRecursively()
+        }
     }
 
     @Test fun redoRestoresBothThePageAndItsInkAfterReceivingRemoteChanges() = runBlocking {

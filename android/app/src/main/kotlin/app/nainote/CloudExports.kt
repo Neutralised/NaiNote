@@ -22,12 +22,17 @@ internal class CloudExports(
 ) {
     suspend fun list() = library.exports()
 
-    private suspend fun syncVersion(id: String) = exchange.withLock {
+    suspend fun remove(record: ExportRecord) = transfer.withLock {
+        library.replaceExport(record.id, null)
+        if (record.version == null) library.clearExportParts(record.id)
+    }
+
+    private suspend fun syncHead(id: String): NoteLibrary.ExportHead {
         var synced = false
         library.synchronize(remote(), targets = setOf(id), current = id,
             currentSynced = { synced = it }, refreshed = { refreshed() })
         if (!synced) throw SyncError("正文尚未同步或笔记已删除，请刷新后重试")
-        library.exportVersion(id, true)
+        return library.exportHead(id, true)
     }
 
     suspend fun start(choice: ExportChoice): ExportChoice? {
@@ -36,17 +41,22 @@ internal class CloudExports(
             val complete = library.syncAssets(remote(), id, AssetMode.BACKGROUND, choice.missing.toSet()) { _, _ -> }
             if (!complete) throw SyncError("部分原件不在本机或仍在上传校验，请补齐后重试")
         }
-        val before = choice.version ?: library.exportVersion(id, false)
-        val version = syncVersion(id)
-        if (!versionsEqual(before, version)) return choice.copy(version = version, missing = null)
-        val saved = ExportRecord(UUID.randomUUID().toString(), id, choice.title, choice.format.wire,
-            System.currentTimeMillis(), version)
-        library.replaceExport(choice.previous, saved)
-        return submit(saved)
+        val saved = exchange.withLock {
+            val before = choice.version ?: library.exportHead(id, false).version
+            val head = syncHead(id)
+            if (!versionsEqual(before, head.version)) return choice.copy(title = head.title, version = head.version, missing = null)
+            ExportRecord(UUID.randomUUID().toString(), id, head.title, choice.format.wire,
+                System.currentTimeMillis(), head.version).also { library.replaceExport(choice.previous, it) }
+        }
+        return send(saved)
     }
 
     suspend fun submit(saved: ExportRecord): ExportChoice? {
         if (!saved.replayable()) throw SyncError("已超出原请求的确认期限，请重新导出")
+        return send(saved)
+    }
+
+    private suspend fun send(saved: ExportRecord): ExportChoice? {
         val body = JSONObject().put("requestId", saved.id).put("format", saved.format)
             .put("version", JSONObject(encodeVersionJson(requireNotNull(saved.version))))
         val response = remote().submitExport(saved.docId, body.toString())
@@ -58,7 +68,10 @@ internal class CloudExports(
         return when (response) {
             is Submission.Accepted -> null
             Submission.Deleted -> throw SyncError("笔记已彻底删除或不可用")
-            Submission.Changed -> ExportChoice(saved.docId, saved.title, format, syncVersion(saved.docId))
+            Submission.Changed -> exchange.withLock {
+                val head = syncHead(saved.docId)
+                ExportChoice(saved.docId, head.title, format, head.version)
+            }
             is Submission.Missing -> ExportChoice(saved.docId, saved.title, format, saved.version,
                 response.hashes, library.courseHash(saved.docId))
         }
@@ -66,17 +79,34 @@ internal class CloudExports(
 
     suspend fun status(job: ExportRecord): ExportStatus {
         require(job.version == null)
-        return remote().exportStatus(job.id, job.format)
+        val state = remote().exportStatus(job.id, job.format)
+        if (state == ExportStatus.Cancelled || state == ExportStatus.Unavailable || state is ExportStatus.Failed ||
+            (state is ExportStatus.Completed && state.expired)) library.clearExportParts(job.id)
+        return state
     }
 
     suspend fun download(job: ExportRecord) = transfer.withLock {
         val product = status(job) as? ExportStatus.Completed ?: throw ExportUnavailable()
         if (product.expired) throw ExportUnavailable()
-        library.downloadExport(remote(), job, product)
-        product
+        try {
+            library.downloadExport(remote(), job, product)
+        } catch (e: ExportUnavailable) {
+            library.clearExportParts(job.id)
+            throw e
+        }
     }
 
-    suspend fun deliver(job: ExportRecord, product: ExportStatus.Completed, uri: Uri) = transfer.withLock {
-        library.saveExport(remote(), job, product, uri)
+    suspend fun deliver(id: String, uri: Uri?) {
+        try {
+            transfer.withLock {
+                if (uri == null) return library.clearExportParts(id)
+                val job = list().singleOrNull { it.id == id && it.version == null } ?: throw ExportUnavailable()
+                val product = status(job) as? ExportStatus.Completed ?: throw ExportUnavailable()
+                library.saveExport(id, product, uri)
+            }
+        } catch (e: Exception) {
+            if (uri != null) library.discardCreatedDocument(uri)
+            throw e
+        }
     }
 }

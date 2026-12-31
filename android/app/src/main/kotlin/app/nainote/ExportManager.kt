@@ -18,6 +18,7 @@ import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.*
 
+private const val PAGE_SIZE = 10
 private fun date(time: Long) = DateFormat.getDateTimeInstance().format(Date(time))
 private fun describe(state: ExportStatus?, now: Long) = when (state) {
     null -> "无法查询，请联网后刷新"
@@ -27,6 +28,7 @@ private fun describe(state: ExportStatus?, now: Long) = when (state) {
     ExportStatus.Unavailable -> "任务或成品已不可用"
     is ExportStatus.Completed -> if (now >= state.expiresAt) "成品已过期" else "已完成 · 有效期至 ${date(state.expiresAt)}"
     is ExportStatus.Failed -> "导出失败 · " + when (state.code) {
+        "ATTEMPTS_EXHAUSTED" -> "已达到重试次数上限"
         "EXPORT_TIMEOUT" -> "处理超时"
         "INVALID_ORIGINAL" -> "原件无效"
         "RENDER_FAILED" -> "排版失败"
@@ -56,26 +58,26 @@ internal fun ExportManager(model: LibraryModel) {
     var message by remember { mutableStateOf("") }
     var problem by remember { mutableStateOf<ExportChoice?>(null) }
     var records by remember { mutableStateOf(emptyList<ExportRecord>()) }
+    var removal by remember { mutableStateOf<ExportRecord?>(null) }
+    var page by remember { mutableIntStateOf(0) }
+    val visibleRecords = records.drop(page * PAGE_SIZE).take(PAGE_SIZE)
     var revision by remember { mutableIntStateOf(0) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var saving by rememberSaveable { mutableStateOf<String?>(null) }
     val states = remember { mutableStateMapOf<String, ExportStatus?>() }
 
-    LaunchedEffect(revision) {
+    LaunchedEffect(revision, page) {
         try {
             records = exports.list()
             loaded = true
             now = System.currentTimeMillis()
-            problem?.let { choice ->
-                if (records.any { it.version != null && it.id != choice.previous && it.docId == choice.docId && it.format == choice.format.wire })
-                    problem = null
-            }
+            page = page.coerceAtMost((records.size - 1).coerceAtLeast(0) / PAGE_SIZE)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             message = "无法读取本机导出记录，请重新打开"
             return@LaunchedEffect
         }
-        for (job in records.filter { it.version == null }) launch {
+        for (job in records.drop(page * PAGE_SIZE).take(PAGE_SIZE).filter { it.version == null && it.id != saving }) launch {
             do {
                 val status = try { exports.status(job) } catch (e: Exception) {
                     if (e is CancellationException) throw e
@@ -90,9 +92,10 @@ internal fun ExportManager(model: LibraryModel) {
     LaunchedEffect(Unit) {
         while (isActive) { delay(2000); now = System.currentTimeMillis() }
     }
-    fun runAction(label: String, success: String = "", action: suspend () -> Unit) {
+    fun runAction(label: String, success: String = "", fileJob: String? = null, action: suspend () -> Unit) {
         if (busy) return
         busy = true
+        problem = null
         message = label
         scope.launch {
             try {
@@ -100,30 +103,39 @@ internal fun ExportManager(model: LibraryModel) {
                 message = success
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
+                if (e is ExportUnavailable && fileJob != null) states[fileJob] = ExportStatus.Unavailable
                 message = when (e) {
                     is SyncError, is ExportUnavailable, is QuotaExceeded, is InvalidUpload -> e.message.orEmpty()
                     else -> "操作未完成，请检查网络、登录状态和存储空间后重试"
                 }
             } finally {
                 busy = false
-                revision++
+                if (fileJob == null || fileJob !in states) revision++
             }
         }
     }
     fun start(choice: ExportChoice) {
         runAction(if (choice.missing != null) "正在补传本机原件…" else "正在同步正文…") {
+            page = 0
             problem = exports.start(choice)
         }
     }
     fun deliver(uri: Uri?) {
         val key = saving
         saving = null
-        if (uri == null || key == null) return
-        runAction("正在保存…", "文件已保存") {
-            val job = exports.list().singleOrNull { it.id == key && it.version == null } ?: throw ExportUnavailable()
-            val product = exports.status(job) as? ExportStatus.Completed ?: throw ExportUnavailable()
-            exports.deliver(job, product, uri)
+        if (key == null) return
+        runAction("正在保存…", if (uri == null) "已取消保存" else "文件已保存", key) {
+            exports.deliver(key, uri)
         }
+    }
+    removal?.let { record ->
+        AlertDialog(onDismissRequest = { removal = null }, title = { Text("${record.title} · ${ExportFormat.parse(record.format).label}") },
+            text = { Text(if (record.version != null) "放弃后将无法用原请求找回任务。云端可能已开始处理，重新导出可能创建重复任务。"
+                else "移除后将无法从本机查看或下载这个任务。已保存的文件不受影响。") },
+            confirmButton = { TextButton({
+                removal = null
+                runAction("正在移除本机记录…") { exports.remove(record) }
+            }) { Text("确认") } }, dismissButton = { TextButton({ removal = null }) { Text("取消") } })
     }
     val pdf = rememberLauncherForActivityResult(CreateDocument(ExportFormat.PDF.media), ::deliver)
     val zip = rememberLauncherForActivityResult(CreateDocument(ExportFormat.MARKDOWN.media), ::deliver)
@@ -166,7 +178,7 @@ internal fun ExportManager(model: LibraryModel) {
                 Text("本机导出记录", style = MaterialTheme.typography.titleMedium)
                 if (records.isEmpty()) Text("还没有导出记录")
             }
-            items(records, key = { it.id }) { record ->
+            items(visibleRecords, key = { it.id }) { record ->
                 val format = ExportFormat.parse(record.format)
                 HorizontalDivider()
                 Text("${record.title} · ${format.label}", style = MaterialTheme.typography.titleSmall)
@@ -175,7 +187,7 @@ internal fun ExportManager(model: LibraryModel) {
                     val state = states[record.id]
                     Text(if (record.id in states) describe(state, now) else "正在查询…")
                     if (state is ExportStatus.Completed && now < state.expiresAt) TextButton({
-                        runAction("正在下载并校验文件…") {
+                        runAction("正在下载并校验文件…", fileJob = record.id) {
                             exports.download(record)
                             saving = record.id
                             val picker = if (format == ExportFormat.PDF) pdf else zip
@@ -188,6 +200,16 @@ internal fun ExportManager(model: LibraryModel) {
                 } else {
                     Text("原请求已过 30 天确认期。重新导出会创建新任务。")
                     TextButton({ start(ExportChoice(record.docId, record.title, format, previous = record.id)) }, enabled = !busy) { Text("确认重新导出") }
+                }
+                TextButton({ removal = record }, enabled = !busy) {
+                    Text(if (record.version == null) "移除记录" else "放弃请求")
+                }
+            }
+            if (records.size > PAGE_SIZE) item {
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    TextButton({ page-- }, enabled = !busy && page > 0) { Text("上一页") }
+                    Text("${page + 1} / ${(records.size + PAGE_SIZE - 1) / PAGE_SIZE}")
+                    TextButton({ page++ }, enabled = !busy && (page + 1) * PAGE_SIZE < records.size) { Text("下一页") }
                 }
             }
         }

@@ -57,6 +57,9 @@ class ExportDownloadTest {
                             server.respond("/api/v1/docs/doc/exports", """{"jobId":"${job.id}"}""", 202, post = post)
                             server.respond(path, """{"jobId":"${job.id}","status":"queued","format":"${format.wire}"}""")
                             server.respond(path, status)
+                            server.respond("$path/file", """{$meta,"url":"$origin/bad"}""")
+                            server.respond("/bad", "x".repeat(bytes.length))
+                            server.respond(path, status)
                             server.respond("$path/file", """{$meta,"url":"$origin/first"}""")
                             server.respond("/first", bytes.take(4))
                             server.respond(path, status)
@@ -67,19 +70,37 @@ class ExportDownloadTest {
                             server.respond(path, status)
                             server.respond(path, status)
                             server.respond("$path/file", "", 410)
+                            for (part in listOf("dismiss", "cancelled")) {
+                                server.respond(path, status)
+                                server.respond("$path/file", """{$meta,"url":"$origin/$part"}""")
+                                server.respond("/$part", bytes)
+                            }
+                            server.respond(path, """{"jobId":"${job.id}","status":"cancelled","format":"${format.wire}"}""")
                         }
                         assertEquals(job.id, (api.submitExport("doc", post) as Submission.Accepted).jobId)
                         assertEquals(ExportStatus.Queued, api.exportStatus(job.id, job.format))
                         fun client(library: NoteLibrary) = CloudExports(library, { api }, Mutex(), Mutex()) {}
+                        val parts = File(context.filesDir, "accounts/$user/exports")
                         NoteLibrary(context, user).use { library ->
+                            library.replaceExport(null, job)
+                            try { client(library).download(job); fail() } catch (e: SyncError) { assertEquals("文件校验失败", e.message) }
+                            assertTrue(parts.list().orEmpty().isEmpty())
                             try { client(library).download(job); fail() } catch (_: IllegalStateException) { }
                         }
                         NoteLibrary(context, user).use { library ->
                             val exports = client(library)
-                            val product = exports.download(job)
-                            exports.deliver(job, product, Uri.fromFile(output))
+                            exports.download(job)
+                            exports.deliver(job.id, Uri.fromFile(output))
                             assertEquals(bytes, output.readText())
                             try { exports.download(job); fail() } catch (_: ExportUnavailable) { }
+                            exports.download(job)
+                            exports.deliver(job.id, null)
+                            assertTrue(parts.list().orEmpty().isEmpty())
+                            assertTrue(output.delete())
+                            exports.download(job)
+                            try { exports.deliver(job.id, Uri.fromFile(output)); fail() } catch (_: ExportUnavailable) { }
+                            assertFalse(output.exists())
+                            assertTrue(parts.list().orEmpty().isEmpty())
                         }
                         worker.await()
                     }

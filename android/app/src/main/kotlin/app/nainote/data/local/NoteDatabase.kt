@@ -60,6 +60,15 @@ internal class AssetRef(val replica: String, val hash: String, val course: Boole
 @Entity(tableName = "asset_uploads")
 internal class AssetUpload(@PrimaryKey val hash: String, val confirmed: Boolean = false, val uploadId: String? = null)
 
+internal fun cleanExportParts(root: File, job: String? = null) {
+    val now = System.currentTimeMillis()
+    for (file in File(root, "exports").listFiles().orEmpty()) {
+        if (!file.name.endsWith(".part")) continue
+        val expiry = file.name.substringAfter('_').substringBefore('_').toLongOrNull()
+        if (expiry == null || expiry <= now || file.name.substringBefore('_') == job) file.delete()
+    }
+}
+
 // Until acceptance id is the request ID. Acceptance replaces the whole row, including the key.
 @Entity(tableName = "exports")
 internal class ExportRecord(@PrimaryKey val id: String, val docId: String, val title: String,
@@ -191,6 +200,7 @@ internal abstract class NoteDatabase : RoomDatabase() {
                     .addMigrations(syncMigration, writerMigration, assetMigration, visibilityMigration, exportMigration)
                     .addCallback(object : RoomDatabase.Callback() {
                         override fun onOpen(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                            cleanExportParts(root)
                             val unused = db.query("""SELECT hash FROM asset_uploads WHERE hash NOT IN (SELECT hash FROM asset_refs)
                                 AND NOT EXISTS (SELECT 1 FROM writers JOIN note_stats ON replica=note_stats.docId WHERE assetsIndexed=0)""").use { rows ->
                                 buildList { while (rows.moveToNext()) add(rows.getString(0)) }

@@ -30,6 +30,7 @@ internal sealed interface ExportStatus {
     class Failed(val code: String) : ExportStatus
     data class Completed(val hash: String, val size: Long, val mediaType: String, val expiresAt: Long) : ExportStatus {
         val expired get() = System.currentTimeMillis() >= expiresAt
+        fun partName(id: String) = "${UUID.fromString(id)}_${expiresAt}_$hash"
     }
 }
 internal class ExportUnavailable : Exception("导出文件已过期或不可用")
@@ -88,7 +89,10 @@ internal suspend fun RemoteReplicas.remoteStatus(id: String, format: String): Ex
 }
 
 internal suspend fun RemoteReplicas.remoteDownloadExport(root: File, id: String, product: ExportStatus.Completed) =
-    downloadFile(root, product.hash, product) {
+    downloadFile(root, product.hash, product.partName(id), checkTarget = { size, media ->
+        if (product.expired) throw ExportUnavailable()
+        if (product.size != size || product.mediaType != media) throw SyncError("成品信息不一致")
+    }) {
         val response = request("exports/$id/file")
         if (response.status.value in listOf(404, 410)) throw ExportUnavailable()
         if (response.status.value != 200) throw SyncError("成品暂不可用，请刷新进度")

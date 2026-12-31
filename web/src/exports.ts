@@ -32,7 +32,7 @@ export interface Exports {
   list(): Promise<ExportRecord[]>
   // A single durable transaction, including when the new key is the job ID.
   replace(previous?: string, next?: ExportRecord): Promise<void>
-  head(id: string): Promise<{ version: Version; pending: boolean }>
+  head(id: string): Promise<{ version: Version; pending: boolean; title: string }>
   submit(id: string, body: Pick<Submission, 'requestId' | 'version' | 'format'>): Promise<unknown>
   query(id: string): Promise<unknown>
   download(job: Job, product: Product): Promise<string>
@@ -48,7 +48,6 @@ function sameVersion(a: Version, b: Version) {
 }
 
 async function submit(client: Client, saved: Submission): Promise<ExportChoice | undefined> {
-  if (expired(saved)) throw Error('已超出原请求的确认期限，请重新导出')
   const { exports } = client
   const { docId, title, sentAt, requestId, version, format } = saved
   const response = (await exports.submit(docId, {
@@ -72,7 +71,7 @@ async function submit(client: Client, saved: Submission): Promise<ExportChoice |
   }
   if (response.code === 'VERSION_CHANGED') {
     await exports.replace(requestId)
-    return { docId, title, format, version: await syncVersion(client, docId) }
+    return { docId, format, ...(await syncVersion(client, docId)) }
   }
   if (
     response.code === 'MISSING_ASSETS' &&
@@ -94,18 +93,21 @@ async function syncVersion(client: Client, docId: string) {
   if (!(await client.sync()).includes(docId))
     throw Error('笔记不可用或正在其他标签页编辑，请关闭其他编辑页后重试')
   const result = await client.syncNote(docId)
-  const { version, pending } = await client.exports.head(docId)
+  const { version, pending, title } = await client.exports.head(docId)
   if (result === 'deferred' || pending) throw Error('正文尚未同步，请等待保存和同步完成后重试')
-  return version
+  return { version, title }
 }
 
 export async function startExport(
   client: Client,
   note: (ExportChoice & { version: Version }) | Submission,
 ): Promise<ExportChoice | undefined> {
-  if ('requestId' in note) return submit(client, note)
-  const { docId, title, format, previous, version: before } = note
-  const version = await syncVersion(client, docId)
+  if ('requestId' in note) {
+    if (expired(note)) throw Error('已超出原请求的确认期限，请重新导出')
+    return submit(client, note)
+  }
+  const { docId, format, previous, version: before } = note
+  const { version, title } = await syncVersion(client, docId)
   if (!sameVersion(before, version)) return { docId, title, format, version, previous }
   const saved = {
     docId,

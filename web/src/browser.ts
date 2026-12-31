@@ -217,12 +217,23 @@ export async function connect(account: Account, events: Events): Promise<Client>
     db.close()
     signal.throwIfAborted()
   }
+  const exportParts = (jobId: string) => {
+    const prefix = `export:${jobId}:`
+    return IDBKeyRange.bound([prefix], [prefix + '\uffff'])
+  }
   // Only the first tab can collect superseded layouts. Other tabs may still
   // have an undo stack or an import that has not committed its references.
   const lifetime = `${name}:assets`
   await navigator.locks.request(lifetime, { ifAvailable: true }, async (lock) => {
     if (!lock) return
     const tx = db.transaction(['notes', 'asset_refs', 'asset_uploads', 'assets', 'asset_parts'], 'readwrite')
+    const parts = tx.objectStore('asset_parts')
+    let cursor = await parts.openKeyCursor(IDBKeyRange.bound(['export:'], ['export;']))
+    while (cursor) {
+      const expiry = Number(cursor.key[0].split(':')[2])
+      if (!(expiry > Date.now())) await parts.delete(cursor.key)
+      cursor = await cursor.continue()
+    }
     const refs = tx.objectStore('asset_refs')
     if ((await refs.count()) !== (await tx.objectStore('notes').count())) return
     const retained = new Set((await refs.getAll()).flatMap((row) => row.all))
@@ -759,9 +770,10 @@ export async function connect(account: Account, events: Events): Promise<Client>
   const exports: Exports = {
     list: () => db.getAll('exports'),
     async replace(previous, next) {
-      const tx = db.transaction('exports', 'readwrite', { durability: 'strict' })
+      const tx = db.transaction(['exports', 'asset_parts'], 'readwrite', { durability: 'strict' })
+      const records = tx.objectStore('exports')
       if (next && 'requestId' in next) {
-        const pending = (await tx.store.getAll()).some(
+        const pending = (await records.getAll()).some(
           (r) =>
             'requestId' in r &&
             r.requestId !== previous &&
@@ -771,16 +783,22 @@ export async function connect(account: Account, events: Events): Promise<Client>
         if (pending) throw Error('已有未确认的提交，请继续原请求')
       }
       if (previous) {
-        if (!(await tx.store.getKey(previous))) throw Error('导出记录已变化，请重新打开')
-        await tx.store.delete(previous)
+        if (!(await records.getKey(previous))) throw Error('导出记录已变化，请重新打开')
+        await records.delete(previous)
+        if (!next) await tx.objectStore('asset_parts').delete(exportParts(previous))
       }
-      if (next) await tx.store.add(next, 'jobId' in next ? next.jobId : next.requestId)
+      if (next) await records.add(next, 'jobId' in next ? next.jobId : next.requestId)
       await tx.done
     },
     async head(key) {
-      const row = await db.get('notes', key)
+      const tx = db.transaction(['notes', 'workspace'])
+      const row = await tx.objectStore('notes').get(key)
+      const directory = await tx.objectStore('workspace').get('local')
+      const entry = directory && items(directory.data).find((item) => item.id === key && !item.folder)
+      if (!entry || entry.trashed) throw Error('笔记已删除或不可用')
       if (!row || (key === id && unsaved)) throw Error('请先保存笔记')
       return {
+        title: entry.title,
         version: JSON.parse(note_version(JSON.stringify(row))),
         pending: row.pending || !row.initialized,
       }
@@ -801,39 +819,56 @@ export async function connect(account: Account, events: Events): Promise<Client>
       }
     },
     async query(jobId) {
+      let state
       try {
-        return await (await api.request(`exports/${jobId}`)).json()
+        state = await (await api.request(`exports/${jobId}`)).json()
       } catch (e) {
-        if ([404, 410].includes((e as { status: number }).status)) return { status: 'unavailable' }
-        throw e
+        if (![404, 410].includes((e as { status: number }).status)) throw e
+        state = { status: 'unavailable' }
       }
+      if (['unavailable', 'failed', 'cancelled'].includes(state.status) || state.expiresAt <= Date.now())
+        await db.delete('asset_parts', exportParts(jobId))
+      return state
     },
     async download(job, product) {
-      const key = `export:${product.hash}`
+      const key = `export:${job.jobId}`
       return await navigator.locks.request(`${name}:${key}`, { signal }, async () => {
         const file = await downloadFile(
           db,
           product.hash,
           () => api.request(`exports/${job.jobId}/file`),
           signal,
-          product,
+          {
+            partKey: `${key}:${product.expiresAt}:${product.hash}`,
+            check(size, mediaType) {
+              if (product.expiresAt <= Date.now()) throw 'EXPORT_UNAVAILABLE'
+              if (product.size !== size || product.mediaType !== mediaType) throw Error('成品信息不一致')
+            },
+          },
         )
         const latest = await progress(exports, job)
         if (
           latest.status !== 'completed' ||
           latest.hash !== product.hash ||
           latest.size !== product.size ||
-          latest.expiresAt <= Date.now()
+          latest.expiresAt !== product.expiresAt
         )
           throw 'EXPORT_UNAVAILABLE'
+        await db.delete('asset_parts', exportParts(job.jobId))
         signal.throwIfAborted()
+        if (latest.expiresAt <= Date.now()) throw 'EXPORT_UNAVAILABLE'
         const link = document.createElement('a')
         link.href = URL.createObjectURL(file)
         link.download = `${job.title}.${job.format === 'pdf' ? 'pdf' : 'zip'}`
         link.click()
         setTimeout(() => URL.revokeObjectURL(link.href), 60000)
-        await db.delete('asset_parts', partRange(key))
         return '已交给浏览器下载'
+      }).catch(async (e) => {
+        if (e === 'EXPORT_UNAVAILABLE' || [404, 410].includes(e?.status) || product.expiresAt <= Date.now()) {
+          await db.delete('asset_parts', exportParts(job.jobId))
+          throw 'EXPORT_UNAVAILABLE'
+        }
+        throw e
       })
     },
   }

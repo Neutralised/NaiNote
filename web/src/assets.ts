@@ -1,6 +1,5 @@
 import type { IDBPDatabase } from 'idb'
 import type { AssetMode, DirectoryItem } from './types'
-import type { Product } from './exports'
 import type { Local } from './browser'
 import type { replicas } from './replicas'
 import { FileDigest, asset_media, upload_plan, directory } from '../pkg/note_client'
@@ -81,7 +80,7 @@ async function upload(
       if (!(await required())) return true
       next = await plan(await request(`uploads/${id}/complete`, undefined, 'POST'))
     }
-    if (next.action === 'wait') return false // ASSET_READY or the next periodic poll
+    if (next.action === 'wait') return { uploadId: id as string }
   }
   if (next.action === 'invalid') throw new UploadError('附件格式无效，无法上传')
   const confirmed = next.action === 'ready'
@@ -98,9 +97,9 @@ export async function download(
   key: string,
   metadata: () => Promise<Response>,
   signal: AbortSignal,
-  product?: Product,
+  target?: { partKey: string; check: (size: number, mediaType: string) => void },
 ) {
-  const partKey = product ? `export:${key}` : key
+  const partKey = target?.partKey ?? key
   const range = partRange(partKey)
   for (let attempt = 0; attempt < 2; attempt++) {
     const { hash: expected, size, mediaType, url, expiresAt } = await (await metadata()).json()
@@ -110,17 +109,9 @@ export async function download(
       !(address.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(address.hostname))
     )
       throw Error('下载地址无效')
-    const limit = mediaType === 'application/pdf' ? 200 : 20
-    if (
-      expected !== key ||
-      !Number.isSafeInteger(size) ||
-      size <= 0 ||
-      (product
-        ? size !== product.size || mediaType !== product.mediaType
-        : size > limit * 1024 * 1024)
-    )
-      throw Error('下载信息与文件不符')
-    if (product && product.expiresAt <= Date.now()) throw Error('导出文件已过期')
+    if (expected !== key || !Number.isSafeInteger(size) || size <= 0) throw Error('下载信息与文件不符')
+    if (target) target.check(size, mediaType)
+    else if (size > (mediaType === 'application/pdf' ? 200 : 20) * 1024 * 1024) throw Error('原件信息无效')
     if (expiresAt <= Date.now()) continue
     const parts: Blob[] = []
     let offset = 0
@@ -192,7 +183,7 @@ export async function download(
     const file = new File(parts, key, { type: mediaType })
     if (
       (await fileHash(file, signal)) !== key ||
-      (!product &&
+      (!target &&
         asset_media(new Uint8Array(await file.slice(0, 12).arrayBuffer()), size) !== mediaType)
     ) {
       await clear()
@@ -234,6 +225,7 @@ export async function syncAssets(
   for (let index = 0; index < keys.length; index += 2048) {
     const hashes = keys.slice(index, index + 2048)
     const missing = manual ? undefined : await missingAssets(request, hashes)
+    const verifying = new Map<string, string>()
     for (const key of hashes) {
       try {
         const ok = await navigator.locks.request(
@@ -286,14 +278,34 @@ export async function syncAssets(
           },
         )
         if (ok === undefined) continue
-        if (manual) checked.set(key, ok)
-        else if (!ok) complete = false
+        if (manual) checked.set(key, ok === true)
+        else if (repair && typeof ok === 'object') verifying.set(key, ok.uploadId)
+        else if (ok !== true) complete = false
       } catch (e) {
         if (e instanceof UploadError) failure = e
         signal.throwIfAborted()
         if (manual) checked.set(key, false)
         else complete = false
       }
+    }
+    // Only wait for an explicit repair. Background transfers use ASSET_READY.
+    if (verifying.size) {
+      for (const delay of [500, 1000, 2000, 4000]) {
+        await new Promise((resolve) => setTimeout(resolve, delay))
+        signal.throwIfAborted()
+        const pending = await missingAssets(request, [...verifying.keys()])
+        const tx = db.transaction('asset_uploads', 'readwrite')
+        for (const [key, uploadId] of verifying) {
+          if (pending.has(key)) continue
+          // Another tab may have started a different upload while we waited.
+          if ((await tx.store.get(key))?.uploadId === uploadId)
+            await tx.store.put({ confirmed: true }, key)
+          verifying.delete(key)
+        }
+        await tx.done
+        if (!verifying.size) break
+      }
+      if (verifying.size) complete = false
     }
   }
   if (manual) {

@@ -690,11 +690,11 @@ const paperProps = computed(() => ({
 const chapters = useChapters(current, () => client, frozen, retry, writable, saveChapter)
 const accountMenuOpen = ref(false),
   copyOpen = ref(false),
-  assetMenuOpen = ref(false)
+  cloudToolsOpen = ref(false)
 const navigationLocked = computed(
   () =>
     copyOpen.value ||
-    assetMenuOpen.value ||
+    cloudToolsOpen.value ||
     accountMenuOpen.value ||
     chapters.state.switching ||
     (frozen.value && !autosaving.value),
@@ -1057,10 +1057,10 @@ onUnmounted(() => {
         </button>
         <ExportManager :client="client" :entries="entries" :active="current?.entry.id"
           :start="exportNote" :disabled="navigationLocked || chapters.locked"
-          :prepare="() => chapters.change()" @visible="assetMenuOpen = $event" />
+          :prepare="() => chapters.change()" @visible="cloudToolsOpen = $event" />
         <AssetManager :client="client" :entries="entries" :active="current?.entry.id"
           :manage="manageFiles" :disabled="navigationLocked || chapters.locked"
-          :prepare="() => chapters.change()" @visible="assetMenuOpen = $event" @released="sync" />
+          :prepare="() => chapters.change()" @visible="cloudToolsOpen = $event" @released="sync" />
         <CopyLocal
           :client="client"
           :email="account.profile.email"

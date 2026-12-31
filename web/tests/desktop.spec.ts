@@ -176,7 +176,7 @@ for (const format of ['pdf', 'markdown_zip']) {
             }
             if (command === 'notes') {
               if (args.op === 'list') return JSON.stringify([[note], [note]])
-              if (args.op === 'export_head') return JSON.stringify({ version, pending })
+              if (args.op === 'export_head') return JSON.stringify({ version, pending, title: note.title })
               if (args.op === 'export_list') return JSON.stringify(records())
               if (args.op === 'export_replace') {
                 const { previous, next } = JSON.parse(args.arg)

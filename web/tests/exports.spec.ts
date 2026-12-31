@@ -36,6 +36,7 @@ async function connect(page: Page, format: string, course = false) {
     submitted: [] as { version: object; format: string; requestId: string }[],
     original,
     uploads: 0,
+    uploaded: false,
     missing: false,
     status: 'queued',
     signatures: 0,
@@ -84,6 +85,7 @@ async function connect(page: Page, format: string, course = false) {
           url: `${new URL(request.url()).origin}/original`,
         },
       })
+    const uploadId = '01946770-c000-7000-8000-000000000015'
     if (path === 'uploads') {
       const asset = request.postDataJSON()
       expect(asset).toEqual({
@@ -92,8 +94,31 @@ async function connect(page: Page, format: string, course = false) {
         size: pdf.length,
       })
       state.uploads++
-      state.missing = false
-      return route.fulfill({ json: { status: 'ready', asset } })
+      return route.fulfill({
+        json: {
+          uploadId,
+          status: 'uploading',
+          partSize: 8388608,
+          partCount: 1,
+          completedParts: [],
+        },
+      })
+    }
+    if (path === `uploads/${uploadId}/parts/1`) {
+      expect(request.method()).toBe('PUT')
+      expect(request.postDataBuffer()).toEqual(pdf)
+      expect(request.headers()['content-digest']).toBe(
+        `sha-256=:${createHash('sha256').update(pdf).digest('base64')}:`,
+      )
+      state.uploaded = true
+      return route.fulfill({ status: 204 })
+    }
+    if (path === `uploads/${uploadId}/complete`) {
+      expect(state.uploaded).toBe(true)
+      setTimeout(() => {
+        state.missing = false
+      }, 300)
+      return route.fulfill({ status: 202, json: { uploadId, status: 'completing' } })
     }
     if (path === 'workspace/pull') return route.fulfill({ status: 204 })
     if (path === `docs/${docId}/push`) note.merge_remote(request.postDataBuffer()!, Date.now())
@@ -233,6 +258,8 @@ test('Markdown ZIP explains conflicts and missing originals and rejects damaged 
   await button(page, '补传并重试').click()
   await expect(button(page, '继续原请求')).toBeEnabled()
   expect(state.uploads).toBe(1)
+  expect(state.uploaded).toBe(true)
+  expect(state.missing).toBe(false)
   await expect(button(page, '补传并重试')).toHaveCount(0)
   state.reject = ''
   await button(page, '继续原请求').click()
@@ -245,7 +272,7 @@ test('Markdown ZIP explains conflicts and missing originals and rejects damaged 
   const downloads: string[] = []
   page.on('download', (d) => downloads.push(d.suggestedFilename()))
   await button(page, '下载文件').click()
-  await expect(page.getByText(/下载未完成/)).toBeVisible()
+  await expect(page.getByText(/下载校验失败/)).toBeVisible()
   expect(downloads).toEqual([])
   state.corrupt = false
   const done = page.waitForEvent('download')
@@ -353,4 +380,104 @@ test('switching accounts hides pending requests and jobs and never requests the 
   await expect(button(page, '继续原请求')).toHaveCount(0)
   await expect(button(page, '下载文件')).toHaveCount(0)
   expect(requests).toEqual([])
+})
+
+test('abandoning an ambiguous submission is explicit and unblocks a new request', async ({
+  page,
+}) => {
+  const state = await connect(page, 'pdf')
+  state.reject = 'drop'
+  await open(page)
+  await button(page, '导出 PDF').click()
+  await expect(button(page, '放弃请求')).toBeEnabled()
+  page.once('dialog', (dialog) => dialog.dismiss())
+  await button(page, '放弃请求').click()
+  await expect(button(page, '导出 PDF')).toBeDisabled()
+  page.once('dialog', (dialog) => dialog.accept())
+  await button(page, '放弃请求').click()
+  await expect(button(page, '导出 PDF')).toBeEnabled()
+  expect(state.submitted).toHaveLength(1)
+  state.reject = ''
+  await button(page, '导出 PDF').click()
+  await expect(page.getByText('排队中', { exact: true })).toBeVisible()
+  expect(state.submitted[1].requestId).not.toBe(state.submitted[0].requestId)
+  page.once('dialog', (dialog) => dialog.accept())
+  await button(page, '移除记录').click()
+  await expect(page.getByText('还没有导出记录')).toBeVisible()
+  await page.reload()
+  await open(page)
+  await expect(page.getByText('还没有导出记录')).toBeVisible()
+})
+
+test('a purge while confirming a changed version clears the old prompt', async ({ page }) => {
+  const state = await connect(page, 'pdf')
+  state.reject = 'VERSION_CHANGED'
+  await open(page)
+  await button(page, '导出 PDF').click()
+  await expect(button(page, '确认导出最新版本')).toBeEnabled()
+  state.reject = 'DOC_PURGED'
+  await button(page, '确认导出最新版本').click()
+  await expect(page.getByText('笔记已彻底删除或不可用')).toBeVisible()
+  await expect(button(page, '确认导出最新版本')).toHaveCount(0)
+  await expect(button(page, '导出 PDF')).toBeEnabled()
+})
+
+test('a trashed note blocks a replacement request but the expired record can still be abandoned', async ({
+  page,
+}) => {
+  const state = await connect(page, 'pdf')
+  state.reject = 'drop'
+  await open(page)
+  await button(page, '导出 PDF').click()
+  await expect(button(page, '继续原请求')).toBeEnabled()
+  await button(page, '关闭').click()
+  await page.getByTitle('移入回收站', { exact: true }).click()
+  await expect(page.locator('nav .entry')).toHaveCount(0)
+  state.timeOffset = 31 * 86400000
+  await page.clock.setFixedTime(Date.now() + state.timeOffset)
+  await page.reload()
+  await open(page)
+  await button(page, '确认重新导出').click()
+  await expect(page.getByText('笔记已删除或不可用')).toBeVisible()
+  page.once('dialog', (dialog) => dialog.accept())
+  await button(page, '放弃请求').click()
+  await expect(page.getByText('还没有导出记录')).toBeVisible()
+  expect(state.submitted).toHaveLength(1)
+})
+
+test('only visible history is queried when reopening or changing pages', async ({ page }) => {
+  await connect(page, 'pdf')
+  const jobs: string[] = []
+  const queries: string[] = []
+  await page.route('**/api/v1/docs/*/exports', (route) => {
+    const id = jobId.slice(0, -2) + String(jobs.length).padStart(2, '0')
+    jobs.push(id)
+    return route.fulfill({ status: 202, json: { jobId: id } })
+  })
+  await page.route('**/api/v1/exports/*', (route) => {
+    const id = route.request().url().split('/').pop()!
+    queries.push(id)
+    return route.fulfill({
+      json: { jobId: id, format: 'pdf', status: 'failed', errorCode: 'ATTEMPTS_EXHAUSTED' },
+    })
+  })
+  await open(page)
+  for (let i = 0; i < 11; i++) {
+    await button(page, '导出 PDF').click()
+    await expect(button(page, '导出 PDF')).toBeEnabled()
+  }
+  const next = page
+    .getByRole('dialog', { name: '云端导出' })
+    .getByRole('button', { name: '下一页' })
+  await expect(next).toBeEnabled()
+  await page.reload()
+  queries.length = 0
+  await open(page)
+  const failure = page.getByText('导出失败 · 已达到重试次数上限')
+  await expect(failure).toHaveCount(10)
+  expect(queries.sort()).toEqual(jobs.slice(1))
+  queries.length = 0
+  await next.click()
+  await expect(failure).toHaveCount(1)
+  expect(queries).toEqual([jobs[0]])
 })

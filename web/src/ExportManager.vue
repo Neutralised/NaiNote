@@ -33,12 +33,18 @@ const busy = ref(false)
 const message = ref('')
 const problem = shallowRef<ExportChoice>()
 const records = shallowRef<ExportRecord[]>([])
+const pageSize = 10
+const page = ref(0)
+const visibleRecords = computed(() =>
+  records.value.slice(page.value * pageSize, (page.value + 1) * pageSize),
+)
 const states = ref<Record<string, Progress | null>>({})
 const now = ref(Date.now())
 let timer: number | undefined
 let generation = 0
 const reasons: Record<string, string> = {
   EXPORT_TIMEOUT: '处理超时',
+  ATTEMPTS_EXHAUSTED: '已达到重试次数上限',
   INVALID_ORIGINAL: '原件无效',
   RENDER_FAILED: '排版失败',
   OUTPUT_ERROR: '写入文件失败',
@@ -83,19 +89,9 @@ async function refresh() {
   try {
     const list = await props.client.exports.list()
     if (epoch !== generation) return
-    if (
-      problem.value &&
-      list.some(
-        (r) =>
-          'requestId' in r &&
-          r.requestId !== problem.value?.previous &&
-          r.docId === problem.value?.docId &&
-          r.format === problem.value.format,
-      )
-    )
-      problem.value = undefined
     records.value = list.sort((a, b) => b.sentAt - a.sentAt)
-    const jobs = list.filter((r): r is Job => 'jobId' in r)
+    page.value = Math.min(page.value, Math.max(0, Math.ceil(list.length / pageSize) - 1))
+    const jobs = visibleRecords.value.filter((r): r is Job => 'jobId' in r)
     const pending = new Set<string>()
     function tick(initial = false) {
       now.value = Date.now()
@@ -114,11 +110,16 @@ async function refresh() {
     message.value = '无法读取本机导出记录，请重新打开'
   }
 }
+function changePage(delta: number) {
+  page.value += delta
+  void refresh()
+}
 async function show() {
   if (!(await props.prepare())) return
   id.value = notes.value.find((n) => n.id === props.active)?.id ?? notes.value[0]?.id ?? ''
   problem.value = undefined
   message.value = ''
+  page.value = 0
   records.value = []
   states.value = {}
   emit('visible', true)
@@ -137,6 +138,7 @@ onUnmounted(close)
 async function run(label: string, action: () => Promise<ExportChoice | undefined>) {
   if (busy.value) return
   busy.value = true
+  problem.value = undefined
   message.value = label
   try {
     problem.value = await action()
@@ -148,7 +150,19 @@ async function run(label: string, action: () => Promise<ExportChoice | undefined
     busy.value = false
   }
 }
+function remove(record: ExportRecord) {
+  const warning =
+    'requestId' in record
+      ? '放弃后将无法用原请求找回任务。云端可能已开始处理，重新导出可能创建重复任务。'
+      : '移除后将无法从本机查看或下载这个任务。已保存的文件不受影响。'
+  if (!window.confirm(`${record.title} · ${formats[record.format]}\n${warning}`)) return
+  return run('正在移除本机记录…', async () => {
+    await props.client.exports.replace('requestId' in record ? record.requestId : record.jobId)
+    return undefined
+  })
+}
 function start(note: ExportChoice) {
+  page.value = 0
   return run(note.missing ? '正在补传本机原件…' : '正在同步正文…', () => props.start(note))
 }
 function create(format: Format) {
@@ -163,10 +177,14 @@ async function download(job: Job) {
     if (state.status !== 'completed' || state.expiresAt <= Date.now()) throw 'EXPORT_UNAVAILABLE'
     message.value = await props.client.exports.download(job, state)
   } catch (e) {
-    if ([404, 410].includes((e as { status?: number }).status ?? 0) || e === 'EXPORT_UNAVAILABLE') {
+    if (e === 'EXPORT_UNAVAILABLE') {
       states.value[job.jobId] = { status: 'unavailable' }
       message.value = '导出文件已过期或不可用'
-    } else message.value = '下载未完成，请稍后重试。已保存的分片可用于续传。'
+    } else if (e instanceof DOMException && e.name === 'QuotaExceededError') {
+      message.value = '本机存储空间不足，请清理后重试'
+    } else if (e instanceof TypeError || e instanceof DOMException) {
+      message.value = '下载中断，请检查网络和存储空间后重试'
+    } else message.value = e instanceof Error ? e.message : String(e)
   } finally {
     busy.value = false
   }
@@ -226,7 +244,10 @@ async function download(job: Job) {
       <strong>本机导出记录</strong><button :disabled="busy" @click="refresh">刷新进度</button>
     </div>
     <p v-if="!records.length">还没有导出记录</p>
-    <article v-for="record in records" :key="'jobId' in record ? record.jobId : record.requestId">
+    <article
+      v-for="record in visibleRecords"
+      :key="'jobId' in record ? record.jobId : record.requestId"
+    >
       <strong>{{ record.title }} · {{ formats[record.format] }}</strong>
       <small>{{ new Date(record.sentAt).toLocaleString() }}</small>
       <template v-if="'jobId' in record">
@@ -261,7 +282,17 @@ async function download(job: Job) {
           继续原请求
         </button>
       </template>
+      <button :disabled="busy" @click="remove(record)">
+        {{ 'requestId' in record ? '放弃请求' : '移除记录' }}
+      </button>
     </article>
+    <div v-if="records.length > pageSize" class="actions">
+      <button :disabled="busy || page === 0" @click="changePage(-1)">上一页</button>
+      <span>第 {{ page + 1 }} / {{ Math.ceil(records.length / pageSize) }} 页</span>
+      <button :disabled="busy || (page + 1) * pageSize >= records.length" @click="changePage(1)">
+        下一页
+      </button>
+    </div>
     <footer>
       <button :disabled="busy" @click="dialog?.close()">关闭</button>
     </footer>

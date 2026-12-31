@@ -3,6 +3,7 @@ package app.nainote.data.account
 import app.nainote.core.assetMedia
 import app.nainote.core.uploadPlan
 import app.nainote.data.pdf.matchesPdfHash
+import app.nainote.data.pdf.matchesDigest
 import io.ktor.client.plugins.timeout
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
@@ -140,13 +141,19 @@ internal suspend fun RemoteReplicas.remoteUpload(
 }
 
 // The storage request has no account credentials. Keep a prefix across network failures.
-internal suspend fun RemoteReplicas.downloadFile(root: File, hash: String, metadata: suspend () -> String): Pair<File, Boolean> {
+internal suspend fun RemoteReplicas.downloadFile(root: File, hash: String, product: ExportStatus.Completed? = null, metadata: suspend () -> String): Pair<File, Boolean> {
     repeat(2) {
         val info = JSONObject(metadata())
         val size = info.getLong("size")
         val media = info.getString("mediaType")
         val pdf = media == "application/pdf"
-        check(info.getString("hash") == hash && size in 1L..(if (pdf) 200L else 20L) * 1024 * 1024)
+        check(info.getString("hash") == hash)
+        if (product == null) check(size in 1L..(if (pdf) 200L else 20L) * 1024 * 1024)
+        else {
+            if (product.expired) throw ExportUnavailable()
+            check(product.size == size && product.mediaType == media)
+        }
+        if (info.optLong("expiresAt", Long.MAX_VALUE) <= System.currentTimeMillis()) return@repeat
         val address = Url(info.getString("url"))
         check(address.protocol == URLProtocol.HTTPS || address.protocol == URLProtocol.HTTP &&
             address.host in listOf("127.0.0.1", "localhost", "10.0.2.2"))
@@ -162,7 +169,7 @@ internal suspend fun RemoteReplicas.downloadFile(root: File, hash: String, metad
                     401, 403 -> return@execute false
                     200 -> offset = 0
                     206 -> check(response.headers[HttpHeaders.ContentRange] == "bytes $offset-${size-1}/$size")
-                    else -> throw SyncError("附件下载失败")
+                    else -> throw SyncError("文件下载失败")
                 }
                 val channel = response.bodyAsChannel()
                 val buffer = ByteArray(65536)
@@ -181,9 +188,9 @@ internal suspend fun RemoteReplicas.downloadFile(root: File, hash: String, metad
             if (!received) return@repeat
         }
         check(offset == size)
-        if (!temp.matchesPdfHash(hash) || temp.media() != media) {
+        if (!temp.matchesDigest(hash, size) || (product == null && temp.media() != media)) {
             temp.delete()
-            throw SyncError("附件校验失败")
+            throw SyncError("文件校验失败")
         }
         return temp to pdf
     }

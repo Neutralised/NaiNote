@@ -11,6 +11,8 @@ import app.nainote.core.WorkspaceSession
 import app.nainote.core.validNoteTitle
 import app.nainote.core.versionAtMost
 import app.nainote.data.account.AuthorizationRequired
+import app.nainote.data.account.ExportStatus
+import app.nainote.data.account.ExportUnavailable
 import app.nainote.data.account.InvalidUpload
 import app.nainote.data.account.UploadResult
 import app.nainote.data.account.QuotaExceeded
@@ -20,6 +22,7 @@ import app.nainote.data.pdf.MAX_PDF_BYTES
 import app.nainote.data.pdf.PDF_CHANGED
 import app.nainote.data.pdf.fingerprint
 import app.nainote.data.pdf.matchesPdfHash
+import app.nainote.data.pdf.matchesDigest
 import app.nainote.data.pdf.toPaper
 import app.nainote.data.pdf.withPdf
 import java.io.File
@@ -91,6 +94,54 @@ class NoteLibrary private constructor(
         return journal
     }
 
+    internal suspend fun exports() = access { it.journal().exports() }
+    internal suspend fun courseHash(id: String) = access { it.journal().asset(id)?.hash }
+
+    internal suspend fun replaceExport(previous: String?, next: ExportRecord?) = access { db ->
+        db.runInTransaction {
+            if (previous != null && db.journal().removeExport(previous) != 1) throw SyncError("导出记录已变化，请重新打开")
+            if (next?.version != null && db.journal().exports().any {
+                    it.version != null && it.docId == next.docId && it.format == next.format
+                }) throw SyncError("已有未确认的提交，请继续原请求")
+            if (next != null) db.journal().insertExport(next)
+        }
+    }
+
+    internal suspend fun exportVersion(id: String, synced: Boolean) = access { db ->
+        if (db.entry(id)?.trashed != false) throw SyncError("笔记已删除或不可用")
+        if (synchronized(writers) { (database to id) in writers }) throw SyncError("请先保存并关闭正在编辑的笔记")
+        val journal = ensureIndex(db, id)
+        val head = checkNotNull(journal.head(id))
+        if (synced && (head.pendingSync || !journal.initialized(id))) throw SyncError("正文尚未同步，请稍后重试")
+        checkNotNull(head.version)
+    }
+
+    internal suspend fun downloadExport(api: ReplicaApi, job: ExportRecord, product: ExportStatus.Completed) = access {
+        val directory = File(files, "exports")
+        check(directory.isDirectory || directory.mkdirs())
+        api.downloadExport(directory, job.id, product)
+    }
+
+    internal suspend fun saveExport(api: ReplicaApi, job: ExportRecord, product: ExportStatus.Completed, uri: Uri) = access {
+        val file = File(files, "exports/${product.hash}.${product.size}.part")
+        if (!file.matchesDigest(product.hash, product.size)) throw SyncError("文件校验失败，请重新下载")
+        if (api.exportStatus(job.id, job.format) != product || product.expired) throw ExportUnavailable()
+        currentCoroutineContext().ensureActive()
+        checkNotNull(resolver.openOutputStream(uri, "wt")).use { output ->
+            file.inputStream().use { input ->
+                val buffer = ByteArray(65536)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    output.write(buffer, 0, count)
+                }
+            }
+        }
+        file.delete()
+        Unit
+    }
+
     internal suspend fun requiredBy(hash: String, active: String?) = access { it.journal().requiredBy(hash, active) }
 
     internal suspend fun clearAssets(api: ReplicaApi, id: String): Int = access { db ->
@@ -120,7 +171,7 @@ class NoteLibrary private constructor(
 
     private val quotaBlocked = mutableSetOf<String>()
     internal suspend fun syncAssets(api: ReplicaApi, id: String, mode: AssetMode,
-                                    restored: (String, File) -> Unit): Boolean = access { db ->
+                                    repair: Set<String>? = null, restored: (String, File) -> Unit): Boolean = access { db ->
         val journal = ensureIndex(db, id)
         var complete = true
         var failure: Exception? = null
@@ -129,7 +180,7 @@ class NoteLibrary private constructor(
         var capacity: Long? = null
         val course = journal.asset(id)
         val checked = mutableMapOf<String, Boolean>()
-        for (keys in journal.required(id).chunked(2048)) {
+        for (keys in journal.required(id).filter { repair == null || it in repair }.chunked(2048)) {
             val missing = if (manual) emptySet() else api.missing(keys)
             for (key in keys) {
                 currentCoroutineContext().ensureActive()

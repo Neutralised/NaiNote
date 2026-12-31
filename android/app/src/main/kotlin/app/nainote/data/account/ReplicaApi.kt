@@ -12,7 +12,7 @@ import java.security.MessageDigest
 import java.util.Base64
 import org.json.JSONObject
 
-internal interface ReplicaApi {
+internal interface ReplicaApi : ExportApi {
     suspend fun quota(): Quota
     suspend fun unused(): List<Unused>
     suspend fun releaseAssets(body: String): Boolean
@@ -35,6 +35,9 @@ internal class RemoteReplicas(
     internal val http: HttpClient, private val origin: String, private var grant: Grant,
     private val rejected: suspend (Grant, Boolean) -> Grant?,
 ) : ReplicaApi {
+    override suspend fun submitExport(docId: String, body: String) = remoteSubmit(docId, body)
+    override suspend fun exportStatus(id: String, format: String) = remoteStatus(id, format)
+    override suspend fun downloadExport(root: File, id: String, product: ExportStatus.Completed) = remoteDownloadExport(root, id, product)
     override suspend fun quota() = remoteQuota()
     override suspend fun unused() = remoteUnused()
     override suspend fun releaseAssets(body: String) = remoteReleaseAssets(body)

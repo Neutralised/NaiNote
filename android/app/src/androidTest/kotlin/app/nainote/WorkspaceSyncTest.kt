@@ -11,6 +11,12 @@ import app.nainote.core.versionAtMost
 import app.nainote.core.versionsEqual
 import app.nainote.core.decodeVersionJson
 import app.nainote.data.account.AccountApi
+import app.nainote.data.account.ExportStatus
+import app.nainote.data.account.ExportFormat
+import app.nainote.data.account.Submission
+import app.nainote.data.local.ExportRecord
+import kotlinx.coroutines.sync.Mutex
+import org.json.JSONObject
 import app.nainote.data.account.releaseBody
 import app.nainote.data.account.Unused
 import app.nainote.data.account.UploadResult
@@ -43,6 +49,9 @@ class WorkspaceSyncTest {
     private val b = "b-${UUID.randomUUID()}.db"
 
     private class Server : ReplicaApi, AutoCloseable {
+        override suspend fun submitExport(docId: String, body: String) = error("Unexpected export request")
+        override suspend fun exportStatus(id: String, format: String) = error("Unexpected export request")
+        override suspend fun downloadExport(root: File, id: String, product: ExportStatus.Completed) = error("Unexpected export request")
         override suspend fun quota() = error("Unexpected attachment request")
         override suspend fun unused() = error("Unexpected attachment request")
         override suspend fun releaseAssets(body: String) = error("Unexpected attachment request")
@@ -377,6 +386,74 @@ class WorkspaceSyncTest {
                 result
             }
         } finally { opened.release() }
+    }
+
+    @Test fun exportRecoveryRetainsTheFirstVersionUntilAcceptanceThenOnlyQueriesTheJob() = runBlocking {
+        try {
+            Server().use { server ->
+                val sends = mutableListOf<JSONObject>()
+                val job = UUID.randomUUID().toString()
+                val device = object : ReplicaApi by server {
+                    override suspend fun submitExport(docId: String, body: String): Submission {
+                        val request = JSONObject(body)
+                        sends.add(request)
+                        if (sends.size == 1) {
+                            assertTrue(versionsEqual(server.noteVersion(docId), decodeVersionJson(request.getJSONObject("version").toString())))
+                            throw IOException("lost response")
+                        }
+                        return when (sends.size) {
+                            2 -> Submission.Accepted(job)
+                            3 -> Submission.Changed
+                            4 -> Submission.Missing(listOf("a".repeat(64)))
+                            else -> Submission.Accepted(UUID.randomUUID().toString())
+                        }
+                    }
+                    override suspend fun exportStatus(id: String, format: String): ExportStatus {
+                        assertEquals(job, id)
+                        assertEquals("pdf", format)
+                        return ExportStatus.Running
+                    }
+                }
+                fun exports(library: NoteLibrary) = CloudExports(library, { device }, Mutex(), Mutex()) {}
+                val id = NoteLibrary(context, a).use { library ->
+                    val id = library.create("课堂").docId
+                    library.editBody(id) { it.addBlankPage() }
+                    try { exports(library).start(ExportChoice(id, "课堂", ExportFormat.PDF)); fail() }
+                    catch (_: IOException) { }
+                    library.editBody(id) { it.addBlankPage() }
+                    id
+                }
+                NoteLibrary(context, b).use { assertTrue(exports(it).list().isEmpty()) }
+                NoteLibrary(context, a).use { library ->
+                    val tasks = exports(library)
+                    val saved = tasks.list().single()
+                    assertEquals(1, sends.size)
+                    assertFalse(saved.replayable(saved.sentAt + 30L * 86400000))
+                    assertTrue(saved.replayable(saved.sentAt + 30L * 86400000 - 1))
+                    assertNull(tasks.submit(saved))
+                    assertEquals(sends[0].toString(), sends[1].toString())
+                }
+                NoteLibrary(context, a).use { library ->
+                    val tasks = exports(library)
+                    val row = tasks.list().single()
+                    assertNull(row.version)
+                    assertEquals(ExportStatus.Running, tasks.status(row))
+                    assertEquals(2, sends.size)
+                    val choice = ExportChoice(id, "课堂", ExportFormat.MARKDOWN)
+                    val old = ExportRecord("old", id, "课堂", "markdown_zip", 1, library.exportVersion(id, false))
+                    library.replaceExport(null, old)
+                    try { tasks.submit(old); fail() } catch (_: SyncError) { }
+                    assertEquals(2, sends.size)
+                    val conflict = checkNotNull(tasks.start(choice.copy(previous = old.id)))
+                    assertEquals("markdown_zip", sends.last().getString("format"))
+                    assertNotEquals(old.id, sends.last().getString("requestId"))
+                    val missing = checkNotNull(tasks.start(conflict))
+                    assertEquals(listOf("a".repeat(64)), missing.missing)
+                    assertNull(tasks.start(missing))
+                    assertEquals(2, tasks.list().size)
+                }
+            }
+        } finally { context.deleteDatabase(a); context.deleteDatabase(b) }
     }
 
     @Test fun redoRestoresBothThePageAndItsInkAfterReceivingRemoteChanges() = runBlocking {

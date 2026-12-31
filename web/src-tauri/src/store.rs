@@ -91,6 +91,10 @@ impl Store {
             CREATE TABLE IF NOT EXISTS initialized(id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS assets(hash TEXT PRIMARY KEY,size INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS asset_refs(id TEXT NOT NULL,hash TEXT NOT NULL,required INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(id,hash));
+            CREATE TABLE IF NOT EXISTS exports(id TEXT PRIMARY KEY, record TEXT NOT NULL);
+            CREATE UNIQUE INDEX IF NOT EXISTS pending_export ON exports(
+                json_extract(record,'$.docId'),json_extract(record,'$.format')
+            ) WHERE json_extract(record,'$.requestId') IS NOT NULL;
             CREATE TABLE IF NOT EXISTS asset_uploads(hash TEXT PRIMARY KEY,confirmed INTEGER NOT NULL DEFAULT 0,upload_id TEXT);")?;
         if version < 2 {
             tx.pragma_update(None, "user_version", 2)?;
@@ -559,11 +563,18 @@ impl Store {
         } else {
             self.load(id)?.0.updates(remote)?
         };
-        let pending = self.db.query_row(
+        Ok((delta, have, self.pending_sync(id)?))
+    }
+    fn pending_sync(&self, id: &str) -> Result<bool> {
+        Ok(self.db.query_row(
             "SELECT pending OR NOT EXISTS(SELECT 1 FROM initialized WHERE id=?1) FROM notes WHERE id=?1",
             [id], |r| r.get(0),
-        )?;
-        Ok((delta, have, pending))
+        )?)
+    }
+    pub fn export_path(&self, hash: &note_client::AssetHash) -> Result<PathBuf> {
+        let dir = self.root.join("exports");
+        fs::create_dir_all(&dir)?;
+        Ok(dir.join(hash.to_hex()))
     }
     pub fn acknowledge(&mut self, id: &str, version: &str) -> Result<()> {
         let unchanged = self.entry(id)?.wire_version()? == version;
@@ -723,6 +734,42 @@ impl Store {
             self.ensure_saved()?;
         }
         match op {
+            "export_head" => {
+                return Ok(format!(
+                    r#"{{"version":{},"pending":{}}}"#,
+                    self.entry(arg)?.wire_version()?,
+                    self.pending_sync(arg)?
+                ));
+            }
+            "export_list" => {
+                let mut query = self.db.prepare("SELECT record FROM exports")?;
+                let rows = query
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                return Ok(format!("[{}]", rows.join(",")));
+            }
+            "export_replace" => {
+                let change: serde_json::Value = serde_json::from_str(arg)?;
+                let tx = self.db.transaction()?;
+                if let Some(previous) = change["previous"].as_str() {
+                    if tx.execute("DELETE FROM exports WHERE id=?1", [previous])? != 1 {
+                        return Err("导出记录已变化，请重新打开".into());
+                    }
+                }
+                if let Some(record) = change.get("next") {
+                    let key = record
+                        .get("jobId")
+                        .unwrap_or(&record["requestId"])
+                        .as_str()
+                        .ok_or("无效的导出记录")?;
+                    tx.execute(
+                        "INSERT INTO exports VALUES(?1,?2)",
+                        params![key, record.to_string()],
+                    )?;
+                }
+                tx.commit()?;
+                return Ok("null".into());
+            }
             "pending_assets" => return Ok(serde_json::to_string(&self.pending_assets(arg)?)?),
             "list" => {
                 let mut stmt = self.db.prepare("SELECT entry FROM notes")?;
@@ -870,6 +917,57 @@ mod tests {
             let mut store = Store::open(root.path().into()).unwrap();
             assert!(store.execute("list", "", 2.).unwrap().contains("迁移"));
         }
+    }
+
+    #[test]
+    fn pending_export_survives_restart_and_is_atomically_replaced_by_job() {
+        let root = tempfile::tempdir().unwrap();
+        let open = || Store::open(root.path().into()).unwrap();
+        let list = |store: &mut Store| -> Value {
+            serde_json::from_str(&store.execute("export_list", "", 0.).unwrap()).unwrap()
+        };
+        let mut store = open();
+        let view: Value = serde_json::from_str(
+            &store
+                .execute("create", r#"{"title":"课堂","pages":[]}"#, 1.)
+                .unwrap(),
+        )
+        .unwrap();
+        let id = view["entry"]["id"].as_str().unwrap();
+        let head: Value =
+            serde_json::from_str(&store.execute("export_head", id, 1.).unwrap()).unwrap();
+        assert_eq!(head["pending"], true);
+        let request = json!({"requestId":"r","docId":id,"version":head["version"],"format":"pdf","sentAt":42});
+        store
+            .execute("export_replace", &json!({"next":request}).to_string(), 1.)
+            .unwrap();
+        drop(store);
+        let mut store = open();
+        assert_eq!(list(&mut store), json!([request]));
+        let mut duplicate = request.clone();
+        duplicate["requestId"] = json!("r2");
+        assert!(
+            store
+                .execute("export_replace", &json!({"next":duplicate}).to_string(), 2.)
+                .is_err()
+        );
+        let invalid = json!({"previous":"r","next":{}});
+        assert!(
+            store
+                .execute("export_replace", &invalid.to_string(), 2.)
+                .is_err()
+        );
+        assert_eq!(list(&mut store), json!([request]));
+        let job = json!({"jobId":"j","docId":id,"format":"pdf","sentAt":42});
+        store
+            .execute(
+                "export_replace",
+                &json!({"previous":"r","next":job}).to_string(),
+                2.,
+            )
+            .unwrap();
+        drop(store);
+        assert_eq!(list(&mut open()), json!([job]));
     }
 
     #[test]

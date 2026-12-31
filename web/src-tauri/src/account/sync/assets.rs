@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -173,20 +173,61 @@ impl Remote<'_> {
         Ok(confirmed)
     }
     async fn download_asset(&self, path: &Path, key: &str) -> Result<(), String> {
+        let (temp, size, media) = self
+            .download_file(path, key, &format!("assets/{key}"), None)
+            .await?;
+        let media = MediaType::parse(&media).map_err(|_| NETWORK)?;
+        if verify(&temp, key).await != Ok((size, media)) {
+            let _ = fs::remove_file(temp);
+            return Err(NETWORK.into());
+        }
+        self.host.with_store(self.instance, |store| {
+            store.register_download(key, size, media == MediaType::Pdf)?;
+            fs::rename(temp, path)?;
+            Ok(())
+        })
+    }
+    pub(super) async fn download_file(
+        &self,
+        path: &Path,
+        key: &str,
+        endpoint: &str,
+        product: Option<&exports::Product>,
+    ) -> Result<(PathBuf, u64, String), String> {
         for _ in 0..2 {
-            let metadata: Value = self
-                .response(self.get(&format!("assets/{key}")))
-                .await?
+            let response = self.send(self.get(endpoint), NETWORK).await?;
+            if product.is_some()
+                && matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::GONE)
+            {
+                return Err(exports::UNAVAILABLE.into());
+            }
+            let metadata: Value = response
+                .error_for_status()
+                .map_err(|_| NETWORK)?
                 .json()
                 .await
                 .map_err(|_| NETWORK)?;
             let size = metadata["size"].as_u64().ok_or(NETWORK)?;
-            let media = MediaType::parse(metadata["mediaType"].as_str().ok_or(NETWORK)?)
-                .map_err(|_| NETWORK)?;
+            let media = metadata["mediaType"].as_str().ok_or(NETWORK)?;
+            if let Some(expected) = product {
+                expected.check(&metadata)?;
+                let now = std::time::UNIX_EPOCH
+                    .elapsed()
+                    .map_err(|_| NETWORK)?
+                    .as_millis();
+                if u128::from(metadata["expiresAt"].as_u64().ok_or(NETWORK)?) <= now {
+                    continue;
+                }
+            } else if !(1..=MediaType::parse(media)
+                .map_err(|_| NETWORK)?
+                .max_size_bytes())
+                .contains(&size)
+            {
+                return Err(NETWORK.into());
+            }
             let url = reqwest::Url::parse(metadata["url"].as_str().ok_or(NETWORK)?)
                 .map_err(|_| NETWORK)?;
             if metadata["hash"] != key
-                || !(1..=media.max_size_bytes()).contains(&size)
                 || !(url.scheme() == "https"
                     || (url.scheme() == "http"
                         && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))))
@@ -238,15 +279,7 @@ impl Remote<'_> {
                 }
                 file.sync_all().map_err(|_| NETWORK)?;
             }
-            if verify(&temp, key).await != Ok((size, media)) {
-                let _ = fs::remove_file(temp);
-                return Err(NETWORK.into());
-            }
-            return self.host.with_store(self.instance, |store| {
-                store.register_download(key, size, media == MediaType::Pdf)?;
-                fs::rename(temp, path)?;
-                Ok(())
-            });
+            return Ok((temp, size, media.to_owned()));
         }
         Err(NETWORK.into())
     }
@@ -269,11 +302,14 @@ impl Remote<'_> {
         mode: AssetMode,
         restored: impl Fn(String),
     ) -> Result<bool, String> {
-        let keys = self
+        let mut keys = self
             .host
             .with_store(self.instance, |s| s.required_assets(id))?;
+        if let AssetMode::Repair(selected) = &mode {
+            keys.retain(|k| selected.contains(k));
+        }
         let manual = mode == AssetMode::Manual;
-        let open = mode != AssetMode::Background;
+        let open = manual || mode == AssetMode::Open;
         let course = if open {
             self.host
                 .with_store(self.instance, |s| s.unregistered_course(id))?

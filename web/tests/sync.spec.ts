@@ -1082,8 +1082,9 @@ test('a quota refusal leaves Markdown and its layout usable, then fills in the m
   const complete = a.waitForResponse('**/uploads/*/complete')
   await a.getByText('完成编辑').click()
   expect((await complete).ok()).toBeTruthy()
-  expect(refused).toBeTruthy()
+  // The layout may finish uploading before the image reservation is rejected.
   await expect(a.getByText(/云端空间不足，附件需要/)).toBeVisible({ timeout: 15000 })
+  expect(refused).toBeTruthy()
   await a.getByRole('button', { name: '附件管理' }).click()
   await a.getByRole('button', { name: '下载全部附件' }).click()
   await expect(a.getByText('本篇所需附件已在本机')).toBeVisible()
@@ -1146,6 +1147,7 @@ test('online release retains the confirmed request only until refresh or restart
   await select()
   expect(requests[2].requestId).not.toBe(requests[0].requestId)
   await page.reload()
+  await expect(page.getByText('刷新目录', { exact: true })).toBeVisible()
   await click('附件管理')
   await click('查看未使用附件')
   await expect(page.getByRole('checkbox')).not.toBeChecked()

@@ -26,7 +26,7 @@ pub enum NoteSync {
     Purged,
 }
 
-const PURGED: &str = "云端已永久删除，请刷新目录";
+const PURGED: &str = "DOC_PURGED";
 const UNAVAILABLE: &str = "正文尚未下载，请检查网络和登录状态后重试";
 const UNAUTHORIZED: &str = "REPLICA_UNAUTHORIZED";
 const NETWORK: &str = "同步请求失败，请稍后重试";
@@ -65,18 +65,27 @@ impl Remote<'_> {
             // The account controller owns the renewal timer and bounded retry.
             return Err(UNAUTHORIZED.into());
         }
+        Ok(response)
+    }
+    // Only a replica endpoint can report a permanent deletion. Bind it to the
+    // requested document rather than deriving a store key from the response URL.
+    async fn replica(
+        &self,
+        path: &str,
+        request: RequestBuilder,
+        failure: &str,
+    ) -> Result<Response, String> {
+        let response = self.send(request, failure).await?;
         if response.status() == StatusCode::GONE
-            && let Some(path) = response.url().path().strip_prefix("/api/v1/docs/")
-            && let Some((id, _)) = path.split_once('/')
+            && let Some(id) = path.strip_prefix("docs/")
         {
-            let id: Uuid = id.parse().map_err(|_| NETWORK)?;
             let body: Value = response.json().await.map_err(|_| NETWORK)?;
             if body["code"] != "DOC_PURGED" {
                 return Err(failure.into());
             }
             let version = body["finalVersion"].to_string();
             self.host
-                .with_store(self.instance, |s| s.verify_purge(&id.to_string(), &version))?;
+                .with_store(self.instance, |s| s.verify_purge(id, &version))?;
             return Err(PURGED.into());
         }
         Ok(response)
@@ -98,7 +107,7 @@ impl Remote<'_> {
     async fn pull(&self, path: &str, have: &str) -> Result<Option<Vec<u8>>, String> {
         if have.is_empty() {
             let snapshot = self
-                .send(self.get(&format!("{path}/snapshot")), NETWORK)
+                .replica(path, self.get(&format!("{path}/snapshot")), NETWORK)
                 .await?;
             return Self::binary(snapshot, NETWORK).await.map(Some);
         }
@@ -106,15 +115,19 @@ impl Remote<'_> {
         let pull = self
             .post(&format!("{path}/pull"))
             .json(&json!({"have":version}));
-        let response = self.send(pull, NETWORK).await?;
+        let response = self.replica(path, pull, NETWORK).await?;
         if response.status() == StatusCode::NO_CONTENT {
             return Ok(None);
         }
         Self::binary(response, NETWORK).await.map(Some)
     }
-    async fn version(&self, request: RequestBuilder) -> Result<String, String> {
+    async fn version(&self, path: &str) -> Result<String, String> {
+        self.request_version(path, self.get(&format!("{path}/version")))
+            .await
+    }
+    async fn request_version(&self, path: &str, request: RequestBuilder) -> Result<String, String> {
         let response = self
-            .send(request, NETWORK)
+            .replica(path, request, NETWORK)
             .await?
             .error_for_status()
             .map_err(|_| NETWORK)?;
@@ -126,15 +139,19 @@ impl Remote<'_> {
             .header("Content-Type", "application/octet-stream")
             .header("Content-Digest", ContentDigest::of(&data).to_header_value())
             .body(data);
-        let committed = self.version(request).await?;
+        let committed = self.request_version(path, request).await?;
         if !covers(&committed, sent)? {
             return Err("上传版本尚未确认".into());
         }
         Ok(committed)
     }
     async fn note(&self, id: &str) -> Result<Vec<u8>, String> {
+        let _exchange = self.host.exchange.lock().await;
+        if !self.host.with_store(self.instance, |s| s.syncable(id))? {
+            return Err(PURGED.into());
+        }
         let path = format!("docs/{id}");
-        let mut remote = self.version(self.get(&format!("{path}/version"))).await?;
+        let mut remote = self.version(&path).await?;
         let (delta, have, pending) = self
             .host
             .with_store(self.instance, |s| s.outgoing(id, &remote))?;
@@ -193,14 +210,14 @@ impl Remote<'_> {
         }
         Ok(())
     }
-    async fn sync(&self) -> Result<Vec<String>, String> {
+    async fn sync_directory(&self) -> Result<Vec<String>, String> {
         let have = self.host.with_store(self.instance, |s| s.have())?;
         let remote = self.pull("workspace", &have).await?;
         let (pending, ids) = self
             .host
             .with_store(self.instance, |s| s.reconcile(remote.as_deref()))?;
         if let Some(data) = pending {
-            let version = self.version(self.get("workspace/version")).await?;
+            let version = self.version("workspace").await?;
             let delta = directory_updates(&data, &version)?;
             if !delta.is_empty() {
                 self.push("workspace", delta, &directory_version(&data)?)
@@ -209,13 +226,38 @@ impl Remote<'_> {
             self.host
                 .with_store(self.instance, |s| s.confirm_directory(&data))?;
         }
+        Ok(ids)
+    }
+    async fn prepare_purge(
+        &self,
+        target: Uuid,
+    ) -> Result<Option<note_client::PurgePreview>, String> {
+        let _exchange = self.host.exchange.lock().await;
+        self.sync_directory().await?;
+        let Some(mut preview) = self
+            .host
+            .with_store(self.instance, |s| s.purge_preview(target))?
+        else {
+            return Ok(None);
+        };
+        for member in &mut preview.body.members {
+            if member.kind == note_client::WorkspaceEntryKind::Note {
+                let version = self.version(&format!("docs/{}", member.id)).await?;
+                member.version = Some(serde_json::from_str(&version).map_err(|_| NETWORK)?);
+            }
+        }
+        Ok(Some(preview))
+    }
+    async fn sync(&self) -> Result<Vec<String>, String> {
+        let _exchange = self.host.exchange.lock().await;
+        let ids = self.sync_directory().await?;
         // A failed check leaves the candidate intact for the next poll. Never
         // upload an orphan or block unrelated bodies on its final version.
         for id in self
             .host
             .with_store(self.instance, |s| s.unchecked_deletions())?
         {
-            match self.version(self.get(&format!("docs/{id}/version"))).await {
+            match self.version(&format!("docs/{id}")).await {
                 Err(e) if e == UNAUTHORIZED || e == STALE => return Err(e),
                 Err(e) if e == PURGED => (),
                 _ => eprintln!("暂时无法核对最终版本，已保留本机数据"),
@@ -224,8 +266,9 @@ impl Remote<'_> {
         Ok(ids)
     }
     async fn download(&self, id: Uuid, now: f64) -> Result<(), String> {
+        let path = format!("docs/{id}");
         let response = self
-            .send(self.get(&format!("docs/{id}/snapshot")), UNAVAILABLE)
+            .replica(&path, self.get(&format!("{path}/snapshot")), UNAVAILABLE)
             .await?;
         if response.status() == StatusCode::CONFLICT {
             if response.json::<Value>().await.map_err(|_| NETWORK)?["code"] == "DOC_NOT_INITIALIZED"
@@ -292,10 +335,13 @@ impl Accounts {
             .as_mut()
             .filter(|a| a.instance == instance)
             .ok_or(STALE)?;
+        let key = id.to_string();
+        if !owner.store.syncable(&key).map_err(|e| e.to_string())? {
+            return Ok(NoteSync::Purged);
+        }
         if data.is_empty() {
             return Ok(NoteSync::Synced);
         }
-        let key = id.to_string();
         if owner.store.is_open(&key) {
             // Only the live writer needs a UI barrier. Keep verified bytes
             // native so even a large update never crosses IPC twice.
@@ -323,16 +369,17 @@ impl Accounts {
             .receive(&id.to_string(), &bytes, now)
             .map_err(|e| e.to_string())
     }
-    pub async fn note_version(&self, instance: Uuid, id: Uuid) -> Result<Value, String> {
+    pub async fn prepare_purge(
+        &self,
+        instance: Uuid,
+        target: Uuid,
+    ) -> Result<Option<note_client::PurgePreview>, String> {
         let remote = self.remote(instance, NETWORK)?;
-        let path = format!("docs/{id}/version");
-        let version = remote
+        remote
             .tasks
-            .run_until_cancelled(remote.version(remote.get(&path)))
+            .run_until_cancelled(remote.prepare_purge(target))
             .await
-            .ok_or(STALE)??;
-        covers(&version, "{}")?;
-        serde_json::from_str(&version).map_err(|_| NETWORK.into())
+            .ok_or(STALE)?
     }
     pub async fn purge(&self, instance: Uuid, body: Value) -> Result<(), String> {
         let remote = self.remote(instance, NETWORK)?;
@@ -455,16 +502,14 @@ mod tests {
             &json!({"type":"trash","id":target,"trashed":true}).to_string(),
         );
         synchronize(&host, instance).await;
-        let mut members = vec![json!({"id":target,"parentId":null,"kind":"folder"})];
-        for id in [course, clean, draft] {
-            let version = host
-                .note_version(instance, id.parse().unwrap())
-                .await
-                .unwrap();
-            members.push(json!({"kind":"note","id":id,"version":version,"parentId":target}));
-        }
-        let request = json!({"requestId":Uuid::now_v7(),"members":members,"targetId":target,
-            "workspaceVersion":op("directory_snapshot", "")["version"]});
+        let preview = host
+            .prepare_purge(instance, target.as_str().unwrap().parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(preview.paths.len(), 4);
+        assert!(preview.paths.iter().any(|path| path == "课程 / 讲义"));
+        let request = serde_json::to_value(preview.body).unwrap();
         op(
             "edit",
             &json!({"type":"markdown", "version":body["entry"]["version"],
@@ -492,6 +537,13 @@ mod tests {
                 .all(|item| item["recovery"] == true)
         );
         assert!(!host.with_store(instance, |s| s.cached(clean)).unwrap());
+        // A stale sidebar click must send a distinct signal to the WebView.
+        assert_eq!(
+            host.open_note(instance, clean.parse().unwrap(), 3.)
+                .await
+                .unwrap_err(),
+            PURGED
+        );
         assert!(
             op("open", draft)["sections"]
                 .to_string()
@@ -626,10 +678,7 @@ mod tests {
         // The server accepted A's stroke but its acknowledgement never reached SQLite.
         let path = format!("docs/{id}");
         let remote = a.remote(x, NETWORK).unwrap();
-        let version = remote
-            .version(remote.get(&format!("{path}/version")))
-            .await
-            .unwrap();
+        let version = remote.version(&path).await.unwrap();
         let (delta, sent, _) = a.with_store(x, |s| s.outgoing(id, &version)).unwrap();
         remote.push(&path, delta, &sent).await.unwrap();
         synchronize(&a, x).await;

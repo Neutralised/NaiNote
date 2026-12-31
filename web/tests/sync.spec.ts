@@ -368,6 +368,37 @@ test('purge freezes the subtree and versions, rejects edits and retries only the
   await b.close()
 })
 
+test('a purge during preview invalidates confirmation and refreshes the directory without a socket', async ({
+  page: a,
+  browser,
+}) => {
+  const email = `${randomUUID()}@example.org`
+  const b = await browser.newPage()
+  await login(b, email, true)
+  await blank(b, '已过期')
+  await expect(b.getByText('云端已同步')).toBeVisible()
+  const trash = b.waitForResponse('**/workspace/push')
+  await b.getByTitle('移入回收站').click()
+  await trash
+  await a.routeWebSocket('**/ws/v1', () => {})
+  await login(a, email)
+  await a.locator('.bin').click()
+  const check = await pauseNextVersionCheck(a)
+  await a.getByTitle('彻底删除「已过期」').click()
+  await check.started
+  await b.locator('.bin').click()
+  await b.getByTitle('彻底删除「已过期」').click()
+  await b.getByText('确认彻底删除').click()
+  await expect(b.getByRole('dialog', { name: '彻底删除' })).not.toBeVisible()
+  await check.resume()
+  const dialog = a.getByRole('dialog', { name: '彻底删除' })
+  await expect(dialog).toContainText('目标或子项已被恢复或永久删除')
+  await expect(dialog.getByText('确认彻底删除')).toHaveCount(0)
+  await dialog.getByText('取消').click()
+  await expect(a.getByText('回收站为空')).toBeVisible()
+  await b.close()
+})
+
 test('offline ink survives a missing final version and a lost purge response without replay or resurrection', async ({
   page: a,
   browser,

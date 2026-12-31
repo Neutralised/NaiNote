@@ -574,6 +574,10 @@ impl Store {
         Ok(())
     }
     pub fn receive(&mut self, id: &str, update: &[u8], now: f64) -> Result<Option<String>> {
+        // A UI merge may have waited behind a gesture while the directory caught up.
+        if !self.syncable(id)? {
+            return Ok(None);
+        }
         let mut closed;
         let live = self.is_open(id);
         let (session, total) = if live {
@@ -726,7 +730,6 @@ impl Store {
         match op {
             "pending_assets" => return Ok(serde_json::to_string(&self.pending_assets(arg)?)?),
             "list" => return self.catalog(),
-            "directory_snapshot" => return self.directory_snapshot(),
             "save_recovery" => return self.save_recovery(arg, now),
             "discard_recovery" => {
                 self.remove_body(arg, true)?;

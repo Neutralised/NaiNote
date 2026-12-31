@@ -15,6 +15,7 @@ import init, {
   merge_directory,
   directory_updates,
   directory_version,
+  purge_preview,
   note_version,
   covers,
 } from '../pkg/note_client'
@@ -27,6 +28,7 @@ import {
   type Header,
   type Events,
   type InkDelta,
+  type PurgePreview,
   type View,
   type EditResult,
 } from './types'
@@ -603,7 +605,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
       await verifyPurge(key, e.finalVersion)
     }
   }
-  async function sync() {
+  async function sync(checkRemovedBodies = true) {
     if (!account.profile) return []
     return navigator.locks.request(name + ':sync', { signal }, async () => {
       const before = await db.get('workspace', 'local')
@@ -671,6 +673,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
           await tx.store.put({ ...current, pending: false }, 'local')
         await tx.done
       }
+      if (!checkRemovedBodies) return []
       for (const key of removed) {
         try {
           await checkRemoved(key)
@@ -871,15 +874,24 @@ export async function connect(account: Account, events: Events): Promise<Client>
       return !!release
     },
     list: () => list(db),
-    async directorySnapshot() {
+    async preparePurge(target) {
+      await sync(false)
       const row = await db.get('workspace', 'local')
       if (!row || row.pending) throw Error('请先同步目录')
-      return { items: items(row.data), version: JSON.parse(directory_version(row.data)) }
-    },
-    async noteVersion(key) {
-      const version = await fromLiveNote(key, api.version(`docs/${key}`))
-      covers(version, '{}')
-      return JSON.parse(version)
+      const preview: PurgePreview | null = JSON.parse(purge_preview(row.data, target))
+      if (!preview) return null
+      try {
+        for (const member of preview.body.members) {
+          if (member.kind === 'folder') continue
+          const version = await fromLiveNote(member.id, api.version(`docs/${member.id}`))
+          covers(version, '{}')
+          member.version = JSON.parse(version)
+        }
+        return preview
+      } catch (e) {
+        if (e instanceof DocPurged) return null
+        throw e
+      }
     },
     async purge(body) {
       await api.request('workspace/purge', JSON.stringify(body))

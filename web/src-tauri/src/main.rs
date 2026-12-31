@@ -95,12 +95,12 @@ fn merge_note(
     host.merge_note(instance(&request)?, id, now)
 }
 #[tauri::command]
-async fn note_version(
+async fn prepare_purge(
     host: Host<'_>,
     request: Request<'_>,
     id: Uuid,
-) -> Result<serde_json::Value, String> {
-    host.note_version(instance(&request)?, id).await
+) -> Result<Option<note_client::PurgePreview>, String> {
+    host.prepare_purge(instance(&request)?, id).await
 }
 #[tauri::command]
 async fn purge_workspace(
@@ -312,7 +312,7 @@ fn main() {
             renew,
             notes,
             sync_workspace,
-            note_version,
+            prepare_purge,
             purge_workspace,
             listen_changes,
             sync_note,

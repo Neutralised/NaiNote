@@ -8,6 +8,7 @@ import {
   type DirectoryItem,
   type Ink,
   type InkDelta,
+  type PurgePreview,
   type View,
   type EditResult,
   type Events,
@@ -33,8 +34,17 @@ export async function connect(account: Account, events: Events): Promise<Client>
   }
   return {
     writable: true,
-    directorySnapshot: () => call('directory_snapshot'),
-    noteVersion: (id) => account.authorized(() => request('note_version', { id })),
+    async preparePurge(id) {
+      try {
+        return await account.authorized(() => request<PurgePreview | null>('prepare_purge', { id }))
+      } catch (e) {
+        if (e !== 'DOC_PURGED') throw e
+        events.syncDirectory()
+        return null
+      } finally {
+        events.refresh()
+      }
+    },
     purge: (body) => account.authorized(() => request('purge_workspace', { body })),
     saveRecovery: (id) => call<string>('save_recovery', id),
     discardRecovery: (id) => call<void>('discard_recovery', id),
@@ -75,6 +85,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
         request<'synced' | 'updated' | 'merge' | 'purged'>('sync_note', { id, now: Date.now() }),
       )
       if (result === 'purged') {
+        events.refresh()
         events.syncDirectory()
         return 'deferred'
       }
@@ -98,10 +109,16 @@ export async function connect(account: Account, events: Events): Promise<Client>
     },
     async open(id) {
       if (!account.profile) return call('open', id)
-      const view = await account.authorized(() =>
-        request<string>('open_note', { id, now: Date.now() }),
-      )
-      return JSON.parse(view)
+      try {
+        const view = await account.authorized(() =>
+          request<string>('open_note', { id, now: Date.now() }),
+        )
+        return JSON.parse(view)
+      } catch (e) {
+        if (e !== 'DOC_PURGED') throw e
+        events.syncDirectory()
+        throw Error('云端已永久删除，请刷新目录')
+      }
     },
     async create(seed, file) {
       if (!file) {

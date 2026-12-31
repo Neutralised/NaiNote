@@ -1,7 +1,7 @@
 //! The directory is always read and updated under the host's workspace transaction.
 use crate::{Result, hash};
 use serde::{Deserialize, Serialize};
-use shared_core::{WireVersion, WorkspaceDoc, parse_id};
+use shared_core::{PurgeMember, Uuid, WireVersion, WorkspaceDoc, WorkspaceEntryKind, parse_id};
 
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -45,6 +45,77 @@ pub struct Item {
     pub id: String,
     pub title: String,
     pub trashed: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PurgeRequest {
+    request_id: Uuid,
+    target_id: Uuid,
+    workspace_version: WireVersion,
+    pub members: Vec<PurgeMember>,
+}
+
+#[derive(Serialize)]
+pub struct PurgePreview {
+    pub paths: Vec<String>,
+    pub body: PurgeRequest,
+}
+
+// Both hosts take the paths and the request from the same ordered projection.
+// They must fill the note versions before showing the confirmation.
+pub fn prepare_purge(data: &[u8], target: Uuid) -> Result<Option<PurgePreview>> {
+    let (doc, cloud) = load(data)?;
+    if !cloud {
+        return Err("missing cloud workspace".into());
+    }
+    if !doc.entry(target).is_some_and(|entry| entry.in_trash) {
+        return Ok(None);
+    }
+    let mut folders = std::collections::HashMap::new();
+    let mut paths = Vec::new();
+    let mut members = Vec::new();
+    for item in doc.entries() {
+        let (path, included) = match item.parent_id {
+            Some(parent) => {
+                let (prefix, inside) = folders.get(&parent).ok_or("missing parent")?;
+                (
+                    format!("{prefix} / {}", item.name),
+                    item.id == target || *inside,
+                )
+            }
+            None => (item.name.clone(), item.id == target),
+        };
+        if item.kind == WorkspaceEntryKind::Folder {
+            folders.insert(item.id, (path.clone(), included));
+        }
+        if included {
+            paths.push(path);
+            members.push(PurgeMember {
+                id: item.id,
+                parent_id: item.parent_id,
+                kind: item.kind,
+                version: None,
+            });
+        }
+    }
+    Ok(Some(PurgePreview {
+        paths,
+        body: PurgeRequest {
+            request_id: Uuid::now_v7(),
+            target_id: target,
+            workspace_version: WireVersion::from_vv(&doc.version())?,
+            members,
+        },
+    }))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn purge_preview(data: &[u8], target: &str) -> std::result::Result<String, String> {
+    let target = parse_id(target).map_err(|e| e.to_string())?;
+    let preview = prepare_purge(data, target).map_err(|e| e.to_string())?;
+    serde_json::to_string(&preview).map_err(|e| e.to_string())
 }
 
 // Keep large Loro payloads binary and never round a u64 through JS numbers.
@@ -181,7 +252,30 @@ pub fn covers(version: &str, have: &str) -> std::result::Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared_core::{NoteDoc, Uuid, WorkspaceReplica};
+    use shared_core::{NoteDoc, WorkspaceReplica};
+
+    #[test]
+    fn preview_freezes_only_the_selected_trashed_subtree() -> Result<()> {
+        let mut doc = WorkspaceDoc::new()?;
+        let root = doc.create_folder(None, "课程")?;
+        let target = doc.create_folder(Some(root), "练习")?;
+        let note = Uuid::now_v7();
+        doc.add_note(note, "题目", Some(target))?;
+        doc.add_note(Uuid::now_v7(), "旁支", Some(root))?;
+        assert!(prepare_purge(&save(&doc, true)?, target)?.is_none());
+        doc.set_trashed(root, true)?;
+        let data = save(&doc, true)?;
+        let preview = prepare_purge(&data, target)?.unwrap();
+        assert_eq!(preview.paths, ["课程 / 练习", "课程 / 练习 / 题目"]);
+        assert_eq!(preview.body.members[0].parent_id, Some(root));
+        assert_eq!(preview.body.members[1].parent_id, Some(target));
+        assert_eq!(preview.body.members[1].id, note);
+        assert_eq!(
+            preview.body.workspace_version.to_json_string()?,
+            directory_version(&data)?
+        );
+        Ok(())
+    }
 
     #[test]
     fn only_a_retry_can_rescue_a_note_with_a_missing_parent() -> Result<()> {

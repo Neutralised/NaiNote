@@ -8,7 +8,7 @@ use shared_core::{
     Stroke, Uuid, WriterState, parse_id,
 };
 pub use shared_core::{
-    ContentDigest, MediaType, NoteAssets,
+    ContentDigest, MediaType, NoteAssets, WorkspaceEntryKind,
     transfer::{UploadPlan, original_media},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};

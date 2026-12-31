@@ -117,6 +117,8 @@ impl Active {
 pub struct Accounts {
     root: PathBuf,
     active: Mutex<Option<Active>>,
+    // Directory sync, note exchange and purge previews share a lane. Local writes stay independent.
+    exchange: tokio::sync::Mutex<()>,
     origin: String,
     client: Client,
 }
@@ -132,6 +134,7 @@ impl Accounts {
         Ok(Self {
             root,
             active: Mutex::new(None),
+            exchange: tokio::sync::Mutex::new(()),
             origin: origin.trim_end_matches('/').to_owned(),
             client,
         })

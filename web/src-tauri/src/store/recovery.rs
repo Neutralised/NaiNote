@@ -35,6 +35,13 @@ impl Store {
         Ok(ids)
     }
 
+    pub fn syncable(&self, id: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1 AND id NOT IN (SELECT id FROM recovery))",
+            [id], |row| row.get(0),
+        )?)
+    }
+
     pub fn unchecked_deletions(&self) -> Result<Vec<String>> {
         let mut stmt = self.db.prepare("SELECT id FROM recovery WHERE keep=0")?;
         Ok(stmt
@@ -59,15 +66,15 @@ impl Store {
         let live = note_client::directory_items(&Self::directory(&self.db)?)?
             .into_iter()
             .find(|item| item.id == id);
-        if let Some(item) = live {
-            // A 410 can race ahead of the directory notification.
+        if keep || live.is_some() {
+            // Upgrades may have an orphaned body with no recovery row or title yet.
+            let title = live
+                .map(|item| item.title)
+                .unwrap_or_else(|| "恢复的笔记".into());
             self.db.execute(
-                "INSERT OR REPLACE INTO recovery VALUES(?1,?2,?3)",
-                params![id, item.title, keep],
+                "INSERT INTO recovery VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET keep=excluded.keep",
+                params![id, title, keep],
             )?;
-        } else if keep {
-            self.db
-                .execute("UPDATE recovery SET keep=1 WHERE id=?1", [id])?;
         } else {
             self.remove_body(id, false)?;
         }
@@ -109,17 +116,13 @@ impl Store {
         ))
     }
 
-    pub(super) fn directory_snapshot(&self) -> Result<String> {
+    pub fn purge_preview(&self, target: uuid::Uuid) -> Result<Option<note_client::PurgePreview>> {
         let data: Vec<u8> = self.db.query_row(
             "SELECT data FROM workspace WHERE id=1 AND pending=0",
             [],
             |row| row.get(0),
         )?;
-        Ok(format!(
-            r#"{{"version":{},"items":{}}}"#,
-            note_client::directory_version(&data)?,
-            note_client::directory(&data)?
-        ))
+        note_client::prepare_purge(&data, target)
     }
 
     pub(super) fn save_recovery(&mut self, id: &str, now: f64) -> Result<String> {
@@ -138,18 +141,93 @@ impl Store {
             return Err("请先关闭正在阅读的笔记".into());
         }
         let tx = self.db.transaction()?;
-        if tx.execute(
-            "DELETE FROM recovery WHERE id=?1 AND keep=?2",
-            params![id, retained],
-        )? != 1
-        {
+        let kept = tx
+            .query_row("SELECT keep FROM recovery WHERE id=?1", [id], |row| {
+                row.get::<_, bool>(0)
+            })
+            .optional()?;
+        if kept.unwrap_or(false) != retained {
             return Err("恢复副本不存在".into());
         }
+        tx.execute("DELETE FROM recovery WHERE id=?1", [id])?;
         tx.execute("DELETE FROM initialized WHERE id=?1", [id])?;
         tx.execute("DELETE FROM records WHERE id=?1", [id])?;
         tx.execute("DELETE FROM asset_refs WHERE id=?1", [id])?;
         tx.execute("DELETE FROM notes WHERE id=?1", [id])?;
         tx.commit()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn v2_orphans_require_a_final_version_and_reject_late_updates() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path().into())?;
+        store.execute("directory", r#"{"type":"folder","title":"课程"}"#, 1.)?;
+        let directory = Store::directory(&store.db)?;
+        let clean: Value = serde_json::from_str(&store.execute(
+            "create",
+            r#"{"title":"同步","pages":[]}"#,
+            1.,
+        )?)?;
+        let clean = clean["entry"]["id"].as_str().unwrap();
+        let final_version = store.entry(clean)?.wire_version()?;
+        let draft: Value = serde_json::from_str(&store.execute(
+            "create",
+            r#"{"title":"草稿","pages":[]}"#,
+            1.,
+        )?)?;
+        let id = draft["entry"]["id"].as_str().unwrap();
+        let mut remote = Session::download(id, &store.load(id)?.0.snapshot()?, 2.)?;
+        let base = remote.entry().wire_version()?;
+        remote.edit(r#"{"type":"add"}"#, 3.)?;
+        let late = remote.updates(&base)?;
+        // Before v3 a directory pull could remove a note without recording its title.
+        store
+            .db
+            .execute("UPDATE workspace SET data=?1", [directory])?;
+        store
+            .db
+            .execute_batch("DROP TABLE recovery; PRAGMA user_version=2;")?;
+        drop(store);
+
+        let mut store = Store::open(root.path().into())?;
+        let version: i64 = store
+            .db
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        assert_eq!(version, 3);
+        assert!(store.verify_purge(clean, "null").is_err());
+        assert!(store.cached(clean)?);
+        assert!(store.execute("discard_recovery", clean, 4.).is_err());
+        store.verify_purge(clean, &final_version)?;
+        assert!(!store.cached(clean)?);
+        store.verify_purge(id, "{}")?;
+        drop(store);
+
+        let mut store = Store::open(root.path().into())?;
+        let list: Value = serde_json::from_str(&store.execute("list", "", 5.)?)?;
+        assert!(
+            list[1]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == id
+                    && item["recovery"] == true
+                    && item["title"] == "恢复的笔记")
+        );
+        store.execute("open", id, 6.)?;
+        assert!(store.receive(id, &late, 7.)?.is_none());
+        let copy: String = serde_json::from_str(&store.execute("save_recovery", id, 8.)?)?;
+        assert_ne!(copy, id);
+        store.execute("close", "", 9.)?;
+        store.execute("discard_recovery", id, 9.)?;
+        let saved: Value = serde_json::from_str(&store.execute("open", &copy, 10.)?)?;
+        assert_eq!(saved["pages"].as_array().unwrap().len(), 1);
         Ok(())
     }
 }

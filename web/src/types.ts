@@ -181,9 +181,9 @@ export type PurgeRequest = {
   workspaceVersion: Version
   members: { id: string; parentId: string | null; kind: 'note' | 'folder'; version?: Version }[]
 }
+export type PurgePreview = { paths: string[]; body: PurgeRequest }
 export interface Client {
-  directorySnapshot(): Promise<{ items: DirectoryItem[]; version: Version }>
-  noteVersion(id: string): Promise<Version>
+  preparePurge(id: string): Promise<PurgePreview | null>
   purge(body: PurgeRequest): Promise<void>
   saveRecovery(id: string): Promise<string>
   discardRecovery(id: string): Promise<void>

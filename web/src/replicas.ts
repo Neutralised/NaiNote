@@ -43,8 +43,11 @@ export function replicas(account: Account) {
     if (!response.ok) {
       if (path === 'uploads' && response.status === 413)
         throw Object.assign(Error('上传被拒绝'), { code: (await response.json()).code })
-      if (response.status === 409 && (await response.json()).code === 'DOC_NOT_INITIALIZED')
-        throw Error('等待创建端上传首份正文，请稍后重新打开')
+      if (response.status === 409 || response.status === 410) {
+        const { code, missing } = await response.json()
+        if (code === 'DOC_NOT_INITIALIZED') throw Error('等待创建端上传首份正文，请稍后重新打开')
+        throw Object.assign(Error(`请求失败 (${response.status})`), { status: response.status, code, missing })
+      }
       if (path.startsWith('docs/') && path.endsWith('/snapshot'))
         throw Error(`正文尚未下载，请稍后重试 (${response.status})`)
       throw Object.assign(Error(`同步请求失败 (${response.status})`), { status: response.status })

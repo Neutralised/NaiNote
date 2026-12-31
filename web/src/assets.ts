@@ -1,5 +1,6 @@
 import type { IDBPDatabase } from 'idb'
 import type { AssetMode, DirectoryItem } from './types'
+import type { Product } from './exports'
 import type { Local } from './browser'
 import type { replicas } from './replicas'
 import { FileDigest, asset_media, upload_plan, directory } from '../pkg/note_client'
@@ -92,15 +93,17 @@ export const partRange = (key: string) =>
   IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER])
 
 // Keep only verified contiguous offsets. Signed URLs are never persisted.
-async function download(
+export async function download(
   db: Database,
   key: string,
   metadata: () => Promise<Response>,
   signal: AbortSignal,
+  product?: Product,
 ) {
-  const range = partRange(key)
+  const partKey = product ? `export:${key}` : key
+  const range = partRange(partKey)
   for (let attempt = 0; attempt < 2; attempt++) {
-    const { hash: expected, size, mediaType, url } = await (await metadata()).json()
+    const { hash: expected, size, mediaType, url, expiresAt } = await (await metadata()).json()
     const address = new URL(url)
     if (
       address.protocol !== 'https:' &&
@@ -108,8 +111,17 @@ async function download(
     )
       throw Error('下载地址无效')
     const limit = mediaType === 'application/pdf' ? 200 : 20
-    if (expected !== key || !Number.isSafeInteger(size) || size <= 0 || size > limit * 1024 * 1024)
-      throw Error('原件信息无效')
+    if (
+      expected !== key ||
+      !Number.isSafeInteger(size) ||
+      size <= 0 ||
+      (product
+        ? size !== product.size || mediaType !== product.mediaType
+        : size > limit * 1024 * 1024)
+    )
+      throw Error('下载信息与文件不符')
+    if (product && product.expiresAt <= Date.now()) throw Error('导出文件已过期')
+    if (expiresAt <= Date.now()) continue
     const parts: Blob[] = []
     let offset = 0
     const clear = async () => {
@@ -156,7 +168,7 @@ async function download(
       async function save() {
         if (!length) return
         const bytes = new Blob(buffer)
-        await db.put('asset_parts', { total: size, bytes }, [key, offset])
+        await db.put('asset_parts', { total: size, bytes }, [partKey, offset])
         parts.push(bytes)
         offset += length
         buffer = []
@@ -180,17 +192,14 @@ async function download(
     const file = new File(parts, key, { type: mediaType })
     if (
       (await fileHash(file, signal)) !== key ||
-      asset_media(new Uint8Array(await file.slice(0, 12).arrayBuffer()), size) !== mediaType
+      (!product &&
+        asset_media(new Uint8Array(await file.slice(0, 12).arrayBuffer()), size) !== mediaType)
     ) {
       await clear()
       throw Error('下载校验失败')
     }
     signal.throwIfAborted()
-    const tx = db.transaction(['assets', 'asset_parts'], 'readwrite')
-    await tx.objectStore('assets').put(file, key)
-    await tx.objectStore('asset_parts').delete(range)
-    await tx.done
-    return
+    return file
   }
   throw Error('下载地址已过期')
 }
@@ -206,7 +215,9 @@ export async function syncAssets(
   blocked: Set<string>,
   restored: (key: string) => void,
 ) {
-  const keys = (await db.get('asset_refs', id))?.required ?? []
+  const requiredKeys = (await db.get('asset_refs', id))?.required ?? []
+  const repair = typeof mode === 'object' ? new Set(mode.repair) : undefined
+  const keys = repair ? requiredKeys.filter((key) => repair.has(key)) : requiredKeys
   const manual = mode === 'manual'
   const checked = new Map<string, boolean>()
   let complete = true
@@ -261,9 +272,13 @@ export async function syncAssets(
                 : false
             }
             blocked.delete(key)
-            if (mode !== 'background' && (manual || !file)) {
+            if (!repair && mode !== 'background' && (manual || !file)) {
               if (!(await required())) return
-              await download(db, key, () => request(`assets/${key}`), signal)
+              const original = await download(db, key, () => request(`assets/${key}`), signal)
+              const write = db.transaction(['assets', 'asset_parts'], 'readwrite')
+              await write.objectStore('assets').put(original, key)
+              await write.objectStore('asset_parts').delete(partRange(key))
+              await write.done
               restored(key)
             }
             if (!state?.confirmed) await db.put('asset_uploads', { confirmed: true }, key)

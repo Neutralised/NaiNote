@@ -33,6 +33,18 @@ export async function connect(account: Account, events: Events): Promise<Client>
   }
   return {
     writable: true,
+    exports: {
+      list: () => call('export_list'),
+      replace: (previous, next) => call('export_replace', JSON.stringify({ previous, next })),
+      head: (id) => call('export_head', id),
+      submit: (id, body) =>
+        account.authorized(() => request('cloud_export', { id, action: 'submit', body })),
+      query: (id) => account.authorized(() => request('cloud_export', { id, action: 'query' })),
+      download: (job, product) =>
+        account.authorized(() =>
+          request('cloud_export', { id: job.jobId, action: 'download', body: product }),
+        ),
+    },
     quota: () => account.authorized(() => request('asset_management', {action: 'quota'})),
     unused: () => account.authorized(() => request('asset_management', {action: 'unused'})),
     releaseAssets: (body) => account.authorized(() => request('asset_management', {action: 'release', body})),

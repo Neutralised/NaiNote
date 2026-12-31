@@ -5,7 +5,8 @@ import {
   type IDBPTransaction,
   type IDBPDatabase,
 } from 'idb'
-import { clearAssets, syncAssets, hash, partRange, withIdleNote } from './assets'
+import { progress, type ExportRecord, type Exports } from './exports'
+import { clearAssets, syncAssets, hash, partRange, withIdleNote, download as downloadFile } from './assets'
 import { MAX_PDF_BYTES } from './pdf'
 import init, {
   inspect_image,
@@ -113,6 +114,7 @@ const COMPACT_EDITS = 128
 const COMPACT_BYTES = 2 * 1024 * 1024
 
 export interface Local extends DBSchema {
+  exports: { key: string; value: ExportRecord }
   workspace: { key: string; value: { data: Uint8Array; pending: boolean } }
   notes: {
     key: string
@@ -134,12 +136,14 @@ export interface Local extends DBSchema {
 function openStore(name: string) {
   const opened = Promise.withResolvers<IDBPDatabase<Local>>()
   let blocked = false
-  openDB<Local>(name, 3, {
+  openDB<Local>(name, 4, {
     blocked() {
       blocked = true
       opened.reject(Error('请保存并关闭其他旧版 NaiNote 标签页，再刷新此页完成本地存储升级'))
     },
     upgrade(d, old) {
+      d.createObjectStore('exports')
+      if (old >= 3) return
       if (!old) {
         d.createObjectStore('workspace')
         d.createObjectStore('notes')
@@ -752,7 +756,89 @@ export async function connect(account: Account, events: Events): Promise<Client>
       source.free()
     }
   }
+  const exports: Exports = {
+    list: () => db.getAll('exports'),
+    async replace(previous, next) {
+      const tx = db.transaction('exports', 'readwrite', { durability: 'strict' })
+      if (next && 'requestId' in next) {
+        const pending = (await tx.store.getAll()).some(
+          (r) =>
+            'requestId' in r &&
+            r.requestId !== previous &&
+            r.docId === next.docId &&
+            r.format === next.format,
+        )
+        if (pending) throw Error('已有未确认的提交，请继续原请求')
+      }
+      if (previous) {
+        if (!(await tx.store.getKey(previous))) throw Error('导出记录已变化，请重新打开')
+        await tx.store.delete(previous)
+      }
+      if (next) await tx.store.add(next, 'jobId' in next ? next.jobId : next.requestId)
+      await tx.done
+    },
+    async head(key) {
+      const row = await db.get('notes', key)
+      if (!row || (key === id && unsaved)) throw Error('请先保存笔记')
+      return {
+        version: JSON.parse(note_version(JSON.stringify(row))),
+        pending: row.pending || !row.initialized,
+      }
+    },
+    async submit(key, body) {
+      try {
+        const response = await api.request(`docs/${key}/exports`, JSON.stringify(body))
+        return await response.json()
+      } catch (e) {
+        const { status, code, missing } = e as {
+          status?: number
+          code?: string
+          missing?: string[]
+        }
+        if (status === 404) return { code: 'NOT_FOUND' }
+        if (status === 409 || status === 410) return { code, missing }
+        throw e
+      }
+    },
+    async query(jobId) {
+      try {
+        return await (await api.request(`exports/${jobId}`)).json()
+      } catch (e) {
+        if ([404, 410].includes((e as { status: number }).status)) return { status: 'unavailable' }
+        throw e
+      }
+    },
+    async download(job, product) {
+      const key = `export:${product.hash}`
+      return await navigator.locks.request(`${name}:${key}`, { signal }, async () => {
+        const file = await downloadFile(
+          db,
+          product.hash,
+          () => api.request(`exports/${job.jobId}/file`),
+          signal,
+          product,
+        )
+        const latest = await progress(exports, job)
+        if (
+          latest.status !== 'completed' ||
+          latest.hash !== product.hash ||
+          latest.size !== product.size ||
+          latest.expiresAt <= Date.now()
+        )
+          throw 'EXPORT_UNAVAILABLE'
+        signal.throwIfAborted()
+        const link = document.createElement('a')
+        link.href = URL.createObjectURL(file)
+        link.download = `${job.title}.${job.format === 'pdf' ? 'pdf' : 'zip'}`
+        link.click()
+        setTimeout(() => URL.revokeObjectURL(link.href), 60000)
+        await db.delete('asset_parts', partRange(key))
+        return '已交给浏览器下载'
+      })
+    },
+  }
   return {
+    exports,
     close,
     get writable() {
       return !!release

@@ -3,11 +3,11 @@ use note_client::AssetHash;
 use sha2::{Digest, Sha256};
 use std::{fs, io, path::PathBuf, time::UNIX_EPOCH};
 
-pub(super) const UNAVAILABLE: &str = "EXPORT_UNAVAILABLE";
+const UNAVAILABLE: &str = "EXPORT_UNAVAILABLE";
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Product {
+struct Product {
     hash: AssetHash,
     size: u64,
     media_type: String,
@@ -15,7 +15,7 @@ pub(super) struct Product {
 }
 
 impl Product {
-    pub(super) fn check(&self, info: &Value) -> Result<(), String> {
+    fn check(&self, info: &Value) -> Result<(), String> {
         if self.size == 0
             || info["size"] != self.size
             || info["hash"] != self.hash.to_hex()
@@ -35,15 +35,26 @@ impl Remote<'_> {
         let response = self
             .send(self.get(&format!("exports/{id}")), NETWORK)
             .await?;
-        if matches!(response.status(), StatusCode::GONE | StatusCode::NOT_FOUND) {
-            return Ok(json!({"status":"unavailable"}));
+        let job: Value = if matches!(response.status(), StatusCode::GONE | StatusCode::NOT_FOUND) {
+            json!({"status":"unavailable"})
+        } else {
+            response
+                .error_for_status()
+                .map_err(|_| NETWORK)?
+                .json()
+                .await
+                .map_err(|_| NETWORK)?
+        };
+        let now = UNIX_EPOCH.elapsed().map_err(|_| NETWORK)?.as_millis();
+        if matches!(
+            job["status"].as_str(),
+            Some("cancelled" | "unavailable" | "failed")
+        ) || job["expiresAt"].as_u64().is_some_and(|t| t as u128 <= now)
+        {
+            self.host
+                .with_store(self.instance, |s| Ok(s.clear_export_parts(&id.to_string())))?;
         }
-        response
-            .error_for_status()
-            .map_err(|_| NETWORK)?
-            .json()
-            .await
-            .map_err(|_| NETWORK.into())
+        Ok(job)
     }
     async fn save_export(
         &self,
@@ -56,32 +67,41 @@ impl Remote<'_> {
             "application/zip" => "zip",
             _ => return Err(NETWORK.into()),
         };
-        let base = self
-            .host
-            .with_store(self.instance, |store| store.export_path(&product.hash))?;
+        let base = self.host.with_store(self.instance, |store| {
+            store.export_path(id, product.expires_at, &product.hash)
+        })?;
         let (part, ..) = self
-            .download_file(
-                &base,
-                &product.hash.to_hex(),
-                &format!("exports/{id}/file"),
-                Some(&product),
-            )
+            .download_file(&base, &product.hash.to_hex(), || async {
+                let response = self
+                    .send(self.get(&format!("exports/{id}/file")), NETWORK)
+                    .await?;
+                if matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::GONE) {
+                    return Err(UNAVAILABLE.into());
+                }
+                let info = response
+                    .error_for_status()
+                    .map_err(|_| NETWORK)?
+                    .json()
+                    .await
+                    .map_err(|_| NETWORK)?;
+                product.check(&info)?;
+                Ok(info)
+            })
             .await?;
-        // Stage on the destination volume, including when Downloads was moved to another drive.
+        // Verify in the private directory. Keep the same handle across the final status check.
         let source = part.clone();
-        let destination = directory.join(format!("NaiNote-{}.{extension}", Uuid::now_v7()));
-        let staged = tokio::task::spawn_blocking(move || -> io::Result<_> {
-            fs::create_dir_all(&directory)?;
-            let mut output = tempfile::NamedTempFile::new_in(directory)?;
-            let length = io::copy(&mut fs::File::open(&source)?, &mut output)?;
-            output.as_file().sync_all()?;
+        let mut input = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            use io::Seek;
+            let mut input = fs::File::open(&source)?;
             let mut digest = Sha256::new();
-            io::copy(&mut fs::File::open(output.path())?, &mut digest)?;
+            let length = io::copy(&mut input, &mut digest)?;
             if length != product.size || digest.finalize()[..] != product.hash.as_bytes()[..] {
-                fs::remove_file(source)?;
+                drop(input);
+                let _ = fs::remove_file(source);
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "成品校验失败"));
             }
-            Ok(output)
+            input.rewind()?;
+            Ok(input)
         })
         .await
         .map_err(|e| e.to_string())?
@@ -93,6 +113,20 @@ impl Remote<'_> {
         {
             return Err(UNAVAILABLE.into());
         }
+        product.check(&latest)?;
+        let destination = directory.join(format!("NaiNote-{}.{extension}", Uuid::now_v7()));
+        let staged = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            fs::create_dir_all(&directory)?;
+            let mut output = tempfile::NamedTempFile::new_in(directory)?;
+            if io::copy(&mut input, &mut output)? != product.size {
+                return Err(io::Error::other("文件长度已变化"));
+            }
+            output.as_file().sync_all()?;
+            Ok(output)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("保存文件失败：{e}"))?;
         product.check(&latest)?;
         self.host.with_store(self.instance, |_| {
             staged.persist_noclobber(&destination)?;
@@ -133,9 +167,15 @@ impl Accounts {
                     "download" => {
                         let product =
                             serde_json::from_value(body.ok_or(NETWORK)?).map_err(|_| NETWORK)?;
-                        remote
+                        let result = remote
                             .save_export(id, product, destination.ok_or(NETWORK)?)
-                            .await
+                            .await;
+                        if result.as_ref().err().map(String::as_str) == Some(UNAVAILABLE) {
+                            self.with_store(instance, |s| {
+                                Ok(s.clear_export_parts(&id.to_string()))
+                            })?;
+                        }
+                        result
                     }
                     _ => Err(NETWORK.into()),
                 }
@@ -150,6 +190,13 @@ mod tests {
     use super::*;
     use crate::account::{Choice, Profile};
     use std::io::{BufRead, BufReader, Read, Write};
+
+    #[test]
+    fn repair_mode_accepts_the_webview_payload() {
+        let key = "a".repeat(64);
+        let mode: AssetMode = serde_json::from_value(json!({"repair":[key]})).unwrap();
+        assert!(matches!(mode, AssetMode::Repair(keys) if keys.contains(&key)));
+    }
 
     #[tokio::test]
     async fn windows_resumes_and_delivers_only_verified_private_exports() {
@@ -191,7 +238,7 @@ mod tests {
                     while !headers.ends_with("\r\n\r\n") {
                         assert!(reader.read_line(&mut headers).unwrap() > 0);
                     }
-                    if status == 202 {
+                    if status == 202 || status == 409 {
                         assert!(headers.starts_with(&format!("POST {target} ")));
                         let mut received = vec![0; expected.to_string().len()];
                         reader.read_exact(&mut received).unwrap();
@@ -222,6 +269,12 @@ mod tests {
                 };
                 reply(
                     &format!("/api/v1/docs/{doc}/exports"),
+                    409,
+                    r#"{"code":"VERSION_CHANGED"}"#,
+                    false,
+                );
+                reply(
+                    &format!("/api/v1/docs/{doc}/exports"),
                     202,
                     &json!({"jobId":job}).to_string(),
                     false,
@@ -246,7 +299,21 @@ mod tests {
                 info["status"] = json!("completed");
                 reply(&path, 200, &info.to_string(), false);
                 reply(&file, 410, "", false);
+                info["url"] = json!(format!("{origin}/cancel"));
+                reply(&file, 200, &info.to_string(), false);
+                reply("/cancel", 200, bytes, false);
+                reply(
+                    &path,
+                    200,
+                    &json!({"jobId":job,"status":"cancelled","format":format}).to_string(),
+                    false,
+                );
             });
+            let conflict = accounts
+                .cloud_export(session, "submit", doc, Some(submission.clone()), None)
+                .await
+                .unwrap();
+            assert_eq!(conflict["code"], "VERSION_CHANGED");
             let accepted = accounts
                 .cloud_export(session, "submit", doc, Some(submission), None)
                 .await
@@ -269,7 +336,7 @@ mod tests {
             };
             assert!(download().await.is_err());
             assert!(download().await.is_err());
-            assert_eq!(fs::read_dir(&downloads).unwrap().count(), 0);
+            assert!(!downloads.exists());
             download().await.unwrap();
             let output = fs::read_dir(&downloads)
                 .unwrap()
@@ -280,6 +347,14 @@ mod tests {
             assert_eq!(output.extension().unwrap(), extension);
             assert_eq!(fs::read_to_string(output).unwrap(), bytes);
             assert_eq!(download().await.unwrap_err(), UNAVAILABLE);
+            assert_eq!(download().await.unwrap_err(), UNAVAILABLE);
+            assert_eq!(fs::read_dir(&downloads).unwrap().count(), 1);
+            let path = accounts
+                .with_store(session, |s| {
+                    s.export_path(job, 4102444800000, &AssetHash::digest(bytes.as_bytes()))
+                })
+                .unwrap();
+            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 0);
             worker.join().unwrap();
             accounts.enter(Some(session), choice()).await.unwrap();
             assert_eq!(download().await.unwrap_err(), STALE);

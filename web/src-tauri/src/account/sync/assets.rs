@@ -174,7 +174,21 @@ impl Remote<'_> {
     }
     async fn download_asset(&self, path: &Path, key: &str) -> Result<(), String> {
         let (temp, size, media) = self
-            .download_file(path, key, &format!("assets/{key}"), None)
+            .download_file(path, key, || async {
+                let info: Value = self
+                    .response(self.get(&format!("assets/{key}")))
+                    .await?
+                    .json()
+                    .await
+                    .map_err(|_| NETWORK)?;
+                let limit = MediaType::parse(info["mediaType"].as_str().ok_or(NETWORK)?)
+                    .map_err(|_| NETWORK)?
+                    .max_size_bytes();
+                if !(1..=limit).contains(&info["size"].as_u64().ok_or(NETWORK)?) {
+                    return Err(NETWORK.into());
+                }
+                Ok(info)
+            })
             .await?;
         let media = MediaType::parse(&media).map_err(|_| NETWORK)?;
         if verify(&temp, key).await != Ok((size, media)) {
@@ -187,43 +201,24 @@ impl Remote<'_> {
             Ok(())
         })
     }
-    pub(super) async fn download_file(
+    // Keep a contiguous private prefix. Each caller validates its own metadata and
+    // verifies the finished bytes before publishing them.
+    pub(super) async fn download_file<F: std::future::Future<Output = Result<Value, String>>>(
         &self,
         path: &Path,
         key: &str,
-        endpoint: &str,
-        product: Option<&exports::Product>,
+        metadata: impl Fn() -> F,
     ) -> Result<(PathBuf, u64, String), String> {
         for _ in 0..2 {
-            let response = self.send(self.get(endpoint), NETWORK).await?;
-            if product.is_some()
-                && matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::GONE)
-            {
-                return Err(exports::UNAVAILABLE.into());
-            }
-            let metadata: Value = response
-                .error_for_status()
-                .map_err(|_| NETWORK)?
-                .json()
-                .await
-                .map_err(|_| NETWORK)?;
+            let metadata = metadata().await?;
             let size = metadata["size"].as_u64().ok_or(NETWORK)?;
             let media = metadata["mediaType"].as_str().ok_or(NETWORK)?;
-            if let Some(expected) = product {
-                expected.check(&metadata)?;
-                let now = std::time::UNIX_EPOCH
-                    .elapsed()
-                    .map_err(|_| NETWORK)?
-                    .as_millis();
-                if u128::from(metadata["expiresAt"].as_u64().ok_or(NETWORK)?) <= now {
-                    continue;
-                }
-            } else if !(1..=MediaType::parse(media)
+            let now = std::time::UNIX_EPOCH
+                .elapsed()
                 .map_err(|_| NETWORK)?
-                .max_size_bytes())
-                .contains(&size)
-            {
-                return Err(NETWORK.into());
+                .as_millis();
+            if u128::from(metadata["expiresAt"].as_u64().ok_or(NETWORK)?) <= now {
+                continue;
             }
             let url = reqwest::Url::parse(metadata["url"].as_str().ok_or(NETWORK)?)
                 .map_err(|_| NETWORK)?;
@@ -272,7 +267,8 @@ impl Remote<'_> {
                     if offset > size {
                         return Err(NETWORK.into());
                     }
-                    file.write_all(&chunk).map_err(|_| NETWORK)?;
+                    file.write_all(&chunk)
+                        .map_err(|e| format!("无法写入下载文件：{e}"))?;
                 }
                 if offset != size {
                     return Err(NETWORK.into());
@@ -326,6 +322,7 @@ impl Remote<'_> {
             } else {
                 self.missing_assets(hashes).await?
             };
+            let mut verifying = Vec::new();
             for key in hashes {
                 let Some((path, previous)) = self
                     .host
@@ -376,8 +373,27 @@ impl Remote<'_> {
                         checked.insert(key, result == Ok(true));
                     }
                     Ok(true) => (),
+                    Ok(false) if available && matches!(mode, AssetMode::Repair(_)) => {
+                        verifying.push(key.clone())
+                    }
                     _ => complete = false,
                 }
+            }
+            if !verifying.is_empty() {
+                for delay in [500, 1000, 2000, 4000] {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let missing = self.missing_assets(&verifying).await?;
+                    for key in &verifying {
+                        if !missing.contains(key) {
+                            self.track(key, true, None)?;
+                        }
+                    }
+                    verifying.retain(|key| missing.contains(key));
+                    if verifying.is_empty() {
+                        break;
+                    }
+                }
+                complete &= verifying.is_empty();
             }
         }
         if manual {

@@ -52,6 +52,29 @@ fn transfer(source: &Path, mut output: impl Write, key: &str, mode: Source) -> i
     }
 }
 
+// A part belongs to one job, even when two products have identical bytes.
+fn clean_export_parts(root: &Path, job: Option<&str>) {
+    let Ok(entries) = fs::read_dir(root.join("exports")) else {
+        return;
+    };
+    let now = std::time::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_millis();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().and_then(|s| s.strip_suffix(".part")) else {
+            continue;
+        };
+        let mut parts = name.split('_');
+        let owner = parts.next();
+        let expiry = parts.next().and_then(|s| s.parse::<u128>().ok());
+        if (job.is_some() && owner == job) || expiry.is_none_or(|e| e <= now) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub struct Store {
     _lock: File,
     root: PathBuf,
@@ -100,6 +123,7 @@ impl Store {
             tx.pragma_update(None, "user_version", 2)?;
         }
         tx.commit()?;
+        clean_export_parts(&root, None);
         // The workspace writer lock excludes imports and live undo stacks.
         let mut orphans = db.prepare("SELECT hash FROM asset_uploads WHERE NOT EXISTS
             (SELECT 1 FROM notes WHERE assets_indexed=0) AND hash NOT IN (SELECT hash FROM asset_refs)")?;
@@ -571,10 +595,18 @@ impl Store {
             [id], |r| r.get(0),
         )?)
     }
-    pub fn export_path(&self, hash: &note_client::AssetHash) -> Result<PathBuf> {
+    pub fn clear_export_parts(&self, job: &str) {
+        clean_export_parts(&self.root, Some(job));
+    }
+    pub fn export_path(
+        &self,
+        job: uuid::Uuid,
+        expiry: u64,
+        hash: &note_client::AssetHash,
+    ) -> Result<PathBuf> {
         let dir = self.root.join("exports");
         fs::create_dir_all(&dir)?;
-        Ok(dir.join(hash.to_hex()))
+        Ok(dir.join(format!("{job}_{expiry}_{}", hash.to_hex())))
     }
     pub fn acknowledge(&mut self, id: &str, version: &str) -> Result<()> {
         let unchanged = self.entry(id)?.wire_version()? == version;
@@ -735,10 +767,15 @@ impl Store {
         }
         match op {
             "export_head" => {
+                let item = note_client::directory_items(&Self::directory(&self.db)?)?
+                    .into_iter()
+                    .find(|n| n.id == arg && !n.trashed && !n.folder)
+                    .ok_or("笔记已删除或不可用")?;
                 return Ok(format!(
-                    r#"{{"version":{},"pending":{}}}"#,
+                    r#"{{"version":{},"pending":{},"title":{}}}"#,
                     self.entry(arg)?.wire_version()?,
-                    self.pending_sync(arg)?
+                    self.pending_sync(arg)?,
+                    serde_json::to_string(&item.title)?
                 ));
             }
             "export_list" => {
@@ -762,12 +799,25 @@ impl Store {
                         .unwrap_or(&record["requestId"])
                         .as_str()
                         .ok_or("无效的导出记录")?;
-                    tx.execute(
-                        "INSERT INTO exports VALUES(?1,?2)",
+                    if tx.execute(
+                        "INSERT INTO exports VALUES(?1,?2) ON CONFLICT DO NOTHING",
                         params![key, record.to_string()],
-                    )?;
+                    )? == 0
+                    {
+                        return Err(if record.get("requestId").is_some() {
+                            "已有未确认的提交，请继续原请求"
+                        } else {
+                            "导出记录已变化，请重新打开"
+                        }
+                        .into());
+                    }
                 }
                 tx.commit()?;
+                if change.get("next").is_none()
+                    && let Some(id) = change["previous"].as_str()
+                {
+                    self.clear_export_parts(id);
+                }
                 return Ok("null".into());
             }
             "pending_assets" => return Ok(serde_json::to_string(&self.pending_assets(arg)?)?),
@@ -946,10 +996,12 @@ mod tests {
         assert_eq!(list(&mut store), json!([request]));
         let mut duplicate = request.clone();
         duplicate["requestId"] = json!("r2");
-        assert!(
+        assert_eq!(
             store
                 .execute("export_replace", &json!({"next":duplicate}).to_string(), 2.)
-                .is_err()
+                .unwrap_err()
+                .to_string(),
+            "已有未确认的提交，请继续原请求"
         );
         let invalid = json!({"previous":"r","next":{}});
         assert!(
@@ -967,7 +1019,20 @@ mod tests {
             )
             .unwrap();
         drop(store);
-        assert_eq!(list(&mut open()), json!([job]));
+        let mut store = open();
+        assert_eq!(list(&mut store), json!([job]));
+        store
+            .execute("export_replace", r#"{"previous":"j"}"#, 3.)
+            .unwrap();
+        assert!(list(&mut store).as_array().unwrap().is_empty());
+        store
+            .execute(
+                "directory",
+                &json!({"type":"trash", "id":id, "trashed":true}).to_string(),
+                4.,
+            )
+            .unwrap();
+        assert!(store.execute("export_head", id, 4.).is_err());
     }
 
     #[test]

@@ -409,6 +409,38 @@ class WorkspaceSyncTest {
         } finally { context.deleteDatabase(a) }
     }
 
+    @Test fun exportRequiresConsentWhenBackgroundSyncChangesTheNoteWhileWaiting() = runBlocking {
+        try {
+            Server().use { server ->
+                NoteLibrary(context, a).use { library ->
+                    val note = library.create("课堂")
+                    val id = note.docId
+                    library.synchronize(server)
+                    NoteSession.fromSnapshot(server.snapshot(id)).use { peer ->
+                        peer.addBlankPage()
+                        server.notes[id] = peer.snapshot()
+                    }
+                    val waiting = CompletableDeferred<Unit>()
+                    val gate = Mutex(locked = true)
+                    val exchange = object : Mutex by gate {
+                        override suspend fun lock(owner: Any?) {
+                            waiting.complete(Unit)
+                            // Simulate the pull finishing just before the exporter gets the lock.
+                            gate.lock(owner)
+                        }
+                    }
+                    val tasks = CloudExports(library, { server }, Mutex(), exchange) {}
+                    val pending = async { tasks.start(ExportChoice(id, note.name, ExportFormat.PDF)) }
+                    withTimeout(5000) { waiting.await() }
+                    try { library.synchronize(server) } finally { exchange.unlock() }
+                    val changed = checkNotNull(withTimeout(5000) { pending.await() })
+                    assertTrue(versionsEqual(server.noteVersion(id), checkNotNull(changed.version)))
+                    assertTrue(tasks.list().isEmpty())
+                }
+            }
+        } finally { context.deleteDatabase(a) }
+    }
+
     @Test fun exportRecoveryRetainsTheFirstVersionUntilAcceptanceThenOnlyQueriesTheJob() = runBlocking {
         try {
             Server().use { server ->

@@ -41,8 +41,9 @@ internal class CloudExports(
             val complete = library.syncAssets(remote(), id, AssetMode.BACKGROUND, choice.missing.toSet()) { _, _ -> }
             if (!complete) throw SyncError("部分原件不在本机或仍在上传校验，请补齐后重试")
         }
+        // A background exchange may merge another version while this export waits.
+        val before = choice.version ?: library.exportHead(id, false).version
         val saved = exchange.withLock {
-            val before = choice.version ?: library.exportHead(id, false).version
             val head = syncHead(id)
             if (!versionsEqual(before, head.version)) return choice.copy(title = head.title, version = head.version, missing = null)
             ExportRecord(UUID.randomUUID().toString(), id, head.title, choice.format.wire,

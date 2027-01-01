@@ -1056,7 +1056,7 @@ onUnmounted(() => {
           <RotateCw />{{ account.online.value ? syncMessage : '目录同步已暂停' }}
         </button>
         <ExportManager :client="client" :entries="entries" :active="current?.entry.id"
-          :start="exportNote" :disabled="navigationLocked || chapters.locked"
+          :start="exportNote" :online="account.online.value" :disabled="navigationLocked || chapters.locked"
           :prepare="() => chapters.change()" @visible="cloudToolsOpen = $event" />
         <AssetManager :client="client" :entries="entries" :active="current?.entry.id"
           :manage="manageFiles" :disabled="navigationLocked || chapters.locked"

@@ -18,6 +18,7 @@ const props = defineProps<{
   client: Client
   entries: Entry[]
   active?: string
+  online: boolean
   disabled: boolean
   prepare: () => Promise<boolean>
   start: (note: ExportChoice | Submission) => Promise<ExportChoice | undefined>
@@ -31,6 +32,7 @@ const selected = computed(() => notes.value.find((n) => n.id === id.value))
 const dialog = ref<HTMLDialogElement>()
 const busy = ref(false)
 const message = ref('')
+const signInPrompt = '请联网并登录后重试'
 const problem = shallowRef<ExportChoice>()
 const records = shallowRef<ExportRecord[]>([])
 const pageSize = 10
@@ -81,7 +83,9 @@ async function poll(job: Job, epoch: number) {
   } catch {
     // Keep the saved job ID. A manual refresh can retry even after a restart.
   }
-  if (epoch === generation) states.value[job.jobId] = result
+  if (epoch !== generation) return
+  states.value[job.jobId] = result
+  if (result && props.online && message.value === signInPrompt) message.value = ''
 }
 async function refresh() {
   const epoch = ++generation
@@ -164,7 +168,14 @@ function remove(record: ExportRecord) {
     return undefined
   })
 }
-function start(note: ExportChoice) {
+function requireOnline() {
+  if (props.online) return true
+  message.value = signInPrompt
+  return false
+}
+function start(note: ExportChoice | Submission) {
+  if (!requireOnline()) return
+  if ('requestId' in note) return run('正在找回任务…', () => props.start(note))
   page.value = 0
   return run(note.missing ? '正在补传本机原件…' : '正在同步正文…', () => props.start(note))
 }
@@ -172,6 +183,7 @@ function create(format: Format) {
   if (selected.value) void start({ docId: id.value, title: selected.value.title, format })
 }
 async function download(job: Job) {
+  if (!requireOnline()) return
   busy.value = true
   message.value = '正在下载并校验文件…'
   try {
@@ -281,9 +293,7 @@ async function download(job: Job) {
       </template>
       <template v-else>
         <span>提交结果未确认。继续原请求只导出当时的版本，不含后续编辑。</span>
-        <button :disabled="busy" @click="run('正在找回任务…', () => props.start(record))">
-          继续原请求
-        </button>
+        <button :disabled="busy" @click="start(record)">继续原请求</button>
       </template>
       <button :disabled="busy" @click="remove(record)">
         {{ 'requestId' in record ? '放弃请求' : '移除记录' }}

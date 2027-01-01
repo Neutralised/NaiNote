@@ -574,3 +574,52 @@ test('a 401 renewal inside the replay window resends the original export paramet
   await expect(page.getByText('排队中', { exact: true })).toBeVisible()
   expect(state.submitted).toEqual([state.submitted[0], state.submitted[0]])
 })
+
+test('refreshing export progress clears only the offline prompt after a successful query', async ({
+  page,
+}) => {
+  const state = await connect(page, 'pdf')
+  state.status = 'completed'
+  await open(page)
+  await button(page, '导出 PDF').click()
+  await expect(button(page, '下载文件')).toBeEnabled()
+
+  await page.route('**/api/v1/auth/refresh', (route) => route.abort('internetdisconnected'), {
+    times: 1,
+  })
+  await page.reload()
+  const account = page.getByTitle('账号与工作区')
+  await expect(account).toContainText('离线')
+  await open(page)
+  await button(page, '导出 PDF').click()
+  const message = page.getByRole('dialog').getByRole('status')
+  await expect(message).toHaveText('请联网并登录后重试')
+  await button(page, '刷新进度').click()
+  await expect(message).toHaveText('请联网并登录后重试')
+
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await expect(account).toContainText('已登录')
+  const finish = Promise.withResolvers<void>()
+  await page.route('**/api/v1/exports/*', async (route) => {
+    await finish.promise
+    await route.fallback()
+  })
+  const query = page.waitForRequest('**/api/v1/exports/*')
+  try {
+    await button(page, '刷新进度').click()
+    await query
+    await expect(message).toHaveText('请联网并登录后重试')
+  } finally {
+    finish.resolve()
+  }
+  await expect(button(page, '下载文件')).toBeEnabled()
+  await expect(message).toBeEmpty()
+  expect(state.submitted).toHaveLength(1)
+
+  // A successful lookup for the older job must not hide a new sync failure.
+  state.status = 'failed'
+  await page.route('**/api/v1/workspace/pull', (route) => route.fulfill({ status: 503 }))
+  await button(page, '导出 PDF').click()
+  await expect(page.getByText(/处理超时/)).toBeVisible()
+  await expect(message).toContainText('同步请求失败')
+})

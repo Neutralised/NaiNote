@@ -289,3 +289,54 @@ test('desktop refuses a second export IPC when renewal reaches the replay deadli
   await expect(page.getByRole('button', { name: '确认重新导出' })).toBeEnabled()
   expect(await page.evaluate(() => sessionStorage.getItem('sent'))).toBe('1')
 })
+
+test('desktop clears the offline prompt when export progress recovers in the same dialog', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const profile = { userId: crypto.randomUUID(), email: 'export@example.org' }
+    const note = { id: crypto.randomUUID(), title: '课堂', pages: 1, trashed: false, folder: false }
+    const job = {
+      jobId: crypto.randomUUID(),
+      docId: note.id,
+      title: note.title,
+      format: 'pdf',
+      sentAt: Date.now(),
+    }
+    let renewals = 0
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        transformCallback: () => 1,
+        async invoke(command: string, args: { op: string; action: string }) {
+          if (command === 'enter') return { profile, instance: 'owner' }
+          if (command === 'renew') {
+            if (++renewals === 1) return { status: 'offline' }
+            return { status: 'granted', grant: { ...profile, expiresAt: Date.now() + 3600000 } }
+          }
+          if (command === 'notes' && args.op === 'list') return JSON.stringify([[note], [note]])
+          if (command === 'notes' && args.op === 'export_list') return JSON.stringify([job])
+          if (command === 'notes' && args.op === 'export_head')
+            return JSON.stringify({ title: note.title, version: {}, pending: false })
+          if (command === 'listen_changes') return new Promise(() => {})
+          if (command === 'sync_workspace' || command === 'cloud_export') {
+            if (renewals < 2) throw '同步请求失败，请稍后重试'
+            if (command === 'sync_workspace') return []
+            if (args.action === 'query') return { ...job, status: 'queued' }
+          }
+          throw Error(command)
+        },
+      },
+    })
+  })
+  await page.goto('/')
+  await expect(page.getByTitle('账号与工作区')).toContainText('离线')
+  await page.getByRole('button', { name: '云端导出' }).click()
+  await page.getByRole('button', { name: '导出 PDF' }).click()
+  const message = page.getByRole('dialog').getByRole('status')
+  await expect(message).toHaveText('请联网并登录后重试')
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await expect(page.getByTitle('账号与工作区')).toContainText('已登录')
+  await page.getByRole('button', { name: '刷新进度' }).click()
+  await expect(page.getByText('排队中', { exact: true })).toBeVisible()
+  await expect(message).toBeEmpty()
+})

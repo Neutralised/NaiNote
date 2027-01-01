@@ -27,3 +27,4 @@ windows-sys = { version = "0.61.2", features = ["Win32_Security_Credentials", "W
 
 [dev-dependencies]
 rusqlite = { version = "0.32.1", features = ["functions"] }
+shared-core = { path = "../../shared-core" }

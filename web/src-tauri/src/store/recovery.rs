@@ -191,6 +191,54 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::Value;
+    use shared_core::{NoteDoc, WireVersion, WorkspaceReplica};
+
+    #[test]
+    fn directory_purge_preserves_the_draft_title_across_restart() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path().into())?;
+        let mut server = WorkspaceReplica::new_cloud()?;
+        let folder = server.create_folder(None, "课程")?;
+        let clean = NoteDoc::new()?;
+        let draft = NoteDoc::new()?;
+        server.create_note(Some(folder), clean.id(), "已同步")?;
+        server.create_note(Some(folder), draft.id(), "手写草稿")?;
+        server.trash_entry(folder)?;
+        store.reconcile(Some(&server.snapshot()?))?;
+        let mut members = store.purge_preview(folder)?.unwrap().body.members;
+        for note in [&clean, &draft] {
+            store.cache(&note.id().to_string(), &note.snapshot()?, 1.)?;
+            let member = members.iter_mut().find(|m| m.id == note.id()).unwrap();
+            member.version = Some(WireVersion::from_vv(&note.version())?);
+        }
+        let id = draft.id().to_string();
+        store.execute("open", &id, 2.)?;
+        store.execute("edit", r#"{"type":"add"}"#, 3.)?;
+        store.execute("close", "", 4.)?;
+
+        let purge = server.plan_purge(folder, &members)?;
+        assert!(store.reconcile(Some(&purge.workspace_update))?.1.is_empty());
+        drop(store);
+
+        let mut store = Store::open(root.path().into())?;
+        assert_eq!(store.unchecked_deletions()?.len(), 2);
+        for (key, version) in purge.note_versions {
+            store.verify_purge(
+                &key.to_string(),
+                &WireVersion::from_vv(&version)?.to_json_string()?,
+            )?;
+        }
+        assert!(store.unchecked_deletions()?.is_empty());
+        assert!(!store.cached(&clean.id().to_string())?);
+        let list: Value = serde_json::from_str(&store.execute("list", "", 5.)?)?;
+        assert_eq!(list[1].as_array().unwrap().len(), 1);
+        assert_eq!(list[1][0]["id"], id);
+        assert_eq!(list[1][0]["title"], "手写草稿");
+        assert_eq!(list[1][0]["recovery"], true);
+        let view: Value = serde_json::from_str(&store.execute("open", &id, 6.)?)?;
+        assert_eq!(view["pages"].as_array().unwrap().len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn offline_discard_hides_a_stale_directory_even_after_restart() -> Result<()> {

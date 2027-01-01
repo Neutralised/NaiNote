@@ -326,6 +326,7 @@ test('discarding an open recovery offline keeps the stale directory entry hidden
   await b.close()
   await check.resume()
   await expect(a.locator('header strong')).toContainText('修改仅存本机')
+  await expect(a.locator('header strong')).toContainText('丢弃后隐藏')
   await a.context().setOffline(true)
   await a.getByText('丢弃副本').click()
   await a.getByText('确认丢弃').click()

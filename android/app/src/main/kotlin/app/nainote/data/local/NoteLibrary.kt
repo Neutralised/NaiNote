@@ -434,7 +434,8 @@ class NoteLibrary private constructor(
                     val keep = !versionAtMost(head.version, finalVersion) ||
                         (database to id) in writers || records.pendingFiles(id).isNotEmpty()
                     if (keep || live != null) {
-                        records.markRecovery(Recovery(id, previous?.title ?: live?.name ?: "恢复的笔记", keep))
+                        val title = checkNotNull(previous?.title ?: live?.name) { "恢复副本不存在" }
+                        records.markRecovery(Recovery(id, title, keep))
                     } else records.removeBody(id, false)
                 }
             }
@@ -477,7 +478,10 @@ class NoteLibrary private constructor(
                     val copy = withoutBody.remove(id)
                     if (copy?.keep == true) continue
                     if (id !in live || copy != null) {
-                        if (copy == null) journal.markRecovery(Recovery(id, titles[id] ?: "恢复的笔记", false))
+                        if (copy == null) {
+                            val title = checkNotNull(titles[id]) { "本地目录缺少笔记" }
+                            journal.markRecovery(Recovery(id, title, false))
+                        }
                         removed.add(id)
                     } else if (targets == null || id in targets) ids.add(id)
                 }

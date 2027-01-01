@@ -544,6 +544,11 @@ export async function connect(account: Account, events: Events): Promise<Client>
       const row = await tx.objectStore('workspace').get('local')
       if (!row?.data.length) throw Error('工作区快照缺失')
       const live = items(row.data).find((n) => n.id === key)
+      const title = previous?.title ?? live?.title
+      if (title === undefined) {
+        if (header) throw Error('恢复副本不存在')
+        return
+      }
       // A reader can still own a draft, a queued gesture or an unsaved edit.
       const keep =
         !!header &&
@@ -551,7 +556,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
           !idle ||
           (await pendingAssets(tx, key)).length > 0)
       if (keep || live) {
-        await copies.put({ title: previous?.title ?? live?.title ?? '恢复的笔记', keep }, key)
+        await copies.put({ title, keep }, key)
       } else if (header) await removeBody(tx, key, false)
       await tx.done
     })
@@ -596,15 +601,14 @@ export async function connect(account: Account, events: Events): Promise<Client>
           })
           const store = tx.objectStore('workspace')
           let row = await store.get('local')
-          const previous = row?.data
+          const previous = row?.data ?? new Uint8Array()
           const notes = await tx.objectStore('notes').getAll()
-          if (!row?.data.length && notes.length) throw Error('工作区快照缺失')
+          if (!previous.length && notes.length) throw Error('工作区快照缺失')
           if (remote) {
             row = {
-              data: merge_directory(row?.data ?? new Uint8Array(), remote),
+              data: merge_directory(previous, remote),
               pending: row?.pending ?? false,
             }
-            await store.put(row, 'local')
           }
           if (!row) throw Error('工作区快照缺失')
           const live = new Set(
@@ -616,6 +620,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
           const withoutBody = new Set(await copies.getAllKeys())
           const ids: string[] = [],
             removed: string[] = []
+          const newCopies = new Map<string, string>()
           let titles: Map<string, string> | undefined
           for (const { id } of notes) {
             const marked = withoutBody.delete(id)
@@ -626,11 +631,16 @@ export async function connect(account: Account, events: Events): Promise<Client>
             const copy = await copies.get(id)
             if (copy?.keep) continue
             if (!copy) {
-              titles ??= new Map(items(previous ?? new Uint8Array()).map((n) => [n.id, n.title]))
-              await copies.put({ title: titles.get(id) ?? '恢复的笔记', keep: false }, id)
+              titles ??= new Map(items(previous).map((n) => [n.id, n.title]))
+              const title = titles.get(id)
+              if (title === undefined) throw Error('本地目录缺少笔记')
+              newCopies.set(id, title)
             }
             removed.push(id)
           }
+          // A thrown JS error does not roll back IndexedDB. Resolve every title before writing.
+          if (remote) await store.put(row, 'local')
+          for (const [id, title] of newCopies) await copies.add({ title, keep: false }, id)
           // A 410 can precede the directory tombstone, even across an offline discard.
           for (const id of withoutBody) if (!live.has(id)) await copies.delete(id)
           await tx.done

@@ -729,7 +729,9 @@ class WorkspaceSyncTest {
                     val open = device.open(id) { false }
                     try {
                         device.synchronize(deleted)
-                        assertTrue(device.list().single().recovery)
+                        val copy = device.list().single()
+                        assertTrue(copy.recovery)
+                        assertEquals("习题", copy.name)
                     } finally { open.release() }
                     device.discardRecovery(id)
                     assertTrue(device.list().isEmpty())
@@ -883,6 +885,7 @@ class WorkspaceSyncTest {
                     val copies = device.list()
                     assertEquals(setOf(edited, course), copies.map { it.docId }.toSet())
                     assertTrue(copies.all { it.recovery })
+                    assertEquals("离线编辑", copies.single { it.docId == edited }.name)
                     assertTrue(runCatching { device.pendingAssets(clean) }.isFailure)
                     assertEquals(1, device.pendingAssets(course).size)
                     device.editBody(edited) { assertEquals(2, it.pageLayout().size) }

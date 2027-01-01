@@ -116,6 +116,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
         return JSON.parse(view)
       } catch (e) {
         if (e !== 'DOC_PURGED') throw e
+        events.refresh()
         events.syncDirectory()
         throw Error('云端已永久删除，请刷新目录')
       }

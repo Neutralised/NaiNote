@@ -172,7 +172,7 @@ export type CopyResult = { copied: number; error?: string }
 export type Quota = { quotaBytes: number; usedBytes: number; reservedBytes: number }
 export type Unused = { hash: string; size: number; hiddenRefs: { docId: string; unitId: string; blockId?: string }[] }
 export type Release = { requestId: string; assets: Pick<Unused, 'hash' | 'hiddenRefs'>[] }
-export type AssetMode = 'background' | 'open' | 'manual'
+export type AssetMode = 'background' | 'open' | 'manual' | { repair: string[] }
 
 export type Version = Record<string, string>
 export type PurgeRequest = {
@@ -183,6 +183,7 @@ export type PurgeRequest = {
 }
 export type PurgePreview = { paths: string[]; body: PurgeRequest }
 export interface Client {
+  exports: import('./exports').Exports
   preparePurge(id: string): Promise<PurgePreview | null>
   purge(body: PurgeRequest): Promise<void>
   saveRecovery(id: string): Promise<string>

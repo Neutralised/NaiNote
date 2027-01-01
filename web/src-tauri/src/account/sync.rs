@@ -1,4 +1,5 @@
 mod assets;
+mod exports;
 use super::{Accounts, STALE, Store};
 use crate::store::CopyResult;
 use futures_util::{SinkExt, StreamExt};
@@ -9,12 +10,13 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-#[derive(serde::Deserialize, PartialEq, Clone, Copy)]
+#[derive(serde::Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum AssetMode {
     Background,
     Open,
     Manual,
+    Repair(std::collections::HashSet<String>),
 }
 
 #[derive(serde::Serialize, PartialEq, Debug)]

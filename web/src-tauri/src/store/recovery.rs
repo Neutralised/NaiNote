@@ -202,6 +202,7 @@ mod tests {
         let id = note["entry"]["id"].as_str().unwrap();
         let snapshot = store.load(id)?.0.snapshot()?;
         store.verify_purge(id, &store.entry(id)?.wire_version()?)?;
+        assert!(store.execute("export_head", id, 2.).is_err());
         store.execute("close", "", 2.)?;
         store.execute("discard_recovery", id, 3.)?;
         assert!(!store.cached(id)?);

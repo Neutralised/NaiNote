@@ -40,6 +40,7 @@ import CopyLocal from './CopyLocal.vue'
 import { connect } from '@host'
 import type { Account } from './account'
 import AccountMenu from './AccountMenu.vue'
+import ExportManager from './ExportManager.vue'
 import AssetManager from './AssetManager.vue'
 import type { Chapter, Client, DeletedSheet, Edit, EditResult, Entry, Ink, View } from './types'
 import { useEditor } from './useEditor'
@@ -93,7 +94,7 @@ const sidebar = ref(innerWidth > 850),
   query = ref(''),
   ready = ref(false)
 const recoveries = computed(() => new Set(entries.value.filter((n) => n.recovery).map((n) => n.id)))
-const { sync, syncDirectory, changed, message: syncMessage, cloud, manageFiles } = useSync(
+const { sync, syncDirectory, changed, message: syncMessage, cloud, manageFiles, exportNote } = useSync(
   account,
   ready,
   () => client,
@@ -723,12 +724,12 @@ const paperProps = computed(() => ({
 const chapters = useChapters(current, () => client, frozen, retry, writable, saveChapter)
 const accountMenuOpen = ref(false),
   copyOpen = ref(false),
-  assetMenuOpen = ref(false)
+  cloudToolsOpen = ref(false)
 const navigationLocked = computed(
   () =>
     !!purgeTarget.value ||
     copyOpen.value ||
-    assetMenuOpen.value ||
+    cloudToolsOpen.value ||
     accountMenuOpen.value ||
     chapters.state.switching ||
     (frozen.value && !autosaving.value),
@@ -1093,9 +1094,12 @@ onUnmounted(() => {
         <button :disabled="!account.online.value" @click="sync">
           <RotateCw />{{ account.online.value ? syncMessage : '目录同步已暂停' }}
         </button>
+        <ExportManager :client="client" :entries="entries" :active="current?.entry.id"
+          :start="exportNote" :online="account.online.value" :disabled="navigationLocked || chapters.locked"
+          :prepare="() => chapters.change()" @visible="cloudToolsOpen = $event" />
         <AssetManager :client="client" :entries="entries" :active="current?.entry.id"
           :manage="manageFiles" :disabled="navigationLocked || chapters.locked"
-          :prepare="() => chapters.change()" @visible="assetMenuOpen = $event" @released="sync" />
+          :prepare="() => chapters.change()" @visible="cloudToolsOpen = $event" @released="sync" />
         <CopyLocal
           :client="client"
           :email="account.profile.email"

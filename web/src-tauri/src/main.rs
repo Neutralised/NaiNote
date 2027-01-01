@@ -53,6 +53,23 @@ fn required_by(
     })
 }
 #[tauri::command]
+async fn cloud_export(
+    app: tauri::AppHandle,
+    host: Host<'_>,
+    request: Request<'_>,
+    action: String,
+    id: Uuid,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let destination = if action == "download" {
+        Some(app.path().download_dir().map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    host.cloud_export(instance(&request)?, &action, id, body, destination)
+        .await
+}
+#[tauri::command]
 async fn asset_management(
     host: Host<'_>,
     request: Request<'_>,
@@ -316,6 +333,7 @@ fn main() {
             purge_workspace,
             listen_changes,
             sync_note,
+            cloud_export,
             asset_management,
             sync_assets,
             required_by,

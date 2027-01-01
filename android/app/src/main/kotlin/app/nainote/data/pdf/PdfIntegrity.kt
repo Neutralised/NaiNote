@@ -16,7 +16,7 @@ internal suspend fun fingerprint(input: InputStream, output: OutputStream? = nul
     return pdfDigest(input, output) { context.ensureActive() }
 }
 
-internal fun pdfDigest(input: InputStream, output: OutputStream? = null, checkActive: () -> Unit = {}): String {
+internal fun pdfDigest(input: InputStream, output: OutputStream? = null, limit: Long = MAX_PDF_BYTES, checkActive: () -> Unit = {}): String {
     val digest = MessageDigest.getInstance("SHA-256")
     val buffer = ByteArray(65536)
     var total = 0L
@@ -25,7 +25,7 @@ internal fun pdfDigest(input: InputStream, output: OutputStream? = null, checkAc
         val read = input.read(buffer)
         if (read < 0) break
         total += read
-        if (total > MAX_PDF_BYTES) throw IOException("PDF 超过 200 MiB 上限")
+        if (total > limit) throw IOException(if (limit == MAX_PDF_BYTES) "PDF 超过 200 MiB 上限" else "文件超出预期长度")
         digest.update(buffer, 0, read)
         output?.write(buffer, 0, read)
     }
@@ -35,5 +35,11 @@ internal fun pdfDigest(input: InputStream, output: OutputStream? = null, checkAc
 
 internal suspend fun File.matchesPdfHash(expected: String): Boolean {
     if (!isFile || length() !in 1L..MAX_PDF_BYTES) return false
-    return inputStream().use { fingerprint(it) } == expected
+    return matchesDigest(expected, length())
+}
+
+internal suspend fun File.matchesDigest(expected: String, size: Long): Boolean {
+    if (length() != size || size <= 0) return false
+    val context = currentCoroutineContext()
+    return inputStream().use { pdfDigest(it, limit = size) { context.ensureActive() } } == expected
 }

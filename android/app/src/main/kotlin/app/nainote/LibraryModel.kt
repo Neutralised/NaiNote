@@ -12,6 +12,7 @@ import app.nainote.data.account.QuotaExceeded
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import app.nainote.data.account.ReplicaApi
+import app.nainote.data.account.SyncError
 import app.nainote.data.core.ReaderSession
 import app.nainote.data.local.LibraryEntry
 import app.nainote.data.local.AssetMode
@@ -45,6 +46,8 @@ internal class OpenNote(val entry: LibraryEntry, file: File?, val reader: Reader
 }
 
 internal data class CopySelection(val notes: List<LibraryEntry>, val selected: Set<String> = emptySet())
+
+internal const val SIGN_IN_PROMPT = "请联网并登录后重试"
 
 class LibraryModel(
     private val library: NoteLibrary,
@@ -115,7 +118,10 @@ class LibraryModel(
     }
 
     private val transfer = Mutex()
-    internal fun remote() = replicas?.invoke() ?: throw app.nainote.data.account.SyncError("请联网并登录后重试")
+    private val exchange = Mutex()
+    internal val lifetime get() = scope.coroutineContext.job
+    internal val exports = CloudExports(library, ::remote, transfer, exchange) { reloadWhenIdle() }
+    internal fun remote() = replicas?.invoke() ?: throw SyncError(SIGN_IN_PROMPT)
     internal suspend fun releaseAssets(body: String): Boolean {
         if (!remote().releaseAssets(body)) return false
         sync()
@@ -213,27 +219,29 @@ class LibraryModel(
                 if (checking) bodyStatus = "云端同步中…"
                 val beforeSync = revision
                 try {
-                    library.synchronize(api, ::receive, targets, active?.entry?.docId, assets = { id, updated ->
-                        val changed = references.remove(id)
-                        if ((changed || updated) && editor?.entry?.docId == id) {
-                            pendingFiles = id
-                            attachmentMessage = null
+                    exchange.withLock {
+                        library.synchronize(api, ::receive, targets, active?.entry?.docId, assets = { id, updated ->
+                            val changed = references.remove(id)
+                            if ((changed || updated) && editor?.entry?.docId == id) {
+                                pendingFiles = id
+                                attachmentMessage = null
+                            }
+                            if (changed || updated || targets == null || triggered == null) enqueue(id)
+                        }, currentSynced = { complete ->
+                            checking = false
+                            if (editor === active && beforeSync == revision) {
+                                bodyStatus = if (complete) "云端已同步" else "云端待同步"
+                            }
+                        }) {
+                            // A background read must not disable local actions or replace a newer list.
+                            if (busy) {
+                                refreshPending = true
+                                return@synchronize
+                            }
+                            val before = entries
+                            val next = library.list()
+                            if (busy || before !== entries) reloadWhenIdle() else entries = next
                         }
-                        if (changed || updated || targets == null || triggered == null) enqueue(id)
-                    }, currentSynced = { complete ->
-                        checking = false
-                        if (editor === active && beforeSync == revision) {
-                            bodyStatus = if (complete) "云端已同步" else "云端待同步"
-                        }
-                    }) {
-                        // A background read must not disable local actions or replace a newer list.
-                        if (busy) {
-                            refreshPending = true
-                            return@synchronize
-                        }
-                        val before = entries
-                        val next = library.list()
-                        if (busy || before !== entries) reloadWhenIdle() else entries = next
                     }
                     if (checking && editor === active && beforeSync == revision) bodyStatus = "云端待同步"
                     syncStatus = "刷新目录"

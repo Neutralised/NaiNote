@@ -80,7 +80,7 @@ async function upload(
       if (!(await required())) return true
       next = await plan(await request(`uploads/${id}/complete`, undefined, 'POST'))
     }
-    if (next.action === 'wait') return false // ASSET_READY or the next periodic poll
+    if (next.action === 'wait') return { uploadId: id as string }
   }
   if (next.action === 'invalid') throw new UploadError('附件格式无效，无法上传')
   const confirmed = next.action === 'ready'
@@ -92,24 +92,27 @@ export const partRange = (key: string) =>
   IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER])
 
 // Keep only verified contiguous offsets. Signed URLs are never persisted.
-async function download(
+export async function download(
   db: Database,
   key: string,
   metadata: () => Promise<Response>,
   signal: AbortSignal,
+  target?: { partKey: string; check: (size: number, mediaType: string) => void },
 ) {
-  const range = partRange(key)
+  const partKey = target?.partKey ?? key
+  const range = partRange(partKey)
   for (let attempt = 0; attempt < 2; attempt++) {
-    const { hash: expected, size, mediaType, url } = await (await metadata()).json()
+    const { hash: expected, size, mediaType, url, expiresAt } = await (await metadata()).json()
     const address = new URL(url)
     if (
       address.protocol !== 'https:' &&
       !(address.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(address.hostname))
     )
       throw Error('下载地址无效')
-    const limit = mediaType === 'application/pdf' ? 200 : 20
-    if (expected !== key || !Number.isSafeInteger(size) || size <= 0 || size > limit * 1024 * 1024)
-      throw Error('原件信息无效')
+    if (expected !== key || !Number.isSafeInteger(size) || size <= 0) throw Error('下载信息与文件不符')
+    if (target) target.check(size, mediaType)
+    else if (size > (mediaType === 'application/pdf' ? 200 : 20) * 1024 * 1024) throw Error('原件信息无效')
+    if (expiresAt <= Date.now()) continue
     const parts: Blob[] = []
     let offset = 0
     const clear = async () => {
@@ -156,7 +159,7 @@ async function download(
       async function save() {
         if (!length) return
         const bytes = new Blob(buffer)
-        await db.put('asset_parts', { total: size, bytes }, [key, offset])
+        await db.put('asset_parts', { total: size, bytes }, [partKey, offset])
         parts.push(bytes)
         offset += length
         buffer = []
@@ -180,17 +183,14 @@ async function download(
     const file = new File(parts, key, { type: mediaType })
     if (
       (await fileHash(file, signal)) !== key ||
-      asset_media(new Uint8Array(await file.slice(0, 12).arrayBuffer()), size) !== mediaType
+      (!target &&
+        asset_media(new Uint8Array(await file.slice(0, 12).arrayBuffer()), size) !== mediaType)
     ) {
       await clear()
       throw Error('下载校验失败')
     }
     signal.throwIfAborted()
-    const tx = db.transaction(['assets', 'asset_parts'], 'readwrite')
-    await tx.objectStore('assets').put(file, key)
-    await tx.objectStore('asset_parts').delete(range)
-    await tx.done
-    return
+    return file
   }
   throw Error('下载地址已过期')
 }
@@ -206,7 +206,9 @@ export async function syncAssets(
   blocked: Set<string>,
   restored: (key: string) => void,
 ) {
-  const keys = (await db.get('asset_refs', id))?.required ?? []
+  const requiredKeys = (await db.get('asset_refs', id))?.required ?? []
+  const repair = typeof mode === 'object' ? new Set(mode.repair) : undefined
+  const keys = repair ? requiredKeys.filter((key) => repair.has(key)) : requiredKeys
   const manual = mode === 'manual'
   const checked = new Map<string, boolean>()
   let complete = true
@@ -223,6 +225,7 @@ export async function syncAssets(
   for (let index = 0; index < keys.length; index += 2048) {
     const hashes = keys.slice(index, index + 2048)
     const missing = manual ? undefined : await missingAssets(request, hashes)
+    const verifying = new Map<string, string>()
     for (const key of hashes) {
       try {
         const ok = await navigator.locks.request(
@@ -265,9 +268,13 @@ export async function syncAssets(
                 : false
             }
             blocked.delete(key)
-            if (mode !== 'background' && (manual || !file)) {
+            if (!repair && mode !== 'background' && (manual || !file)) {
               if (!(await required())) return
-              await download(db, key, () => request(`assets/${key}`), signal)
+              const original = await download(db, key, () => request(`assets/${key}`), signal)
+              const write = db.transaction(['assets', 'asset_parts'], 'readwrite')
+              await write.objectStore('assets').put(original, key)
+              await write.objectStore('asset_parts').delete(partRange(key))
+              await write.done
               restored(key)
             }
             if (!state?.confirmed) await db.put('asset_uploads', { confirmed: true }, key)
@@ -275,14 +282,34 @@ export async function syncAssets(
           },
         )
         if (ok === undefined) continue
-        if (manual) checked.set(key, ok)
-        else if (!ok) complete = false
+        if (manual) checked.set(key, ok === true)
+        else if (repair && typeof ok === 'object') verifying.set(key, ok.uploadId)
+        else if (ok !== true) complete = false
       } catch (e) {
         if (e instanceof UploadError) failure = e
         signal.throwIfAborted()
         if (manual) checked.set(key, false)
         else complete = false
       }
+    }
+    // Only wait for an explicit repair. Background transfers use ASSET_READY.
+    if (verifying.size) {
+      for (const delay of [500, 1000, 2000, 4000]) {
+        await new Promise((resolve) => setTimeout(resolve, delay))
+        signal.throwIfAborted()
+        const pending = await missingAssets(request, [...verifying.keys()])
+        const tx = db.transaction('asset_uploads', 'readwrite')
+        for (const [key, uploadId] of verifying) {
+          if (pending.has(key)) continue
+          // Another tab may have started a different upload while we waited.
+          if ((await tx.store.get(key))?.uploadId === uploadId)
+            await tx.store.put({ confirmed: true }, key)
+          verifying.delete(key)
+        }
+        await tx.done
+        if (!verifying.size) break
+      }
+      if (verifying.size) complete = false
     }
   }
   if (manual) {

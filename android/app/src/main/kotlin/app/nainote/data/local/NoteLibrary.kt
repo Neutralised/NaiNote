@@ -2,6 +2,7 @@ package app.nainote.data.local
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import app.nainote.core.DirectoryCheckpoint
 import app.nainote.core.DirectoryEntry
@@ -12,6 +13,8 @@ import app.nainote.core.validNoteTitle
 import app.nainote.core.versionAtMost
 import app.nainote.data.account.AuthorizationRequired
 import app.nainote.data.account.DocPurged
+import app.nainote.data.account.ExportStatus
+import app.nainote.data.account.ExportUnavailable
 import app.nainote.data.account.InvalidUpload
 import app.nainote.data.account.UploadResult
 import app.nainote.data.account.QuotaExceeded
@@ -21,6 +24,7 @@ import app.nainote.data.pdf.MAX_PDF_BYTES
 import app.nainote.data.pdf.PDF_CHANGED
 import app.nainote.data.pdf.fingerprint
 import app.nainote.data.pdf.matchesPdfHash
+import app.nainote.data.pdf.matchesDigest
 import app.nainote.data.pdf.toPaper
 import app.nainote.data.pdf.withPdf
 import java.io.File
@@ -31,6 +35,8 @@ import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.concurrent.Callable
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -93,6 +99,90 @@ class NoteLibrary private constructor(
         return journal
     }
 
+    internal suspend fun exports() = access { it.journal().exports() }
+    internal suspend fun courseHash(id: String) = access { it.journal().asset(id)?.hash }
+
+    internal suspend fun replaceExport(previous: String?, next: ExportRecord?) = access { db ->
+        db.runInTransaction {
+            if (previous != null && db.journal().removeExport(previous) != 1) throw SyncError("导出记录已变化，请重新打开")
+            if (next?.version != null && db.journal().exports().any {
+                    it.version != null && it.docId == next.docId && it.format == next.format
+                }) throw SyncError("已有未确认的提交，请继续原请求")
+            if (next != null) db.journal().insertExport(next)
+        }
+    }
+
+    internal data class ExportHead(val title: String, val version: ByteArray)
+
+    internal suspend fun exportHead(id: String, synced: Boolean): ExportHead {
+        val release = acquireWriter(id, { true }) { throw SyncError("请先保存并关闭正在编辑的笔记") }
+        try {
+            return access { db ->
+                val entry = db.entry(id)?.takeIf { it.cached && !it.trashed } ?: throw SyncError("笔记已删除或不可用")
+                val journal = ensureIndex(db, id)
+                val head = checkNotNull(journal.head(id))
+                if (synced && (head.pendingSync || !journal.initialized(id))) throw SyncError("正文尚未同步，请稍后重试")
+                ExportHead(entry.name, checkNotNull(head.version))
+            }
+        } finally { release() }
+    }
+
+    internal suspend fun clearExportParts(id: String) = access { cleanExportParts(files, id) }
+
+    // Only this workspace writes the private file. A recreated library must verify it again.
+    private var verified: Pair<File, Long>? = null
+    internal suspend fun downloadExport(api: ReplicaApi, job: ExportRecord, product: ExportStatus.Completed) = access {
+        val directory = File(files, "exports")
+        check(directory.isDirectory || directory.mkdirs())
+        verified = null
+        val file = api.downloadExport(directory, job.id, product)
+        verified = file to file.lastModified()
+    }
+
+    internal suspend fun saveExport(id: String, product: ExportStatus.Completed, uri: Uri) = access {
+        val file = File(files, "exports/${product.partName(id)}.${product.size}.part")
+        fun requireAvailable() {
+            if (product.expired) {
+                file.delete()
+                throw ExportUnavailable()
+            }
+        }
+        requireAvailable()
+        val unchanged = verified == (file to file.lastModified()) && file.length() == product.size
+        if (!unchanged && !file.matchesDigest(product.hash, product.size)) {
+            file.delete()
+            throw SyncError("文件校验失败，请重新下载")
+        }
+        currentCoroutineContext().ensureActive()
+        requireAvailable()
+        checkNotNull(resolver.openOutputStream(uri, "wt")).use { output ->
+            file.inputStream().use { input ->
+                val buffer = ByteArray(65536)
+                var written = 0L
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    output.write(buffer, 0, count)
+                    written += count
+                }
+                check(written == product.size)
+            }
+        }
+        verified = null
+        file.delete()
+        Unit
+    }
+
+    // Only called for the new document returned by ACTION_CREATE_DOCUMENT.
+    internal suspend fun discardCreatedDocument(uri: Uri) = withContext(NonCancellable + Dispatchers.IO) {
+        try {
+            if (DocumentsContract.isDocumentUri(app, uri)) DocumentsContract.deleteDocument(resolver, uri)
+        } catch (e: Exception) {
+            android.util.Log.w("CloudExports", "Cannot remove incomplete document", e)
+        }
+    }
+
     internal suspend fun requiredBy(hash: String, active: String?) = access { it.journal().requiredBy(hash, active) }
 
     internal suspend fun clearAssets(api: ReplicaApi, id: String): Int = access { db ->
@@ -122,7 +212,7 @@ class NoteLibrary private constructor(
 
     private val quotaBlocked = mutableSetOf<String>()
     internal suspend fun syncAssets(api: ReplicaApi, id: String, mode: AssetMode,
-                                    restored: (String, File) -> Unit): Boolean = access { db ->
+                                    repair: Set<String>? = null, restored: (String, File) -> Unit): Boolean = access { db ->
         if (db.journal().recovery(id) != null) return@access false
         val journal = ensureIndex(db, id)
         var complete = true
@@ -132,8 +222,9 @@ class NoteLibrary private constructor(
         var capacity: Long? = null
         val course = journal.asset(id)
         val checked = mutableMapOf<String, Boolean>()
-        for (keys in journal.required(id).chunked(2048)) {
+        for (keys in journal.required(id).filter { repair == null || it in repair }.chunked(2048)) {
             val missing = if (manual) emptySet() else api.missing(keys)
+            val verifying = mutableListOf<String>()
             for (key in keys) {
                 currentCoroutineContext().ensureActive()
                 val state = journal.transfer(id, key) ?: continue
@@ -160,7 +251,10 @@ class NoteLibrary private constructor(
                         quotaBlocked.remove(key)
                         when (result) {
                             UploadResult.STOPPED -> continue
-                            UploadResult.PENDING -> { complete = false; continue }
+                            UploadResult.PENDING -> {
+                                if (repair != null && local.isFile) verifying.add(key) else complete = false
+                                continue
+                            }
                             UploadResult.READY -> Unit
                         }
                     } else if (open && !available) {
@@ -198,6 +292,17 @@ class NoteLibrary private constructor(
                     }
                     if (manual) checked[key] = false else complete = false
                 }
+            }
+            if (verifying.isNotEmpty()) {
+                for (wait in listOf(500L, 1000L, 2000L, 4000L)) {
+                    delay(wait)
+                    val pending = api.missing(verifying)
+                    for (key in verifying) if (key !in pending && journal.transfer(id, key) != null)
+                        journal.trackUpload(AssetUpload(key, true))
+                    verifying.retainAll(pending)
+                    if (verifying.isEmpty()) break
+                }
+                if (verifying.isNotEmpty()) complete = false
             }
         }
         if (manual) {
@@ -727,16 +832,20 @@ class NoteLibrary private constructor(
         }
     }
 
-    internal suspend fun open(id: String, isClosing: () -> Boolean): OpenedNote {
+    private suspend fun acquireWriter(id: String, isClosing: () -> Boolean, busy: () -> Nothing): () -> Unit {
         // The editor drains accepted gestures before releasing the writer on close.
         val key = database to id
         val owner = WriterLease(isClosing)
         while (true) {
             val previous = synchronized(writers) { writers.putIfAbsent(key, owner) } ?: break
-            check(previous.isClosing()) { "笔记正在其他窗口中编辑，请稍后重试" }
+            if (!previous.isClosing()) busy()
             previous.released.await()
         }
-        val release = { release(key, owner) }
+        return { release(key, owner) }
+    }
+
+    internal suspend fun open(id: String, isClosing: () -> Boolean): OpenedNote {
+        val release = acquireWriter(id, isClosing) { error("笔记正在其他窗口中编辑，请稍后重试") }
         try {
             return access { db ->
                 val journal = db.journal()

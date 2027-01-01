@@ -126,6 +126,221 @@ test('desktop applies a closed note while the live Markdown editor is composing'
   expect(await pane.evaluate((el) => el.scrollTop)).toBeCloseTo(top, 0)
 })
 
+for (const format of ['pdf', 'markdown_zip']) {
+  test(`desktop submits the synchronized ${format} version and reopens the accepted job`, async ({
+    page,
+  }) => {
+    await page.addInitScript((format) => {
+      const profile = {
+        userId: '01946770-c000-7000-8000-000000000001',
+        email: 'export@example.org',
+      }
+      const note = {
+        id: '01946770-c000-7000-8000-000000000002',
+        title: '课堂',
+        pages: 1,
+        trashed: false,
+        folder: false,
+      }
+      const jobId = '01946770-c000-7000-8000-000000000003'
+      const version = { '9876543210123456789': '51' }
+      let pending = true
+      const records = () => JSON.parse(sessionStorage.getItem('history') ?? '[]')
+      Object.assign(window, {
+        __TAURI_INTERNALS__: {
+          transformCallback: () => 1,
+          async invoke(
+            command: string,
+            args: {
+              op: string
+              arg: string
+              action: string
+              id: string
+              body: { version: object; format: string; requestId: string; size: number }
+            },
+            options: { headers: Record<string, string> },
+          ) {
+            if (command === 'enter')
+              return {
+                profile,
+                instance: 'owner',
+                grant: { ...profile, expiresAt: Date.now() + 3600000 },
+              }
+            if (options.headers['x-nainote-instance'] !== 'owner') throw Error('wrong owner')
+            if (command === 'listen_changes') return new Promise(() => {})
+            if (command === 'sync_workspace') return [note.id]
+            if (command === 'sync_assets') return true
+            if (command === 'sync_note') {
+              pending = false
+              return 'synced'
+            }
+            if (command === 'notes') {
+              if (args.op === 'list') return JSON.stringify([[note], [note]])
+              if (args.op === 'export_head') return JSON.stringify({ version, pending, title: note.title })
+              if (args.op === 'export_list') return JSON.stringify(records())
+              if (args.op === 'export_replace') {
+                const { previous, next } = JSON.parse(args.arg)
+                if (previous && previous !== records()[0].requestId)
+                  throw Error('wrong replacement')
+                sessionStorage.setItem('history', JSON.stringify([next]))
+                return 'null'
+              }
+            }
+            if (command === 'cloud_export') {
+              if (args.action === 'submit') {
+                if (
+                  args.id !== note.id ||
+                  pending ||
+                  args.body.format !== format ||
+                  JSON.stringify(args.body.version) !== JSON.stringify(version)
+                )
+                  throw Error('wrong parameters')
+                if (args.body.requestId !== records()[0]?.requestId) throw Error('not saved')
+                if (!sessionStorage.getItem('lost')) {
+                  sessionStorage.setItem('lost', JSON.stringify(args.body))
+                  throw Error('lost response')
+                }
+                if (sessionStorage.getItem('lost') !== JSON.stringify(args.body))
+                  throw Error('changed parameters')
+                return { jobId }
+              }
+              if (args.id !== jobId || records()[0].requestId || records()[0].version)
+                throw Error('wrong job')
+              if (args.action === 'query')
+                return {
+                  jobId,
+                  format,
+                  status: 'completed',
+                  hash: 'a'.repeat(64),
+                  size: 42,
+                  mediaType: format === 'pdf' ? 'application/pdf' : 'application/zip',
+                  expiresAt: Date.now() + 86400000,
+                }
+              if (args.action === 'download' && args.body.size === 42) return '已保存至 Downloads'
+            }
+            throw Error(command)
+          },
+        },
+      })
+    }, format)
+    const open = () => page.getByRole('button', { name: '云端导出' }).click()
+    await page.goto('/')
+    await open()
+    await page
+      .getByRole('button', { name: format === 'pdf' ? '导出 PDF' : '导出 Markdown ZIP' })
+      .click()
+    await expect(page.getByRole('button', { name: '继续原请求' })).toBeVisible()
+    await page.reload()
+    await open()
+    await page.getByRole('button', { name: '继续原请求' }).click()
+    await expect(page.getByText('下载文件')).toBeVisible()
+    await page.reload()
+    await open()
+    await page.getByText('下载文件').click()
+    await expect(page.getByText('已保存至 Downloads')).toBeVisible()
+  })
+}
+
+test('desktop refuses a second export IPC when renewal reaches the replay deadline', async ({
+  page,
+}) => {
+  const sentAt = Date.now() - 30 * 86400000 + 2000
+  const cutoff = sentAt + 30 * 86400000
+  await page.clock.setFixedTime(cutoff - 2000)
+  await page.exposeFunction('advanceToDeadline', () => page.clock.setFixedTime(cutoff))
+  await page.addInitScript((sentAt) => {
+    const profile = { userId: crypto.randomUUID(), email: 'export@example.org' }
+    const saved = {
+      docId: crypto.randomUUID(),
+      title: '课堂',
+      format: 'pdf',
+      version: { '42': '5' },
+      requestId: crypto.randomUUID(),
+      sentAt,
+    }
+    const grant = () => ({ ...profile, expiresAt: Date.now() + 3600000 })
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        transformCallback: () => 1,
+        async invoke(command: string, args: { op: string; action: string }) {
+          if (command === 'enter') return { profile, instance: 'owner', grant: grant() }
+          if (command === 'listen_changes') return new Promise(() => {})
+          if (command === 'sync_workspace') return []
+          if (command === 'notes' && args.op === 'list') return '[[],[]]'
+          if (command === 'notes' && args.op === 'export_list') return JSON.stringify([saved])
+          if (command === 'cloud_export' && args.action === 'submit') {
+            sessionStorage.setItem('sent', String(Number(sessionStorage.getItem('sent')) + 1))
+            throw 'REPLICA_UNAUTHORIZED'
+          }
+          if (command === 'renew') {
+            await (
+              window as typeof window & { advanceToDeadline: () => Promise<void> }
+            ).advanceToDeadline()
+            return { status: 'granted', grant: grant() }
+          }
+          throw Error(command)
+        },
+      },
+    })
+  }, sentAt)
+  await page.goto('/')
+  await page.getByRole('button', { name: '云端导出' }).click()
+  await page.getByRole('button', { name: '继续原请求' }).click()
+  await expect(page.getByRole('button', { name: '确认重新导出' })).toBeEnabled()
+  expect(await page.evaluate(() => sessionStorage.getItem('sent'))).toBe('1')
+})
+
+test('desktop clears the offline prompt when export progress recovers in the same dialog', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const profile = { userId: crypto.randomUUID(), email: 'export@example.org' }
+    const note = { id: crypto.randomUUID(), title: '课堂', pages: 1, trashed: false, folder: false }
+    const job = {
+      jobId: crypto.randomUUID(),
+      docId: note.id,
+      title: note.title,
+      format: 'pdf',
+      sentAt: Date.now(),
+    }
+    let renewals = 0
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        transformCallback: () => 1,
+        async invoke(command: string, args: { op: string; action: string }) {
+          if (command === 'enter') return { profile, instance: 'owner' }
+          if (command === 'renew') {
+            if (++renewals === 1) return { status: 'offline' }
+            return { status: 'granted', grant: { ...profile, expiresAt: Date.now() + 3600000 } }
+          }
+          if (command === 'notes' && args.op === 'list') return JSON.stringify([[note], [note]])
+          if (command === 'notes' && args.op === 'export_list') return JSON.stringify([job])
+          if (command === 'notes' && args.op === 'export_head')
+            return JSON.stringify({ title: note.title, version: {}, pending: false })
+          if (command === 'listen_changes') return new Promise(() => {})
+          if (command === 'sync_workspace' || command === 'cloud_export') {
+            if (renewals < 2) throw '同步请求失败，请稍后重试'
+            if (command === 'sync_workspace') return []
+            if (args.action === 'query') return { ...job, status: 'queued' }
+          }
+          throw Error(command)
+        },
+      },
+    })
+  })
+  await page.goto('/')
+  await expect(page.getByTitle('账号与工作区')).toContainText('离线')
+  await page.getByRole('button', { name: '云端导出' }).click()
+  await page.getByRole('button', { name: '导出 PDF' }).click()
+  const message = page.getByRole('dialog').getByRole('status')
+  await expect(message).toHaveText('请联网并登录后重试')
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await expect(page.getByTitle('账号与工作区')).toContainText('已登录')
+  await page.getByRole('button', { name: '刷新进度' }).click()
+  await expect(page.getByText('排队中', { exact: true })).toBeVisible()
+  await expect(message).toBeEmpty()
+})
+
 async function openPurgedNote(page: Page, disconnectOnOpen = false) {
   await page.addInitScript((disconnectOnOpen) => {
     const profile = { userId: crypto.randomUUID(), email: 'desktop@example.org' }

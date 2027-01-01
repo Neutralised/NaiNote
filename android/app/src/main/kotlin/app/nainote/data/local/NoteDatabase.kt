@@ -64,10 +64,29 @@ internal class AssetRef(val replica: String, val hash: String, val course: Boole
 @Entity(tableName = "asset_uploads")
 internal class AssetUpload(@PrimaryKey val hash: String, val confirmed: Boolean = false, val uploadId: String? = null)
 
+internal fun cleanExportParts(root: File, job: String? = null) {
+    val now = System.currentTimeMillis()
+    for (file in File(root, "exports").listFiles().orEmpty()) {
+        if (!file.name.endsWith(".part")) continue
+        val expiry = file.name.substringAfter('_').substringBefore('_').toLongOrNull()
+        if (expiry == null || expiry <= now || file.name.substringBefore('_') == job) file.delete()
+    }
+}
+
+// Until acceptance id is the request ID. Acceptance replaces the whole row, including the key.
+@Entity(tableName = "exports")
+internal class ExportRecord(@PrimaryKey val id: String, val docId: String, val title: String,
+                          val format: String, val sentAt: Long, val version: ByteArray? = null) {
+    fun replayable(now: Long = System.currentTimeMillis()) = version != null && now - sentAt in 0L until 30L * 86400000
+}
+
 internal class SnapshotChunk(@Embedded val checkpoint: Checkpoint, val actualSize: Int)
 
 @Dao
 internal interface Journal {
+    @Query("SELECT * FROM exports ORDER BY sentAt DESC") fun exports(): List<ExportRecord>
+    @Query("DELETE FROM exports WHERE id = :id") fun removeExport(id: String): Int
+    @Insert fun insertExport(record: ExportRecord)
     @Query("SELECT version FROM checkpoints WHERE replica = :id") fun checkpointVersion(id: String): ByteArray?
     // Read snapshots in slices smaller than Android's SQLite CursorWindow.
     @Query("SELECT replica, position, version, length, digest, length(bytes) AS actualSize, substr(bytes, 1, 1048576) AS bytes FROM checkpoints WHERE replica = :id")
@@ -128,7 +147,7 @@ internal interface Journal {
     @Update fun advance(head: Head): Int
 }
 
-@Database(entities = [Checkpoint::class, UpdateRecord::class, Head::class, PdfAsset::class, AssetRef::class, AssetUpload::class, NoteStats::class, Initialized::class, Recovery::class],
+@Database(entities = [Checkpoint::class, UpdateRecord::class, Head::class, PdfAsset::class, AssetRef::class, AssetUpload::class, NoteStats::class, Initialized::class, Recovery::class, ExportRecord::class],
     version = 6, exportSchema = false)
 internal abstract class NoteDatabase : RoomDatabase() {
     // Serialize network exchanges across all handles of this account, without blocking local edits.
@@ -179,9 +198,10 @@ internal abstract class NoteDatabase : RoomDatabase() {
                 db.execSQL("UPDATE writers SET assetsIndexed=0 WHERE replica IN (SELECT docId FROM note_stats)")
             }
         }
-        private val recoveryMigration = object : androidx.room.migration.Migration(5, 6) {
+        private val recoveryAndExportMigration = object : androidx.room.migration.Migration(5, 6) {
             override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                 db.execSQL("CREATE TABLE recovery (docId TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, keep INTEGER NOT NULL)")
+                db.execSQL("CREATE TABLE exports (id TEXT NOT NULL PRIMARY KEY, docId TEXT NOT NULL, title TEXT NOT NULL, format TEXT NOT NULL, sentAt INTEGER NOT NULL, version BLOB)")
             }
         }
         private val instances = mutableMapOf<String, NoteDatabase>()
@@ -192,9 +212,10 @@ internal abstract class NoteDatabase : RoomDatabase() {
             val db = instances.getOrPut(path) {
                 check(root.isDirectory || root.mkdirs()) { "无法创建工作区目录" }
                 Room.databaseBuilder(context.applicationContext, NoteDatabase::class.java, name)
-                    .addMigrations(syncMigration, writerMigration, assetMigration, visibilityMigration, recoveryMigration)
+                    .addMigrations(syncMigration, writerMigration, assetMigration, visibilityMigration, recoveryAndExportMigration)
                     .addCallback(object : RoomDatabase.Callback() {
                         override fun onOpen(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                            cleanExportParts(root)
                             val unused = db.query("""SELECT hash FROM asset_uploads WHERE hash NOT IN (SELECT hash FROM asset_refs)
                                 AND NOT EXISTS (SELECT 1 FROM writers JOIN note_stats ON replica=note_stats.docId WHERE assetsIndexed=0)""").use { rows ->
                                 buildList { while (rows.moveToNext()) add(rows.getString(0)) }

@@ -18,6 +18,7 @@ export function replicas(account: Account) {
     path: string,
     body?: string | Uint8Array<ArrayBuffer>,
     method = body ? 'POST' : 'GET',
+    beforeSend?: () => void,
   ) {
     const headers: Record<string, string> = {}
     if (typeof body === 'string') headers['Content-Type'] = 'application/json'
@@ -28,6 +29,7 @@ export function replicas(account: Account) {
     const response = await account.authorized(async () => {
       const token = account.accessToken
       if (!token) throw Error('正文尚未下载，请联网并登录后重试')
+      beforeSend?.()
       const result = await fetch(`/api/v1/${path}`, {
         method,
         headers: { ...headers, Authorization: `Bearer ${token}` },
@@ -47,18 +49,18 @@ export function replicas(account: Account) {
       return result
     })
     if (!response.ok) {
-      if (response.status === 410 && path.startsWith('docs/')) {
-        const { code, finalVersion } = await response.json()
-        if (code === 'DOC_PURGED') {
+      if (path === 'uploads' && response.status === 413)
+        throw Object.assign(Error('上传被拒绝'), { code: (await response.json()).code })
+      if (response.status === 409 || response.status === 410) {
+        const { code, missing, finalVersion } = await response.json()
+        if (response.status === 410 && path.startsWith('docs/') && code === 'DOC_PURGED') {
           const version = JSON.stringify(finalVersion)
           covers(version, '{}') // Parse even an empty final version, never default a missing one.
           throw new DocPurged(version)
         }
+        if (code === 'DOC_NOT_INITIALIZED') throw Error('等待创建端上传首份正文，请稍后重新打开')
+        throw Object.assign(Error(`请求失败 (${response.status})`), { status: response.status, code, missing })
       }
-      if (path === 'uploads' && response.status === 413)
-        throw Object.assign(Error('上传被拒绝'), { code: (await response.json()).code })
-      if (response.status === 409 && (await response.json()).code === 'DOC_NOT_INITIALIZED')
-        throw Error('等待创建端上传首份正文，请稍后重新打开')
       if (path.startsWith('docs/') && path.endsWith('/snapshot'))
         throw Error(`正文尚未下载，请稍后重试 (${response.status})`)
       throw Object.assign(Error(`同步请求失败 (${response.status})`), { status: response.status })

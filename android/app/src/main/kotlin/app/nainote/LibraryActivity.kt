@@ -190,6 +190,7 @@ private fun Library(model: LibraryModel, samples: (() -> Unit)?, online: Boolean
         if (model.syncStatus.isNotEmpty()) {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.SpaceBetween) {
                 TextButton(onClick = model::sync) { Text(model.syncStatus) }
+                ExportManager(model)
                 AssetManager(model)
                 TextButton(onClick = model::chooseLocal, enabled = !model.busy) { Text("复制本地笔记") }
             }

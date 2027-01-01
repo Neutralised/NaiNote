@@ -34,6 +34,23 @@ export async function connect(account: Account, events: Events): Promise<Client>
   }
   return {
     writable: true,
+    exports: {
+      list: () => call('export_list'),
+      // The native store already has a single exclusive owner.
+      withRequest: (_, work) => work(),
+      replace: (previous, next) => call('export_replace', JSON.stringify({ previous, next })),
+      head: (id) => call('export_head', id),
+      submit: (id, body, beforeSend) =>
+        account.authorized(() => {
+          beforeSend()
+          return request('cloud_export', { id, action: 'submit', body })
+        }),
+      query: (id) => account.authorized(() => request('cloud_export', { id, action: 'query' })),
+      download: (job, product) =>
+        account.authorized(() =>
+          request('cloud_export', { id: job.jobId, action: 'download', body: product }),
+        ),
+    },
     async preparePurge(id) {
       try {
         return await account.authorized(() => request<PurgePreview | null>('prepare_purge', { id }))

@@ -18,7 +18,8 @@ internal data class ExportChoice(val docId: String, val title: String, val forma
 
 internal class CloudExports(
     private val library: NoteLibrary, private val remote: () -> ReplicaApi,
-    private val transfer: Mutex, private val exchange: Mutex, private val refreshed: () -> Unit,
+    private val transfer: Mutex, private val exchange: Mutex,
+    private val now: () -> Long = System::currentTimeMillis, private val refreshed: () -> Unit,
 ) {
     suspend fun list() = library.exports()
 
@@ -47,20 +48,23 @@ internal class CloudExports(
             val head = syncHead(id)
             if (!versionsEqual(before, head.version)) return choice.copy(title = head.title, version = head.version, missing = null)
             ExportRecord(UUID.randomUUID().toString(), id, head.title, choice.format.wire,
-                System.currentTimeMillis(), head.version).also { library.replaceExport(choice.previous, it) }
+                now(), head.version).also { library.replaceExport(choice.previous, it) }
         }
-        return send(saved)
+        return send(saved, firstSend = true)
     }
 
-    suspend fun submit(saved: ExportRecord): ExportChoice? {
-        if (!saved.replayable()) throw SyncError("已超出原请求的确认期限，请重新导出")
-        return send(saved)
-    }
+    suspend fun submit(saved: ExportRecord) = send(saved, firstSend = false)
 
-    private suspend fun send(saved: ExportRecord): ExportChoice? {
+    private suspend fun send(saved: ExportRecord, firstSend: Boolean): ExportChoice? {
         val body = JSONObject().put("requestId", saved.id).put("format", saved.format)
-            .put("version", JSONObject(encodeVersionJson(requireNotNull(saved.version))))
-        val response = remote().submitExport(saved.docId, body.toString())
+            .put("version", JSONObject(encodeVersionJson(requireNotNull(saved.version)))).toString()
+        var replay = !firstSend
+        val response = remote().submitExport(saved.docId) {
+            // The request builder runs again after a 401, possibly outside the original window.
+            if (replay && !saved.replayable(now())) throw SyncError("已超出原请求的确认期限，请重新导出")
+            replay = true
+            body
+        }
         val job = (response as? Submission.Accepted)?.let {
             ExportRecord(it.jobId, saved.docId, saved.title, saved.format, saved.sentAt)
         }

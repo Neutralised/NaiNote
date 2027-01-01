@@ -35,17 +35,17 @@ internal sealed interface ExportStatus {
 }
 internal class ExportUnavailable : Exception("导出文件已过期或不可用")
 internal interface ExportApi {
-    suspend fun submitExport(docId: String, body: String): Submission
+    suspend fun submitExport(docId: String, body: () -> String): Submission
     suspend fun exportStatus(id: String, format: String): ExportStatus
     suspend fun downloadExport(root: File, id: String, product: ExportStatus.Completed): File
 }
 
 private val digest = Regex("[0-9a-f]{64}")
-internal suspend fun RemoteReplicas.remoteSubmit(docId: String, body: String): Submission {
+internal suspend fun RemoteReplicas.remoteSubmit(docId: String, body: () -> String): Submission {
     val response = request("docs/$docId/exports") {
         method = HttpMethod.Post
         contentType(ContentType.Application.Json)
-        setBody(body)
+        setBody(body())
     }
     when (response.status.value) {
         202 -> {

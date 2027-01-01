@@ -51,7 +51,7 @@ class WorkspaceSyncTest {
     private val b = "b-${UUID.randomUUID()}.db"
 
     private class Server : ReplicaApi, AutoCloseable {
-        override suspend fun submitExport(docId: String, body: String) = error("Unexpected export request")
+        override suspend fun submitExport(docId: String, body: () -> String) = error("Unexpected export request")
         override suspend fun exportStatus(id: String, format: String) = error("Unexpected export request")
         override suspend fun downloadExport(root: File, id: String, product: ExportStatus.Completed) = error("Unexpected export request")
         override suspend fun quota() = error("Unexpected attachment request")
@@ -447,8 +447,8 @@ class WorkspaceSyncTest {
                 val sends = mutableListOf<JSONObject>()
                 val job = UUID.randomUUID().toString()
                 val device = object : ReplicaApi by server {
-                    override suspend fun submitExport(docId: String, body: String): Submission {
-                        val request = JSONObject(body)
+                    override suspend fun submitExport(docId: String, body: () -> String): Submission {
+                        val request = JSONObject(body())
                         sends.add(request)
                         if (sends.size == 1) {
                             assertTrue(versionsEqual(server.noteVersion(docId), decodeVersionJson(request.getJSONObject("version").toString())))
@@ -526,7 +526,7 @@ class WorkspaceSyncTest {
                     var uploaded = false
                     var ready = false
                     val remote = object : ReplicaApi by server {
-                        override suspend fun submitExport(docId: String, body: String): Submission {
+                        override suspend fun submitExport(docId: String, body: () -> String): Submission {
                             if (!ready) return Submission.Missing(listOf(key))
                             return Submission.Accepted(UUID.randomUUID().toString())
                         }

@@ -2,6 +2,7 @@ package app.nainote
 
 import android.net.Uri
 import androidx.test.platform.app.InstrumentationRegistry
+import app.nainote.core.encodeVersionJson
 import app.nainote.data.account.*
 import app.nainote.data.local.ExportRecord
 import app.nainote.data.local.NoteLibrary
@@ -34,6 +35,46 @@ class ExportDownloadTest {
             val extra = if (code == 206) "Content-Range: $range\r\n" else ""
             socket.getOutputStream().write(("HTTP/1.1 $code Result\r\nContent-Length: ${body.length}\r\n" +
                 "${extra}Connection: close\r\n\r\n$body").toByteArray())
+        }
+    }
+
+    @Test fun expiredExportIsNotReplayedAfterGrantRenewal() = runBlocking {
+        val user = UUID.randomUUID()
+        try {
+            NoteLibrary(context, user).use { library ->
+                ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+                    AccountApi("http://127.0.0.1:${server.localPort}").use { account ->
+                        val note = library.create("课堂")
+                        val version = library.exportHead(note.docId, false).version
+                        val request = UUID.randomUUID().toString()
+                        val body = """{"requestId":"$request","format":"pdf","version":${encodeVersionJson(version)}}"""
+                        val path = "/api/v1/docs/${note.docId}/exports"
+                        val sentAt = System.currentTimeMillis()
+                        val cutoff = sentAt + 30L * 86400000
+                        val row = ExportRecord(request, note.docId, note.name, "pdf", sentAt, version)
+                        library.replaceExport(null, row)
+                        var now = cutoff - 1
+                        val api = account.replicas(Grant(user, "first", 4102444800000)) { _, _ ->
+                            now = cutoff
+                            Grant(user, "second", 4102444800000)
+                        }
+                        val tasks = CloudExports(library, { api }, Mutex(), Mutex(), now = { now }) {}
+                        val worker = async(Dispatchers.IO) {
+                            server.respond(path, "", 401, post = body)
+                            server.close() // Any retry would fail with a connection error.
+                        }
+                        try { tasks.submit(row); fail() } catch (e: SyncError) {
+                            assertEquals("已超出原请求的确认期限，请重新导出", e.message)
+                        }
+                        worker.await()
+                        assertEquals(cutoff, now)
+                        assertEquals(request, tasks.list().single().id)
+                    }
+                }
+            }
+        } finally {
+            context.deleteDatabase("account-$user.db")
+            File(context.filesDir, "accounts/$user").deleteRecursively()
         }
     }
 
@@ -77,7 +118,7 @@ class ExportDownloadTest {
                             }
                             server.respond(path, """{"jobId":"${job.id}","status":"cancelled","format":"${format.wire}"}""")
                         }
-                        assertEquals(job.id, (api.submitExport("doc", post) as Submission.Accepted).jobId)
+                        assertEquals(job.id, (api.submitExport("doc") { post } as Submission.Accepted).jobId)
                         assertEquals(ExportStatus.Queued, api.exportStatus(job.id, job.format))
                         fun client(library: NoteLibrary) = CloudExports(library, { api }, Mutex(), Mutex()) {}
                         val parts = File(context.filesDir, "accounts/$user/exports")

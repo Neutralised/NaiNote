@@ -206,7 +206,8 @@ export async function syncAssets(
   blocked: Set<string>,
   restored: (key: string) => void,
 ) {
-  const requiredKeys = (await db.get('asset_refs', id))?.required ?? []
+  const requiredKeys = (await db.get('asset_refs', id))?.required
+  if (!requiredKeys) throw Error('本地原件引用缺失')
   const repair = typeof mode === 'object' ? new Set(mode.repair) : undefined
   const keys = repair ? requiredKeys.filter((key) => repair.has(key)) : requiredKeys
   const manual = mode === 'manual'
@@ -356,9 +357,8 @@ export async function clearAssets(db: Database, id: string, request: Request) {
       )
     )
       return 0
-    const notes = tx.objectStore('notes')
+    if ((await tx.objectStore('notes').get(id))?.pending !== false) return 0
     const refs = tx.objectStore('asset_refs')
-    if ((await notes.get(id))?.pending || (await notes.count()) !== (await refs.count())) return 0
     const required = new Set((await refs.get(id))?.required)
     let cursor = await refs.openCursor()
     while (cursor) {

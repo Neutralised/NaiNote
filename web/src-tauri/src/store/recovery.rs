@@ -38,7 +38,7 @@ impl Store {
                 .map(|item| (item.id, item.title))
                 .collect();
             for id in cached {
-                let title = titles.get(&id).map(String::as_str).unwrap_or("恢复的笔记");
+                let title = titles.get(&id).ok_or("本地目录缺少笔记")?;
                 tx.execute("INSERT INTO recovery VALUES(?1,?2,0)", params![id, title])?;
             }
         }
@@ -84,15 +84,20 @@ impl Store {
         let live = note_client::directory_items(&Self::directory(&self.db)?)?
             .into_iter()
             .find(|item| item.id == id);
-        if keep || live.is_some() {
-            // Upgrades may have an orphaned body with no recovery row or title yet.
-            let title = live
-                .map(|item| item.title)
-                .unwrap_or_else(|| "恢复的笔记".into());
+        if let Some(item) = live {
             self.db.execute(
                 "INSERT INTO recovery VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET keep=excluded.keep",
-                params![id, title, keep],
+                params![id, item.title, keep],
             )?;
+        } else if keep {
+            // The directory transaction already recorded the last known title.
+            if self
+                .db
+                .execute("UPDATE recovery SET keep=1 WHERE id=?1", [id])?
+                != 1
+            {
+                return Err("恢复副本不存在".into());
+            }
         } else if retained.is_some() {
             self.remove_body(id, false)?;
         }
@@ -159,12 +164,11 @@ impl Store {
             return Err("请先关闭正在阅读的笔记".into());
         }
         let tx = self.db.transaction()?;
-        let kept = tx
-            .query_row("SELECT keep FROM recovery WHERE id=?1", [id], |row| {
-                row.get::<_, bool>(0)
-            })
-            .optional()?;
-        if kept.unwrap_or(false) != retained {
+        if tx.execute(
+            "DELETE FROM recovery WHERE id=?1 AND keep=?2",
+            params![id, retained],
+        )? != 1
+        {
             return Err("恢复副本不存在".into());
         }
         if retained
@@ -172,9 +176,7 @@ impl Store {
                 .iter()
                 .any(|item| item.id == id)
         {
-            tx.execute("UPDATE recovery SET keep=0,title='' WHERE id=?1", [id])?;
-        } else {
-            tx.execute("DELETE FROM recovery WHERE id=?1", [id])?;
+            tx.execute("INSERT INTO recovery VALUES(?1,'',0)", [id])?;
         }
         tx.execute("DELETE FROM initialized WHERE id=?1", [id])?;
         tx.execute("DELETE FROM records WHERE id=?1", [id])?;
@@ -189,6 +191,54 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::Value;
+    use shared_core::{NoteDoc, WireVersion, WorkspaceReplica};
+
+    #[test]
+    fn directory_purge_preserves_the_draft_title_across_restart() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path().into())?;
+        let mut server = WorkspaceReplica::new_cloud()?;
+        let folder = server.create_folder(None, "课程")?;
+        let clean = NoteDoc::new()?;
+        let draft = NoteDoc::new()?;
+        server.create_note(Some(folder), clean.id(), "已同步")?;
+        server.create_note(Some(folder), draft.id(), "手写草稿")?;
+        server.trash_entry(folder)?;
+        store.reconcile(Some(&server.snapshot()?))?;
+        let mut members = store.purge_preview(folder)?.unwrap().body.members;
+        for note in [&clean, &draft] {
+            store.cache(&note.id().to_string(), &note.snapshot()?, 1.)?;
+            let member = members.iter_mut().find(|m| m.id == note.id()).unwrap();
+            member.version = Some(WireVersion::from_vv(&note.version())?);
+        }
+        let id = draft.id().to_string();
+        store.execute("open", &id, 2.)?;
+        store.execute("edit", r#"{"type":"add"}"#, 3.)?;
+        store.execute("close", "", 4.)?;
+
+        let purge = server.plan_purge(folder, &members)?;
+        assert!(store.reconcile(Some(&purge.workspace_update))?.1.is_empty());
+        drop(store);
+
+        let mut store = Store::open(root.path().into())?;
+        assert_eq!(store.unchecked_deletions()?.len(), 2);
+        for (key, version) in purge.note_versions {
+            store.verify_purge(
+                &key.to_string(),
+                &WireVersion::from_vv(&version)?.to_json_string()?,
+            )?;
+        }
+        assert!(store.unchecked_deletions()?.is_empty());
+        assert!(!store.cached(&clean.id().to_string())?);
+        let list: Value = serde_json::from_str(&store.execute("list", "", 5.)?)?;
+        assert_eq!(list[1].as_array().unwrap().len(), 1);
+        assert_eq!(list[1][0]["id"], id);
+        assert_eq!(list[1][0]["title"], "手写草稿");
+        assert_eq!(list[1][0]["recovery"], true);
+        let view: Value = serde_json::from_str(&store.execute("open", &id, 6.)?)?;
+        assert_eq!(view["pages"].as_array().unwrap().len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn offline_discard_hides_a_stale_directory_even_after_restart() -> Result<()> {
@@ -206,6 +256,8 @@ mod tests {
         store.execute("close", "", 2.)?;
         store.execute("discard_recovery", id, 3.)?;
         assert!(!store.cached(id)?);
+        assert!(store.required_assets(id).is_err());
+        assert!(store.execute("pending_assets", id, 3.).is_err());
         let list: Value = serde_json::from_str(&store.execute("list", "", 4.)?)?;
         assert_eq!(list, serde_json::json!([[], []]));
         drop(store);
@@ -221,18 +273,9 @@ mod tests {
     }
 
     #[test]
-    fn v2_orphans_require_a_final_version_and_reject_late_updates() -> Result<()> {
+    fn recovery_requires_a_final_version_and_rejects_late_updates_after_restart() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = Store::open(root.path().into())?;
-        store.execute("directory", r#"{"type":"folder","title":"课程"}"#, 1.)?;
-        let directory = Store::directory(&store.db)?;
-        let clean: Value = serde_json::from_str(&store.execute(
-            "create",
-            r#"{"title":"同步","pages":[]}"#,
-            1.,
-        )?)?;
-        let clean = clean["entry"]["id"].as_str().unwrap();
-        let final_version = store.entry(clean)?.wire_version()?;
         let draft: Value = serde_json::from_str(&store.execute(
             "create",
             r#"{"title":"草稿","pages":[]}"#,
@@ -243,25 +286,10 @@ mod tests {
         let base = remote.entry().wire_version()?;
         remote.edit(r#"{"type":"add"}"#, 3.)?;
         let late = remote.updates(&base)?;
-        // Before v3 a directory pull could remove a note without recording its title.
-        store
-            .db
-            .execute("UPDATE workspace SET data=?1", [directory])?;
-        store
-            .db
-            .execute_batch("DROP TABLE recovery; PRAGMA user_version=2;")?;
-        drop(store);
-
-        let mut store = Store::open(root.path().into())?;
-        let version: i64 = store
-            .db
-            .pragma_query_value(None, "user_version", |row| row.get(0))?;
-        assert_eq!(version, 3);
-        assert!(store.verify_purge(clean, "null").is_err());
-        assert!(store.cached(clean)?);
-        assert!(store.execute("discard_recovery", clean, 4.).is_err());
-        store.verify_purge(clean, &final_version)?;
-        assert!(!store.cached(clean)?);
+        store.execute("close", "", 4.)?;
+        assert!(store.verify_purge(id, "null").is_err());
+        assert!(store.syncable(id)?);
+        assert!(store.execute("discard_recovery", id, 4.).is_err());
         store.verify_purge(id, "{}")?;
         drop(store);
 
@@ -274,7 +302,7 @@ mod tests {
                 .iter()
                 .any(|item| item["id"] == id
                     && item["recovery"] == true
-                    && item["title"] == "恢复的笔记")
+                    && item["title"] == "草稿")
         );
         store.execute("open", id, 6.)?;
         assert!(store.receive(id, &late, 7.)?.is_none());

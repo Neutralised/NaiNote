@@ -8,13 +8,8 @@ import app.nainote.core.Writer
 import app.nainote.core.RemoteCommit
 import app.nainote.core.CoreException
 import app.nainote.core.versionsEqual
-import app.nainote.data.pdf.MAX_PDF_BYTES
-import app.nainote.data.pdf.pdfDigest
 import java.security.MessageDigest
 import java.io.File
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption.ATOMIC_MOVE
-import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.concurrent.Callable
 
 internal class Payload(val bytes: ByteArray, val length: Int, val digest: ByteArray) {
@@ -40,8 +35,7 @@ internal class UpdateRecord(val replica: String, val position: Long, @Embedded v
 @Entity(tableName = "writers")
 internal class Head(@PrimaryKey val replica: String, val position: Long, val docId: String,
                     val peerId: Long, val nextCounter: Int, val pendingSync: Boolean,
-                    val version: ByteArray? = null,
-                    @ColumnInfo(defaultValue = "0") val assetsIndexed: Boolean = true) {
+                    val version: ByteArray) {
     fun writer() = Writer(docId, peerId.toULong(), nextCounter)
 }
 
@@ -59,7 +53,7 @@ internal data class Recovery(@PrimaryKey val docId: String, val title: String, v
 internal data class NoteStats(@PrimaryKey val docId: String, val modified: Long, val pages: Int, val pdf: Boolean)
 
 @Entity(tableName = "asset_refs", primaryKeys = ["replica", "hash"])
-internal class AssetRef(val replica: String, val hash: String, val course: Boolean, @ColumnInfo(defaultValue = "0") val required: Boolean)
+internal class AssetRef(val replica: String, val hash: String, val course: Boolean, val required: Boolean)
 
 @Entity(tableName = "asset_uploads")
 internal class AssetUpload(@PrimaryKey val hash: String, val confirmed: Boolean = false, val uploadId: String? = null)
@@ -87,7 +81,6 @@ internal interface Journal {
     @Query("SELECT * FROM exports ORDER BY sentAt DESC") fun exports(): List<ExportRecord>
     @Query("DELETE FROM exports WHERE id = :id") fun removeExport(id: String): Int
     @Insert fun insertExport(record: ExportRecord)
-    @Query("SELECT version FROM checkpoints WHERE replica = :id") fun checkpointVersion(id: String): ByteArray?
     // Read snapshots in slices smaller than Android's SQLite CursorWindow.
     @Query("SELECT replica, position, version, length, digest, length(bytes) AS actualSize, substr(bytes, 1, 1048576) AS bytes FROM checkpoints WHERE replica = :id")
     fun firstChunk(id: String): SnapshotChunk?
@@ -116,8 +109,6 @@ internal interface Journal {
     @Query("UPDATE note_stats SET modified = :time, pages = :pages WHERE docId = :id") fun updateStats(id: String, time: Long, pages: Int): Int
     @Insert(onConflict = OnConflictStrategy.IGNORE) fun confirm(row: Initialized)
     @Query("SELECT EXISTS(SELECT 1 FROM initialized WHERE replica = :id)") fun initialized(id: String): Boolean
-    @Query("UPDATE writers SET version = :version, assetsIndexed = 1 WHERE replica = :id AND position = :position")
-    fun indexRecovered(id: String, position: Long, version: ByteArray)
     @Query("UPDATE writers SET pendingSync = 0 WHERE replica = :id AND position = :position")
     fun acknowledge(id: String, position: Long)
     @Insert fun insert(stats: NoteStats)
@@ -133,8 +124,6 @@ internal interface Journal {
     fun transfer(id: String, hash: String): AssetUpload?
     @Query("SELECT replica FROM asset_refs WHERE hash=:hash AND required=1 AND replica NOT IN (SELECT docId FROM recovery) ORDER BY replica=:active DESC LIMIT 1")
     fun requiredBy(hash: String, active: String?): String?
-    @Query("SELECT replica FROM writers WHERE assetsIndexed=0 AND replica IN (SELECT docId FROM note_stats)")
-    fun unindexedNotes(): List<String>
     @Query("""SELECT r.hash FROM asset_refs r JOIN asset_uploads u USING(hash) JOIN writers w USING(replica)
         WHERE r.replica=:id AND r.required=1 AND u.confirmed=1 AND u.uploadId IS NULL AND w.pendingSync=0
         AND r.hash NOT IN (SELECT hash FROM asset_refs WHERE replica<>:id)""")
@@ -148,7 +137,7 @@ internal interface Journal {
 }
 
 @Database(entities = [Checkpoint::class, UpdateRecord::class, Head::class, PdfAsset::class, AssetRef::class, AssetUpload::class, NoteStats::class, Initialized::class, Recovery::class, ExportRecord::class],
-    version = 6, exportSchema = false)
+    version = 1, exportSchema = false)
 internal abstract class NoteDatabase : RoomDatabase() {
     // Serialize network exchanges across all handles of this account, without blocking local edits.
     val syncMutex = Mutex()
@@ -171,39 +160,6 @@ internal abstract class NoteDatabase : RoomDatabase() {
     }
 
     companion object {
-        private val syncMigration = object : androidx.room.migration.Migration(1, 2) {
-            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
-                db.execSQL("CREATE TABLE initialized (replica TEXT NOT NULL PRIMARY KEY)")
-            }
-        }
-        private val writerMigration = object : androidx.room.migration.Migration(2, 3) {
-            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE writers ADD COLUMN version BLOB")
-            }
-        }
-        private val assetMigration = object : androidx.room.migration.Migration(3, 5) {
-            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE asset_refs RENAME TO course_refs")
-                db.execSQL("CREATE TABLE asset_refs (replica TEXT NOT NULL, hash TEXT NOT NULL, course INTEGER NOT NULL, required INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(replica,hash))")
-                db.execSQL("INSERT INTO asset_refs SELECT replica,hash,1,0 FROM course_refs")
-                db.execSQL("DROP TABLE course_refs")
-                db.execSQL("CREATE TABLE asset_uploads (hash TEXT NOT NULL PRIMARY KEY, confirmed INTEGER NOT NULL, uploadId TEXT)")
-                db.execSQL("INSERT INTO asset_uploads SELECT hash,0,NULL FROM assets")
-                db.execSQL("ALTER TABLE writers ADD COLUMN assetsIndexed INTEGER NOT NULL DEFAULT 0")
-            }
-        }
-        private val visibilityMigration = object : androidx.room.migration.Migration(4, 5) {
-            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE asset_refs ADD COLUMN required INTEGER NOT NULL DEFAULT 0")
-                db.execSQL("UPDATE writers SET assetsIndexed=0 WHERE replica IN (SELECT docId FROM note_stats)")
-            }
-        }
-        private val recoveryAndExportMigration = object : androidx.room.migration.Migration(5, 6) {
-            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
-                db.execSQL("CREATE TABLE recovery (docId TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, keep INTEGER NOT NULL)")
-                db.execSQL("CREATE TABLE exports (id TEXT NOT NULL PRIMARY KEY, docId TEXT NOT NULL, title TEXT NOT NULL, format TEXT NOT NULL, sentAt INTEGER NOT NULL, version BLOB)")
-            }
-        }
         private val instances = mutableMapOf<String, NoteDatabase>()
 
         // Activity recreation, the debug reader and the local library can overlap while a writer drains.
@@ -212,12 +168,10 @@ internal abstract class NoteDatabase : RoomDatabase() {
             val db = instances.getOrPut(path) {
                 check(root.isDirectory || root.mkdirs()) { "无法创建工作区目录" }
                 Room.databaseBuilder(context.applicationContext, NoteDatabase::class.java, name)
-                    .addMigrations(syncMigration, writerMigration, assetMigration, visibilityMigration, recoveryAndExportMigration)
                     .addCallback(object : RoomDatabase.Callback() {
                         override fun onOpen(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                             cleanExportParts(root)
-                            val unused = db.query("""SELECT hash FROM asset_uploads WHERE hash NOT IN (SELECT hash FROM asset_refs)
-                                AND NOT EXISTS (SELECT 1 FROM writers JOIN note_stats ON replica=note_stats.docId WHERE assetsIndexed=0)""").use { rows ->
+                            val unused = db.query("SELECT hash FROM asset_uploads WHERE hash NOT IN (SELECT hash FROM asset_refs)").use { rows ->
                                 buildList { while (rows.moveToNext()) add(rows.getString(0)) }
                             }
                             if (unused.isEmpty()) return
@@ -277,22 +231,6 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
         journal.track(hashes.keys.map { AssetUpload(it) })
     }
 
-    private fun migrateLayouts(docId: String) {
-        val old = File(files, "layouts/$docId").toPath()
-        if (Files.notExists(old)) return
-        // An unreadable directory must not be recorded as an empty, completed migration.
-        Files.newDirectoryStream(old, "*.pdf").use { entries ->
-            for (path in entries) {
-                val hash = path.toFile().nameWithoutExtension
-                if (!hash.matches(Regex("[0-9a-f]{64}")) || Files.size(path) !in 1L..MAX_PDF_BYTES) continue
-                if (Files.newInputStream(path).use { pdfDigest(it) } == hash) {
-                    journal.track(listOf(AssetUpload(hash)))
-                    Files.move(path, files.toPath().resolve(path.fileName), ATOMIC_MOVE, REPLACE_EXISTING)
-                }
-            }
-        }
-    }
-
     private val journal = db.journal()
     var position = 0L
         private set
@@ -349,19 +287,7 @@ internal class LocalNote(private val db: NoteDatabase, private val id: String, p
                 check(core.writerState() == checkNotNull(head).writer()) { "本地写入历史不一致" }
                 version = core.version()
                 if (updates.isEmpty()) check(versionsEqual(version, checkpoint.version)) { "快照版本不一致" }
-                if (head.version != null) check(versionsEqual(version, head.version)) { "笔记版本不一致" }
-                if (!head.assetsIndexed || head.version == null) {
-                    synchronized(db) {
-                        val refs = core.assetReferences()
-                        migrateLayouts(head.docId)
-                        db.runInTransaction {
-                            if (journal.head(id)?.position == position) {
-                                indexAssets(refs)
-                                journal.indexRecovered(id, position, version)
-                            }
-                        }
-                    }
-                }
+                check(versionsEqual(version, head.version)) { "笔记版本不一致" }
             }
             indexedRevision = core.assetRevision()
             core.clearHistory()

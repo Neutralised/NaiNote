@@ -35,7 +35,11 @@ export interface Exports {
   // A single durable transaction, including when the new key is the job ID.
   replace(previous?: string, next?: ExportRecord): Promise<void>
   head(id: string): Promise<{ version: Version; pending: boolean; title: string }>
-  submit(id: string, body: Pick<Submission, 'requestId' | 'version' | 'format'>): Promise<unknown>
+  submit(
+    id: string,
+    body: Pick<Submission, 'requestId' | 'version' | 'format'>,
+    beforeSend: () => void,
+  ): Promise<unknown>
   query(id: string): Promise<unknown>
   download(job: Job, product: Product): Promise<string>
 }
@@ -49,13 +53,17 @@ function sameVersion(a: Version, b: Version) {
   )
 }
 
-async function submit(client: Client, saved: Submission): Promise<ExportChoice | undefined> {
+async function submit(
+  client: Client,
+  saved: Submission,
+  replay: boolean,
+): Promise<ExportChoice | undefined> {
   const { exports } = client
   const { docId, title, sentAt, requestId, version, format } = saved
-  const response = (await exports.submit(docId, {
-    requestId,
-    version,
-    format,
+  const response = (await exports.submit(docId, { requestId, version, format }, () => {
+    // Authorization can call us a second time after renewing the grant.
+    if (replay && expired(saved)) throw Error('已超出原请求的确认期限，请重新导出')
+    replay = true
   })) as {
     jobId?: string
     code?: string
@@ -104,12 +112,7 @@ export async function startExport(
   client: Client,
   note: (ExportChoice & { version: Version }) | Submission,
 ): Promise<ExportChoice | undefined> {
-  if ('requestId' in note) {
-    return client.exports.withRequest(note, () => {
-      if (expired(note)) throw Error('已超出原请求的确认期限，请重新导出')
-      return submit(client, note)
-    })
-  }
+  if ('requestId' in note) return client.exports.withRequest(note, () => submit(client, note, true))
   const { docId, format, previous, version: before } = note
   const { version, title } = await syncVersion(client, docId)
   if (!sameVersion(before, version)) return { docId, title, format, version, previous }
@@ -123,7 +126,7 @@ export async function startExport(
       sentAt: Date.now(),
     }
     await client.exports.replace(previous, saved)
-    return submit(client, saved)
+    return submit(client, saved, false)
   })
 }
 

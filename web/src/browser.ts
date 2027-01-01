@@ -807,11 +807,11 @@ export async function connect(account: Account, events: Events): Promise<Client>
         pending: row.pending || !row.initialized,
       }
     },
-    async submit(key, body) {
+    async submit(key, body, beforeSend) {
       // Requests are immutable. Another tab may already have replaced or abandoned this ID.
       if (!(await db.getKey('exports', body.requestId))) throw Error('导出记录已变化，请重新打开')
       try {
-        const response = await api.request(`docs/${key}/exports`, JSON.stringify(body))
+        const response = await api.request(`docs/${key}/exports`, JSON.stringify(body), 'POST', beforeSend)
         return await response.json()
       } catch (e) {
         const { status, code, missing } = e as {

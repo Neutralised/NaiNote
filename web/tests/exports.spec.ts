@@ -130,6 +130,10 @@ async function connect(page: Page, format: string, course = false) {
       const body = request.postDataJSON()
       state.submitted.push(body)
       if (state.reject === 'drop') return route.abort()
+      if (state.reject === 'unauthorized') {
+        state.reject = ''
+        return route.fulfill({ status: 401 })
+      }
       if (state.reject)
         return route.fulfill({
           status: 409,
@@ -526,4 +530,47 @@ test('abandoning in another tab cannot orphan an in-flight export', async ({ pag
     await expect(tab.getByText('排队中', { exact: true })).toBeVisible()
     await expect(button(tab, '继续原请求')).toHaveCount(0)
   }
+})
+
+test('a 401 renewal crossing the 30-day boundary cannot resend the old export', async ({
+  page,
+}) => {
+  const sentAt = Date.now()
+  await page.clock.setFixedTime(sentAt)
+  const state = await connect(page, 'pdf')
+  state.reject = 'drop'
+  await open(page)
+  await button(page, '导出 PDF').click()
+  await expect(button(page, '继续原请求')).toBeEnabled()
+  const replayWindow = 30 * 86400000
+  state.timeOffset = replayWindow - 2000
+  await page.clock.setFixedTime(sentAt + state.timeOffset)
+  const signedIn = page.waitForResponse('**/api/v1/auth/refresh')
+  await page.reload()
+  await signedIn
+  await open(page)
+  await expect(button(page, '继续原请求')).toBeEnabled()
+  state.reject = 'unauthorized'
+  await page.route('**/api/v1/auth/refresh', async (route) => {
+    await page.clock.setFixedTime(sentAt + replayWindow)
+    await route.fallback()
+  })
+  await button(page, '继续原请求').click()
+  await expect(button(page, '关闭')).toBeEnabled()
+  expect(state.submitted).toEqual([state.submitted[0], state.submitted[0]])
+  await expect(button(page, '确认重新导出')).toBeEnabled()
+  await button(page, '确认重新导出').click()
+  await expect(page.getByText('排队中', { exact: true })).toBeVisible()
+  expect(state.submitted[2].requestId).not.toBe(state.submitted[0].requestId)
+})
+
+test('a 401 renewal inside the replay window resends the original export parameters', async ({
+  page,
+}) => {
+  const state = await connect(page, 'pdf')
+  state.reject = 'unauthorized'
+  await open(page)
+  await button(page, '导出 PDF').click()
+  await expect(page.getByText('排队中', { exact: true })).toBeVisible()
+  expect(state.submitted).toEqual([state.submitted[0], state.submitted[0]])
 })

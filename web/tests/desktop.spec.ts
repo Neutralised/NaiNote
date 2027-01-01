@@ -240,3 +240,52 @@ for (const format of ['pdf', 'markdown_zip']) {
     await expect(page.getByText('已保存至 Downloads')).toBeVisible()
   })
 }
+
+test('desktop refuses a second export IPC when renewal reaches the replay deadline', async ({
+  page,
+}) => {
+  const sentAt = Date.now() - 30 * 86400000 + 2000
+  const cutoff = sentAt + 30 * 86400000
+  await page.clock.setFixedTime(cutoff - 2000)
+  await page.exposeFunction('advanceToDeadline', () => page.clock.setFixedTime(cutoff))
+  await page.addInitScript((sentAt) => {
+    const profile = { userId: crypto.randomUUID(), email: 'export@example.org' }
+    const saved = {
+      docId: crypto.randomUUID(),
+      title: '课堂',
+      format: 'pdf',
+      version: { '42': '5' },
+      requestId: crypto.randomUUID(),
+      sentAt,
+    }
+    const grant = () => ({ ...profile, expiresAt: Date.now() + 3600000 })
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        transformCallback: () => 1,
+        async invoke(command: string, args: { op: string; action: string }) {
+          if (command === 'enter') return { profile, instance: 'owner', grant: grant() }
+          if (command === 'listen_changes') return new Promise(() => {})
+          if (command === 'sync_workspace') return []
+          if (command === 'notes' && args.op === 'list') return '[[],[]]'
+          if (command === 'notes' && args.op === 'export_list') return JSON.stringify([saved])
+          if (command === 'cloud_export' && args.action === 'submit') {
+            sessionStorage.setItem('sent', String(Number(sessionStorage.getItem('sent')) + 1))
+            throw 'REPLICA_UNAUTHORIZED'
+          }
+          if (command === 'renew') {
+            await (
+              window as typeof window & { advanceToDeadline: () => Promise<void> }
+            ).advanceToDeadline()
+            return { status: 'granted', grant: grant() }
+          }
+          throw Error(command)
+        },
+      },
+    })
+  }, sentAt)
+  await page.goto('/')
+  await page.getByRole('button', { name: '云端导出' }).click()
+  await page.getByRole('button', { name: '继续原请求' }).click()
+  await expect(page.getByRole('button', { name: '确认重新导出' })).toBeEnabled()
+  expect(await page.evaluate(() => sessionStorage.getItem('sent'))).toBe('1')
+})

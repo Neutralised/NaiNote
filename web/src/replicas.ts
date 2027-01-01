@@ -12,6 +12,7 @@ export function replicas(account: Account) {
     path: string,
     body?: string | Uint8Array<ArrayBuffer>,
     method = body ? 'POST' : 'GET',
+    beforeSend?: () => void,
   ) {
     const headers: Record<string, string> = {}
     if (typeof body === 'string') headers['Content-Type'] = 'application/json'
@@ -22,6 +23,7 @@ export function replicas(account: Account) {
     const response = await account.authorized(async () => {
       const token = account.accessToken
       if (!token) throw Error('正文尚未下载，请联网并登录后重试')
+      beforeSend?.()
       const result = await fetch(`/api/v1/${path}`, {
         method,
         headers: { ...headers, Authorization: `Bearer ${token}` },

@@ -39,8 +39,11 @@ export async function connect(account: Account, events: Events): Promise<Client>
       withRequest: (_, work) => work(),
       replace: (previous, next) => call('export_replace', JSON.stringify({ previous, next })),
       head: (id) => call('export_head', id),
-      submit: (id, body) =>
-        account.authorized(() => request('cloud_export', { id, action: 'submit', body })),
+      submit: (id, body, beforeSend) =>
+        account.authorized(() => {
+          beforeSend()
+          return request('cloud_export', { id, action: 'submit', body })
+        }),
       query: (id) => account.authorized(() => request('cloud_export', { id, action: 'query' })),
       download: (job, product) =>
         account.authorized(() =>

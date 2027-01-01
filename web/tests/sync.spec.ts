@@ -302,6 +302,52 @@ test('trashing an uncached note skips download and remote purge keeps the open e
   await expect(a.locator('header strong')).toContainText('云端已永久删除')
 })
 
+test('discarding an open recovery offline keeps the stale directory entry hidden across restart', async ({
+  page: a,
+  browser,
+}) => {
+  const email = `${randomUUID()}@example.org`
+  await a.routeWebSocket('**/ws/v1', () => {})
+  await login(a, email, true)
+  await blank(a, '丢弃后隐藏')
+  await expect(a.getByText('云端已同步')).toBeVisible()
+  const b = await browser.newPage()
+  await login(b, email)
+  const check = await pauseNextVersionCheck(a)
+  await a.getByText('刷新目录', { exact: true }).click()
+  await check.started
+  // The body endpoint sees the purge before A can pull its directory tombstone.
+  await a.route('**/workspace/pull', (route) => route.abort())
+  await b.getByTitle('将「丢弃后隐藏」移入回收站').click()
+  await b.locator('.bin').click()
+  await b.getByTitle('彻底删除「丢弃后隐藏」').click()
+  await b.getByText('确认彻底删除').click()
+  await expect(b.getByText('回收站为空')).toBeVisible()
+  await b.close()
+  await check.resume()
+  await expect(a.locator('header strong')).toContainText('修改仅存本机')
+  await a.context().setOffline(true)
+  await a.getByText('丢弃副本').click()
+  await a.getByText('确认丢弃').click()
+  await expect(a.locator('header strong')).toHaveText('笔记库')
+  await expect(a.locator('.bin')).not.toContainText('份恢复副本')
+  await expect(nav(a, '丢弃后隐藏')).toHaveCount(0)
+  await a.reload()
+  await expect(a.locator('.bin')).toBeEnabled()
+  await expect(nav(a, '丢弃后隐藏')).toHaveCount(0)
+  await a.locator('.bin').click()
+  await expect(a.getByText('回收站为空')).toBeVisible()
+  const checks: string[] = []
+  a.on('request', (req) => {
+    if (req.url().includes('/docs/')) checks.push(req.url())
+  })
+  await a.unroute('**/workspace/pull')
+  await a.context().setOffline(false)
+  await expect(a.getByText('刷新目录', { exact: true })).toBeVisible()
+  await expect(a.getByText('回收站为空')).toBeVisible()
+  expect(checks).toEqual([])
+})
+
 test('purge freezes the subtree and versions, rejects edits and retries only the confirmed request', async ({
   page: a,
   browser,
@@ -390,7 +436,9 @@ test('a purge during preview invalidates confirmation and refreshes the director
   await b.getByTitle('彻底删除「已过期」').click()
   await b.getByText('确认彻底删除').click()
   await expect(b.getByRole('dialog', { name: '彻底删除' })).not.toBeVisible()
+  const pull = a.waitForResponse('**/workspace/pull')
   await check.resume()
+  expect((await pull).ok()).toBeTruthy()
   const dialog = a.getByRole('dialog', { name: '彻底删除' })
   await expect(dialog).toContainText('目标或子项已被恢复或永久删除')
   await expect(dialog.getByText('确认彻底删除')).toHaveCount(0)

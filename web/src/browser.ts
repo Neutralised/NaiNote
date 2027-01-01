@@ -502,7 +502,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
     const copied = title !== undefined
     await navigator.locks.request(name + ':workspace', { signal }, async () => {
       const tx = db.transaction(
-        ['workspace', 'notes', 'records', 'assets', 'asset_refs', 'asset_uploads'],
+        ['workspace', 'notes', 'records', 'assets', 'asset_refs', 'asset_uploads', 'recovery'],
         'readwrite',
         {
           durability: 'strict',
@@ -519,7 +519,11 @@ export async function connect(account: Account, events: Events): Promise<Client>
           JSON.stringify({ type: 'add', id: entry.id, title }),
         )
         await workspace.put({ data, pending: true }, 'local')
-      } else if (!row || !items(row.data).some((item) => !item.folder && item.id === entry.id))
+      } else if (
+        !row ||
+        (await tx.objectStore('recovery').getKey(entry.id)) ||
+        !items(row.data).some((item) => !item.folder && item.id === entry.id)
+      )
         throw Error('目录条目已移除')
       await Promise.all([
         indexAssets(tx, entry.id, note),
@@ -548,17 +552,18 @@ export async function connect(account: Account, events: Events): Promise<Client>
   async function removeBody(
     tx: IDBPTransaction<Local, StoreNames<Local>[], 'readwrite'>,
     key: string,
+    hide: boolean,
   ) {
+    const copies = tx.objectStore('recovery')
     await Promise.all([
       tx.objectStore('records').delete(IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER])),
       tx.objectStore('notes').delete(key),
       tx.objectStore('asset_refs').delete(key),
-      tx.objectStore('recovery').delete(key),
+      hide ? copies.put({ title: '', keep: false }, key) : copies.delete(key),
     ])
   }
   async function verifyPurge(key: string, finalVersion: string) {
-    if (!(await db.getKey('notes', key))) return
-    await ensureIndex(key)
+    if (await db.getKey('notes', key)) await ensureIndex(key)
     await navigator.locks.request(`${name}:reading:${key}`, { ifAvailable: true }, async (idle) => {
       const tx = db.transaction(
         ['workspace', 'notes', 'records', 'asset_refs', 'asset_uploads', 'assets', 'recovery'],
@@ -568,16 +573,19 @@ export async function connect(account: Account, events: Events): Promise<Client>
       const copies = tx.objectStore('recovery')
       const previous = await copies.get(key)
       const header = await tx.objectStore('notes').get(key)
-      if (!header || previous?.keep) return
+      if (previous?.keep) return
       const row = await tx.objectStore('workspace').get('local')
       if (!row?.data.length) throw Error('工作区快照缺失')
       const live = items(row.data).find((n) => n.id === key)
       // A reader can still own a draft, a queued gesture or an unsaved edit.
-      const covered = covers(finalVersion, note_version(JSON.stringify(header)))
-      const keep = !covered || !idle || (await pendingAssets(tx, key)).length > 0
+      const keep =
+        !!header &&
+        (!covers(finalVersion, note_version(JSON.stringify(header))) ||
+          !idle ||
+          (await pendingAssets(tx, key)).length > 0)
       if (keep || live) {
         await copies.put({ title: previous?.title ?? live?.title ?? '恢复的笔记', keep }, key)
-      } else await removeBody(tx, key)
+      } else if (header) await removeBody(tx, key, false)
       await tx.done
     })
     events.refresh()
@@ -638,12 +646,13 @@ export async function connect(account: Account, events: Events): Promise<Client>
               .map((item) => item.id),
           )
           const copies = tx.objectStore('recovery')
-          const retained = new Set(await copies.getAllKeys())
+          const withoutBody = new Set(await copies.getAllKeys())
           const ids: string[] = [],
             removed: string[] = []
           let titles: Map<string, string> | undefined
           for (const { id } of notes) {
-            if (live.has(id) && !retained.has(id)) {
+            const marked = withoutBody.delete(id)
+            if (live.has(id) && !marked) {
               ids.push(id)
               continue
             }
@@ -655,6 +664,8 @@ export async function connect(account: Account, events: Events): Promise<Client>
             }
             removed.push(id)
           }
+          // A 410 can precede the directory tombstone, even across an offline discard.
+          for (const id of withoutBody) if (!live.has(id)) await copies.delete(id)
           await tx.done
           return { row, ids, removed }
         },
@@ -914,11 +925,15 @@ export async function connect(account: Account, events: Events): Promise<Client>
     },
     async discardRecovery(key) {
       await withIdleNote(db, key, async () => {
-        const tx = db.transaction(['notes', 'records', 'asset_refs', 'recovery'], 'readwrite', {
-          durability: 'strict',
-        })
+        const tx = db.transaction(
+          ['workspace', 'notes', 'records', 'asset_refs', 'recovery'],
+          'readwrite',
+          { durability: 'strict' },
+        )
         if (!(await tx.objectStore('recovery').get(key))?.keep) throw Error('恢复副本不存在')
-        await removeBody(tx, key)
+        const row = await tx.objectStore('workspace').get('local')
+        if (!row?.data.length) throw Error('工作区快照缺失')
+        await removeBody(tx, key, items(row.data).some((n) => n.id === key))
         await tx.done
       })
       channel.postMessage({ type: 'changed', id: 'workspace' })

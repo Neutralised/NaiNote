@@ -11,6 +11,7 @@ import app.nainote.core.versionAtMost
 import app.nainote.core.versionsEqual
 import app.nainote.core.decodeVersionJson
 import app.nainote.data.account.AccountApi
+import app.nainote.data.account.DocPurged
 import app.nainote.data.account.releaseBody
 import app.nainote.data.account.Unused
 import app.nainote.data.account.UploadResult
@@ -576,6 +577,45 @@ class WorkspaceSyncTest {
         }
     }
 
+    @Test fun offlineDiscardHidesTheOldDirectoryUntilItCatchesUp() = runBlocking {
+        try {
+            Server().use { server ->
+                val deleted = object : ReplicaApi by server {
+                    override suspend fun noteVersion(id: String): ByteArray = throw DocPurged(server.noteVersion(id))
+                    override suspend fun snapshot(id: String): ByteArray = throw DocPurged(server.noteVersion(id))
+                }
+                val id = NoteLibrary(context, a).use { device ->
+                    val id = device.create("习题").docId
+                    device.synchronize(server)
+                    val open = device.open(id) { false }
+                    try {
+                        device.synchronize(deleted)
+                        assertTrue(device.list().single().recovery)
+                    } finally { open.release() }
+                    device.discardRecovery(id)
+                    assertTrue(device.list().isEmpty())
+                    assertTrue(runCatching { device.pendingAssets(id) }.isFailure)
+                    id
+                }
+                // A fresh device can also get a 410 on its first snapshot download.
+                NoteLibrary(context, b).use { other ->
+                    other.synchronize(server)
+                    assertFalse(other.list().single().cached)
+                    assertTrue(runCatching { other.ensureCached(id, deleted) }.exceptionOrNull() is DocPurged)
+                    assertTrue(other.list().isEmpty())
+                }
+                for (name in listOf(a, b)) NoteLibrary(context, name).use { device ->
+                    assertTrue(device.list().isEmpty())
+                    device.synchronize(object : ReplicaApi by server {
+                        override suspend fun noteVersion(id: String): ByteArray = error("No body left to verify")
+                    })
+                    assertTrue(device.list().isEmpty())
+                    assertTrue(runCatching { device.discardRecovery(id) }.isFailure)
+                }
+            }
+        } finally { context.deleteDatabase(a); context.deleteDatabase(b) }
+    }
+
     @Test fun purgePreviewWaitsForSyncAndSkipsUnrelatedFinalVersions() = runBlocking {
         try {
             Server().use { server ->
@@ -592,7 +632,7 @@ class WorkspaceSyncTest {
                             if (id != old) return server.noteVersion(id)
                             entered.complete(Unit)
                             resume.await()
-                            throw app.nainote.data.account.DocPurged(server.noteVersion(id))
+                            throw DocPurged(server.noteVersion(id))
                         }
                     }
                     val syncing = async { library.synchronize(deleted) }

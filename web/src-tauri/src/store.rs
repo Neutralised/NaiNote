@@ -624,7 +624,11 @@ impl Store {
         }
         let note = Session::download(id, snapshot, now)?;
         let tx = self.db.transaction()?;
-        if !note_client::directory_items(&Self::directory(&tx)?)?
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM recovery WHERE id=?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )? || !note_client::directory_items(&Self::directory(&tx)?)?
             .iter()
             .any(|item| !item.folder && item.id == id)
         {

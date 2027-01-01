@@ -304,7 +304,11 @@ class NoteLibrary private constructor(
     internal suspend fun discardRecovery(id: String) = access { db ->
         synchronized(writers) {
             check((database to id) !in writers) { "请先关闭恢复副本" }
-            db.runInTransaction { db.journal().removeBody(id, true) }
+            db.directory(false) { session, journal ->
+                journal.removeBody(id, true)
+                // A body 410 may have arrived before the directory tombstone.
+                if (session.entry(id) != null) journal.markRecovery(Recovery(id, "", false))
+            }
         }
     }
 
@@ -317,8 +321,8 @@ class NoteLibrary private constructor(
 
     private fun NoteDatabase.verifyPurge(id: String, finalVersion: ByteArray) {
         val journal = journal()
-        if (journal.stat(id) == null || journal.recovery(id)?.keep == true) return
-        ensureIndex(this, id)
+        if (journal.recovery(id)?.keep == true) return
+        if (journal.stat(id) != null) ensureIndex(this, id)
         // Publication of an original and closing a live writer must not interleave
         // with the final version/reference check and removal of the journal.
         synchronized(writers) {
@@ -326,9 +330,13 @@ class NoteLibrary private constructor(
                 directory(false) { session, records ->
                     val previous = records.recovery(id)
                     if (previous?.keep == true) return@directory
-                    val head = records.head(id) ?: return@directory
-                    check(head.assetsIndexed)
                     val live = session.entry(id)
+                    val head = records.head(id)
+                    if (head == null) {
+                        if (live != null) records.markRecovery(Recovery(id, "", false))
+                        return@directory
+                    }
+                    check(head.assetsIndexed)
                     val keep = !versionAtMost(checkNotNull(head.version), finalVersion) ||
                         (database to id) in writers || records.pendingFiles(id).isNotEmpty()
                     if (keep || live != null) {
@@ -367,18 +375,19 @@ class NoteLibrary private constructor(
             val head = checkNotNull(journal.head(WORKSPACE))
             journal.workspace().use { session ->
                 val live = session.entries().filterNot { it.folder }.mapTo(mutableSetOf()) { it.docId }
-                val copies = journal.recoveries().associateBy { it.docId }
+                val withoutBody = journal.recoveries().associateByTo(mutableMapOf()) { it.docId }
                 val removed = mutableListOf<String>()
                 val ids = mutableListOf<String>()
                 for (note in journal.stats()) {
                     val id = note.docId
-                    val copy = copies[id]
+                    val copy = withoutBody.remove(id)
                     if (copy?.keep == true) continue
                     if (id !in live || copy != null) {
                         if (copy == null) journal.markRecovery(Recovery(id, titles[id] ?: "恢复的笔记", false))
                         removed.add(id)
                     } else if (targets == null || id in targets) ids.add(id)
                 }
+                for (id in withoutBody.keys) if (id !in live) journal.removeRecovery(id, false)
                 Outgoing(ids.sortedByDescending { it == current }, removed, head.position,
                     if (pending) session.checkpoint() else null)
             }
@@ -488,7 +497,11 @@ class NoteLibrary private constructor(
         val entry = checkNotNull(db.entry(id)) { "找不到这篇笔记" }
         if (entry.cached) return@access
         if (api == null) throw SyncError("正文尚未下载，请联网并登录后重试")
-        val bytes = try { api.snapshot(id) } catch (e: IOException) {
+        val bytes = try { api.snapshot(id) } catch (deleted: DocPurged) {
+            currentCoroutineContext().ensureActive()
+            db.verifyPurge(id, deleted.finalVersion)
+            throw deleted
+        } catch (e: IOException) {
             throw SyncError("正文尚未下载，请检查网络后重试")
         }
         currentCoroutineContext().ensureActive()
@@ -503,7 +516,7 @@ class NoteLibrary private constructor(
             }
             val count = view.pages.count { !it.creationUndone && it.hiddenBy.isEmpty() }
             db.directory(false) { session, journal ->
-                check(session.entry(id)?.folder == false) { "目录条目已移除" }
+                check(session.entry(id)?.folder == false && journal.recovery(id) == null) { "目录条目已移除" }
                 if (journal.stat(id) == null) {
                     LocalNote(db, id, asset).create(core, NoteStats(id, System.currentTimeMillis(), count, asset != null))
                     journal.confirm(Initialized(id))

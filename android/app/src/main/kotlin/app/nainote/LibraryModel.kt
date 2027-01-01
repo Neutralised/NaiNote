@@ -448,6 +448,7 @@ class LibraryModel(
             try {
                 if (!entry.cached) library.ensureCached(entry.docId, replicas?.invoke())
             } catch (deleted: DocPurged) {
+                refreshPending = true
                 syncDirectory()
                 throw deleted
             }

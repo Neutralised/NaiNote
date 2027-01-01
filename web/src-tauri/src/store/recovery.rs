@@ -13,14 +13,24 @@ impl Store {
             .prepare("SELECT id FROM notes WHERE id NOT IN (SELECT id FROM recovery)")?
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<HashSet<String>>>()?;
+        // A 410 can hide a directory item even when its body was never downloaded
+        // or the user discarded it offline. Only the directory can retire that marker.
+        let mut without_body = tx
+            .prepare("SELECT id FROM recovery WHERE keep=0 AND id NOT IN (SELECT id FROM notes)")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<HashSet<String>>>()?;
         let mut ids = Vec::new();
-        if cached.is_empty() {
+        if cached.is_empty() && without_body.is_empty() {
             return Ok(ids);
         }
         for item in note_client::directory_items(data)? {
+            without_body.remove(&item.id);
             if !item.folder && cached.remove(&item.id) {
                 ids.push(item.id);
             }
+        }
+        for id in without_body {
+            tx.execute("DELETE FROM recovery WHERE id=?1", [id])?;
         }
         if !cached.is_empty() {
             let titles: HashMap<_, _> = note_client::directory_items(previous)?
@@ -43,14 +53,16 @@ impl Store {
     }
 
     pub fn unchecked_deletions(&self) -> Result<Vec<String>> {
-        let mut stmt = self.db.prepare("SELECT id FROM recovery WHERE keep=0")?;
+        let mut stmt = self
+            .db
+            .prepare("SELECT id FROM recovery JOIN notes USING(id) WHERE keep=0")?;
         Ok(stmt
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn verify_purge(&mut self, id: &str, final_version: &str) -> Result<()> {
-        let keep = self
+        let retained = self
             .db
             .query_row(
                 "SELECT coalesce(keep,0) FROM notes LEFT JOIN recovery USING(id) WHERE id=?1",
@@ -58,11 +70,17 @@ impl Store {
                 |r| r.get::<_, bool>(0),
             )
             .optional()?;
-        if keep != Some(false) {
-            return Ok(());
-        }
-        let covered = note_client::covers(final_version, &self.entry(id)?.wire_version()?)?;
-        let keep = !covered || self.is_open(id) || !self.pending_assets(id)?.is_empty();
+        let keep = match retained {
+            Some(true) => return Ok(()),
+            Some(false) => {
+                let covered = note_client::covers(final_version, &self.entry(id)?.wire_version()?)?;
+                !covered || self.is_open(id) || !self.pending_assets(id)?.is_empty()
+            }
+            None => {
+                note_client::covers(final_version, "{}")?;
+                false
+            }
+        };
         let live = note_client::directory_items(&Self::directory(&self.db)?)?
             .into_iter()
             .find(|item| item.id == id);
@@ -75,7 +93,7 @@ impl Store {
                 "INSERT INTO recovery VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET keep=excluded.keep",
                 params![id, title, keep],
             )?;
-        } else {
+        } else if retained.is_some() {
             self.remove_body(id, false)?;
         }
         Ok(())
@@ -149,7 +167,15 @@ impl Store {
         if kept.unwrap_or(false) != retained {
             return Err("恢复副本不存在".into());
         }
-        tx.execute("DELETE FROM recovery WHERE id=?1", [id])?;
+        if retained
+            && note_client::directory_items(&Self::directory(&tx)?)?
+                .iter()
+                .any(|item| item.id == id)
+        {
+            tx.execute("UPDATE recovery SET keep=0,title='' WHERE id=?1", [id])?;
+        } else {
+            tx.execute("DELETE FROM recovery WHERE id=?1", [id])?;
+        }
         tx.execute("DELETE FROM initialized WHERE id=?1", [id])?;
         tx.execute("DELETE FROM records WHERE id=?1", [id])?;
         tx.execute("DELETE FROM asset_refs WHERE id=?1", [id])?;
@@ -163,6 +189,35 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn offline_discard_hides_a_stale_directory_even_after_restart() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path().into())?;
+        let note: Value = serde_json::from_str(&store.execute(
+            "create",
+            r#"{"title":"习题","pages":[]}"#,
+            1.,
+        )?)?;
+        let id = note["entry"]["id"].as_str().unwrap();
+        let snapshot = store.load(id)?.0.snapshot()?;
+        store.verify_purge(id, &store.entry(id)?.wire_version()?)?;
+        store.execute("close", "", 2.)?;
+        store.execute("discard_recovery", id, 3.)?;
+        assert!(!store.cached(id)?);
+        let list: Value = serde_json::from_str(&store.execute("list", "", 4.)?)?;
+        assert_eq!(list, serde_json::json!([[], []]));
+        drop(store);
+
+        let mut store = Store::open(root.path().into())?;
+        assert!(store.reconcile(None)?.1.is_empty());
+        assert!(store.unchecked_deletions()?.is_empty());
+        assert!(store.cache(id, &snapshot, 5.).is_err());
+        assert!(store.execute("discard_recovery", id, 6.).is_err());
+        let list: Value = serde_json::from_str(&store.execute("list", "", 7.)?)?;
+        assert_eq!(list, serde_json::json!([[], []]));
+        Ok(())
+    }
 
     #[test]
     fn v2_orphans_require_a_final_version_and_reject_late_updates() -> Result<()> {

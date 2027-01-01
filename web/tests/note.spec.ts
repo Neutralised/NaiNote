@@ -1371,25 +1371,6 @@ test('missing image repair rejects different bytes and retains the original bloc
   await expect(page.locator('figure')).toHaveCount(1)
 })
 
-test('a v1 tab blocking the upgrade explains how to resume', async ({ page, context }) => {
-  const old = await context.newPage()
-  await old.route('**/legacy', route => route.fulfill({ contentType: 'text/html', body: 'v1' }))
-  await old.goto('/legacy')
-  await old.evaluate(async () => {
-    const request = indexedDB.open('nainote:local', 1)
-    request.onupgradeneeded = () => {
-      for (const name of ['workspace', 'notes', 'records', 'assets']) request.result.createObjectStore(name)
-    }
-    await new Promise<void>(resolve => { request.onsuccess = () => resolve() })
-    Object.assign(window, { legacyDatabase: request.result })
-  })
-  await page.goto('/')
-  await expect(page.getByRole('alert')).toContainText('保存并关闭其他旧版')
-  await old.close()
-  await page.reload()
-  await expect(page.getByText('新建空白笔记')).toBeEnabled()
-})
-
 test('a one-page Markdown PDF cannot change the page count of the open courseware', async ({page}) => {
   await page.goto('/')
   await expect(page.getByText('新建空白笔记')).toBeEnabled()
@@ -1683,6 +1664,12 @@ test('mixed trash follows document order and previews deleted chapter ink',async
   await page.getByTitle('删除整章').click()
   await page.getByTitle('删除此页').click()
   await expect(page.locator('.panel-item.deleted')).toHaveText([/空白页/,/章节乙/])
+  // Startup collection must keep the PDF even when only a deleted chapter uses it.
+  await page.reload()
+  await page.locator('nav .entry').first().click()
+  await page.getByTitle('页面管理', { exact: true }).click()
+  const background = page.locator('.panel-item.deleted').last().locator('.thumb-box canvas:not(.thumb-ink)')
+  await expect.poll(() => background.evaluate((c: HTMLCanvasElement) => c.width)).toBeGreaterThan(0)
   const cover=page.locator('.panel-item.deleted').last().locator('.thumb-ink')
   await expect.poll(()=>cover.evaluate((c:HTMLCanvasElement)=>
     c.getContext('2d')!.getImageData(0,0,c.width,c.height).data.some((v,i)=>i%4===3 && v>0)

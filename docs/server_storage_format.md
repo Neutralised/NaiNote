@@ -8,7 +8,7 @@
 
 ## 云端副本
 
-开发和集成测试以 **PostgreSQL 18** 为基准。运行 `docker compose up -d postgres` 后，官方镜像把 `pgdata18` 卷挂载到 `/var/lib/postgresql`，数据存放在 `18/docker` 子目录。若旧版 `pgdata` 卷中已有 PostgreSQL 17 数据，需要从旧实例导出再导入新库。[Compose 配置](../compose.yaml) · [PostgreSQL 跨版本升级](https://www.postgresql.org/docs/18/upgrading.html)
+开发和集成测试使用 **PostgreSQL 18**。运行 `docker compose up -d postgres` 后，数据库文件保存在 [Compose 配置](../compose.yaml)中的 `pgdata18` 卷。服务端首次连接空库时，SQLx 执行 [0001_init.sql](../server/migrations/0001_init.sql)，一次创建同步、附件和导出所需的表、索引与视图。
 
 每个账号有一份工作区，每篇笔记有一份独立的正文副本。`WorkspaceReplica` 和 `NoteReplica` 使用同一套存储方式。标题、目录、页面、笔迹和正文以 Loro 文档为准。服务端可以从文档重建列表、搜索索引和原件引用。[文档模型](./data_model.md)
 

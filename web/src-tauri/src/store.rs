@@ -21,26 +21,17 @@ pub struct CopyResult {
     pub error: Option<String>,
 }
 
-// Batch copies skip unreadable originals. Migration must retry them before
-// marking a note indexed. Destination errors always abort the operation.
-enum Source {
-    Optional,
-    Legacy,
-}
-fn transfer(source: &Path, mut output: impl Write, key: &str, mode: Source) -> io::Result<bool> {
-    let file = match File::open(source) {
-        Ok(file) => file,
-        Err(_) if matches!(mode, Source::Optional) => return Ok(false),
-        Err(error) => return Err(error),
+// Batch copies skip unreadable originals. Destination errors abort the operation.
+fn transfer(source: &Path, mut output: impl Write, key: &str) -> io::Result<bool> {
+    let Ok(file) = File::open(source) else {
+        return Ok(false);
     };
     let mut reader = file.take(MAX_PDF_BYTES as u64 + 1);
     let mut hash = Sha256::new();
     let mut buf = [0; 64 * 1024];
     loop {
-        let len = match reader.read(&mut buf) {
-            Ok(len) => len,
-            Err(_) if matches!(mode, Source::Optional) => return Ok(false),
-            Err(error) => return Err(error),
+        let Ok(len) = reader.read(&mut buf) else {
+            return Ok(false);
         };
         if reader.limit() == 0 {
             return Ok(false);
@@ -92,43 +83,21 @@ impl Store {
         let lock = File::create(root.join("writer.lock"))?;
         fs2::FileExt::try_lock_exclusive(&lock)?;
         let mut db = Connection::open(root.join("notes.db"))?;
-        let tx = db.transaction()?;
-        let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-        let exists = |table: &str| {
-            tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                [table],
-                |row| row.get::<_, bool>(0),
-            )
-        };
-        if version == 0 && exists("notes")? {
-            tx.execute_batch(
-                "ALTER TABLE notes ADD COLUMN assets_indexed INTEGER NOT NULL DEFAULT 0;",
-            )?;
+        match db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
+            0 => {
+                let tx = db.transaction()?;
+                tx.execute_batch(include_str!("store/schema.sql"))?;
+                tx.pragma_update(None, "user_version", 1)?;
+                tx.commit()?;
+            }
+            1 => (),
+            _ => return Err("不支持的本地数据库版本".into()),
         }
-        if version < 2 && exists("asset_refs")? {
-            tx.execute_batch("ALTER TABLE asset_refs ADD COLUMN required INTEGER NOT NULL DEFAULT 0; UPDATE notes SET assets_indexed=0;")?;
-        }
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY, entry TEXT NOT NULL, pending INTEGER NOT NULL, assets_indexed INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS recovery(id TEXT PRIMARY KEY,title TEXT NOT NULL,keep INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS records(id TEXT, pos INTEGER, data BLOB NOT NULL, size INTEGER NOT NULL, sha TEXT NOT NULL, PRIMARY KEY(id,pos));
-            CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY, data BLOB NOT NULL, pending INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS initialized(id TEXT PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS assets(hash TEXT PRIMARY KEY,size INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS asset_refs(id TEXT NOT NULL,hash TEXT NOT NULL,required INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(id,hash));
-            CREATE TABLE IF NOT EXISTS exports(id TEXT PRIMARY KEY, record TEXT NOT NULL);
-            CREATE UNIQUE INDEX IF NOT EXISTS pending_export ON exports(
-                json_extract(record,'$.docId'),json_extract(record,'$.format')
-            ) WHERE json_extract(record,'$.requestId') IS NOT NULL;
-            CREATE TABLE IF NOT EXISTS asset_uploads(hash TEXT PRIMARY KEY,confirmed INTEGER NOT NULL DEFAULT 0,upload_id TEXT);")?;
-        if version < 3 {
-            tx.pragma_update(None, "user_version", 3)?;
-        }
-        tx.commit()?;
         clean_export_parts(&root, None);
         // The workspace writer lock excludes imports and live undo stacks.
-        let mut orphans = db.prepare("SELECT hash FROM asset_uploads WHERE NOT EXISTS
-            (SELECT 1 FROM notes WHERE assets_indexed=0) AND hash NOT IN (SELECT hash FROM asset_refs)")?;
+        let mut orphans = db.prepare(
+            "SELECT hash FROM asset_uploads WHERE hash NOT IN (SELECT hash FROM asset_refs)",
+        )?;
         let keys = orphans
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -215,58 +184,16 @@ impl Store {
         Ok(())
     }
 
-    // Only reindex legacy notes when their validated log is already in memory.
-    fn migrate_assets(&self, note: &Session) -> Result<()> {
-        let id = &note.entry().id;
-        if self
-            .db
-            .query_row("SELECT assets_indexed FROM notes WHERE id=?1", [id], |r| {
-                r.get::<_, bool>(0)
-            })?
-        {
-            return Ok(());
-        }
-        let dir = self.root.join("layouts").join(id);
-        if dir.try_exists()? {
-            for entry in fs::read_dir(&dir)? {
-                let entry = entry?;
-                let key = entry.file_name();
-                let Some(key) = key.to_str() else { continue };
-                if note_client::AssetHash::parse(key).is_err() || !entry.file_type()?.is_file() {
-                    continue;
-                }
-                self.db.execute(
-                    "INSERT OR IGNORE INTO asset_uploads(hash) VALUES(?1)",
-                    [key],
-                )?;
-                let target = self.root.join(key);
-                if transfer(&target, io::sink(), key, Source::Optional)? {
-                    fs::remove_file(entry.path())?;
-                } else if transfer(&entry.path(), io::sink(), key, Source::Legacy)? {
-                    fs::rename(entry.path(), target)?;
-                }
-            }
-        }
-        let tx = self.db.unchecked_transaction()?;
-        Self::index_assets(&tx, id, note.assets())?;
-        tx.execute("UPDATE notes SET assets_indexed=1 WHERE id=?1", [id])?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    fn ensure_index(&self, id: &str) -> Result<()> {
-        if !self
-            .db
-            .query_row("SELECT assets_indexed FROM notes WHERE id=?1", [id], |r| {
-                r.get::<_, bool>(0)
-            })?
-        {
-            self.load(id)?;
-        }
+    // A missing body is different from a cached note with no attachments.
+    fn require_body(&self, id: &str) -> Result<()> {
+        self.db
+            .query_row("SELECT 1 FROM notes WHERE id=?1", [id], |_| Ok(()))
+            .optional()?
+            .ok_or("本地正文缺失")?;
         Ok(())
     }
     pub fn required_assets(&self, id: &str) -> Result<Vec<String>> {
-        self.ensure_index(id)?;
+        self.require_body(id)?;
         let mut query = self
             .db
             .prepare("SELECT hash FROM asset_refs WHERE id=?1 AND required=1 AND id NOT IN (SELECT id FROM recovery)")?;
@@ -275,15 +202,6 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
     pub fn cache_candidates(&self, id: &str) -> Result<Vec<String>> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT id FROM notes WHERE assets_indexed=0")?;
-        let pending = stmt
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
-        for other in pending {
-            self.ensure_index(&other)?;
-        }
         if self.is_open(id) {
             return Err("请先关闭正在阅读的笔记".into());
         }
@@ -360,7 +278,7 @@ impl Store {
         self.track_asset(key, true, None)
     }
     fn pending_assets(&self, id: &str) -> Result<Vec<String>> {
-        self.ensure_index(id)?;
+        self.require_body(id)?;
         let mut query = self.db.prepare(
             "SELECT hash FROM asset_refs LEFT JOIN asset_uploads USING(hash)
              WHERE id=?1 AND coalesce(confirmed,0)=0",
@@ -515,9 +433,7 @@ impl Store {
             }
             logs.push(data);
         }
-        let note = Session::recover(entry, logs)?;
-        self.migrate_assets(&note)?;
-        Ok((note, total))
+        Ok((Session::recover(entry, logs)?, total))
     }
     fn directory(db: &Connection) -> Result<Vec<u8>> {
         match db
@@ -715,12 +631,12 @@ impl Store {
         for key in &keys {
             let source = local.root.join(key);
             let target = self.root.join(key);
-            if !transfer(&target, io::sink(), key, Source::Optional)? {
+            if !transfer(&target, io::sink(), key)? {
                 if !source.is_file() {
                     continue;
                 }
                 let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
-                if !transfer(&source, &mut temp, key, Source::Optional)? {
+                if !transfer(&source, &mut temp, key)? {
                     continue;
                 }
                 temp.as_file().sync_all()?;
@@ -765,7 +681,7 @@ impl Store {
             params![entry.id, entry.position, bytes, bytes.len(), hash(bytes)],
         )?;
         tx.execute(
-            "INSERT OR REPLACE INTO notes VALUES(?1,?2,?3,1)",
+            "INSERT OR REPLACE INTO notes VALUES(?1,?2,?3)",
             params![entry.id, serde_json::to_string(entry)?, pending],
         )?;
         Ok(())
@@ -959,27 +875,6 @@ mod tests {
     use serde_json::{Value, json};
 
     #[test]
-    fn pre_sync_and_intermediate_stores_can_save_and_reopen_notes() {
-        for version in [0, 1] {
-            let root = tempfile::tempdir().unwrap();
-            let db = rusqlite::Connection::open(root.path().join("notes.db")).unwrap();
-            db.execute_batch("CREATE TABLE notes(id TEXT PRIMARY KEY, entry TEXT NOT NULL, pending INTEGER NOT NULL);").unwrap();
-            if version == 1 {
-                db.execute_batch("ALTER TABLE notes ADD COLUMN assets_indexed INTEGER NOT NULL DEFAULT 0;
-                    CREATE TABLE asset_refs(id TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY(id,hash)); PRAGMA user_version=1;").unwrap();
-            }
-            drop(db);
-            let mut store = Store::open(root.path().into()).unwrap();
-            store
-                .execute("create", r#"{"title":"迁移","pages":[]}"#, 1.)
-                .unwrap();
-            drop(store);
-            let mut store = Store::open(root.path().into()).unwrap();
-            assert!(store.execute("list", "", 2.).unwrap().contains("迁移"));
-        }
-    }
-
-    #[test]
     fn pending_export_survives_restart_and_is_atomically_replaced_by_job() {
         let root = tempfile::tempdir().unwrap();
         let open = || Store::open(root.path().into()).unwrap();
@@ -1132,43 +1027,18 @@ mod tests {
         let insert = json!({"type":"markdown", "version":first["entry"]["version"],"edit":{"op":"insert","after":null,"text":"Math"}});
         let view: Value =
             serde_json::from_str(&host.execute("edit", &insert.to_string(), 2.).unwrap()).unwrap();
-        let section = &view["sections"][0];
+        let publish = |host: &mut Store, view: &Value, hash: &str| -> Value {
+            let section = &view["sections"][0];
+            let edit = json!({"type":"markdown", "version":view["entry"]["version"],
+                "edit":{"op":"publish","id":section["id"],"sourceHash":section["sourceHash"],"hash":hash,"count":1}});
+            serde_json::from_str(&host.execute("edit", &edit.to_string(), 3.).unwrap()).unwrap()
+        };
         let unused = host.store_layout(b"obsolete").unwrap();
-
+        let view = publish(&mut host, &view, &unused);
         let hash = host.store_layout(b"current").unwrap();
-        let publish = json!({"type":"markdown", "version":view["entry"]["version"],"edit":{"op":"publish","id":section["id"],"sourceHash":section["sourceHash"],"hash":hash,"count":1}});
-        host.execute("edit", &publish.to_string(), 3.).unwrap();
+        publish(&mut host, &view, &hash);
         assert_eq!(host.pending_assets(id).unwrap(), [hash.clone()]);
-        // A missing acknowledgement row cannot authorize deleting the only local file.
-        host.db
-            .execute("DELETE FROM asset_uploads WHERE hash=?1", [&hash])
-            .unwrap();
-        assert_eq!(host.pending_assets(id).unwrap(), [hash.clone()]);
-        let legacy = folder.path().join("layouts").join(id);
-        fs::create_dir_all(&legacy).unwrap();
-        fs::rename(folder.path().join(&hash), legacy.join(&hash)).unwrap();
-        fs::rename(folder.path().join(&unused), legacy.join(&unused)).unwrap();
-        host.db
-            .execute_batch("DELETE FROM asset_refs; UPDATE notes SET assets_indexed=0;")
-            .unwrap();
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            let _lock = fs::OpenOptions::new()
-                .read(true)
-                .share_mode(0)
-                .open(legacy.join(&hash))
-                .unwrap();
-            assert!(host.pending_assets(id).is_err());
-        }
-        assert_eq!(host.pending_assets(id).unwrap(), [hash.clone()]);
-        assert!(!legacy.join(&hash).exists());
-        host.db
-            .execute(
-                "UPDATE asset_uploads SET confirmed=1 WHERE hash=?1",
-                [&hash],
-            )
-            .unwrap();
+        host.track_asset(&hash, true, None).unwrap();
         assert!(host.pending_assets(id).unwrap().is_empty());
         host.execute("open", id, 4.).unwrap();
         assert_eq!(host.layout_asset(&hash).unwrap(), b"current");
@@ -1183,6 +1053,12 @@ mod tests {
         assert_eq!(fs::read(active).unwrap(), b"partial");
         assert!(host.layout_asset(&unused).is_err());
         assert_eq!(host.layout_asset(&hash).unwrap(), b"current");
+
+        // A missing acknowledgement row cannot authorize deleting the only local file.
+        host.db
+            .execute("DELETE FROM asset_uploads WHERE hash=?1", [&hash])
+            .unwrap();
+        assert_eq!(host.pending_assets(id).unwrap(), [hash.clone()]);
 
         let mut target = Store::open(folder.path().join("account")).unwrap();
         let ids = [id.parse().unwrap(), uuid::Uuid::now_v7()];

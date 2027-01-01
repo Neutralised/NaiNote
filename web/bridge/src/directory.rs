@@ -6,7 +6,6 @@ use shared_core::{PurgeMember, Uuid, WireVersion, WorkspaceDoc, WorkspaceEntryKi
 #[derive(Serialize, Deserialize)]
 struct Header {
     peer: Option<u64>,
-    #[serde(default)]
     cloud: bool,
     next: i32,
     version: Vec<u8>,

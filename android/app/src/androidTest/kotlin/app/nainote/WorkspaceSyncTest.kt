@@ -90,27 +90,7 @@ class WorkspaceSyncTest {
         override fun close() = directory.close()
     }
 
-    private fun useLegacySchema(version: Int) {
-        SQLiteDatabase.openDatabase(context.getDatabasePath(a).path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
-            db.execSQL("DROP TABLE recovery")
-            db.execSQL("DROP TABLE exports")
-            db.execSQL("DROP TABLE asset_uploads")
-            db.execSQL("ALTER TABLE asset_refs RENAME TO refs")
-            db.execSQL("CREATE TABLE asset_refs (replica TEXT NOT NULL PRIMARY KEY, hash TEXT NOT NULL)")
-            db.execSQL("INSERT INTO asset_refs SELECT replica,hash FROM refs WHERE course=1")
-            db.execSQL("DROP TABLE refs")
-            if (version == 1) db.execSQL("DROP TABLE initialized")
-            db.execSQL("ALTER TABLE writers RENAME TO legacy")
-            val column = if (version == 3) ", version BLOB" else ""
-            val fields = if (version == 3) ",version" else ""
-            db.execSQL("CREATE TABLE writers (replica TEXT NOT NULL PRIMARY KEY, position INTEGER NOT NULL, docId TEXT NOT NULL, peerId INTEGER NOT NULL, nextCounter INTEGER NOT NULL, pendingSync INTEGER NOT NULL$column)")
-            db.execSQL("INSERT INTO writers SELECT replica,position,docId,peerId,nextCounter,pendingSync$fields FROM legacy")
-            db.execSQL("DROP TABLE legacy")
-            db.version = version
-        }
-    }
-
-    @Test fun v2UnsyncedEditsSurviveUpgradeAndContinueWithTheSameWriter() = runBlocking {
+    @Test fun unsyncedEditsSurviveRestartAndContinueWithTheSameWriter() = runBlocking {
         try {
             Server().use { server ->
                 val (id, writer) = NoteLibrary(context, a).use { device ->
@@ -118,14 +98,9 @@ class WorkspaceSyncTest {
                     device.synchronize(server)
                     id to device.editBody(id) { it.addBlankPage(); it.writerState() }
                 }
-                useLegacySchema(2)
                 // Sync before opening the editor. The checkpoint lacks the offline page.
                 NoteLibrary(context, a).use { it.synchronize(server) }
                 NoteSession.fromSnapshot(server.snapshot(id)).use { assertEquals(2, it.pageLayout().size) }
-                NoteDatabase.acquire(context, a).use { handle ->
-                    val head = checkNotNull(handle.db.journal().head(id))
-                    assertTrue(versionsEqual(server.noteVersion(id), checkNotNull(head.version)))
-                }
                 NoteLibrary(context, a).use { device ->
                     device.editBody(id) {
                         assertEquals(writer, it.writerState())
@@ -172,31 +147,19 @@ class WorkspaceSyncTest {
         } finally { context.deleteDatabase(a); context.deleteDatabase(b) }
     }
 
-    @Test fun previousRoomSchemaPreservesNotesAndWriter() = runBlocking {
-        try {
-            val entry = NoteLibrary(context, a).use { it.create("升级之前", 2) }
-            useLegacySchema(1)
-            NoteLibrary(context, a).use { device ->
-                assertEquals(entry, device.list().single())
-                device.rename(entry.docId, "升级之后")
-                Server().use { server ->
-                    device.synchronize(server)
-                    assertEquals("升级之后", server.directory.entry(entry.docId)?.name)
-                    assertEquals(setOf(entry.docId), server.notes.keys)
-                }
-            }
-        } finally { context.deleteDatabase(a) }
-    }
-
-    @Test fun v3IndexesSharedOriginalsBeforeOpeningAndPreservesConfirmation() = runBlocking {
-        val pdf = File.createTempFile("legacy", ".pdf", context.cacheDir)
+    @Test fun reopeningKeepsReferencedLayoutsAndSharesUploadConfirmation() = runBlocking {
+        val user = UUID.randomUUID()
+        val root = File(context.filesDir, "accounts/$user")
+        val pdf = File.createTempFile("shared", ".pdf", context.cacheDir)
         try {
             context.assets.open("reader.pdf").use { input -> pdf.outputStream().use { input.copyTo(it) } }
             val uri = Uri.fromFile(pdf)
             val layout = UUID.randomUUID().toString().toByteArray()
             val key = java.security.MessageDigest.getInstance("SHA-256").digest(layout).toHexString()
-            val id = NoteLibrary(context, a).use { device ->
+            val background = File(root, "$key.pdf")
+            val id = NoteLibrary(context, user).use { device ->
                 val id = device.importPdf(uri).docId
+                background.writeBytes(layout)
                 device.editBody(id) { note ->
                     note.editMarkdown(note.version(), """{"op":"insert","after":null,"text":"排版"}""")
                     val section = org.json.JSONArray(note.markdown()).getJSONObject(0)
@@ -206,35 +169,30 @@ class WorkspaceSyncTest {
                 }
                 id
             }
-            val legacy = File(context.filesDir, "layouts/$id/$key.pdf")
-            val directory = legacy.parentFile!!
-            directory.parentFile!!.mkdirs()
-            directory.writeText("unavailable")
-            useLegacySchema(3)
-            NoteLibrary(context, a).use { device ->
-                try { device.pendingAssets(id); fail("inaccessible directory must not complete migration") }
-                catch (_: IOException) { }
-                assertTrue(directory.delete())
-                assertTrue(directory.mkdir())
-                legacy.writeBytes(layout)
+            NoteLibrary(context, user).use { device ->
                 val pending = device.pendingAssets(id)
                 assertTrue(key in pending)
-                assertFalse(legacy.exists())
-                val migrated = File(context.filesDir, "$key.pdf")
-                assertArrayEquals(layout, migrated.readBytes())
-                migrated.delete()
+                assertArrayEquals(layout, background.readBytes())
                 val hash = pending.single { it != key }
                 val other = device.importPdf(uri).docId
                 assertEquals(listOf(hash), device.pendingAssets(other))
-                NoteDatabase.acquire(context, a).use { handle ->
-                    handle.db.openHelper.writableDatabase.execSQL("UPDATE asset_uploads SET confirmed=1")
+                Server().use { server ->
+                    val available = object : ReplicaApi by server {
+                        override suspend fun missing(hashes: List<String>) = emptySet<String>()
+                    }
+                    assertTrue(device.syncAssets(available, id, AssetMode.BACKGROUND) { _, _ -> })
                 }
+                assertTrue(device.pendingAssets(other).isEmpty())
+            }
+            NoteLibrary(context, user).use { device ->
                 assertTrue(device.pendingAssets(device.importPdf(uri).docId).isEmpty())
                 assertTrue(device.pendingAssets(id).isEmpty())
+                assertArrayEquals(layout, background.readBytes())
             }
         } finally {
             pdf.delete()
-            context.deleteDatabase(a)
+            context.deleteDatabase("account-$user.db")
+            root.deleteRecursively()
         }
     }
 

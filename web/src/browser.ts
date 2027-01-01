@@ -120,7 +120,7 @@ export interface Local extends DBSchema {
   workspace: { key: string; value: { data: Uint8Array; pending: boolean } }
   notes: {
     key: string
-    value: Header & { pending: boolean; initialized?: boolean }
+    value: Header & { pending: boolean; initialized: boolean }
   }
   recovery: { key: string; value: { title: string; keep: boolean } }
   records: {
@@ -137,34 +137,28 @@ export interface Local extends DBSchema {
 }
 
 function openStore(name: string) {
-  const opened = Promise.withResolvers<IDBPDatabase<Local>>()
-  let blocked = false
-  openDB<Local>(name, 4, {
-    blocked() {
-      blocked = true
-      opened.reject(Error('请保存并关闭其他旧版 NaiNote 标签页，再刷新此页完成本地存储升级'))
+  return openDB<Local>(name, 1, {
+    upgrade(db) {
+      db.createObjectStore('workspace')
+      db.createObjectStore('notes')
+      db.createObjectStore('records')
+      db.createObjectStore('assets')
+      db.createObjectStore('asset_refs').createIndex('required', 'required', { multiEntry: true })
+      db.createObjectStore('asset_uploads')
+      db.createObjectStore('asset_parts')
+      db.createObjectStore('recovery')
+      db.createObjectStore('exports')
     },
-    upgrade(d, old) {
-      d.createObjectStore('recovery')
-      d.createObjectStore('exports')
-      if (old >= 3) return
-      if (!old) {
-        d.createObjectStore('workspace')
-        d.createObjectStore('notes')
-        d.createObjectStore('records')
-        d.createObjectStore('assets')
-      }
-      if (old === 2) d.deleteObjectStore('asset_refs')
-      else d.createObjectStore('asset_uploads')
-      d.createObjectStore('asset_refs').createIndex('required', 'required', { multiEntry: true })
-      d.createObjectStore('asset_parts')
-    },
-  }).then((db) => {
-    // IndexedDB cannot cancel an upgrade request after the blocked event.
-    if (blocked) db.close()
-    else opened.resolve(db)
-  }, opened.reject)
-  return opened.promise
+  })
+}
+
+async function isInitialized(
+  tx: IDBPTransaction<Local, StoreNames<Local>[], 'readwrite'>,
+  id: string,
+) {
+  const note = await tx.objectStore('notes').get(id)
+  if (!note) throw Error('本地正文缺失')
+  return note.initialized
 }
 
 async function indexAssets(
@@ -189,7 +183,7 @@ async function pendingAssets(
   id: string,
 ) {
   const refs = (await tx.objectStore('asset_refs').get(id))?.all
-  if (!refs) throw Error('原件引用尚未建立')
+  if (!refs) throw Error('本地原件引用缺失')
   const pending = await Promise.all(
     refs.map(
       async (key) =>
@@ -240,7 +234,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
   const lifetime = `${name}:assets`
   await navigator.locks.request(lifetime, { ifAvailable: true }, async (lock) => {
     if (!lock) return
-    const tx = db.transaction(['notes', 'asset_refs', 'asset_uploads', 'assets', 'asset_parts'], 'readwrite')
+    const tx = db.transaction(['asset_refs', 'asset_uploads', 'assets', 'asset_parts'], 'readwrite')
     const parts = tx.objectStore('asset_parts')
     let cursor = await parts.openKeyCursor(IDBKeyRange.bound(['export:'], ['export;']))
     while (cursor) {
@@ -249,7 +243,6 @@ export async function connect(account: Account, events: Events): Promise<Client>
       cursor = await cursor.continue()
     }
     const refs = tx.objectStore('asset_refs')
-    if ((await refs.count()) !== (await tx.objectStore('notes').count())) return
     const retained = new Set((await refs.getAll()).flatMap((row) => row.all))
     const uploads = tx.objectStore('asset_uploads')
     for (const key of await uploads.getAllKeys()) {
@@ -345,13 +338,12 @@ export async function connect(account: Account, events: Events): Promise<Client>
   )
   // Read the writer and the entire log in one consistent IndexedDB transaction.
   async function recover(store: IDBPDatabase<Local>, key: string) {
-    const tx = store.transaction(['notes', 'records', 'asset_refs'])
+    const tx = store.transaction(['notes', 'records'])
     const range = IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER])
-    const [entry, records, keys, indexed] = await Promise.all([
+    const [entry, records, keys] = await Promise.all([
       tx.objectStore('notes').get(key),
       tx.objectStore('records').getAll(range),
       tx.objectStore('records').getAllKeys(range),
-      tx.objectStore('asset_refs').getKey(key),
     ])
     if (!entry || entry.id !== key) throw Error('笔记不存在')
     if (keys.some(([, position], i) => position !== i)) throw Error('本地日志不连续')
@@ -363,40 +355,6 @@ export async function connect(account: Account, events: Events): Promise<Client>
       JSON.stringify(entry),
       records.map((r) => r.bytes),
     )
-    if (!indexed) {
-      try {
-        // Upgrade only this recovered note, outside the IndexedDB upgrade transaction.
-        const prefix = `layout:${key}:`
-        const old = await store.getAllKeys('assets', IDBKeyRange.bound(prefix, prefix + '~'))
-        for (const name of old) {
-          const digest = name.slice(prefix.length)
-          const file = await store.get('assets', name)
-          if (
-            !file ||
-            file.size > MAX_PDF_BYTES ||
-            (await hash(await file.arrayBuffer())) !== digest
-          )
-            continue
-          signal.throwIfAborted()
-          const move = store.transaction(['assets', 'asset_uploads'], 'readwrite', {
-            durability: 'strict',
-          })
-          const uploads = move.objectStore('asset_uploads')
-          if (!(await uploads.getKey(digest))) await uploads.add({ confirmed: false }, digest)
-          const files = move.objectStore('assets')
-          await Promise.all([files.put(file, digest), files.delete(name), move.done])
-        }
-        signal.throwIfAborted()
-        const index = store.transaction(['asset_refs', 'asset_uploads'], 'readwrite')
-        // A concurrent commit always supplies the newer index.
-        if (!(await index.objectStore('asset_refs').getKey(key)))
-          await indexAssets(index, key, next)
-        await index.done
-      } catch (e) {
-        next.free()
-        throw e
-      }
-    }
     const tail = records.slice(1).reduce((sum, r) => sum + r.length, 0)
     return { note: next, tail }
   }
@@ -444,8 +402,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
             throw Error('工作区快照缺失')
           data = session.add_to_directory(row?.data ?? new Uint8Array(), true)
         }
-        const initialized =
-          entry.position > 0 && (await tx.objectStore('notes').get(id))?.initialized
+        const initialized = entry.position > 0 && (await isInitialized(tx, id))
         const operations: Promise<unknown>[] = [
           tx.objectStore('records').add({ bytes, length: bytes.length, sha }, [id, entry.position]),
           tx.objectStore('notes').put({ ...entry, pending: true, initialized }, id),
@@ -472,7 +429,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
           const tx = db.transaction(['notes', 'records'], 'readwrite', {
             durability: 'strict',
           })
-          const initialized = (await tx.objectStore('notes').get(id))?.initialized
+          const initialized = await isInitialized(tx, id)
           await Promise.all([
             tx
               .objectStore('records')
@@ -503,9 +460,6 @@ export async function connect(account: Account, events: Events): Promise<Client>
     const bytes = await file.arrayBuffer()
     if (mode !== 'open' && (await hash(bytes)) !== key) throw Error('PDF 原件校验失败')
     return bytes
-  }
-  async function ensureIndex(id: string) {
-    if (!(await db.getKey('asset_refs', id))) (await recover(db, id)).note.free()
   }
   const api = replicas(account)
   const blocked = new Set<string>()
@@ -577,7 +531,6 @@ export async function connect(account: Account, events: Events): Promise<Client>
     ])
   }
   async function verifyPurge(key: string, finalVersion: string) {
-    if (await db.getKey('notes', key)) await ensureIndex(key)
     await navigator.locks.request(`${name}:reading:${key}`, { ifAvailable: true }, async (idle) => {
       const tx = db.transaction(
         ['workspace', 'notes', 'records', 'asset_refs', 'asset_uploads', 'assets', 'recovery'],
@@ -1078,11 +1031,7 @@ export async function connect(account: Account, events: Events): Promise<Client>
       if (!account.profile) throw Error('请先登录')
       // A queued check may outlive another tab's download. Probe now, then lock again at deletion.
       await withIdleNote(db, key, () => {})
-      return transfer(async () => {
-        const indexed = new Set(await db.getAllKeys('asset_refs'))
-        for (const other of await db.getAllKeys('notes')) if (!indexed.has(other)) await ensureIndex(other)
-        return clearAssets(db, key, api.request)
-      })
+      return transfer(() => clearAssets(db, key, api.request))
     },
     localNotes: () => withLocal(list),
     copyLocal,
@@ -1095,15 +1044,13 @@ export async function connect(account: Account, events: Events): Promise<Client>
     },
     async syncAssets(id, mode) {
       if (await db.getKey('recovery', id)) return false
-      await ensureIndex(id)
       const run = () => syncAssets(db, id, mode, api.request, signal, blocked, (key) => {
         events.restored(key)
         channel.postMessage({ type: 'restored', hash: key })
       })
       return mode === 'manual' ? navigator.locks.request(`${name}:reading:${id}`, { mode: 'shared', signal }, run) : run()
     },
-    async pendingAssets(id) {
-      await ensureIndex(id)
+    pendingAssets(id) {
       return pendingAssets(db.transaction(['asset_refs', 'asset_uploads', 'assets']), id)
     },
     async change(action) {

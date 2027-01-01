@@ -112,14 +112,14 @@ NoteSession.fromSnapshot(snapshot).use { copy ->
 
 ## 本地保存
 
-未登录工作区使用 `preview.db`，已登录账号使用 `account-<userId>.db`（Room 版本 6，支持从版本 1 至 5 迁移）保存工作区、正文与 `note_stats`。调试样本独立于个人笔记库。样本名与 PDF 的 SHA-256 共同标识副本。替换内置 PDF 后将打开独立副本，旧数据保留。原件在 `filesDir` 中按摘要存放，仅调试样本可从 APK 重新生成。卸载应用或清除应用数据会删除笔记。自动化测试使用独立库，建议在模拟器运行，Gradle 设备测试可能卸载应用。
+Room v1 为未登录工作区创建 `preview.db`，为每个已登录账号创建 `account-<userId>.db`。每个库都包含目录、正文、附件引用、恢复副本和导出记录。调试样本独立于个人笔记库。样本名与 PDF 的 SHA-256 共同标识副本。替换内置 PDF 后将打开独立副本，旧数据保留。原件在 `filesDir` 中按摘要存放，仅调试样本可从 APK 重新生成。卸载应用或清除应用数据会删除笔记。自动化测试使用独立库，建议在模拟器运行，Gradle 设备测试可能卸载应用。
 
 - 首次打开时，在同一事务写入初始快照、版本向量、写入者和 PDF 引用。每份样本有独立的进程内写锁。正常退出后，后台队列完成已接收的动作并释放锁。
 - 完成书写、有效擦除、撤销或重做后，从上次落盘的版本导出一条 Loro 更新。日志和 `writers` 中的正文版本、写入者计数、位置及待同步标记一起提交。PDF、图片和底图的引用随正文更新保存。用户导入的 PDF 还在创建时登记到 `asset_refs`。
 - 显示“已保存到本机”表示事务成功。保存失败时暂停新手势，在当前会话中释放空间后点击重试。重试复用原更新。强制停止进程或关闭失败的会话会丢失尚未提交的编辑。
 - 再次打开时检查记录长度、摘要与日志连续性，调用 `NoteSession.recover`，校验写入者、文档和页面后重建绘制缓存。记录损坏时停止打开，保留原记录。距上次快照达到 128 次提交，或累计增量达到 2 MiB 时，自动重写完整快照并清理已覆盖的更新日志；超过 SQLite `CursorWindow` 上限的大快照按 1 MiB 分片读取。
 
-`WorkspaceSyncTest` 覆盖离线重开、双向编辑、草稿延迟合并、本机撤销、写库回滚、确认丢失、并发改名、复制 PDF 和 Room 迁移。`CopyLocalTest` 在复制过程中模拟部分失败，验证重试后每篇笔记只有一份副本。连接本地测试服务端时先运行 `adb reverse tcp:3018 tcp:3000`，再执行 `./gradlew :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.syncOrigin=http://127.0.0.1:3018`，额外用随机测试账号验证真实接口。
+`WorkspaceSyncTest` 覆盖离线重开、双向编辑、草稿延迟合并、本机撤销、写库回滚、确认丢失、并发改名、复制 PDF、附件回收和云端导出恢复。`CopyLocalTest` 在复制过程中模拟部分失败，验证重试后每篇笔记只有一份副本。连接本地测试服务端时先运行 `adb reverse tcp:3018 tcp:3000`，再执行 `./gradlew :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.syncOrigin=http://127.0.0.1:3018`，额外用随机测试账号验证真实接口。
 
 `NoteLibraryTest` 覆盖同名笔记、回收恢复、重复导入、错误 PDF、目录写入失败回滚与初始化刷新期间的 PDF 导入排队。`LocalNoteTest` 覆盖关闭重开、继续写入、副本隔离、大快照分片读取、事务回滚重试与损坏日志。`StylusTest` 使用 SQLite 触发器验证事务回滚和重试，并检查排队中的重做在重开后保留局部擦除。`InkFrameTest` 为帧耗时性能基准，需显式传入 `-Pandroid.testInstrumentationRunnerArguments.benchmark=true` 运行。
 

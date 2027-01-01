@@ -480,11 +480,17 @@ class LibraryModel(
                         if (handle.pdfHash == null) note.allPages.isEmpty()
                         else note.allPages.all { it.source.hash == handle.pdfHash }
                     ) { "笔记页面与目录不符" }
+                    // A 410 can turn the writer's original handle into a recovery copy
+                    // while the reader is loading. A later directory pull may be empty.
+                    while (scope.isActive && refreshPending) {
+                        refreshPending = false
+                        entries = library.list()
+                    }
                     if (!scope.isActive) return@run
                     editor = OpenNote(handle.entry.copy(pages = note.sheets.size), handle.file, reader, handle.pdfHash).also { it.editOnOpen = markdown }
                     busy = false
                     if (replicas != null) bodyStatus = "云端待同步"
-                    if (!handle.entry.recovery) {
+                    if (!recovering) {
                         references.add(entry.docId)
                         syncNote(entry.docId)
                     }

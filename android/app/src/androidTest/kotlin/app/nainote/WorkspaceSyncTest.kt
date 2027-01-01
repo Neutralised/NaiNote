@@ -616,6 +616,43 @@ class WorkspaceSyncTest {
         } finally { context.deleteDatabase(a); context.deleteDatabase(b) }
     }
 
+    @Test fun openingEditorConsumesARecoveryRefreshEvenIfTheDirectoryNeverChanges() = runBlocking {
+        try {
+            Server().use { server ->
+                val library = NoteLibrary(context, a)
+                val entry = library.create("正在打开")
+                library.synchronize(server)
+                val deleted = object : ReplicaApi by server {
+                    override suspend fun noteVersion(id: String): ByteArray = throw DocPurged(server.noteVersion(id))
+                }
+                // Hold the previous writer until sync has delivered its only refresh during open.
+                val waiting = CompletableDeferred<Unit>()
+                val previous = library.open(entry.docId) { waiting.complete(Unit); true }
+                withContext(Dispatchers.Main) {
+                    val model = LibraryModel(library)
+                    try {
+                        withTimeout(10000) {
+                            while (model.busy) delay(10)
+                            model.attach { deleted }
+                            model.open(entry)
+                            waiting.await()
+                            model.sync()
+                            while (model.syncStatus != "刷新目录") delay(10)
+                            assertTrue(model.busy)
+                            previous.release()
+                            while (model.busy) delay(10)
+                            assertTrue(model.entries.single().recovery)
+                            assertTrue(model.recovering)
+                        }
+                    } finally {
+                        previous.release()
+                        model.shutdown().join()
+                    }
+                }
+            }
+        } finally { context.deleteDatabase(a) }
+    }
+
     @Test fun purgePreviewWaitsForSyncAndSkipsUnrelatedFinalVersions() = runBlocking {
         try {
             Server().use { server ->

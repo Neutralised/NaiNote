@@ -30,6 +30,8 @@ export type ExportChoice = Note & {
 
 export interface Exports {
   list(): Promise<ExportRecord[]>
+  // Keep a pending submission stable from the preflight check through the durable response.
+  withRequest<T>(note: Note, work: () => Promise<T>): Promise<T>
   // A single durable transaction, including when the new key is the job ID.
   replace(previous?: string, next?: ExportRecord): Promise<void>
   head(id: string): Promise<{ version: Version; pending: boolean; title: string }>
@@ -103,22 +105,26 @@ export async function startExport(
   note: (ExportChoice & { version: Version }) | Submission,
 ): Promise<ExportChoice | undefined> {
   if ('requestId' in note) {
-    if (expired(note)) throw Error('已超出原请求的确认期限，请重新导出')
-    return submit(client, note)
+    return client.exports.withRequest(note, () => {
+      if (expired(note)) throw Error('已超出原请求的确认期限，请重新导出')
+      return submit(client, note)
+    })
   }
   const { docId, format, previous, version: before } = note
   const { version, title } = await syncVersion(client, docId)
   if (!sameVersion(before, version)) return { docId, title, format, version, previous }
-  const saved = {
-    docId,
-    title,
-    format,
-    version,
-    requestId: crypto.randomUUID(),
-    sentAt: Date.now(),
-  }
-  await client.exports.replace(previous, saved)
-  return submit(client, saved)
+  return client.exports.withRequest(note, async () => {
+    const saved = {
+      docId,
+      title,
+      format,
+      version,
+      requestId: crypto.randomUUID(),
+      sentAt: Date.now(),
+    }
+    await client.exports.replace(previous, saved)
+    return submit(client, saved)
+  })
 }
 
 export async function progress(exports: Exports, job: Job): Promise<Progress> {

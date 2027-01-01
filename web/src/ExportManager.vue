@@ -157,7 +157,10 @@ function remove(record: ExportRecord) {
       : '移除后将无法从本机查看或下载这个任务。已保存的文件不受影响。'
   if (!window.confirm(`${record.title} · ${formats[record.format]}\n${warning}`)) return
   return run('正在移除本机记录…', async () => {
-    await props.client.exports.replace('requestId' in record ? record.requestId : record.jobId)
+    const { exports } = props.client
+    if ('requestId' in record)
+      await exports.withRequest(record, () => exports.replace(record.requestId))
+    else await exports.replace(record.jobId)
     return undefined
   })
 }

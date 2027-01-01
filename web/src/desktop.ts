@@ -35,6 +35,8 @@ export async function connect(account: Account, events: Events): Promise<Client>
     writable: true,
     exports: {
       list: () => call('export_list'),
+      // The native store already has a single exclusive owner.
+      withRequest: (_, work) => work(),
       replace: (previous, next) => call('export_replace', JSON.stringify({ previous, next })),
       head: (id) => call('export_head', id),
       submit: (id, body) =>

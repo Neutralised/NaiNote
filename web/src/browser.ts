@@ -769,6 +769,10 @@ export async function connect(account: Account, events: Events): Promise<Client>
   }
   const exports: Exports = {
     list: () => db.getAll('exports'),
+    // A replacement has a new request ID but still occupies the same pending slot.
+    async withRequest({ docId, format }, work) {
+      return await navigator.locks.request(`${name}:submission:${docId}:${format}`, { signal }, work)
+    },
     async replace(previous, next) {
       const tx = db.transaction(['exports', 'asset_parts'], 'readwrite', { durability: 'strict' })
       const records = tx.objectStore('exports')
@@ -804,6 +808,8 @@ export async function connect(account: Account, events: Events): Promise<Client>
       }
     },
     async submit(key, body) {
+      // Requests are immutable. Another tab may already have replaced or abandoned this ID.
+      if (!(await db.getKey('exports', body.requestId))) throw Error('导出记录已变化，请重新打开')
       try {
         const response = await api.request(`docs/${key}/exports`, JSON.stringify(body))
         return await response.json()

@@ -49,8 +49,8 @@ async function connect(page: Page, format: string, course = false) {
     data,
     note,
   }
-  await page.routeWebSocket('**/ws/v1', () => {})
-  await page.route('**/api/v1/**', async (route) => {
+  await page.context().routeWebSocket('**/ws/v1', () => {})
+  await page.context().route('**/api/v1/**', async (route) => {
     const request = route.request()
     const path = request.url().split('/api/v1/')[1]
     if (path.startsWith('auth/'))
@@ -480,4 +480,50 @@ test('only visible history is queried when reopening or changing pages', async (
   await next.click()
   await expect(failure).toHaveCount(1)
   expect(queries).toEqual([jobs[0]])
+})
+
+test('a stale tab cannot replay an export abandoned in another tab', async ({ page, context }) => {
+  const state = await connect(page, 'pdf')
+  state.reject = 'drop'
+  await open(page)
+  await button(page, '导出 PDF').click()
+  await expect(button(page, '继续原请求')).toBeEnabled()
+  const other = await context.newPage()
+  await other.goto('/')
+  await open(other)
+  other.once('dialog', (dialog) => dialog.accept())
+  await button(other, '放弃请求').click()
+  await expect(other.getByText('还没有导出记录')).toBeVisible()
+  state.reject = ''
+  await button(page, '继续原请求').click()
+  await expect(page.getByText('还没有导出记录')).toBeVisible()
+  expect(state.submitted).toHaveLength(1)
+})
+
+test('abandoning in another tab cannot orphan an in-flight export', async ({ page, context }) => {
+  await connect(page, 'pdf')
+  const received = Promise.withResolvers<void>()
+  const finish = Promise.withResolvers<void>()
+  await page.route('**/api/v1/docs/*/exports', async (route) => {
+    received.resolve()
+    await finish.promise
+    await route.fallback()
+  })
+  await open(page)
+  await button(page, '导出 PDF').click()
+  await received.promise
+  const other = await context.newPage()
+  await other.goto('/')
+  await open(other)
+  other.once('dialog', (dialog) => dialog.accept())
+  try {
+    await button(other, '放弃请求').click()
+    await expect(other.getByRole('dialog').getByRole('status')).toContainText('正在移除')
+  } finally {
+    finish.resolve()
+  }
+  for (const tab of [page, other]) {
+    await expect(tab.getByText('排队中', { exact: true })).toBeVisible()
+    await expect(button(tab, '继续原请求')).toHaveCount(0)
+  }
 })

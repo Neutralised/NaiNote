@@ -50,7 +50,7 @@ class WorkspaceSyncTest {
     private val a = "a-${UUID.randomUUID()}.db"
     private val b = "b-${UUID.randomUUID()}.db"
 
-    private class Server : ReplicaApi, AutoCloseable {
+    internal class Server : ReplicaApi, AutoCloseable {
         override suspend fun submitExport(docId: String, body: () -> String) = error("Unexpected export request")
         override suspend fun exportStatus(id: String, format: String) = error("Unexpected export request")
         override suspend fun downloadExport(root: File, id: String, product: ExportStatus.Completed) = error("Unexpected export request")

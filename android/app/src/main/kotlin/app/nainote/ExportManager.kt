@@ -84,6 +84,7 @@ internal fun ExportManager(model: LibraryModel) {
                     null
                 }
                 states[job.id] = status
+                if (status != null && message == SIGN_IN_PROMPT) message = ""
                 if (status != ExportStatus.Queued && status != ExportStatus.Running) break
                 delay(2000)
             } while (isActive)

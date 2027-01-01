@@ -38,6 +38,35 @@ class ExportDownloadTest {
         }
     }
 
+    @Test fun purgeDuringExportEndsThePendingRequest() = runBlocking {
+        val name = "purged-${UUID.randomUUID()}.db"
+        try {
+            NoteLibrary(context, name).use { library ->
+                ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+                    AccountApi("http://127.0.0.1:${server.localPort}").use { account ->
+                        val note = library.create("课堂")
+                        val version = library.exportHead(note.docId, false).version
+                        val row = ExportRecord(UUID.randomUUID().toString(), note.docId, note.name,
+                            "pdf", System.currentTimeMillis(), version)
+                        library.replaceExport(null, row)
+                        val api = account.replicas(Grant(UUID.randomUUID(), "token", 4102444800000)) { _, _ -> null }
+                        val tasks = CloudExports(library, { api }, Mutex(), Mutex()) {}
+                        val worker = async(Dispatchers.IO) {
+                            val body = """{"requestId":"${row.id}","format":"pdf","version":${encodeVersionJson(version)}}"""
+                            server.respond("/api/v1/docs/${note.docId}/exports",
+                                """{"code":"DOC_PURGED","finalVersion":${encodeVersionJson(version)}}""", 410, post = body)
+                        }
+                        try { tasks.submit(row); fail() } catch (e: SyncError) {
+                            assertEquals("笔记已彻底删除或不可用", e.message)
+                        }
+                        worker.await()
+                        assertTrue(tasks.list().isEmpty())
+                    }
+                }
+            }
+        } finally { context.deleteDatabase(name) }
+    }
+
     @Test fun expiredExportIsNotReplayedAfterGrantRenewal() = runBlocking {
         val user = UUID.randomUUID()
         try {

@@ -1,9 +1,8 @@
-import { validId, type Client } from './types'
+import { validId, type Client, type Version } from './types'
 
 export type Format = 'pdf' | 'markdown_zip'
 export const formats = { pdf: 'PDF', markdown_zip: 'Markdown ZIP' }
 const mediaTypes = { pdf: 'application/pdf', markdown_zip: 'application/zip' }
-export type Version = Record<string, string>
 type Note = { docId: string; title: string; format: Format }
 export type Submission = Note & {
   sentAt: number

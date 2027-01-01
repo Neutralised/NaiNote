@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 
 // Exercise the desktop bundle and its Tauri IPC contract. The SQLite tests
 // exercise the native side of the same distinction between open and closed notes.
@@ -339,4 +339,79 @@ test('desktop clears the offline prompt when export progress recovers in the sam
   await page.getByRole('button', { name: '刷新进度' }).click()
   await expect(page.getByText('排队中', { exact: true })).toBeVisible()
   await expect(message).toBeEmpty()
+})
+
+async function openPurgedNote(page: Page, disconnectOnOpen = false) {
+  await page.addInitScript((disconnectOnOpen) => {
+    const profile = { userId: crypto.randomUUID(), email: 'desktop@example.org' }
+    const notes = ['未下载', '草稿'].map((title, i) => ({
+      id: crypto.randomUUID(), title, parent: null, folder: false, trashed: i === 1,
+    }))
+    let removed: string | undefined
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        transformCallback: () => 1,
+        async invoke(command: string, args: { op: string; id: string }) {
+          switch (command) {
+            case 'enter':
+              return {
+                instance: 'test',
+                profile,
+                grant: { ...profile, expiresAt: Date.now() + 600000 },
+              }
+            case 'listen_changes':
+              return new Promise(() => {})
+            case 'sync_workspace':
+              if (removed) notes.splice(notes.findIndex((n) => n.id === removed), 1)
+              removed = undefined
+              return []
+            case 'notes':
+              if (args.op === 'list') return JSON.stringify([[], notes])
+              if (args.op === 'close') return 'null'
+              break
+            case 'open_note':
+            case 'prepare_purge': {
+              const index = notes.findIndex(
+                (n) => n.id === args.id && n.trashed === (command === 'prepare_purge'),
+              )
+              if (index < 0) throw Error('unexpected target')
+              if (disconnectOnOpen && command === 'open_note') {
+                // SQLite already hides the entry when the IPC error reaches the UI.
+                notes.splice(index, 1)
+                window.dispatchEvent(new Event('offline'))
+              } else removed = args.id
+              throw 'DOC_PURGED'
+            }
+          }
+          throw Error(command)
+        },
+      },
+    })
+  }, disconnectOnOpen)
+  await page.goto('/')
+  await expect(page.getByText('刷新目录')).toBeVisible()
+  const uncached = page.locator('nav .entry').filter({ hasText: '未下载' })
+  await uncached.click()
+  await expect(page.getByRole('alert')).toContainText('云端已永久删除')
+  return uncached
+}
+
+test('desktop hides a purged note even if it goes offline during open', async ({ page }) => {
+  const uncached = await openPurgedNote(page, true)
+  await expect(page.getByText('目录同步已暂停')).toBeVisible()
+  await expect(uncached).toHaveCount(0)
+})
+
+test('desktop refreshes after DOC_PURGED on open and preview without a notification', async ({
+  page,
+}) => {
+  const uncached = await openPurgedNote(page)
+  await expect(uncached).toHaveCount(0)
+  await page.locator('.bin').click()
+  await page.getByTitle('彻底删除「草稿」').click()
+  const dialog = page.getByRole('dialog', { name: '彻底删除' })
+  await expect(dialog).toContainText('目标或子项已被恢复或永久删除')
+  await expect(dialog.getByText('确认彻底删除')).toHaveCount(0)
+  await dialog.getByText('取消').click()
+  await expect(page.getByText('回收站为空')).toBeVisible()
 })

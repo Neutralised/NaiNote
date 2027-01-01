@@ -42,10 +42,14 @@ internal interface ExportApi {
 
 private val digest = Regex("[0-9a-f]{64}")
 internal suspend fun RemoteReplicas.remoteSubmit(docId: String, body: () -> String): Submission {
-    val response = request("docs/$docId/exports") {
-        method = HttpMethod.Post
-        contentType(ContentType.Application.Json)
-        setBody(body())
+    val response = try {
+        request("docs/$docId/exports") {
+            method = HttpMethod.Post
+            contentType(ContentType.Application.Json)
+            setBody(body())
+        }
+    } catch (_: DocPurged) {
+        return Submission.Deleted
     }
     when (response.status.value) {
         202 -> {
@@ -53,7 +57,7 @@ internal suspend fun RemoteReplicas.remoteSubmit(docId: String, body: () -> Stri
             require(id.version() == 7 && id.variant() == 2)
             return Submission.Accepted(id.toString())
         }
-        404, 410 -> return Submission.Deleted
+        404 -> return Submission.Deleted
         409 -> {
             val result = JSONObject(response.bodyAsText())
             when (result.getString("code")) {

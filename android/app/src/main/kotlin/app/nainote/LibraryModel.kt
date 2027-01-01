@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import app.nainote.data.account.DocPurged
 import app.nainote.data.account.InvalidUpload
 import app.nainote.data.account.QuotaExceeded
 import kotlinx.coroutines.sync.Mutex
@@ -17,6 +18,7 @@ import app.nainote.data.local.LibraryEntry
 import app.nainote.data.local.AssetMode
 import app.nainote.data.local.NoteLibrary
 import app.nainote.data.local.OpenedNote
+import app.nainote.data.local.PurgePreview
 import app.nainote.feature.ink.InkTools
 import java.io.File
 import java.io.IOException
@@ -57,6 +59,7 @@ class LibraryModel(
     internal var editor by mutableStateOf<OpenNote?>(null)
         private set
     var tools by mutableStateOf(InkTools())
+    var inTrash by mutableStateOf(false)
     var folderId by mutableStateOf<String?>(null)
     var entries by mutableStateOf(emptyList<LibraryEntry>())
         private set
@@ -77,6 +80,9 @@ class LibraryModel(
     private var bodyStatus by mutableStateOf("")
     private var pendingFiles by mutableStateOf<String?>(null)
     private var attachmentMessage by mutableStateOf<String?>(null)
+    internal val recovering get() = editor?.let { note ->
+        note.entry.recovery || entries.any { it.docId == note.entry.docId && it.recovery }
+    } == true
     val cloud get() = if (bodyStatus == "云端已同步" && pendingFiles != null && pendingFiles == editor?.entry?.docId)
         attachmentMessage ?: "正文已同步，附件待同步" else bodyStatus
     private var revision = 0L
@@ -192,7 +198,7 @@ class LibraryModel(
                 if (triggered == null) {
                     nextPoll = android.os.SystemClock.elapsedRealtime() + 15000
                     editor?.let { requested.add(it.entry.docId) }
-                    val cached = entries.filter { it.cached && it.docId != editor?.entry?.docId }
+                    val cached = entries.filter { it.cached && !it.recovery && it.docId != editor?.entry?.docId }
                     if (cached.isNotEmpty()) {
                         cursor %= cached.size
                         requested.add(cached[cursor++].docId)
@@ -353,6 +359,28 @@ class LibraryModel(
         }
     }
 
+    internal suspend fun preparePurge(id: String): PurgePreview = try {
+        library.preparePurge(remote(), id)
+    } catch (deleted: DocPurged) {
+        syncDirectory()
+        throw app.nainote.data.account.SyncError("目标已变化，请刷新删除范围")
+    } finally { reloadWhenIdle() }
+
+    internal suspend fun purge(preview: PurgePreview): Boolean = try {
+        remote().purge(preview.body)
+    } finally { syncDirectory() }
+
+    fun saveRecovery(id: String) {
+        change {
+            val copy = library.saveRecovery(id)
+            folderId = null
+            inTrash = false
+            copy
+        }
+    }
+
+    fun discardRecovery(id: String) { change { library.discardRecovery(id); null } }
+
     fun verify(entry: LibraryEntry) {
         operation {
             library.verifyPdf(entry.docId)
@@ -425,14 +453,20 @@ class LibraryModel(
 
     fun open(entry: LibraryEntry) {
         operation {
-            if (!entry.cached) library.ensureCached(entry.docId, replicas?.invoke())
+            try {
+                if (!entry.cached) library.ensureCached(entry.docId, replicas?.invoke())
+            } catch (deleted: DocPurged) {
+                refreshPending = true
+                syncDirectory()
+                throw deleted
+            }
             startEditor(entry)
         }
     }
 
     private fun startEditor(entry: LibraryEntry, markdown: Boolean = false) {
         val reader = ReaderSession { changed ->
-            if (replicas != null) {
+            if (replicas != null && !entry.recovery && !recovering) {
                 if (changed) references.add(entry.docId)
                 revision++
                 bodyStatus = "云端待同步"
@@ -454,12 +488,20 @@ class LibraryModel(
                         if (handle.pdfHash == null) note.allPages.isEmpty()
                         else note.allPages.all { it.source.hash == handle.pdfHash }
                     ) { "笔记页面与目录不符" }
+                    // A 410 can turn the writer's original handle into a recovery copy
+                    // while the reader is loading. A later directory pull may be empty.
+                    while (scope.isActive && refreshPending) {
+                        refreshPending = false
+                        entries = library.list()
+                    }
                     if (!scope.isActive) return@run
                     editor = OpenNote(handle.entry.copy(pages = note.sheets.size), handle.file, reader, handle.pdfHash).also { it.editOnOpen = markdown }
                     busy = false
                     if (replicas != null) bodyStatus = "云端待同步"
-                    references.add(entry.docId)
-                    syncNote(entry.docId)
+                    if (!recovering) {
+                        references.add(entry.docId)
+                        syncNote(entry.docId)
+                    }
                 }
             } catch (e: Exception) {
                 error = message(e)

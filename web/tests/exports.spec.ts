@@ -134,6 +134,11 @@ async function connect(page: Page, format: string, course = false) {
         state.reject = ''
         return route.fulfill({ status: 401 })
       }
+      if (state.reject === 'DOC_PURGED')
+        return route.fulfill({
+          status: 410,
+          json: { code: state.reject, finalVersion: JSON.parse(note.version_json()) },
+        })
       if (state.reject)
         return route.fulfill({
           status: 409,
@@ -423,6 +428,7 @@ test('a purge while confirming a changed version clears the old prompt', async (
   await button(page, '确认导出最新版本').click()
   await expect(page.getByText('笔记已彻底删除或不可用')).toBeVisible()
   await expect(button(page, '确认导出最新版本')).toHaveCount(0)
+  await expect(button(page, '继续原请求')).toHaveCount(0)
   await expect(button(page, '导出 PDF')).toBeEnabled()
 })
 

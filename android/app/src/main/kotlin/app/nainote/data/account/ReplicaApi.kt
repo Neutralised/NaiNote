@@ -13,6 +13,7 @@ import java.util.Base64
 import org.json.JSONObject
 
 internal interface ReplicaApi : ExportApi {
+    suspend fun purge(body: String): Boolean
     suspend fun quota(): Quota
     suspend fun unused(): List<Unused>
     suspend fun releaseAssets(body: String): Boolean
@@ -27,6 +28,8 @@ internal interface ReplicaApi : ExportApi {
     suspend fun snapshot(id: String): ByteArray
 }
 
+internal class DocPurged(val finalVersion: ByteArray) : Exception("云端已永久删除，请刷新目录")
+
 internal class SyncError(message: String) : Exception(message)
 
 internal class AuthorizationRequired : Exception("无法续期，请检查网络和登录状态")
@@ -38,6 +41,19 @@ internal class RemoteReplicas(
     override suspend fun submitExport(docId: String, body: () -> String) = remoteSubmit(docId, body)
     override suspend fun exportStatus(id: String, format: String) = remoteStatus(id, format)
     override suspend fun downloadExport(root: File, id: String, product: ExportStatus.Completed) = remoteDownloadExport(root, id, product)
+
+    override suspend fun purge(body: String): Boolean {
+        val response = request("workspace/purge") {
+            method = HttpMethod.Post
+            contentType(ContentType.Application.Json)
+            setBody(body)
+        }
+        if (response.status == HttpStatusCode.Conflict) return false
+        if (response.status != HttpStatusCode.OK) throw SyncError("未确认删除结果")
+        JSONObject(response.bodyAsText()).getJSONArray("purgedIds")
+        return true
+    }
+
     override suspend fun quota() = remoteQuota()
     override suspend fun unused() = remoteUnused()
     override suspend fun releaseAssets(body: String) = remoteReleaseAssets(body)
@@ -51,6 +67,11 @@ internal class RemoteReplicas(
             val response = http.request("$origin/api/v1/$path") {
                 bearerAuth(sent.accessToken)
                 configure()
+            }
+            if (response.status == HttpStatusCode.Gone && path.startsWith("docs/")) {
+                val error = JSONObject(response.bodyAsText())
+                if (error.optString("code") != "DOC_PURGED") throw SyncError("暂时无法核对最终版本")
+                throw DocPurged(decodeVersionJson(error.getJSONObject("finalVersion").toString()))
             }
             if (response.status != HttpStatusCode.Unauthorized) return response
             grant = rejected(sent, attempt != 0) ?: throw AuthorizationRequired()

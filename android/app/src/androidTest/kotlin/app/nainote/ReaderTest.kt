@@ -138,15 +138,16 @@ class ReaderTest {
         }
     }
 
-    @Test fun mismatchedPageUsesNativeGeometryWithoutInk() = runBlocking {
+    @Test fun mismatchedPageKeepsInkOnPlaceholder() = runBlocking<Unit> {
         val document = ui.activity.loadFixture()
         val sheets = NoteView(document.note.pages.map { it.copy(source = it.source.copy(rotation = (it.source.rotation + 90) % 360)) })
         ui.runOnIdle {
-            ui.activity.setContent { Reader(document.file, sheets) { _, _, _ -> Text("可书写") } }
+            ui.activity.setContent { Reader(document.file, sheets) { _, ordinal, _ -> Text("可书写 $ordinal") } }
         }
-        ui.waitUntil(10000) { ui.onAllNodesWithText("本页只读", substring = true).fetchSemanticsNodes().isNotEmpty() }
-        ui.onNodeWithContentDescription("课件第 1 页").assertIsDisplayed()
-        ui.onNodeWithText("可书写").assertDoesNotExist()
+        ui.waitUntil(10000) { ui.onAllNodesWithText("PDF 页面与记录不符，请补回正确原件").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithContentDescription("课件第 1 页").assertDoesNotExist()
+        ui.onNodeWithContentDescription("底图暂缺第 1 页").assertIsDisplayed()
+        ui.onNodeWithText("可书写 1").assertIsDisplayed()
     }
 
     @Test fun malformedPdfReportsErrorAndReleasesDescriptors() = runBlocking {

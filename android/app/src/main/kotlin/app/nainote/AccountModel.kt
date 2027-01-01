@@ -24,7 +24,7 @@ internal class Workspace(
     private var notifications: Job? = null
     private var renewal: Job? = null
     private var offline = false
-    private var access: Grant? = null
+    private var access by mutableStateOf<Grant?>(null)
     private val currentGrant get() = access?.takeIf { it.expiresAt > System.currentTimeMillis() }
     val accessToken get() = currentGrant?.accessToken
     var status by mutableStateOf(warning ?: if (profile == null) "登录或注册" else "正在续期…")
@@ -130,8 +130,15 @@ internal class AccountModel @JvmOverloads constructor(
     var error by mutableStateOf<String?>(null)
         private set
     private val network = app.getSystemService(ConnectivityManager::class.java)
+    var connected by mutableStateOf(network.activeNetwork != null)
+        private set
     private val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) { viewModelScope.launch { active.connected() } }
+        override fun onAvailable(network: Network) {
+            viewModelScope.launch { connected = true; active.connected() }
+        }
+        override fun onLost(network: Network) {
+            viewModelScope.launch { connected = this@AccountModel.network.activeNetwork != null }
+        }
     }
     init { network.registerDefaultNetworkCallback(callback) }
 

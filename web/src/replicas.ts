@@ -2,6 +2,12 @@ import type { Account } from './account'
 import { UNAUTHORIZED } from './types'
 import { covers } from '../pkg/note_client'
 
+export class DocPurged extends Error {
+  constructor(readonly finalVersion: string) {
+    super('云端已永久删除，请刷新目录')
+  }
+}
+
 async function digest(bytes: Uint8Array<ArrayBuffer>) {
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
   return `sha-256=:${btoa(String.fromCharCode(...hash))}:`
@@ -41,6 +47,14 @@ export function replicas(account: Account) {
       return result
     })
     if (!response.ok) {
+      if (response.status === 410 && path.startsWith('docs/')) {
+        const { code, finalVersion } = await response.json()
+        if (code === 'DOC_PURGED') {
+          const version = JSON.stringify(finalVersion)
+          covers(version, '{}') // Parse even an empty final version, never default a missing one.
+          throw new DocPurged(version)
+        }
+      }
       if (path === 'uploads' && response.status === 413)
         throw Object.assign(Error('上传被拒绝'), { code: (await response.json()).code })
       if (response.status === 409 && (await response.json()).code === 'DOC_NOT_INITIALIZED')

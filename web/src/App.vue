@@ -34,6 +34,7 @@ import {
   ArrowDown,
 } from 'lucide-vue-next'
 import { useSync } from './sync'
+import PurgeDialog from './PurgeDialog.vue'
 import FolderPath from './FolderPath.vue'
 import CopyLocal from './CopyLocal.vue'
 import { connect } from '@host'
@@ -91,8 +92,14 @@ const sidebar = ref(innerWidth > 850),
   pagePanel = ref(false),
   query = ref(''),
   ready = ref(false)
+const recoveries = computed(() => new Set(entries.value.filter((n) => n.recovery).map((n) => n.id)))
 const { sync, syncDirectory, changed, message: syncMessage, cloud, manageFiles } = useSync(
-  account, ready, () => client, () => current.value?.entry.id, refresh,
+  account,
+  ready,
+  () => client,
+  () => current.value?.entry.id,
+  (id) => recoveries.value.has(id),
+  refresh,
 )
 const page = ref(0),
   zoom = ref(100),
@@ -172,6 +179,8 @@ function movePage(id: string, to: number) {
 }
 const trash = ref(false),
   renaming = ref('')
+const purgeTarget = ref<string>()
+const discardDialog = ref<HTMLDialogElement>()
 const selected = computed(() => entries.value.find((n) => n.id === current.value?.entry.id))
 const folder = ref<string | null>(null)
 const folders = computed(
@@ -530,6 +539,31 @@ async function takeover() {
     changed()
   })
 }
+async function preparePurge(id: string) {
+  if (account.online.value && (await chapters.change())) purgeTarget.value = id
+}
+async function saveRecovery() {
+  const copy = selected.value
+  if (!copy?.recovery || !(await chapters.change())) return
+  await run(async () => {
+    const id = await client.saveRecovery(copy.id)
+    entries.value = await client.list()
+    await show(await client.open(id))
+    trash.value = false
+    enter(null)
+    void sync()
+  })
+}
+async function discardRecovery() {
+  const copy = selected.value
+  discardDialog.value?.close()
+  if (!copy?.recovery || !(await chapters.change())) return
+  await run(async () => {
+    await home()
+    await client.discardRecovery(copy.id)
+    entries.value = await client.list()
+  })
+}
 async function toggleTrash(n: Entry) {
   if (!(await chapters.change())) return
   void run(async () => {
@@ -692,6 +726,7 @@ const accountMenuOpen = ref(false),
   assetMenuOpen = ref(false)
 const navigationLocked = computed(
   () =>
+    !!purgeTarget.value ||
     copyOpen.value ||
     assetMenuOpen.value ||
     accountMenuOpen.value ||
@@ -1006,16 +1041,16 @@ onUnmounted(() => {
             class="entry"
             :title="n.title"
             :disabled="navigationLocked"
-            @click="trash ? toggleTrash(n) : n.folder ? enter(n.id) : open(n.id)"
+            @click="n.recovery ? open(n.id) : trash ? toggleTrash(n) : n.folder ? enter(n.id) : open(n.id)"
             :class="{ selected: n.id === current?.entry.id }"
           >
             <component
-              :is="n.folder ? Folder : trash ? RotateCcw : n.asset ? FileText : NotebookPen"
+              :is="n.folder ? Folder : trash && !n.recovery ? RotateCcw : n.asset ? FileText : NotebookPen"
             />
             <span>
               {{ n.title }}
               <small>
-                {{ trash ? '点击恢复 · ' : '' }}
+                {{ n.recovery ? '本机恢复副本 · ' : trash ? '点击恢复 · ' : '' }}
                 <template v-if="n.folder">文件夹</template>
                 <template v-else-if="n.pages === undefined">正文未下载</template>
                 <template v-else>
@@ -1023,6 +1058,10 @@ onUnmounted(() => {
                 </template>
               </small>
             </span>
+          </button>
+          <button v-if="trash && !n.recovery && account.profile" :title="`彻底删除「${n.title}」`"
+            :disabled="navigationLocked || !account.online.value" @click="preparePurge(n.id)">
+            <Trash2 />
           </button>
           <div v-if="!trash" :class="{ 'entry-actions': n.folder || n.pages === undefined }">
             <button :title="`移动「${n.title}」`" :disabled="navigationLocked" @click="chooseDestination(n)">
@@ -1069,6 +1108,7 @@ onUnmounted(() => {
       <button class="bin" :disabled="frozen" @click="switchList">
         <Trash2 />
         {{ trash ? '返回笔记列表' : '回收站' }}
+        <small v-if="!trash && recoveries.size">{{ recoveries.size }} 份恢复副本</small>
       </button>
       <AccountMenu
         :account="account"
@@ -1082,8 +1122,13 @@ onUnmounted(() => {
         <button :disabled="writing" title="切换侧栏" @click="sidebar = !sidebar">
           <PanelLeft />
         </button>
-        <strong>{{ selected?.title ?? (current ? '云端已永久删除，修改仅保存在本机' : '笔记库') }}</strong>
-        <template v-if="selected">
+        <strong v-if="selected?.recovery">云端已永久删除 · 本机恢复副本 · 修改仅存本机 · {{ selected.title }}</strong>
+        <strong v-else>{{ selected?.title ?? (current ? '云端已永久删除，修改仅保存在本机' : '笔记库') }}</strong>
+        <template v-if="selected?.recovery">
+          <button :disabled="navigationLocked || !writable" @click="saveRecovery">另存为新笔记</button>
+          <button :disabled="navigationLocked || !writable" @click="discardDialog?.showModal()">丢弃副本</button>
+        </template>
+        <template v-else-if="selected">
           <button title="重命名" :disabled="frozen" @click="rename(selected)"><Pencil /></button>
           <button
             :title="selected.trashed ? '恢复笔记' : '移入回收站'"
@@ -1106,7 +1151,7 @@ onUnmounted(() => {
           <Check v-if="current && writable && !frozen && !chapters.state.dirty && !error" />
           {{ chapters.state.dirty && !error && status === '已保存到本机' ? '原稿待保存' : status }}
         </div>
-        <button v-if="current && writable && account.profile && selected" class="status" @click="sync">{{ cloud }}</button>
+        <button v-if="current && writable && account.profile && selected && !selected.recovery" class="status" @click="sync">{{ cloud }}</button>
         <button v-if="current && !writable" class="primary" :disabled="frozen" @click="takeover">
           在此页编辑
         </button>
@@ -1533,6 +1578,16 @@ onUnmounted(() => {
       ref="file"
       @change="pick"
     />
+    <PurgeDialog v-if="purgeTarget" :client="client" :target="purgeTarget" :online="account.online.value"
+      @sync="syncDirectory" @close="purgeTarget = undefined" />
+    <dialog ref="discardDialog" aria-label="丢弃恢复副本">
+      <strong>丢弃《{{ selected?.title }}》的本机恢复副本？</strong>
+      <p>本机独有的编辑和附件可能永久丢失。已另存的新笔记不受影响。</p>
+      <footer class="actions">
+        <button @click="discardDialog?.close()">取消</button>
+        <button @click="discardRecovery">确认丢弃</button>
+      </footer>
+    </dialog>
     <dialog ref="addDialog" @close="choosingPage = false" aria-label="添加页面">
       <form @submit.prevent>
         <h2>添加页面</h2>

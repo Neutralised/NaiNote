@@ -2,6 +2,7 @@ package app.nainote.data.local
 
 import android.content.Context
 import androidx.room.*
+import kotlinx.coroutines.sync.Mutex
 import app.nainote.core.NoteSession
 import app.nainote.core.Writer
 import app.nainote.core.RemoteCommit
@@ -51,6 +52,9 @@ internal class Initialized(@PrimaryKey val replica: String)
 @Entity(tableName = "assets")
 internal data class PdfAsset(@PrimaryKey val hash: String, val length: Long, val pageCount: Int)
 
+@Entity(tableName = "recovery")
+internal data class Recovery(@PrimaryKey val docId: String, val title: String, val keep: Boolean)
+
 @Entity(tableName = "note_stats")
 internal data class NoteStats(@PrimaryKey val docId: String, val modified: Long, val pages: Int, val pdf: Boolean)
 
@@ -79,6 +83,14 @@ internal interface Journal {
     @Update fun replaceCheckpoint(checkpoint: Checkpoint): Int
     @Query("SELECT assets.* FROM assets JOIN asset_refs USING(hash) WHERE replica = :id AND course = 1") fun asset(id: String): PdfAsset?
 
+    @Query("SELECT * FROM recovery") fun recoveries(): List<Recovery>
+    @Query("SELECT * FROM recovery WHERE docId = :id") fun recovery(id: String): Recovery?
+    @Upsert fun markRecovery(row: Recovery)
+    @Query("DELETE FROM recovery WHERE docId = :id AND keep = :retained") fun removeRecovery(id: String, retained: Boolean): Int
+    @Query("DELETE FROM initialized WHERE replica = :id") fun removeInitialized(id: String)
+    @Query("DELETE FROM writers WHERE replica = :id") fun removeWriter(id: String)
+    @Query("DELETE FROM checkpoints WHERE replica = :id") fun removeCheckpoint(id: String)
+    @Query("DELETE FROM note_stats WHERE docId = :id") fun removeStats(id: String)
     @Query("SELECT * FROM note_stats ORDER BY modified DESC, docId DESC") fun stats(): List<NoteStats>
     @Query("SELECT * FROM note_stats WHERE docId = :id") fun stat(id: String): NoteStats?
     @Query("UPDATE note_stats SET modified = :time WHERE docId = :id") fun touch(id: String, time: Long): Int
@@ -95,12 +107,12 @@ internal interface Journal {
     @Query("DELETE FROM asset_refs WHERE replica = :id") fun clearRefs(id: String)
     @Insert fun reference(refs: List<AssetRef>)
     @Insert(onConflict = OnConflictStrategy.IGNORE) fun track(rows: List<AssetUpload>)
-    @Query("SELECT hash FROM asset_refs JOIN asset_uploads USING(hash) WHERE replica = :id AND confirmed = 0")
+    @Query("SELECT hash FROM asset_refs LEFT JOIN asset_uploads USING(hash) WHERE replica = :id AND coalesce(confirmed, 0) = 0")
     fun unconfirmed(id: String): List<String>
-    @Query("SELECT hash FROM asset_refs WHERE replica=:id AND required=1") fun required(id: String): List<String>
-    @Query("SELECT asset_uploads.* FROM asset_refs JOIN asset_uploads USING(hash) WHERE replica=:id AND hash=:hash AND required=1")
+    @Query("SELECT hash FROM asset_refs WHERE replica=:id AND required=1 AND replica NOT IN (SELECT docId FROM recovery)") fun required(id: String): List<String>
+    @Query("SELECT asset_uploads.* FROM asset_refs JOIN asset_uploads USING(hash) WHERE replica=:id AND hash=:hash AND required=1 AND replica NOT IN (SELECT docId FROM recovery)")
     fun transfer(id: String, hash: String): AssetUpload?
-    @Query("SELECT replica FROM asset_refs WHERE hash=:hash AND required=1 ORDER BY replica=:active DESC LIMIT 1")
+    @Query("SELECT replica FROM asset_refs WHERE hash=:hash AND required=1 AND replica NOT IN (SELECT docId FROM recovery) ORDER BY replica=:active DESC LIMIT 1")
     fun requiredBy(hash: String, active: String?): String?
     @Query("SELECT replica FROM writers WHERE assetsIndexed=0 AND replica IN (SELECT docId FROM note_stats)")
     fun unindexedNotes(): List<String>
@@ -116,9 +128,11 @@ internal interface Journal {
     @Update fun advance(head: Head): Int
 }
 
-@Database(entities = [Checkpoint::class, UpdateRecord::class, Head::class, PdfAsset::class, AssetRef::class, AssetUpload::class, NoteStats::class, Initialized::class],
-    version = 5, exportSchema = false)
+@Database(entities = [Checkpoint::class, UpdateRecord::class, Head::class, PdfAsset::class, AssetRef::class, AssetUpload::class, NoteStats::class, Initialized::class, Recovery::class],
+    version = 6, exportSchema = false)
 internal abstract class NoteDatabase : RoomDatabase() {
+    // Serialize network exchanges across all handles of this account, without blocking local edits.
+    val syncMutex = Mutex()
     abstract fun journal(): Journal
     lateinit var files: java.io.File
         private set
@@ -165,6 +179,11 @@ internal abstract class NoteDatabase : RoomDatabase() {
                 db.execSQL("UPDATE writers SET assetsIndexed=0 WHERE replica IN (SELECT docId FROM note_stats)")
             }
         }
+        private val recoveryMigration = object : androidx.room.migration.Migration(5, 6) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE recovery (docId TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, keep INTEGER NOT NULL)")
+            }
+        }
         private val instances = mutableMapOf<String, NoteDatabase>()
 
         // Activity recreation, the debug reader and the local library can overlap while a writer drains.
@@ -173,7 +192,7 @@ internal abstract class NoteDatabase : RoomDatabase() {
             val db = instances.getOrPut(path) {
                 check(root.isDirectory || root.mkdirs()) { "无法创建工作区目录" }
                 Room.databaseBuilder(context.applicationContext, NoteDatabase::class.java, name)
-                    .addMigrations(syncMigration, writerMigration, assetMigration, visibilityMigration)
+                    .addMigrations(syncMigration, writerMigration, assetMigration, visibilityMigration, recoveryMigration)
                     .addCallback(object : RoomDatabase.Callback() {
                         override fun onOpen(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                             val unused = db.query("""SELECT hash FROM asset_uploads WHERE hash NOT IN (SELECT hash FROM asset_refs)

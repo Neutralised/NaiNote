@@ -8,6 +8,7 @@ import {
   type DirectoryItem,
   type Ink,
   type InkDelta,
+  type PurgePreview,
   type View,
   type EditResult,
   type Events,
@@ -33,6 +34,20 @@ export async function connect(account: Account, events: Events): Promise<Client>
   }
   return {
     writable: true,
+    async preparePurge(id) {
+      try {
+        return await account.authorized(() => request<PurgePreview | null>('prepare_purge', { id }))
+      } catch (e) {
+        if (e !== 'DOC_PURGED') throw e
+        events.syncDirectory()
+        return null
+      } finally {
+        events.refresh()
+      }
+    },
+    purge: (body) => account.authorized(() => request('purge_workspace', { body })),
+    saveRecovery: (id) => call<string>('save_recovery', id),
+    discardRecovery: (id) => call<void>('discard_recovery', id),
     quota: () => account.authorized(() => request('asset_management', {action: 'quota'})),
     unused: () => account.authorized(() => request('asset_management', {action: 'unused'})),
     releaseAssets: (body) => account.authorized(() => request('asset_management', {action: 'release', body})),
@@ -67,8 +82,13 @@ export async function connect(account: Account, events: Events): Promise<Client>
     },
     async syncNote(id) {
       const result = await account.authorized(() =>
-        request<'synced' | 'updated' | 'merge'>('sync_note', { id, now: Date.now() }),
+        request<'synced' | 'updated' | 'merge' | 'purged'>('sync_note', { id, now: Date.now() }),
       )
+      if (result === 'purged') {
+        events.refresh()
+        events.syncDirectory()
+        return 'deferred'
+      }
       if (result !== 'merge') return result
       const merged = await events.merge(id, async () => {
         const view = await request<string | null>('merge_note', { id, now: Date.now() })
@@ -89,10 +109,17 @@ export async function connect(account: Account, events: Events): Promise<Client>
     },
     async open(id) {
       if (!account.profile) return call('open', id)
-      const view = await account.authorized(() =>
-        request<string>('open_note', { id, now: Date.now() }),
-      )
-      return JSON.parse(view)
+      try {
+        const view = await account.authorized(() =>
+          request<string>('open_note', { id, now: Date.now() }),
+        )
+        return JSON.parse(view)
+      } catch (e) {
+        if (e !== 'DOC_PURGED') throw e
+        events.refresh()
+        events.syncDirectory()
+        throw Error('云端已永久删除，请刷新目录')
+      }
     },
     async create(seed, file) {
       if (!file) {

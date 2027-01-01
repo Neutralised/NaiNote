@@ -229,7 +229,11 @@ export async function syncAssets(
           `${db.name}:asset:${key}`,
           { signal },
           async () => {
-            const required = async () => !!(await db.get('asset_refs', id))?.required.includes(key)
+            const required = async () => {
+              const tx = db.transaction(['recovery', 'asset_refs'])
+              return !(await tx.objectStore('recovery').getKey(id)) &&
+                !!(await tx.objectStore('asset_refs').get(id))?.required.includes(key)
+            }
             const tx = db.transaction(['asset_uploads', 'assets'])
             const [state, file] = await Promise.all([
               tx.objectStore('asset_uploads').get(key),
@@ -313,12 +317,13 @@ export async function clearAssets(db: Database, id: string, request: Request) {
   }
   return withIdleNote(db, id, async () => {
     const tx = db.transaction(
-      ['workspace', 'notes', 'assets', 'asset_refs', 'asset_uploads'],
+      ['workspace', 'notes', 'assets', 'asset_refs', 'asset_uploads', 'recovery'],
       'readwrite',
     )
     const row = await tx.objectStore('workspace').get('local')
     if (
       !row ||
+      (await tx.objectStore('recovery').getKey(id)) ||
       !(JSON.parse(directory(row.data)) as DirectoryItem[]).some(
         (n) => n.id === id && !n.trashed && !n.folder,
       )

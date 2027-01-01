@@ -11,6 +11,7 @@ import app.nainote.core.WorkspaceSession
 import app.nainote.core.validNoteTitle
 import app.nainote.core.versionAtMost
 import app.nainote.data.account.AuthorizationRequired
+import app.nainote.data.account.DocPurged
 import app.nainote.data.account.InvalidUpload
 import app.nainote.data.account.UploadResult
 import app.nainote.data.account.QuotaExceeded
@@ -33,10 +34,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.withLock
 
 data class LibraryEntry(val docId: String, val name: String, val modified: Long,
                         val pages: Int, val pdf: Boolean, val trashed: Boolean, val cached: Boolean = true,
-                        val parent: String? = null, val folder: Boolean = false)
+                        val parent: String? = null, val folder: Boolean = false, val recovery: Boolean = false)
 
 private fun NoteStats.toEntry(item: DirectoryEntry) =
     LibraryEntry(docId, item.name, modified, pages, pdf, item.trashed, parent = item.parent)
@@ -121,6 +123,7 @@ class NoteLibrary private constructor(
     private val quotaBlocked = mutableSetOf<String>()
     internal suspend fun syncAssets(api: ReplicaApi, id: String, mode: AssetMode,
                                     restored: (String, File) -> Unit): Boolean = access { db ->
+        if (db.journal().recovery(id) != null) return@access false
         val journal = ensureIndex(db, id)
         var complete = true
         var failure: Exception? = null
@@ -207,7 +210,11 @@ class NoteLibrary private constructor(
     }
 
     internal suspend fun pendingAssets(id: String): List<String> = access { db ->
-        ensureIndex(db, id).unconfirmed(id).filter { File(files, it).isFile || File(files, "$it.pdf").isFile }
+        ensureIndex(db, id).pendingFiles(id)
+    }
+
+    private fun Journal.pendingFiles(id: String) = unconfirmed(id).filter {
+        File(files, it).isFile || File(files, "$it.pdf").isFile
     }
 
     // Load, edit and checkpoint under the same database transaction. A failed write
@@ -245,37 +252,119 @@ class NoteLibrary private constructor(
     private fun DirectoryEntry.project(stats: NoteStats?) = stats?.toEntry(this)
         ?: LibraryEntry(docId, name, 0, 0, false, trashed, cached = false, parent = parent, folder = folder)
 
+    private fun Recovery.project(stats: NoteStats) = LibraryEntry(docId, title, stats.modified, stats.pages,
+        stats.pdf, trashed = true, recovery = true)
+
     private fun NoteDatabase.entries() = directory(false) { session, journal ->
         val stats = journal.stats().associateBy { it.docId }
-        session.entries().map { it.project(stats[it.docId]) }
+        val removed = journal.recoveries().associateBy { it.docId }
+        session.entries().filterNot { it.docId in removed }.map { it.project(stats[it.docId]) } +
+            removed.values.filter { it.keep }.map { it.project(stats.getValue(it.docId)) }
     }
 
     private fun NoteDatabase.entry(id: String): LibraryEntry? = directory(false) { session, journal ->
-        session.entry(id)?.takeUnless { it.folder }?.project(journal.stat(id))
+        val removed = journal.recovery(id)
+        if (removed != null) removed.takeIf { it.keep }?.project(checkNotNull(journal.stat(id)))
+        else session.entry(id)?.takeUnless { it.folder }?.project(journal.stat(id))
     }
 
-    private data class Outgoing(val ids: List<String>, val position: Long, val directory: DirectoryCheckpoint?)
+    private suspend fun <T> syncAccess(block: suspend (NoteDatabase) -> T) = access { db ->
+        db.syncMutex.withLock { block(db) }
+    }
+
+    internal suspend fun preparePurge(api: ReplicaApi, id: String): PurgePreview = syncAccess { db ->
+        // Record removed bodies, but leave unrelated final-version checks to the next poll.
+        db.syncDirectory(api, emptySet(), null) {}
+        val (version, entries) = db.directory(false) { session, journal ->
+            check(journal.head(WORKSPACE)?.pendingSync == false) { "请先同步目录" }
+            checkNotNull(journal.checkpointVersion(WORKSPACE)) to session.entries()
+        }
+        purgePreview(id, version, entries) { note ->
+            try {
+                api.noteVersion(note)
+            } catch (deleted: DocPurged) {
+                currentCoroutineContext().ensureActive()
+                db.verifyPurge(note, deleted.finalVersion)
+                throw deleted
+            }
+        }
+    }
+
+    private fun Journal.removeBody(id: String, retained: Boolean) {
+        // An older cache can predate the recovery table. Only explicit discard may remove a kept copy.
+        if (retained || recovery(id) != null) check(removeRecovery(id, retained) == 1) { "恢复副本不存在" }
+        removeInitialized(id)
+        prune(id, Long.MAX_VALUE)
+        removeCheckpoint(id)
+        removeWriter(id)
+        clearRefs(id)
+        removeStats(id)
+    }
+
+    internal suspend fun discardRecovery(id: String) = access { db ->
+        synchronized(writers) {
+            check((database to id) !in writers) { "请先关闭恢复副本" }
+            db.directory(false) { session, journal ->
+                journal.removeBody(id, true)
+                // A body 410 may have arrived before the directory tombstone.
+                if (session.entry(id) != null) journal.markRecovery(Recovery(id, "", false))
+            }
+        }
+    }
+
+    internal suspend fun saveRecovery(id: String): LibraryEntry = access { db ->
+        val entry = checkNotNull(db.entry(id)?.takeIf { it.recovery }) { "恢复副本不存在" }
+        val asset = db.journal().asset(id)
+        val copy = LocalNote(db, id, asset).open { error("本地笔记快照缺失") }.use { it.duplicate() }
+        copy.use { save(db, it, entry.name, entry.pages, asset) }
+    }
+
+    private fun NoteDatabase.verifyPurge(id: String, finalVersion: ByteArray) {
+        val journal = journal()
+        if (journal.recovery(id)?.keep == true) return
+        if (journal.stat(id) != null) ensureIndex(this, id)
+        // Publication of an original and closing a live writer must not interleave
+        // with the final version/reference check and removal of the journal.
+        synchronized(writers) {
+            synchronized(publication) {
+                directory(false) { session, records ->
+                    val previous = records.recovery(id)
+                    if (previous?.keep == true) return@directory
+                    val live = session.entry(id)
+                    val head = records.head(id)
+                    if (head == null) {
+                        if (live != null) records.markRecovery(Recovery(id, "", false))
+                        return@directory
+                    }
+                    check(head.assetsIndexed)
+                    val keep = !versionAtMost(checkNotNull(head.version), finalVersion) ||
+                        (database to id) in writers || records.pendingFiles(id).isNotEmpty()
+                    if (keep || live != null) {
+                        records.markRecovery(Recovery(id, previous?.title ?: live?.name ?: "恢复的笔记", keep))
+                    } else records.removeBody(id, false)
+                }
+            }
+        }
+    }
+
+    private data class Outgoing(val ids: List<String>, val removed: List<String>, val position: Long, val directory: DirectoryCheckpoint?)
 
     // Network waits never hold a Room transaction. Reread the latest local checkpoint after pulling.
-    internal suspend fun synchronize(
-        api: ReplicaApi,
-        receiveOpen: suspend (String, ByteArray) -> Boolean = { _, _ -> false },
-        targets: Set<String>? = null,
-        current: String? = null,
-        currentSynced: (Boolean) -> Unit = {},
-        assets: (String, Boolean) -> Unit = { _, _ -> },
-        refreshed: suspend () -> Unit = {},
-    ) = access { db ->
-        val journal = db.journal()
-        val have = db.runInTransaction(Callable {
+    private suspend fun NoteDatabase.syncDirectory(
+        api: ReplicaApi, targets: Set<String>?, current: String?, refreshed: suspend () -> Unit,
+    ): Outgoing {
+        val journal = journal()
+        val have = runInTransaction(Callable {
             if (journal.initialized(WORKSPACE)) checkNotNull(journal.checkpointVersion(WORKSPACE)) else null
         })
         val remote = api.workspace(have)
         currentCoroutineContext().ensureActive()
-        val outgoing = db.runInTransaction(Callable {
+        val outgoing = runInTransaction(Callable {
             val pending = journal.head(WORKSPACE)?.pendingSync == true
+            var titles = emptyMap<String, String>()
             if (remote != null) {
                 if (journal.initialized(WORKSPACE)) journal.workspace().use { session ->
+                    titles = session.entries().associate { it.docId to it.name }
                     if (session.mergeRemote(remote)) journal.persist(session, pending)
                 } else journal.workspace().use { local -> WorkspaceSession.fromSnapshot(remote, local) }.use { session ->
                     journal.persist(session, pending)
@@ -283,14 +372,23 @@ class NoteLibrary private constructor(
                 }
             }
             check(journal.initialized(WORKSPACE))
-            val ids = journal.stats().map { it.docId }
-                .filter { targets == null || it in targets }
-                .sortedByDescending { it == current }
             val head = checkNotNull(journal.head(WORKSPACE))
-            if (!pending && ids.isEmpty()) return@Callable Outgoing(emptyList(), head.position, null)
             journal.workspace().use { session ->
                 val live = session.entries().filterNot { it.folder }.mapTo(mutableSetOf()) { it.docId }
-                Outgoing(ids.filter { it in live }, head.position,
+                val withoutBody = journal.recoveries().associateByTo(mutableMapOf()) { it.docId }
+                val removed = mutableListOf<String>()
+                val ids = mutableListOf<String>()
+                for (note in journal.stats()) {
+                    val id = note.docId
+                    val copy = withoutBody.remove(id)
+                    if (copy?.keep == true) continue
+                    if (id !in live || copy != null) {
+                        if (copy == null) journal.markRecovery(Recovery(id, titles[id] ?: "恢复的笔记", false))
+                        removed.add(id)
+                    } else if (targets == null || id in targets) ids.add(id)
+                }
+                for (id in withoutBody.keys) if (id !in live) journal.removeRecovery(id, false)
+                Outgoing(ids.sortedByDescending { it == current }, removed, head.position,
                     if (pending) session.checkpoint() else null)
             }
         })
@@ -303,11 +401,36 @@ class NoteLibrary private constructor(
             }
             journal.acknowledge(WORKSPACE, outgoing.position)
         }
+        return outgoing
+    }
+
+    internal suspend fun synchronize(
+        api: ReplicaApi,
+        receiveOpen: suspend (String, ByteArray) -> Boolean = { _, _ -> false },
+        targets: Set<String>? = null,
+        current: String? = null,
+        currentSynced: (Boolean) -> Unit = {},
+        assets: (String, Boolean) -> Unit = { _, _ -> },
+        refreshed: suspend () -> Unit = {},
+    ) = syncAccess { db ->
+        val outgoing = db.syncDirectory(api, targets, current, refreshed)
+        val journal = db.journal()
         var failure: Exception? = null
-        for (id in outgoing.ids) {
+        for (id in outgoing.removed + outgoing.ids) {
             currentCoroutineContext().ensureActive()
             try {
-                val update = db.exchange(id, api)
+                val update = try {
+                    if (journal.recovery(id) != null) {
+                        api.noteVersion(id)
+                        throw SyncError("无法核对最终版本，已保留本机数据")
+                    }
+                    db.exchange(id, api)
+                } catch (deleted: DocPurged) {
+                    currentCoroutineContext().ensureActive()
+                    db.verifyPurge(id, deleted.finalVersion)
+                    withContext(Dispatchers.Main) { refreshed() }
+                    continue
+                }
                 currentCoroutineContext().ensureActive()
                 val complete = update == null || db.receive(id, update, receiveOpen)
                 withContext(Dispatchers.Main) {
@@ -374,7 +497,11 @@ class NoteLibrary private constructor(
         val entry = checkNotNull(db.entry(id)) { "找不到这篇笔记" }
         if (entry.cached) return@access
         if (api == null) throw SyncError("正文尚未下载，请联网并登录后重试")
-        val bytes = try { api.snapshot(id) } catch (e: IOException) {
+        val bytes = try { api.snapshot(id) } catch (deleted: DocPurged) {
+            currentCoroutineContext().ensureActive()
+            db.verifyPurge(id, deleted.finalVersion)
+            throw deleted
+        } catch (e: IOException) {
             throw SyncError("正文尚未下载，请检查网络后重试")
         }
         currentCoroutineContext().ensureActive()
@@ -389,7 +516,7 @@ class NoteLibrary private constructor(
             }
             val count = view.pages.count { !it.creationUndone && it.hiddenBy.isEmpty() }
             db.directory(false) { session, journal ->
-                check(session.entry(id)?.folder == false) { "目录条目已移除" }
+                check(session.entry(id)?.folder == false && journal.recovery(id) == null) { "目录条目已移除" }
                 if (journal.stat(id) == null) {
                     LocalNote(db, id, asset).create(core, NoteStats(id, System.currentTimeMillis(), count, asset != null))
                     journal.confirm(Initialized(id))
@@ -613,7 +740,7 @@ class NoteLibrary private constructor(
         try {
             return access { db ->
                 val journal = db.journal()
-                val entry = checkNotNull(db.entry(id)?.takeIf { it.cached && !it.trashed }) { "找不到这篇笔记" }
+                val entry = checkNotNull(db.entry(id)?.takeIf { it.cached && (!it.trashed || it.recovery) }) { "找不到这篇笔记" }
                 val asset = journal.asset(id)
                 check(entry.pdf == (asset != null) && journal.head(id)?.docId == id) { "笔记记录不完整" }
                 val file = asset?.available()

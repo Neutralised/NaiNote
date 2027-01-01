@@ -55,7 +55,8 @@ class LibraryActivity : ComponentActivity() {
         setContent {
             val workspace = accounts.active
             key(workspace) {
-                LibraryScreen(workspace.library, router, samples?.let { { startActivity(it) } }) {
+                LibraryScreen(workspace.library, router, samples?.let { { startActivity(it) } },
+                    online = accounts.connected && workspace.accessToken != null) {
                     AccountMenu(accounts)
                 }
             }
@@ -64,12 +65,13 @@ class LibraryActivity : ComponentActivity() {
 }
 
 @Composable
-fun LibraryScreen(model: LibraryModel, router: PenRouter, samples: (() -> Unit)? = null, account: @Composable () -> Unit = {}) {
+fun LibraryScreen(model: LibraryModel, router: PenRouter, samples: (() -> Unit)? = null,
+                  online: Boolean = false, account: @Composable () -> Unit = {}) {
     MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFF00685C), surface = Color.White)) {
         Surface(color = Color(0xFFF0F4F3)) {
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 val note = model.editor
-                if (note == null) Library(model, samples, account)
+                if (note == null) Library(model, samples, online, account)
                 else key(note.entry.docId) {
                     val failed = note.reader.saveError != null
                     var confirm by rememberSaveable { mutableStateOf(false) }
@@ -98,7 +100,8 @@ fun LibraryScreen(model: LibraryModel, router: PenRouter, samples: (() -> Unit)?
                         }
                         Text(note.entry.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.titleMedium)
-                        if (model.cloud.isNotEmpty()) TextButton(onClick = model::sync) { Text(model.cloud) }
+                        if (model.recovering) Text("恢复副本 · 修改仅存本机", style = MaterialTheme.typography.labelMedium)
+                        else if (model.cloud.isNotEmpty()) TextButton(onClick = model::sync) { Text(model.cloud) }
                         if (note.pdfHash != null) PdfOriginal(note, model)
                     }
                     NoteEditor(router, note.reader, note.file, model.tools,
@@ -151,12 +154,14 @@ private fun PdfOriginal(note: OpenNote, model: LibraryModel) {
 }
 
 @Composable
-private fun Library(model: LibraryModel, samples: (() -> Unit)?, account: @Composable () -> Unit) {
+private fun Library(model: LibraryModel, samples: (() -> Unit)?, online: Boolean, account: @Composable () -> Unit) {
     var creationParent by rememberSaveable { mutableStateOf<String?>(null) }
     val picker = rememberLauncherForActivityResult(OpenDocument()) { uri -> uri?.let { model.importPdf(it, creationParent) } }
     val markdownPicker = rememberLauncherForActivityResult(OpenDocument()) { uri -> uri?.let { model.importMarkdown(it, creationParent) } }
     var choosing by remember { mutableStateOf(false) }
-    var trash by rememberSaveable { mutableStateOf(false) }
+    val trash = model.inTrash
+    var purging by remember { mutableStateOf<String?>(null) }
+    var discarding by remember { mutableStateOf<LibraryEntry?>(null) }
     var search by rememberSaveable { mutableStateOf("") }
     var dialog by rememberSaveable { mutableStateOf<String?>(null) }
     var moving by rememberSaveable { mutableStateOf<String?>(null) }
@@ -169,7 +174,7 @@ private fun Library(model: LibraryModel, samples: (() -> Unit)?, account: @Compo
     BackHandler(trash || current != null || search.isNotEmpty()) {
         when {
             search.isNotEmpty() -> search = ""
-            trash -> trash = false
+            trash -> model.inTrash = false
             else -> enter(current?.parent)
         }
     }
@@ -177,7 +182,7 @@ private fun Library(model: LibraryModel, samples: (() -> Unit)?, account: @Compo
         Row(Modifier.fillMaxWidth().padding(top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(if (trash) "回收站" else if (model.syncStatus.isNotEmpty()) "我的笔记" else "本地笔记", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall)
             if (samples != null && !trash) TextButton(onClick = samples) { Text("样本") }
-            TextButton(onClick = { trash = !trash; search = "" }, enabled = !model.busy) {
+            TextButton(onClick = { model.inTrash = !trash; search = "" }, enabled = !model.busy) {
                 Text(if (trash) "返回笔记库" else "回收站")
             }
         }
@@ -188,7 +193,9 @@ private fun Library(model: LibraryModel, samples: (() -> Unit)?, account: @Compo
                 AssetManager(model)
                 TextButton(onClick = model::chooseLocal, enabled = !model.busy) { Text("复制本地笔记") }
             }
-            Text("目录和正文自动同步，打开笔记时按需下载附件。", style = MaterialTheme.typography.bodySmall)
+            val count = model.entries.count { it.recovery }
+            if (count > 0) TextButton({ model.inTrash = true; search = "" }) { Text("回收站中有 $count 份本机恢复副本") }
+            else Text(if (trash) "彻底删除需要联网，删除前请核对范围。" else "目录和正文自动同步，打开笔记时按需下载附件。", style = MaterialTheme.typography.bodySmall)
         }
         model.selection?.let { CopyLocal(model, it) }
         if (!trash) Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -229,9 +236,21 @@ private fun Library(model: LibraryModel, samples: (() -> Unit)?, account: @Compo
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 10.dp)) {
             items(entries, key = { it.docId }) { entry ->
                 NoteRow(entry, !model.busy, { if (entry.folder) enter(entry.docId) else model.open(entry) },
-                    { dialog = entry.docId }, { model.trash(entry) }, { model.verify(entry) }, { moving = entry.docId })
+                    { dialog = entry.docId }, { model.trash(entry) }, { model.verify(entry) }, { moving = entry.docId },
+                    online = online, purge = if (model.syncStatus.isNotEmpty()) { { purging = entry.docId } } else null,
+                    save = { model.saveRecovery(entry.docId) }, discard = { discarding = entry })
             }
         }
+    }
+    purging?.let { id -> PurgeDialog(model, id, online) { purging = null } }
+    discarding?.let { copy ->
+        AlertDialog(onDismissRequest = { discarding = null }, title = { Text("丢弃本机恢复副本？") },
+            text = { Text("《${copy.name}》中本机独有的编辑和附件可能永久丢失。已另存的新笔记不受影响。") },
+            confirmButton = {
+                TextButton({ discarding = null; model.discardRecovery(copy.docId) }, enabled = !model.busy) {
+                    Text("确认丢弃", color = MaterialTheme.colorScheme.error)
+                }
+            }, dismissButton = { TextButton({ discarding = null }) { Text("取消") } })
     }
     moving?.let { id ->
         val item = model.entries.find { it.docId == id && !it.trashed }
@@ -333,18 +352,30 @@ private fun CopyLocal(model: LibraryModel, choice: CopySelection) {
 
 @Composable
 private fun NoteRow(entry: LibraryEntry, enabled: Boolean, open: () -> Unit, rename: () -> Unit, trash: () -> Unit,
-                    verify: () -> Unit, move: () -> Unit) {
+                    verify: () -> Unit, move: () -> Unit, online: Boolean, purge: (() -> Unit)?, save: () -> Unit, discard: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     val modified = remember(entry.modified) { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(entry.modified)) }
     Surface(shape = MaterialTheme.shapes.medium) {
-        Row(Modifier.fillMaxWidth().clickable(enabled && !entry.trashed, onClick = open).padding(14.dp),
+        Row(Modifier.fillMaxWidth().clickable(enabled && (!entry.trashed || entry.recovery), onClick = open).padding(14.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(entry.name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+                if (entry.recovery) Text("本机恢复副本 · 点击阅读", color = MaterialTheme.colorScheme.primary)
                 Text(if (entry.folder) "文件夹" else if (!entry.cached) "正文未下载" else if (entry.pages == 0) "笔记 · $modified" else "${if (entry.pdf) "PDF" else "手写"} · ${entry.pages} 页 · $modified",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (entry.trashed) TextButton(trash, enabled = enabled) { Text("恢复") }
+            if (entry.recovery) Box {
+                TextButton({ menu = true }, enabled = enabled) { Text("更多") }
+                DropdownMenu(menu, { menu = false }) {
+                    DropdownMenuItem({ Text("另存为新笔记") }, { menu = false; save() })
+                    DropdownMenuItem({ Text("丢弃副本") }, { menu = false; discard() })
+                }
+            } else if (entry.trashed) {
+                TextButton(trash, enabled = enabled) { Text("恢复") }
+                if (purge != null) TextButton(purge, enabled = enabled && online) {
+                    Text("彻底删除", color = MaterialTheme.colorScheme.error)
+                }
+            }
             else Box {
                 TextButton({ menu = true }, enabled = enabled) { Text("更多") }
                 DropdownMenu(menu, { menu = false }) {

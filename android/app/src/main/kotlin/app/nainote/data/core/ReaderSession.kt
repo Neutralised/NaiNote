@@ -137,7 +137,7 @@ internal class ReaderSession(private val saved: (Boolean) -> Unit = {}) {
         return result
     }
 
-    suspend fun run(local: LocalNote, template: NoteView? = null, ready: (NoteView) -> Unit) = withContext(Dispatchers.IO) {
+    suspend fun run(local: LocalNote, template: NoteView? = null, ready: suspend (NoteView) -> Unit) = withContext(Dispatchers.IO) {
         try {
             local.open { importPages(checkNotNull(template) { "本地快照缺失" }) }.use { core ->
                 files = local.files

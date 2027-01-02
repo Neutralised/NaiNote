@@ -28,6 +28,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import android.content.Context
+import android.content.SharedPreferences
 import app.nainote.data.core.ReaderSession
 import kotlinx.coroutines.launch
 import app.nainote.feature.ink.InkTools
@@ -36,6 +37,7 @@ class PreviewInk : ViewModel() {
     // One app process, two built-in notes. A reopened Activity waits for the old FIFO to drain.
     internal companion object {
         var databaseName = "preview.db"
+        var preferencePrefix = ""
         val locks = mapOf(false to Mutex(), true to Mutex())
     }
 
@@ -91,6 +93,15 @@ class ReaderPreviewActivity : ComponentActivity() {
     private val ink by viewModels<PreviewInk>()
 
     private val router = PenRouter()
+
+    // Tests can replace the preview content with LibraryScreen in this same Activity.
+    override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences {
+        val file = when (name) {
+            "ink_presets", "ink_palette" -> PreviewInk.preferencePrefix + name
+            else -> name
+        }
+        return super.getSharedPreferences(file, mode)
+    }
 
     override fun dispatchTouchEvent(event: MotionEvent) = router.dispatch(event) { super.dispatchTouchEvent(it) }
 

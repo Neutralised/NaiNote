@@ -53,8 +53,8 @@ const props = defineProps<{
   pen: boolean
   color: number
   width: number
-  thinning?: number
-  multiply?: boolean
+  thinning: number
+  multiply: boolean
   error: string
 }>()
 const emit = defineEmits<{ drawing: [boolean]; dirty: [boolean] }>()

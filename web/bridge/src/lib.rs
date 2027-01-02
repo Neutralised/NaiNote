@@ -98,17 +98,14 @@ enum Action {
         samples: Vec<[f32; 3]>,
         width: f32,
         color: u32,
-        #[serde(default)]
-        thinning: Option<f32>,
-        #[serde(default)]
+        thinning: f32,
         multiply: bool,
     },
     Erase(EraseBatch),
 }
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum EraseFilter {
-    #[default]
     All,
     Normal,
     Multiply,
@@ -127,7 +124,6 @@ struct EraseBatch {
     page: String,
     samples: Vec<[f32; 3]>,
     partial: bool,
-    #[serde(default)]
     filter: EraseFilter,
     radius: f64,
     #[serde(default)]
@@ -610,7 +606,6 @@ impl Session {
                 thinning,
                 multiply,
             } => {
-                let thinning = thinning.unwrap_or_else(|| Pen::default().thinning());
                 let mut pen = Pen::new(color, width, thinning)?;
                 pen.multiply = multiply;
                 let points = points(samples)?;
@@ -950,6 +945,8 @@ mod tests {
         let page = initial["pages"][0]["id"].as_str().unwrap().to_owned();
         let pen = json!({
             "type": "pen",
+            "thinning": 5.0 / 9.0,
+            "multiply": false,
             "page": page,
             "samples": [[0.1, 0.5, 0.5], [0.9, 0.5, 0.5]],
             "width": 0.01,
@@ -1019,7 +1016,7 @@ mod tests {
         let view: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
         let page = &view["pages"][0]["id"];
         for y in [0.2, 0.8] {
-            let pen = json!({"type":"pen","page":page,"samples":[[0.5,y,0.5]],"width":0.01,"color":0xff305cb8u32});
+            let pen = json!({"type":"pen","page":page,"thinning":5.0/9.0,"multiply":false,"samples":[[0.5,y,0.5]],"width":0.01,"color":0xff305cb8u32});
             assert!(session.edit(&pen.to_string(), 2.).unwrap());
         }
         let batch = |y: f32| {
@@ -1049,7 +1046,7 @@ mod tests {
             serde_json::from_str(&session.edit_view().unwrap()).unwrap()
         };
         let pen = edit(
-            json!({"type":"pen","page":page,"samples":[[0.5,0.5,0.5]],"width":0.01,"color":0xff305cb8u32}),
+            json!({"type":"pen","page":page,"thinning":5.0/9.0,"multiply":false,"samples":[[0.5,0.5,0.5]],"width":0.01,"color":0xff305cb8u32}),
         );
         edit(
             json!({"type":"erase","page":page,"samples":[[0.5,0.5,0.5]],"partial":false,"filter":"all","radius":0.04}),
@@ -1101,6 +1098,8 @@ mod tests {
         let p1 = v0["pages"][1]["id"].as_str().unwrap().to_owned();
         let pen = json!({
             "type": "pen",
+            "thinning": 5.0 / 9.0,
+            "multiply": false,
             "page": p0,
             "samples": [[0.2, 0.3, 0.5], [0.7, 0.3, 0.5]],
             "width": 0.01,

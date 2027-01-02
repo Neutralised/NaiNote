@@ -281,7 +281,7 @@ fn embedded_blocks_keep_assets_and_ink_through_history() -> Result<()> {
             samples: vec![[0.2, 0.1, 0.5], [0.5, 0.2, 0.6]],
             color: 0x82335577,
             width: 0.0045,
-            thinning: None,
+            thinning: shared_core::Pen::default().thinning(),
             multiply: false,
         },
     )?;
@@ -394,7 +394,7 @@ fn hidden_ink_merges_and_image_limits_apply_before_mutation() -> Result<()> {
             samples: vec![[0.1, 0.2, 0.5]],
             width: 0.003,
             color: 0xff000000,
-            thinning: None,
+            thinning: shared_core::Pen::default().thinning(),
             multiply: false,
         },
     )?;
@@ -692,7 +692,7 @@ fn concurrent_embed_moves_converge_without_copying_ink() -> Result<()> {
             samples: vec![[0.2, 0.2, 0.1], [0.5, 0.2, 0.9]],
             color: 0xff112233,
             width: 0.01,
-            thinning: Some(0.0),
+            thinning: 0.0,
             multiply: true,
         },
     )?;

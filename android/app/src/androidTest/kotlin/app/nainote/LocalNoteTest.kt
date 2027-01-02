@@ -165,7 +165,7 @@ class LocalNoteTest {
                     repeat(5) {
                         val points = ByteBuffer.allocate(50000 * 12).order(ByteOrder.LITTLE_ENDIAN)
                         repeat(50000 * 3) { points.putFloat(random.nextFloat()) }
-                        ids.add(peer.addStroke(page, points.array(), InkPen(0xff000000u, .002f, .5f)))
+                        ids.add(peer.addStroke(page, points.array(), InkPen(0xff000000u, .002f, .5f, multiply = false)))
                     }
                     peer.updatesSince(base)
                 }

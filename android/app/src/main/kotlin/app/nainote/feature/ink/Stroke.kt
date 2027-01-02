@@ -28,21 +28,20 @@ data class Brush(
     val width: Float = 1f,
     val pressure: Boolean = true,
     val multiply: Boolean = false,
-    val customColor: Int = ColorSlot.Blue.argb,
 ) {
     init { require(width in WIDTHS) }
     val baseWidth = width * BASE_WIDTH
     val preset = Freehand(thinning = if (pressure) 5f / 9f else 0f, multiply = multiply)
     fun diameter(pressure: Float) = preset.diameter(baseWidth, pressure)
-    internal fun color(palette: InkPalette) = slot?.let { palette[it] } ?: customColor
+    internal fun color(palette: InkPalette) = slot?.let { palette[it] } ?: 0x80FFEB3B.toInt()
 
     companion object {
         const val BASE_WIDTH = .0045f
         val WIDTHS = .25f..8f
         fun defaultFor(id: BrushPresetId) = when (id) {
-            BrushPresetId.Pressure -> Brush(ColorSlot.Blue, 1f, pressure = true, multiply = false, customColor = ColorSlot.Blue.argb)
-            BrushPresetId.Ballpoint -> Brush(ColorSlot.Black, 1f, pressure = false, multiply = false, customColor = ColorSlot.Black.argb)
-            BrushPresetId.Highlighter -> Brush(null, .025f / BASE_WIDTH, pressure = false, multiply = true, customColor = 0x80FFEB3B.toInt())
+            BrushPresetId.Pressure -> Brush()
+            BrushPresetId.Ballpoint -> Brush(slot = ColorSlot.Black, pressure = false)
+            BrushPresetId.Highlighter -> Brush(null, .025f / BASE_WIDTH, pressure = false, multiply = true)
         }
     }
 }
@@ -59,11 +58,7 @@ data class InkTools(
     val brush: Brush get() = presets.getValue(activePreset)
     internal val tip get() = brush.preset
     internal val width get() = brush.baseWidth
-    internal fun color(paletteColor: Int) = if (brush.slot != null) paletteColor else brush.customColor
     val erasing get() = eraser != null
-    fun withBrush(id: BrushPresetId = activePreset, update: (Brush) -> Brush) =
-        copy(presets = presets + (id to update(presets.getValue(id))))
-    fun resetPreset(id: BrushPresetId) = copy(presets = presets + (id to Brush.defaultFor(id)))
     init { require(eraserDiameterDp in DIAMETERS) }
 
     companion object { val DIAMETERS = 4f..64f }

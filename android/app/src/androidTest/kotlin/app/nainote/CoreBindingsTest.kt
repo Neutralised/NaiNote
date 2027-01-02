@@ -149,7 +149,7 @@ class CoreBindingsTest {
             val before = note.version()
             assertThrows(CoreException.Invalid::class.java) { note.setRotation(page, 45) }
             assertThrows(CoreException.Invalid::class.java) { note.deletePage("bad-id") }
-            assertThrows(CoreException.Invalid::class.java) { note.addStroke(page, byteArrayOf(1), InkPen(0u, .01f, .5f)) }
+            assertThrows(CoreException.Invalid::class.java) { note.addStroke(page, byteArrayOf(1), InkPen(0u, .01f, .5f, multiply = false)) }
             NoteSession().use { other ->
                 assertThrows(CoreException.WrongDocument::class.java) { note.merge(other.snapshot()) }
             }

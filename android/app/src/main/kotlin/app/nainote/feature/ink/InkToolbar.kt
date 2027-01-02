@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 @Composable
 internal fun InkToolbar(
     tools: InkTools,
+    updatePreset: (BrushPresetId, (Brush) -> Brush) -> Unit,
     palette: InkPalette,
     session: InkSession,
     onHistory: (String?, String) -> Unit,
@@ -53,10 +54,10 @@ internal fun InkToolbar(
                     label = presetId.label,
                     selected = !tools.erasing && tools.activePreset == presetId,
                     select = { select(tools.copy(activePreset = presetId, eraser = null)) },
-                    onReset = { select(tools.resetPreset(presetId)) },
+                    onReset = { updatePreset(presetId) { Brush.defaultFor(presetId) } },
                 ) {
                     SizeControl("笔刷粗细", preset.width, Brush.WIDTHS, "%.2f×".format(preset.width),
-                        { w -> select(tools.withBrush(presetId) { it.copy(width = w) }) }) {
+                        { w -> updatePreset(presetId) { it.copy(width = w) } }) {
                         val contrast = presetColor.alpha < 1f || presetColor.luminance() > .75f
                         Canvas(Modifier.fillMaxSize().clipToBounds().drawBehind { if (contrast) checkerboard() }
                             .alpha(presetColor.alpha).semantics { contentDescription = "原比例压感预览" }) {
@@ -72,16 +73,16 @@ internal fun InkToolbar(
                     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Text("启用压感", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                        Switch(checked = preset.pressure, onCheckedChange = { enabled ->
-                            select(tools.withBrush(presetId) { it.copy(pressure = enabled) })
-                        })
+                        Switch(checked = preset.pressure,
+                            modifier = Modifier.semantics { contentDescription = "启用压感" },
+                            onCheckedChange = { enabled -> updatePreset(presetId) { it.copy(pressure = enabled) } })
                     }
                     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Text("正片叠底", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                        Switch(checked = preset.multiply, onCheckedChange = { enabled ->
-                            select(tools.withBrush(presetId) { it.copy(multiply = enabled) })
-                        })
+                        Switch(checked = preset.multiply,
+                            modifier = Modifier.semantics { contentDescription = "正片叠底" },
+                            onCheckedChange = { enabled -> updatePreset(presetId) { it.copy(multiply = enabled) } })
                     }
                 }
                 Spacer(Modifier.width(6.dp))
@@ -113,7 +114,8 @@ internal fun InkToolbar(
             }
             DividerMark()
             ColorSlots(palette, if (!tools.erasing) brush.slot else null) { slot ->
-                select(tools.withBrush { it.copy(slot = slot) }.copy(eraser = null))
+                updatePreset(tools.activePreset) { it.copy(slot = slot) }
+                select(tools.copy(eraser = null))
             }
             if (onAddPage != null || onManagePages != null) {
                 DividerMark()

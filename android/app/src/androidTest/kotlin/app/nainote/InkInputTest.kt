@@ -11,10 +11,13 @@ import app.nainote.core.EraseFilter as CoreEraseFilter
 import app.nainote.core.NoteSession
 import app.nainote.core.InkRange
 import app.nainote.core.InkWindow
+import app.nainote.feature.ink.Brush
 import app.nainote.feature.ink.BrushPresetId
+import app.nainote.feature.ink.ColorSlot
 import app.nainote.feature.ink.EraseFilter
 import app.nainote.feature.ink.Eraser
 import app.nainote.feature.ink.Freehand
+import app.nainote.feature.ink.InkPresetStore
 import app.nainote.feature.ink.InkTools
 import app.nainote.feature.ink.InkPoint
 import app.nainote.feature.ink.InkPage
@@ -42,7 +45,10 @@ class InkInputTest {
         }
     }
 
-    private fun InkView.image() = createBitmap(width, height).also { draw(Canvas(it)) }
+    private fun InkView.image(background: Int = Color.TRANSPARENT) = createBitmap(width, height).also {
+        it.eraseColor(background)
+        draw(Canvas(it))
+    }
 
     @Test fun highlighterPreviewAndHistoryMultiplyOncePerObject() = withPage { view ->
         val bitmap = createBitmap(1000, 1000)
@@ -62,16 +68,18 @@ class InkInputTest {
             }
         }
         view.tools = InkTools(activePreset = BrushPresetId.Highlighter)
-        view.inkColor = Color.TRANSPARENT
+        view.inkColor = 0x80FFEB3B.toInt()
         view.send(MotionEvent.ACTION_DOWN, 100f, 500f, 0f)
         view.send(MotionEvent.ACTION_MOVE, 900f, 500f, 1f)
         checkInk(144, 123)
         view.tools = InkTools()
+        view.inkColor = Color.BLUE
         view.send(MotionEvent.ACTION_MOVE, 100f, 500f, 0f, extra = 70)
         checkInk(144, 123)
         view.send(MotionEvent.ACTION_UP, 900f, 500f, 1f)
         checkInk(144, 123)
         view.tools = InkTools(activePreset = BrushPresetId.Highlighter)
+        view.inkColor = 0x80FFEB3B.toInt()
         view.send(MotionEvent.ACTION_DOWN, 100f, 500f, 1f)
         view.send(MotionEvent.ACTION_UP, 900f, 500f, 0f)
         checkInk(138, 76)
@@ -112,6 +120,7 @@ class InkInputTest {
         }
         view.setViewport(2f, -.5f, -.5f)
         view.tools = InkTools(activePreset = BrushPresetId.Highlighter)
+        view.inkColor = 0x80FFEB3B.toInt()
         view.send(MotionEvent.ACTION_DOWN, 100f, 500f, .2f)
         view.send(MotionEvent.ACTION_UP, 900f, 500f, 1f)
         checkBlue(157)
@@ -173,13 +182,16 @@ class InkInputTest {
             view.tools = InkTools(eraser = mode, eraseFilter = EraseFilter.NormalOnly)
             view.send(MotionEvent.ACTION_DOWN, 500f, 400f, .5f)
             view.send(MotionEvent.ACTION_UP, 500f, 600f, .5f)
-            val center = view.image().getPixel(500, 500)
-            // Normal blue stroke is erased at center while translucent red multiply stroke survives.
-            assertTrue("Expected surviving red marker at center, got ${Integer.toHexString(center)}",
-                Color.alpha(center) in 126..130 && Color.red(center) > 250 && Color.blue(center) == 0)
+            // API 26–28 modulates the destination, so draw on opaque paper as the reader does.
+            val paper = Color.rgb(80, 150, 200)
+            val center = view.image(paper).getPixel(500, 500)
+            assertTrue("Expected surviving marker, got ${Integer.toHexString(center)}",
+                Color.alpha(center) == 255 && Color.red(center) == 80 &&
+                    Color.green(center) in 74..76 && Color.blue(center) in 99..101)
             assertTrue(view.page.session.undo())
-            val restored = view.image().getPixel(500, 500)
-            assertTrue(Color.alpha(restored) == 255 && Color.blue(restored) in 126..129)
+            val restored = view.image(paper).getPixel(500, 500)
+            assertTrue(Color.alpha(restored) == 255 && Color.red(restored) == 0 &&
+                Color.green(restored) == 0 && Color.blue(restored) in 126..129)
         }
         withPage { view ->
             view.tools = InkTools(activePreset = BrushPresetId.Ballpoint)
@@ -193,23 +205,15 @@ class InkInputTest {
     }
 
     @Test fun presetStorePersistsChangesAndRecoversFromCorruption() {
-        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
-        val prefs = context.getSharedPreferences("ink_presets_test", android.content.Context.MODE_PRIVATE)
-        prefs.edit().clear().commit()
-        val store = app.nainote.feature.ink.InkPresetStore(prefs)
-        val custom = app.nainote.feature.ink.Brush(
-            slot = app.nainote.feature.ink.ColorSlot.entries[3], width = 4.5f, pressure = true, multiply = true, customColor = 0x80FF00FF.toInt())
-        store.save(BrushPresetId.Ballpoint, custom)
-        val loaded = store.load()
-        assertTrue(loaded.getValue(BrushPresetId.Ballpoint) == custom)
-        assertTrue(loaded.getValue(BrushPresetId.Pressure) == app.nainote.feature.ink.Brush.defaultFor(BrushPresetId.Pressure))
-        // Corrupt width and slot out of bounds; load() must fall back per-field safely.
-        prefs.edit().putFloat("Ballpoint_width", 999f).putString("Ballpoint_slot", "UNKNOWN_SLOT").commit()
-        val recovered = store.load().getValue(BrushPresetId.Ballpoint)
-        assertTrue(recovered.width == app.nainote.feature.ink.Brush.defaultFor(BrushPresetId.Ballpoint).width)
-        assertTrue(recovered.slot == app.nainote.feature.ink.Brush.defaultFor(BrushPresetId.Ballpoint).slot)
-        assertTrue(recovered.pressure && recovered.multiply)
-        prefs.edit().clear().commit()
+        val prefs = storage.context.getSharedPreferences("${storage.name}ink_presets", android.content.Context.MODE_PRIVATE)
+        val id = BrushPresetId.Ballpoint
+        val custom = Brush(slot = ColorSlot.Green, width = 4.5f, pressure = true, multiply = true)
+        InkPresetStore(prefs).update(id) { custom }
+        val loaded = InkPresetStore(prefs).presets
+        assertTrue(loaded[id] == custom)
+        assertTrue(loaded[BrushPresetId.Pressure] == Brush.defaultFor(BrushPresetId.Pressure))
+        prefs.edit().putFloat("Ballpoint_width", 999f).putString("Ballpoint_slot", "UNKNOWN_SLOT").apply()
+        assertTrue(InkPresetStore(prefs).presets[id] == Brush.defaultFor(id).copy(pressure = true, multiply = true))
     }
 
     @Test fun readerHistoryStopsAtCoreLimitAndRestoresCanonicalIds() = withPage { view ->

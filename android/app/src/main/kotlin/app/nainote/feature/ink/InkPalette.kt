@@ -36,41 +36,44 @@ internal class InkPalette(private val prefs: SharedPreferences) {
 }
 
 internal class InkPresetStore(private val prefs: SharedPreferences) {
-    fun load(): Map<BrushPresetId, Brush> = BrushPresetId.entries.associateWith { id ->
+    var presets by mutableStateOf(load())
+        private set
+
+    private fun load() = BrushPresetId.entries.associateWith { id ->
         val def = Brush.defaultFor(id)
         val key = id.name
         val width = prefs.getFloat("${key}_width", def.width).takeIf { it in Brush.WIDTHS } ?: def.width
         val pressure = prefs.getBoolean("${key}_pressure", def.pressure)
         val multiply = prefs.getBoolean("${key}_multiply", def.multiply)
-        val slotName = prefs.getString("${key}_slot", if (def.slot == null) "" else def.slot.name)
-        val slot = if (slotName.isNullOrEmpty()) null else ColorSlot.entries.find { it.name == slotName } ?: def.slot
-        val customColor = prefs.getInt("${key}_color", def.customColor).takeIf { it ushr 24 != 0 } ?: def.customColor
-        Brush(slot, width, pressure, multiply, customColor)
+        val slotName = prefs.getString("${key}_slot", null)
+        val slot = ColorSlot.entries.find { it.name == slotName } ?: def.slot
+        Brush(slot, width, pressure, multiply)
     }
 
-    fun save(id: BrushPresetId, brush: Brush) {
+    fun update(id: BrushPresetId, change: (Brush) -> Brush) {
+        val brush = change(presets.getValue(id))
         val key = id.name
         prefs.edit {
             putFloat("${key}_width", brush.width)
             putBoolean("${key}_pressure", brush.pressure)
             putBoolean("${key}_multiply", brush.multiply)
-            putString("${key}_slot", brush.slot?.name.orEmpty())
-            putInt("${key}_color", brush.customColor)
+            putString("${key}_slot", brush.slot?.name)
         }
+        presets = presets + (id to brush)
     }
 }
 
 @Composable
 internal fun rememberInkPresets(): InkPresetStore {
-    val app = LocalContext.current.applicationContext
-    val prefs = remember(app) { app.getSharedPreferences("ink_presets", Context.MODE_PRIVATE) }
+    val context = LocalContext.current
+    val prefs = remember(context) { context.getSharedPreferences("ink_presets", Context.MODE_PRIVATE) }
     return remember(prefs) { InkPresetStore(prefs) }
 }
 
 @Composable
 internal fun rememberInkPalette(): InkPalette {
-    val app = LocalContext.current.applicationContext
-    val prefs = remember(app) { app.getSharedPreferences("ink_palette", Context.MODE_PRIVATE) }
+    val context = LocalContext.current
+    val prefs = remember(context) { context.getSharedPreferences("ink_palette", Context.MODE_PRIVATE) }
     val palette = remember(prefs) { InkPalette(prefs) }
     DisposableEffect(palette) {
         prefs.registerOnSharedPreferenceChangeListener(palette.listener)

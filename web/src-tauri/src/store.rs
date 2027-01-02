@@ -1247,7 +1247,7 @@ mod tests {
         )
         .unwrap();
         let id = first["entry"]["id"].as_str().unwrap();
-        let pen = json!({"type":"pen","page":first["pages"][0]["id"],"samples":[[0.1,0.2,0.2],[0.6,0.2,0.8]],"width":0.01,"color":2147483648u32});
+        let pen = json!({"type":"pen","page":first["pages"][0]["id"],"thinning":5.0/9.0,"multiply":false,"samples":[[0.1,0.2,0.2],[0.6,0.2,0.8]],"width":0.01,"color":2147483648u32});
         let drawn: Value =
             serde_json::from_str(&host.execute("edit", &pen.to_string(), 2.).unwrap()).unwrap();
         host.execute(
@@ -1291,7 +1291,7 @@ mod tests {
         .unwrap();
         let id = note["entry"]["id"].as_str().unwrap();
         let page = note["pages"][0]["id"].as_str().unwrap();
-        let pen = json!({"type":"pen","page":page,"samples":[[0.1,0.2,0.2],[0.6,0.2,0.8]],"width":0.01,"color":2147483648u32});
+        let pen = json!({"type":"pen","page":page,"thinning":5.0/9.0,"multiply":false,"samples":[[0.1,0.2,0.2],[0.6,0.2,0.8]],"width":0.01,"color":2147483648u32});
         host.execute("edit", &pen.to_string(), 2.).unwrap();
         let erase = json!({"type":"erase","page":page,"samples":[[0.3,0.2,0.5]],"partial":true,"filter":"all","radius":0.03});
         let cut: Value =
@@ -1377,7 +1377,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         host.execute("open", id, 2.).unwrap();
         assert!(host.asset(false).is_err());
-        let pen = json!({"type":"pen","page":view["pages"][0]["id"],"samples":[[0.1,0.2,0.2],[0.6,0.2,0.8]],"width":0.01,"color":2147483648u32});
+        let pen = json!({"type":"pen","page":view["pages"][0]["id"],"thinning":5.0/9.0,"multiply":false,"samples":[[0.1,0.2,0.2],[0.6,0.2,0.8]],"width":0.01,"color":2147483648u32});
         let drawn: Value =
             serde_json::from_str(&host.execute("edit", &pen.to_string(), 3.).unwrap()).unwrap();
         let before = host.execute("list", "", 4.).unwrap();
@@ -1416,7 +1416,7 @@ mod tests {
         let samples: Vec<_> = (0..200_000)
             .map(|_| [sample(), sample(), sample()])
             .collect();
-        let pen = json!({"type":"pen","page":note["pages"][0]["id"],"samples":samples,"width":0.004,"color":0xff305cb8u32});
+        let pen = json!({"type":"pen","page":note["pages"][0]["id"],"thinning":5.0/9.0,"multiply":false,"samples":samples,"width":0.004,"color":0xff305cb8u32});
         let large: Value =
             serde_json::from_str(&host.execute("edit", &pen.to_string(), 2.).unwrap()).unwrap();
         assert_eq!(large["entry"]["position"], 0);
@@ -1473,6 +1473,8 @@ mod tests {
             let y = 0.05 + ((i % 160) as f64) * 0.005;
             let pen = json!({
                 "type": "pen",
+                "thinning": 5.0 / 9.0,
+                "multiply": false,
                 "page": page,
                 "samples": [[0.1, y, 0.5], [0.5, y, 0.5]],
                 "width": 0.004,
@@ -1503,6 +1505,8 @@ mod tests {
         // One more edit triggers compaction cleanly and preserves all strokes across reopen.
         let pen = json!({
             "type": "pen",
+            "thinning": 5.0 / 9.0,
+            "multiply": false,
             "page": page,
             "samples": [[0.2, 0.9, 0.5], [0.6, 0.9, 0.5]],
             "width": 0.004,

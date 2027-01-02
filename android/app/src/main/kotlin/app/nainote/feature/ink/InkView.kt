@@ -114,7 +114,7 @@ class InkView(
             if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_POINTER_DOWN) return false
             if (event.getToolType(changed) != MotionEvent.TOOL_TYPE_STYLUS ||
                 event.getX(changed) !in 0f..width.toFloat() || event.getY(changed) !in 0f..height.toFloat()) return false
-            val color = tools.color(inkColor)
+            val color = inkColor
             if (!tools.erasing && color ushr 24 == 0) return false
             if (!page.session.begin()) return false
             active = event.getPointerId(changed)

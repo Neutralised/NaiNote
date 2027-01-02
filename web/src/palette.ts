@@ -12,9 +12,9 @@ export type BrushPreset = {
   pressure: boolean
   multiply: boolean
   slot: number | null
-  color: number
 }
 
+export const HIGHLIGHTER_COLOR = 0x80ffeb3b
 export const BASE_BRUSH_WIDTH = 0.0045
 export const BRUSH_MIN_WIDTH = 0.25
 export const BRUSH_MAX_WIDTH = 8
@@ -33,12 +33,12 @@ export const BRUSH_PRESETS: readonly { id: BrushPresetId; label: string; default
   {
     id: 'pen',
     label: '压感笔',
-    defaults: { width: 1, pressure: true, multiply: false, slot: 1, color: 0xff3553cd },
+    defaults: { width: 1, pressure: true, multiply: false, slot: 1 },
   },
   {
     id: 'ballpoint',
     label: '圆珠笔',
-    defaults: { width: 1, pressure: false, multiply: false, slot: 0, color: 0xff242b38 },
+    defaults: { width: 1, pressure: false, multiply: false, slot: 0 },
   },
   {
     id: 'highlighter',
@@ -48,7 +48,6 @@ export const BRUSH_PRESETS: readonly { id: BrushPresetId; label: string; default
       pressure: false,
       multiply: true,
       slot: null,
-      color: 0x80ffeb3b,
     },
   },
 ] as const
@@ -70,16 +69,14 @@ const PRESETS_KEY = 'nainote:brush_presets'
 
 export function loadBrushPresets(): Record<BrushPresetId, BrushPreset> {
   const result = defaultBrushPresets()
-  try {
-    const raw = localStorage.getItem(PRESETS_KEY)
-    if (!raw) return result
-    const parsed = JSON.parse(raw) as Record<string, Partial<BrushPreset>>
-    for (const { id, defaults } of BRUSH_PRESETS) {
-      const saved = parsed[id]
+  for (const { id, defaults } of BRUSH_PRESETS) {
+    try {
+      const raw = localStorage.getItem(`${PRESETS_KEY}:${id}`)
+      if (!raw) continue
+      const saved = JSON.parse(raw) as Partial<BrushPreset>
       if (!saved || typeof saved !== 'object') continue
       const width =
         typeof saved.width === 'number' &&
-        Number.isFinite(saved.width) &&
         saved.width >= BRUSH_MIN_WIDTH &&
         saved.width <= BRUSH_MAX_WIDTH
           ? saved.width
@@ -87,28 +84,19 @@ export function loadBrushPresets(): Record<BrushPresetId, BrushPreset> {
       const pressure = typeof saved.pressure === 'boolean' ? saved.pressure : defaults.pressure
       const multiply = typeof saved.multiply === 'boolean' ? saved.multiply : defaults.multiply
       const slot =
-        saved.slot === null ||
-        (typeof saved.slot === 'number' && Number.isInteger(saved.slot) && saved.slot >= 0 && saved.slot < COLOR_SLOTS.length)
+        typeof saved.slot === 'number' && Number.isInteger(saved.slot) && saved.slot >= 0 && saved.slot < COLOR_SLOTS.length
           ? saved.slot
           : defaults.slot
-      const color =
-        typeof saved.color === 'number' && Number.isInteger(saved.color) && saved.color >= 0x01000000 && saved.color <= 0xffffffff
-          ? saved.color >>> 0
-          : defaults.color
-      result[id] = { width, pressure, multiply, slot, color }
+      result[id] = { width, pressure, multiply, slot }
+    } catch {
+      // A corrupt preset must not prevent loading the others.
     }
-  } catch {
-    // Fall back to defaults if localStorage is unavailable or corrupted.
   }
   return result
 }
 
-export function saveBrushPresets(presets: Record<BrushPresetId, BrushPreset>): void {
-  try {
-    localStorage.setItem(PRESETS_KEY, JSON.stringify(presets))
-  } catch {
-    // Ignore storage quota errors in private browsing.
-  }
+export function saveBrushPreset(id: BrushPresetId, preset: BrushPreset): void {
+  localStorage.setItem(`${PRESETS_KEY}:${id}`, JSON.stringify(preset))
 }
 
 export function loadPalette(): number[] {

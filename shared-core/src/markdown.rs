@@ -109,9 +109,7 @@ pub enum Edit {
         samples: Vec<[f32; 3]>,
         color: u32,
         width: f32,
-        #[serde(default)]
-        thinning: Option<f32>,
-        #[serde(default)]
+        thinning: f32,
         multiply: bool,
     },
     Insert {
@@ -971,11 +969,7 @@ impl NoteDoc {
                                 .map(|[u, v, pressure]| crate::InkPoint { u, v, pressure })
                                 .collect::<Vec<_>>(),
                         )?;
-                        let mut pen = crate::Pen::new(
-                            color,
-                            width,
-                            thinning.unwrap_or_else(|| crate::Pen::default().thinning()),
-                        )?;
+                        let mut pen = crate::Pen::new(color, width, thinning)?;
                         pen.multiply = multiply;
                         schema::append_stroke(doc, &schema::ink(&m)?, points, pen)?;
                         Ok(())

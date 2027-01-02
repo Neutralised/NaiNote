@@ -412,7 +412,7 @@ async fn mixed_pdf_preserves_order_links_and_static_appearances() {
                 samples: vec![[0.2, 0.1, 0.5], [0.3, 0.2, 0.8]],
                 color: 0x80335577,
                 width: 0.01,
-                thinning: None,
+                thinning: shared_core::Pen::default().thinning(),
                 multiply: false,
             },
         );

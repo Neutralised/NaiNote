@@ -50,7 +50,7 @@ export type BlockEdit =
   | { op: 'moveBlock'; before: number }
   | { op: 'removeBlock' }
   | { op: 'resize'; size: number }
-  | { op: 'draw'; samples: Point[]; width: number; color: number; thinning?: number; multiply?: boolean }
+  | { op: 'draw'; samples: Point[]; width: number; color: number; thinning: number; multiply: boolean }
   | { op: 'caption'; text: string }
   | { op: 'check'; checked: boolean }
 type SourcePoint = { block: number; offset: number }

@@ -57,7 +57,8 @@ import {
   isBrushTool,
   loadBrushPresets,
   loadPalette,
-  saveBrushPresets,
+  HIGHLIGHTER_COLOR,
+  saveBrushPreset,
   savePalette,
   type BrushPreset,
   type BrushPresetId,
@@ -104,7 +105,10 @@ const {
   },
 )
 // Showing or clearing an inline error moves the paper and cancels pointer capture.
-const alertMessage = computed<string>((shown) => (writing.value ? (shown ?? '') : error.value))
+const presetWarning = ref('')
+const alertMessage = computed<string>((shown) =>
+  writing.value ? (shown ?? '') : error.value || presetWarning.value,
+)
 const sidebar = ref(innerWidth > 850),
   pagePanel = ref(false),
   query = ref(''),
@@ -133,18 +137,27 @@ const activeBrushId = computed<BrushPresetId>(() =>
   isBrushTool(tool.value) ? tool.value : lastBrush.value,
 )
 const activeBrush = computed(() => presets.value[activeBrushId.value])
-const activeColor = computed(() => {
+const brushProps = computed(() => {
   const b = activeBrush.value
-  return b.slot !== null ? palette.value[b.slot] : b.color
+  return {
+    color: b.slot === null ? HIGHLIGHTER_COLOR : palette.value[b.slot],
+    width: b.width * BASE_BRUSH_WIDTH,
+    thinning: b.pressure ? DEFAULT_THINNING : 0,
+    multiply: b.multiply,
+  }
 })
 const activeWidth = computed({
   get: () => activeBrush.value.width,
   set: (v: number) => updatePreset(activeBrushId.value, { width: v }),
 })
 function updatePreset(id: BrushPresetId, patch: Partial<BrushPreset>) {
-  const next = { ...presets.value, [id]: { ...presets.value[id], ...patch } }
-  presets.value = next
-  saveBrushPresets(next)
+  const next = { ...presets.value[id], ...patch }
+  presets.value[id] = next
+  try {
+    saveBrushPreset(id, next)
+  } catch {
+    presetWarning.value = '无法保存笔刷设置，本次更改仅在当前窗口生效。'
+  }
 }
 function resetPreset(id: BrushPresetId) {
   const def = BRUSH_PRESETS.find((p) => p.id === id)!.defaults
@@ -780,10 +793,7 @@ watch(writable, (enabled) => {
   }
 })
 const paperProps = computed(() => ({
-  color: activeColor.value,
-  width: activeBrush.value.width * BASE_BRUSH_WIDTH,
-  thinning: activeBrush.value.pressure ? DEFAULT_THINNING : 0,
-  multiply: activeBrush.value.multiply,
+  ...brushProps.value,
   eraseFilter: eraseFilter.value,
   eraserDiameter: eraserDiameter.value,
   zoom: zoom.value,
@@ -865,10 +875,7 @@ const chapterProps = computed(() => ({
   },
   client,
   pen: isBrushTool(effectiveTool.value),
-  width: activeBrush.value.width * BASE_BRUSH_WIDTH,
-  color: activeColor.value,
-  thinning: activeBrush.value.pressure ? DEFAULT_THINNING : 0,
-  multiply: activeBrush.value.multiply,
+  ...brushProps.value,
   view: current.value!,
   save: saveChapter,
   retry: retry.value ? retryChapter : undefined,
@@ -1240,7 +1247,8 @@ onUnmounted(() => {
       <div role="alert" v-if="alertMessage">
         {{ alertMessage }}
         <button v-if="retry" :disabled="writing" @click="retryAll">重试保存</button>
-        <button v-else @click="error = ''"><X /></button>
+        <button v-else-if="error" @click="error = ''"><X /></button>
+        <button v-else aria-label="关闭笔刷提示" @click="presetWarning = ''"><X /></button>
       </div>
       <div v-if="!current" class="library">
         <section>

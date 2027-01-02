@@ -113,7 +113,7 @@ function ctx2d(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
   return canvas.getContext('2d', { willReadFrequently: true })!
 }
 
-export function tipRadius(width: number, pressure: number, thinning = DEFAULT_THINNING): number {
+export function tipRadius(width: number, pressure: number, thinning: number): number {
   const clamped = Math.min(1, Math.max(0.00001, width))
   const gain = Math.min(2, Math.max(0.08, 1 + thinning * (2 * pressure - 1)))
   return (clamped * gain) / 2
@@ -413,8 +413,8 @@ export function drawPreviewSegment(
   width: number,
   color: number,
   space: PageSpace,
-  thinning = DEFAULT_THINNING,
-  multiply = false,
+  thinning: number,
+  multiply: boolean,
   pagePxWidth = canvas.width,
   cropX = 0,
   cropY = 0,

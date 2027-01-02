@@ -568,8 +568,7 @@ fn parallel_eraser_just_outside_translated_line_does_not_cut_it() -> Result<()> 
     Ok(())
 }
 
-#[test]
-fn changing_only_embedded_ink_blend_invalidates_the_published_layout_input() -> Result<()> {
+fn embedded_ink_fixture(multiply: bool) -> Result<(NoteDoc, LoroDoc, LoroMap)> {
     use shared_core::{
         WireVersion,
         markdown::{Edit, EmbedContent},
@@ -586,11 +585,11 @@ fn changing_only_embedded_ink_blend_invalidates_the_published_layout_input() -> 
         Edit::Draw {
             id,
             block: 1,
-            samples: vec![[0.25, 0.15, 0.5]],
+            samples: vec![[0.125, 0.15, 0.5], [0.25, 0.05, 0.5], [0.4, 0.35, 0.5]],
             color: 0x80ffeb3b,
             width: 0.025,
-            thinning: None,
-            multiply: false,
+            thinning: 0.,
+            multiply,
         },
     ] {
         doc.edit_markdown(&WireVersion::from_vv(&doc.version())?, edit)?;
@@ -604,12 +603,48 @@ fn changing_only_embedded_ink_blend_invalidates_the_published_layout_input() -> 
         panic!()
     };
     let stroke = map(ink.get(0));
+    Ok((doc, raw, stroke))
+}
+
+#[test]
+fn changing_only_embedded_ink_blend_invalidates_the_published_layout_input() -> Result<()> {
+    let (mut doc, raw, stroke) = embedded_ink_fixture(false)?;
+    let original = doc.replica().markdown()?.remove(0);
     for (blend, multiply) in [("multiply", true), ("normal", false)] {
         change_field(&stroke, "brush", "blend", blend.into())?;
         doc.merge(&raw.export(ExportMode::Snapshot)?)?;
         let current = doc.replica().markdown()?.remove(0);
         assert_eq!(current.blocks[1].ink[0].multiply, multiply);
         assert_eq!(current.source_hash != original.source_hash, multiply);
+    }
+    Ok(())
+}
+
+#[test]
+fn rotated_ink_block_matches_wasm_layout_hash() -> Result<()> {
+    let (mut doc, raw, stroke) = embedded_ink_fixture(true)?;
+    // WebAssembly sourceHash for the same snapshots. Native sin_cos rounded
+    // differently on Windows (45 degrees) and Linux (46 degrees).
+    for (degrees, expected) in [
+        (
+            45_f64,
+            "e98e7c3821d283082bff7ae2d1cbb296423dedcec6681c29a3ccbda696ee0d03",
+        ),
+        (
+            46_f64,
+            "d8de1ac953f5c125d0269ba5e437865657dcf3eb9a122ced863d3aea094c80e4",
+        ),
+    ] {
+        let angle = degrees.to_radians();
+        stroke.insert(
+            "transform",
+            loro_value!({"scale":1.0,"angle":angle,"tx":0.25,"ty":0.1}),
+        )?;
+        doc.merge(&raw.export(ExportMode::Snapshot)?)?;
+        assert_eq!(
+            doc.replica().markdown()?[0].source_hash.to_string(),
+            expected
+        );
     }
     Ok(())
 }

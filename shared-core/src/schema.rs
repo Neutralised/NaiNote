@@ -1124,7 +1124,8 @@ impl Reader {
         let projection = if (scale, angle, tx, ty) == (1., 0., 0., 0.) {
             None
         } else {
-            let (sin, cos) = angle.sin_cos();
+            // Projected f64 coordinates enter the chapter hash on both native and WASM.
+            let (sin, cos) = libm::sincos(angle);
             let projection = crate::model::Projection {
                 cos: scale * cos,
                 sin: scale * sin,

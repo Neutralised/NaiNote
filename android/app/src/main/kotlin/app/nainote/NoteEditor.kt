@@ -37,22 +37,13 @@ import java.io.File
 
 @Composable
 internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
-                        tools: InkTools, select: (InkTools) -> Unit, status: String,
+                        selection: InkTools, select: (InkTools) -> Unit, status: String,
                         pdfRevision: Int = 0, onPdfFailure: ((String) -> Unit)? = null,
                         owner: Chapters? = null, report: (String) -> Unit) {
     val session = reader.ink
     val palette = rememberInkPalette()
     val presetStore = rememberInkPresets()
-    LaunchedEffect(presetStore) {
-        val loaded = presetStore.load()
-        if (loaded != tools.presets) select(tools.copy(presets = loaded))
-    }
-    val selectAndPersist: (InkTools) -> Unit = { next ->
-        for ((id, brush) in next.presets) {
-            if (brush != tools.presets[id]) presetStore.save(id, brush)
-        }
-        select(next)
-    }
+    val tools = selection.copy(presets = presetStore.presets)
     val activeColor = tools.brush.color(palette)
     val currentDoc = reader.document
     val listState = rememberLazyListState()
@@ -116,13 +107,14 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
 
     InkToolbar(
         tools = tools,
+        updatePreset = presetStore::update,
         palette = palette,
         session = session,
         onHistory = { id, action ->
             val index = currentDoc?.let { chapters.display(it, true).filterIsInstance<WritingPage>() }?.indexOfFirst { it.unitId == id } ?: -1
             report(if (index >= 0) "第 ${index + 1} 页 · $action" else action)
         },
-        select = selectAndPersist,
+        select = select,
         pageBusy = reader.pageBusy || drafting || chapters.switching,
         pagesOpen = showPages,
         onAddPage = if (currentDoc != null) choosePage else null,

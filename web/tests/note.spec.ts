@@ -400,21 +400,23 @@ test('broken PDF link preserves the backdrop for highlighter on append and redra
   await expect.poll(pixel).toEqual([53, 83, 205, 255])
 })
 
+// Sample the composited screen, including all CSS layers, before and after saving.
+async function screenPixels(page: Page, x: number, y: number) {
+  const png = await page.screenshot({ clip: { x: x - 50, y, width: 101, height: 1 } })
+  return page.evaluate(async (bytes) => {
+    const image = await createImageBitmap(new Blob([new Uint8Array(bytes)]))
+    const ctx = new OffscreenCanvas(101, 1).getContext('2d')!
+    ctx.drawImage(image, 0, 0)
+    return [0, 100].flatMap((i) => Array.from(ctx.getImageData(i, 0, 1, 1).data.slice(0, 3)))
+  }, [...png])
+}
+
 test('highlighter multiplies the actual PDF once per stroke through preview, queue and reload', async ({ page }) => {
   await openColorPdf(page)
   await page.getByTitle('荧光笔', { exact: true }).click()
   const box = (await page.getByLabel('手写画布').boundingBox())!
   const x = Math.round(box.x + box.width / 2), y = Math.round(box.y + box.width / 4)
-  // Sample the composited screen, including all CSS layers, before and after saving.
-  const pixels = async () => {
-    const png = await page.screenshot({ clip: { x: x - 50, y, width: 101, height: 1 } })
-    return page.evaluate(async (bytes) => {
-      const image = await createImageBitmap(new Blob([new Uint8Array(bytes)]))
-      const ctx = new OffscreenCanvas(101, 1).getContext('2d')!
-      ctx.drawImage(image, 0, 0)
-      return [0, 100].flatMap((i) => Array.from(ctx.getImageData(i, 0, 1, 1).data.slice(0, 3)))
-    }, [...png])
-  }
+  const pixels = () => screenPixels(page, x, y)
   async function check(green: number, blue: number) {
     const expected = [0, 0, 0, 64, green, blue]
     await expect.poll(async () => Math.max(...(await pixels()).map((v, i) => Math.abs(v - expected[i])))).toBeLessThanOrEqual(2)
@@ -579,6 +581,41 @@ for (const mode of ['整笔擦除', '局部擦除']) {
   })
 }
 
+test('a stale tab changing one preset preserves another tab’s saved width', async ({ page, context }) => {
+  await blank(page)
+  const other = await context.newPage()
+  await blank(other, '几何')
+  await page.getByTitle('圆珠笔', { exact: true }).click()
+  await page.getByLabel('笔刷粗细').fill('4')
+  await page.close()
+  await other.getByTitle('荧光笔', { exact: true }).click()
+  await other.getByLabel('笔刷粗细').fill('6')
+  await other.reload()
+  await other.locator('nav .entry').first().click()
+  for (const [name, width] of [['圆珠笔', '4'], ['荧光笔', '6']]) {
+    await other.getByTitle(name, { exact: true }).click()
+    await expect(other.getByLabel('笔刷粗细')).toHaveValue(width)
+  }
+})
+
+test('a full preference store warns without disabling the active brush', async ({ page }) => {
+  await blank(page)
+  await page.evaluate(() => {
+    const write = Storage.prototype.setItem
+    Storage.prototype.setItem = function (key, value) {
+      if (key.startsWith('nainote:')) throw new DOMException('full', 'QuotaExceededError')
+      write.call(this, key, value)
+    }
+  })
+  await page.getByLabel('笔刷粗细').fill('4')
+  await expect(page.getByRole('alert')).toContainText('无法保存笔刷设置')
+  await expect(page.getByLabel('笔刷粗细')).toHaveValue('4')
+  await stroke(page)
+  await expect.poll(() => alpha(page)).toBe(255)
+  await page.getByLabel('关闭笔刷提示').click()
+  await expect(page.getByRole('alert')).toBeHidden()
+})
+
 test('brush presets support independent settings, reset, color slots, and normal-only erasing', async ({ page }) => {
   await blank(page)
   // Draw a normal stroke with ballpoint (uniform width, black by default).
@@ -593,6 +630,7 @@ test('brush presets support independent settings, reset, color slots, and normal
   await page.getByTitle('荧光笔', { exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '笔刷设置' })
   await expect(dialog).toBeVisible()
+  await expect(dialog).toHaveCSS('background-color', 'rgb(255, 255, 255)')
   await dialog.getByLabel('启用压感').check()
   await expect(dialog.getByLabel('启用压感')).toBeChecked()
   await dialog.getByRole('button', { name: '恢复默认' }).click()
@@ -970,28 +1008,49 @@ test('embedded code, equation, local image and ink survive reopening', async ({p
 })
 
 test('embedded ink block uses active highlighter preset and survives reload', async ({ page }) => {
- await blank(page)
- await page.getByText('＋ 页后批注').click()
- const details = page.locator('.chapters details')
- await page.getByLabel('即时编辑正文').focus()
- await details.getByRole('button', { name: '插入', exact: true }).click()
- await details.getByRole('button', { name: '手写块', exact: true }).click()
- await page.getByTitle('荧光笔', { exact: true }).click()
- const block = page.getByLabel('批注手写块')
- await block.scrollIntoViewIfNeeded()
- await block.click()
- await expect(page.getByText('已保存到本机')).toBeVisible()
- const hasHighlighterInk = () =>
-  block.evaluate((el: HTMLCanvasElement) => {
-   const d = el.getContext('2d')!.getImageData(0, 0, el.width, el.height).data
-   for (let i = 0; i < d.length; i += 4) if (d[i + 3] > 0 && d[i] > 200 && d[i + 1] > 180 && d[i + 2] < 120) return true
-   return false
-  })
- await expect.poll(hasHighlighterInk).toBeTruthy()
- await page.reload()
- await page.locator('button.recent').first().click()
- await page.getByText('编辑 Markdown', { exact: true }).click()
- await expect.poll(hasHighlighterInk).toBeTruthy()
+  await blank(page)
+  await page.getByText('＋ 页后批注').click()
+  const details = page.locator('.chapters details')
+  await page.getByLabel('即时编辑正文').focus()
+  await details.getByRole('button', { name: '插入', exact: true }).click()
+  await details.getByRole('button', { name: '手写块', exact: true }).click()
+  await page.getByTitle('圆珠笔', { exact: true }).click()
+  await page.getByLabel('笔刷粗细').fill('6')
+  const block = page.getByLabel('批注手写块')
+  const center = async () => {
+    await block.scrollIntoViewIfNeeded()
+    const box = (await block.boundingBox())!
+    return { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) }
+  }
+  const check = async () => {
+    const { x, y } = await center()
+    // Multiply dark ink and white paper by the same translucent yellow, once each.
+    const expected = [36, 41, 34, 255, 245, 157]
+    await expect.poll(async () => Math.max(...(await screenPixels(page, x, y)).map((v, i) => Math.abs(v - expected[i])))).toBeLessThanOrEqual(2)
+  }
+  const base = await center()
+  await page.mouse.click(base.x - 50, base.y)
+  await expect(page.getByText('已保存到本机')).toBeVisible()
+  await page.getByTitle('荧光笔', { exact: true }).click()
+  const { x, y } = await center()
+  await page.mouse.move(x - 70, y)
+  await page.mouse.down()
+  await page.mouse.move(x + 70, y)
+  await block.dispatchEvent('pointercancel', { pointerId: 1, pointerType: 'mouse' })
+  await page.mouse.up()
+  await expect.poll(() => screenPixels(page, x, y)).toEqual([36, 43, 56, 255, 255, 255])
+  await page.mouse.move(x - 70, y)
+  await page.mouse.down()
+  await page.mouse.move(x + 70, y, { steps: 5 })
+  await page.mouse.move(x - 70, y, { steps: 5 })
+  await check()
+  await page.mouse.up()
+  await expect(page.getByText('已保存到本机')).toBeVisible()
+  await check()
+  await page.reload()
+  await page.locator('button.recent').first().click()
+  await page.getByText('编辑 Markdown', { exact: true }).click()
+  await check()
 })
 
 test('offline chapter reflows in place and retains ink through reload and undo', async ({

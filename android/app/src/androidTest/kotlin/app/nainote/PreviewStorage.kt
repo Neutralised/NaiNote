@@ -11,6 +11,7 @@ import org.junit.rules.ExternalResource
 /** Keep Activity recreations in one test on the same database, away from user notes. */
 class PreviewStorage : ExternalResource() {
     private val previous = PreviewInk.databaseName
+    private val previousPrefix = PreviewInk.preferencePrefix
     val name = "test-${System.nanoTime()}.db"
     val context = InstrumentationRegistry.getInstrumentation().targetContext
 
@@ -20,12 +21,14 @@ class PreviewStorage : ExternalResource() {
 
     override fun before() {
         PreviewInk.databaseName = name
-        context.getSharedPreferences("ink_presets", android.content.Context.MODE_PRIVATE).edit().clear().commit()
+        PreviewInk.preferencePrefix = name
     }
 
     override fun after() {
         PreviewInk.databaseName = previous
-        context.getSharedPreferences("ink_presets", android.content.Context.MODE_PRIVATE).edit().clear().commit()
+        PreviewInk.preferencePrefix = previousPrefix
+        context.deleteSharedPreferences("${name}ink_presets")
+        context.deleteSharedPreferences("${name}ink_palette")
         runBlocking {
             withTimeout(10000) {
                 for (lock in PreviewInk.locks.values) lock.withLock { /* wait for the last commit */ }

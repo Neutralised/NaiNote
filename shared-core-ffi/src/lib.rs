@@ -165,7 +165,6 @@ pub struct InkPen {
     pub color: u32,
     pub width: f32,
     pub thinning: f32,
-    #[uniffi(default = false)]
     pub multiply: bool,
 }
 #[derive(uniffi::Record)]

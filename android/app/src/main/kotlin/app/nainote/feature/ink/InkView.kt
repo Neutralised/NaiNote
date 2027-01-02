@@ -14,6 +14,7 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import app.nainote.core.InkWindow
+import app.nainote.core.SelectedStroke
 import app.nainote.feature.reader.PdfWindow
 import app.nainote.feature.reader.PageSpace
 import androidx.lifecycle.findViewTreeLifecycleOwner
@@ -34,10 +35,10 @@ class InkView(
     var page: InkPage = page
         private set
     private val strokes get() = page.objects
-    private val refresh: (RectF) -> Unit = { dirty ->
-        history?.markDirty(dirty)
-        detail?.markDirty(dirty)
-        refreshSelectionBounds()
+    private val refresh: (RectF, List<Int>) -> Unit = { dirty, insertedAt ->
+        history?.markDirty(dirty, insertedAt)
+        detail?.markDirty(dirty, insertedAt)
+        if (!pendingTranslate) refreshSelectionBounds()
         requestDetail()
         invalidate()
     }
@@ -89,7 +90,7 @@ class InkView(
     var tools = InkTools()
         set(value) {
             field = value
-            if (!value.lasso && (selectedIds.isNotEmpty() || selectionBounds != null)) {
+            if (!value.lasso && (selectedItems.isNotEmpty() || selectionBounds != null)) {
                 clearSelection()
                 invalidate()
             }
@@ -108,7 +109,7 @@ class InkView(
         color = 0x1400685C
     }
     private val lassoPath = Path()
-    private var selectedIds: Set<String> = emptySet()
+    private var selectedItems: List<SelectedStroke> = emptyList()
     private var selectionBounds: RectF? = null
     private var lassoPoints = mutableListOf<InkPoint>()
     private var draggingLasso = false
@@ -119,13 +120,18 @@ class InkView(
     private var dragDy = 0f
     private var lassoTicket = 0
 
+    private fun hiddenMap(items: List<SelectedStroke>): Map<String, Set<Int>?> =
+        items.associate { item ->
+            item.objectId to if (item.whole) null else item.indices.map { it.toInt() }.toSet()
+        }
+
     private fun clearSelection() {
         lassoTicket++
         selectionBounds?.let { b ->
-            history?.setHidden(emptySet(), b)
-            detail?.setHidden(emptySet(), b)
+            history?.setHidden(emptyMap(), b)
+            detail?.setHidden(emptyMap(), b)
         }
-        selectedIds = emptySet()
+        selectedItems = emptyList()
         selectionBounds = null
         draggingLasso = false
         pendingTranslate = false
@@ -134,20 +140,22 @@ class InkView(
     }
 
     private fun refreshSelectionBounds() {
-        if (selectedIds.isEmpty()) return
-        val kept = linkedSetOf<String>()
+        if (selectedItems.isEmpty()) return
+        val byId = strokes.mapNotNull { s -> s.objectId?.let { it to s } }.toMap()
+        val kept = mutableListOf<SelectedStroke>()
         val bounds = RectF()
-        for (stroke in strokes) {
-            val id = stroke.objectId ?: continue
-            if (id in selectedIds && stroke.visible.isNotEmpty()) {
-                kept.add(id)
-                stroke.bounds(bounds)
-            }
+        for (item in selectedItems) {
+            // Drop partial-component selections on external/history ink mutations so stale spans never desync.
+            if (!item.whole) continue
+            val stroke = byId[item.objectId] ?: continue
+            if (stroke.visible.isEmpty()) continue
+            kept.add(item)
+            stroke.bounds(bounds)
         }
         if (kept.isEmpty() || bounds.isEmpty) {
             clearSelection()
         } else {
-            selectedIds = kept
+            selectedItems = kept
             selectionBounds = bounds
         }
     }
@@ -197,15 +205,16 @@ class InkView(
                 val (x, y) = intrinsic(event.getX(changed) / width, event.getY(changed) / height)
                 val b = selectionBounds
                 val pad = 0.015f
-                if (b != null && selectedIds.isNotEmpty() &&
+                if (b != null && selectedItems.isNotEmpty() &&
                     x in (b.left - pad)..(b.right + pad) && y in (b.top - pad)..(b.bottom + pad)) {
                     draggingLasso = true
                     dragStartX = x
                     dragStartY = y
                     dragDx = 0f
                     dragDy = 0f
-                    history?.setHidden(selectedIds, b)
-                    detail?.setHidden(selectedIds, b)
+                    val maskMap = hiddenMap(selectedItems)
+                    history?.setHidden(maskMap, b)
+                    detail?.setHidden(maskMap, b)
                 } else {
                     clearSelection()
                     lassoPoints = mutableListOf()
@@ -242,30 +251,41 @@ class InkView(
             if (draggingLasso) {
                 val b = selectionBounds
                 if (up) {
-                    val ids = selectedIds
+                    val items = selectedItems
                     val dx = dragDx
                     val dy = dragDy
                     draggingLasso = false
                     if (b != null && (dx != 0f || dy != 0f)) {
                         pendingTranslate = true
                         val ticket = lassoTicket
-                        page.session.send(InkChange.Translate(page.unitId, ids.toList(), dx.toDouble(), dy.toDouble())) {
+                        page.session.send(InkChange.Translate(page.unitId, items, dx.toDouble(), dy.toDouble())) { delta ->
                             if (ticket != lassoTicket) return@send
                             pendingTranslate = false
                             dragDx = 0f
                             dragDy = 0f
-                            history?.setHidden(emptySet(), b)
-                            detail?.setHidden(emptySet(), b)
-                            refreshSelectionBounds()
+                            history?.setHidden(emptyMap(), b)
+                            detail?.setHidden(emptyMap(), b)
+                            val rebound = delta.selection
+                            if (rebound != null) {
+                                val rb = rebound.bounds
+                                if (rebound.items.isNotEmpty() && rb != null) {
+                                    selectedItems = rebound.items
+                                    selectionBounds = RectF(rb.left, rb.top, rb.right, rb.bottom)
+                                } else {
+                                    clearSelection()
+                                }
+                            } else {
+                                refreshSelectionBounds()
+                            }
                             invalidate()
                         }
-                        return finish("已移动 ${ids.size} 笔")
+                        return finish("已移动 ${items.size} 笔")
                     }
                     dragDx = 0f
                     dragDy = 0f
                     if (b != null) {
-                        history?.setHidden(emptySet(), b)
-                        detail?.setHidden(emptySet(), b)
+                        history?.setHidden(emptyMap(), b)
+                        detail?.setHidden(emptyMap(), b)
                     }
                     return finish(null)
                 }
@@ -281,10 +301,10 @@ class InkView(
                     page.session.lassoSelect(targetPage, flat) { hit ->
                         if (ticket != lassoTicket || !tools.lasso || page.unitId != targetPage) return@lassoSelect
                         val b = hit.bounds
-                        if (hit.objectIds.isNotEmpty() && b != null) {
-                            selectedIds = hit.objectIds.toSet()
+                        if (hit.items.isNotEmpty() && b != null) {
+                            selectedItems = hit.items
                             selectionBounds = RectF(b.left, b.top, b.right, b.bottom)
-                            report("已选中 ${hit.objectIds.size} 笔")
+                            report("已选中 ${hit.items.size} 笔")
                         } else {
                             clearSelection()
                         }
@@ -338,8 +358,8 @@ class InkView(
         eraser?.cancel()
         if (draggingLasso) {
             selectionBounds?.let { b ->
-                history?.setHidden(emptySet(), b)
-                detail?.setHidden(emptySet(), b)
+                history?.setHidden(emptyMap(), b)
+                detail?.setHidden(emptyMap(), b)
             }
             draggingLasso = false
             dragDx = 0f
@@ -398,7 +418,7 @@ class InkView(
                 layer
             }
             if (draggingLasso || pendingTranslate) {
-                selectionBounds?.let { built.setHidden(selectedIds, it) }
+                selectionBounds?.let { built.setHidden(hiddenMap(selectedItems), it) }
             }
             detail = built
             invalidate()
@@ -495,10 +515,15 @@ class InkView(
             if (draggingLasso || pendingTranslate) {
                 val b = selectionBounds
                 if (b != null) {
+                    val selMap = hiddenMap(selectedItems)
                     canvas.save()
                     canvas.translate(dragDx, dragDy)
                     for (stroke in strokes) {
-                        if (stroke.objectId in selectedIds) pen.draw(canvas, stroke)
+                        val id = stroke.objectId ?: continue
+                        if (id !in selMap) continue
+                        val only = selMap[id]
+                        if (only == null) pen.draw(canvas, stroke)
+                        else pen.draw(canvas, stroke) { idx -> idx in only }
                     }
                     canvas.drawRect(b, lassoFill)
                     canvas.drawRect(b, cursor)

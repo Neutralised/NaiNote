@@ -741,12 +741,31 @@ async function applyEdit(result: EditResult) {
       pages[i] = { ...pages[i], ink: [...pages[i].ink, result.appended] }
     } else if ('changed' in result && result.changed.length) {
       const i = pages.findIndex((p) => p.id === result.changed[0].page)
-      const hits = new Map(result.changed.map((d) => [d.id, d.paths]))
       // Hidden strokes keep their place so undo restores the original stacking order.
-      const ink = pages[i].ink.map((stroke) => {
-        const paths = hits.get(stroke.id)
-        return paths ? { ...stroke, paths } : stroke
-      })
+      // Newly split strokes are inserted right after their source/predecessor stroke.
+      const ink = pages[i].ink.slice()
+      const indexById = new Map(ink.map((stroke, idx) => [stroke.id, idx]))
+      for (const d of result.changed) {
+        const existingIdx = indexById.get(d.id)
+        if (existingIdx !== undefined) {
+          ink[existingIdx] = { ...ink[existingIdx], paths: d.paths }
+        } else if (d.color !== undefined) {
+          const created: Ink = {
+            id: d.id,
+            color: d.color,
+            multiply: d.multiply ?? false,
+            paths: d.paths,
+          }
+          const anchor = d.after !== undefined ? indexById.get(d.after) : undefined
+          if (anchor !== undefined) {
+            ink.splice(anchor + 1, 0, created)
+            for (let k = anchor + 1; k < ink.length; k++) indexById.set(ink[k].id, k)
+          } else {
+            indexById.set(d.id, ink.length)
+            ink.push(created)
+          }
+        }
+      }
       pages[i] = { ...pages[i], ink }
     }
     const selectedId = reading.value[page.value]?.id

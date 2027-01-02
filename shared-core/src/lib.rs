@@ -34,7 +34,10 @@ pub mod workspace;
 mod workspace_doc;
 
 pub use document::{NoteDoc, WriterState};
-pub use ink::{EraseFilter, Eraser, InkUpdate, LassoSelection};
+pub use ink::{
+    EraseFilter, Eraser, InkUpdate, LassoSelection, SelectedStroke, TranslateResult,
+    TranslatedStroke,
+};
 pub use loro::VersionVector;
 pub use media::{
     VerifiedAssetMeta, inspect_asset, inspect_asset_shared, inspect_image, inspect_pdf,

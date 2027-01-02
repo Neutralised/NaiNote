@@ -3,10 +3,38 @@
 use crate::{Error, InkPoint, InkRange, Page, PageKind, Points, Result, Stroke, Uuid};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectedStroke {
+    pub object_id: Uuid,
+    pub spans: Vec<InkRange>,
+    /// 0-based indices of `spans` within the stroke's current `visible_ranges()`.
+    pub indices: Vec<usize>,
+    pub whole: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LassoSelection {
-    pub object_ids: Vec<Uuid>,
+    pub items: Vec<SelectedStroke>,
     pub bounds: Option<[f64; 4]>,
+}
+
+impl LassoSelection {
+    pub fn object_ids(&self) -> Vec<Uuid> {
+        self.items.iter().map(|item| item.object_id).collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranslatedStroke {
+    pub stroke: Stroke,
+    /// When newly created by splitting a stroke, the immediately preceding object ID in the layer.
+    pub after_id: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TranslateResult {
+    pub strokes: Vec<TranslatedStroke>,
+    pub selection: LassoSelection,
 }
 
 /// Clamp a page-space translation so the selection stays within `[0, 1] x [0, page_height]`.
@@ -83,23 +111,21 @@ fn segment_inside_length(a: [f64; 2], b: [f64; 2], poly: &[[f64; 2]]) -> f64 {
     inside
 }
 
-pub(crate) fn visible_bounds(strokes: &[&Stroke]) -> Option<[f64; 4]> {
-    let mut bounds: Option<[f64; 4]> = None;
-    for stroke in strokes {
-        for span in stroke.visible_ranges() {
-            for v in stroke.path(span) {
-                let b = [v.x - v.r, v.y - v.r, v.x + v.r, v.y + v.r];
-                bounds = Some(match bounds {
-                    None => b,
-                    Some([l, t, r, bot]) => [l.min(b[0]), t.min(b[1]), r.max(b[2]), bot.max(b[3])],
-                });
-            }
-        }
+pub(crate) fn accumulate_span_bounds(
+    bounds: &mut Option<[f64; 4]>,
+    stroke: &Stroke,
+    span: InkRange,
+) {
+    for v in stroke.path(span) {
+        let b = [v.x - v.r, v.y - v.r, v.x + v.r, v.y + v.r];
+        *bounds = Some(match *bounds {
+            None => b,
+            Some([l, t, r, bot]) => [l.min(b[0]), t.min(b[1]), r.max(b[2]), bot.max(b[3])],
+        });
     }
-    bounds
 }
 
-/// Select visible strokes whose visible centreline lies at least 50% inside the
+/// Select visible stroke components whose centreline lies at least 50% inside the
 /// closed lasso polygon (single points test their centre).
 pub fn lasso_select(page: &Page, polygon: &[[f64; 2]]) -> Result<LassoSelection> {
     if polygon
@@ -111,20 +137,20 @@ pub fn lasso_select(page: &Page, polygon: &[[f64; 2]]) -> Result<LassoSelection>
     if polygon.len() < 3 {
         return Ok(LassoSelection::default());
     }
-    let mut selected = Vec::new();
+    let mut items = Vec::new();
+    let mut bounds = None;
     for stroke in &page.strokes {
-        let spans = stroke.visible_ranges();
-        if spans.is_empty() {
+        let visible = stroke.visible_ranges();
+        if visible.is_empty() {
             continue;
         }
-        let mut total_len = 0.0;
-        let mut inside_len = 0.0;
-        let mut first_pt: Option<[f64; 2]> = None;
-        for span in spans {
+        let mut hit_spans = Vec::new();
+        let mut hit_indices = Vec::new();
+        for (idx, &span) in visible.iter().enumerate() {
             let path = stroke.path(span);
-            if let Some(first) = path.first() {
-                first_pt.get_or_insert([first.x, first.y]);
-            }
+            let mut total_len = 0.0;
+            let mut inside_len = 0.0;
+            let first_pt = path.first().map(|first| [first.x, first.y]);
             for seg in path.windows(2) {
                 let a = [seg[0].x, seg[0].y];
                 let b = [seg[1].x, seg[1].y];
@@ -134,19 +160,30 @@ pub fn lasso_select(page: &Page, polygon: &[[f64; 2]]) -> Result<LassoSelection>
                     inside_len += segment_inside_length(a, b, polygon);
                 }
             }
+            let hit = if total_len == 0.0 {
+                first_pt.is_some_and(|pt| point_in_polygon(pt, polygon))
+            } else {
+                inside_len * 2.0 >= total_len - 1e-12
+            };
+            if hit {
+                hit_spans.push(span);
+                hit_indices.push(idx);
+            }
         }
-        let hit = if total_len == 0.0 {
-            first_pt.is_some_and(|pt| point_in_polygon(pt, polygon))
-        } else {
-            inside_len * 2.0 >= total_len - 1e-12
-        };
-        if hit {
-            selected.push(stroke);
+        if !hit_spans.is_empty() {
+            let whole = hit_spans.len() == visible.len();
+            for &span in &hit_spans {
+                accumulate_span_bounds(&mut bounds, stroke, span);
+            }
+            items.push(SelectedStroke {
+                object_id: stroke.object_id,
+                spans: hit_spans,
+                indices: hit_indices,
+                whole,
+            });
         }
     }
-    let bounds = visible_bounds(&selected);
-    let object_ids = selected.into_iter().map(|s| s.object_id).collect();
-    Ok(LassoSelection { object_ids, bounds })
+    Ok(LassoSelection { items, bounds })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

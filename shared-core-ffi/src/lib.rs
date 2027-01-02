@@ -191,9 +191,40 @@ pub struct InkWindow {
 }
 
 #[derive(uniffi::Record)]
+pub struct SelectedStroke {
+    pub object_id: String,
+    pub spans: Vec<InkRange>,
+    pub indices: Vec<u32>,
+    pub whole: bool,
+}
+
+#[derive(uniffi::Record)]
 pub struct LassoResult {
-    pub object_ids: Vec<String>,
+    pub items: Vec<SelectedStroke>,
     pub bounds: Option<InkWindow>,
+}
+
+impl From<shared_core::LassoSelection> for LassoResult {
+    fn from(hit: shared_core::LassoSelection) -> Self {
+        Self {
+            items: hit
+                .items
+                .into_iter()
+                .map(|item| SelectedStroke {
+                    object_id: item.object_id.to_string(),
+                    spans: ranges(item.spans),
+                    indices: item.indices.into_iter().map(|i| i as u32).collect(),
+                    whole: item.whole,
+                })
+                .collect(),
+            bounds: hit.bounds.map(|[l, t, r, b]| InkWindow {
+                left: l as f32,
+                top: t as f32,
+                right: r as f32,
+                bottom: b as f32,
+            }),
+        }
+    }
 }
 
 #[derive(uniffi::Record)]
@@ -203,6 +234,28 @@ pub struct InkUpdate {
     pub visible: Vec<InkRange>,
     #[uniffi(default = None)]
     pub points_bin: Option<Vec<u8>>,
+    #[uniffi(default = None)]
+    pub pen: Option<InkPen>,
+    #[uniffi(default = None)]
+    pub after_id: Option<String>,
+}
+
+impl InkUpdate {
+    fn from_stroke(unit_id: Uuid, s: shared_core::Stroke, after_id: Option<Uuid>) -> Self {
+        Self {
+            unit_id: unit_id.to_string(),
+            object_id: s.object_id.to_string(),
+            visible: ranges(s.visible_ranges()),
+            points_bin: Some(s.page_points_bin()),
+            pen: Some(InkPen {
+                color: s.pen.color,
+                width: s.pen.width(),
+                thinning: s.pen.thinning(),
+                multiply: s.pen.multiply,
+            }),
+            after_id: after_id.map(|u| u.to_string()),
+        }
+    }
 }
 
 #[derive(uniffi::Record)]
@@ -212,6 +265,8 @@ pub struct InkDelta {
     pub touched: u32,
     pub can_undo: bool,
     pub can_redo: bool,
+    #[uniffi(default = None)]
+    pub selection: Option<LassoResult>,
 }
 
 impl InkDelta {
@@ -225,11 +280,14 @@ impl InkDelta {
                     object_id: c.object_id.to_string(),
                     visible: ranges(c.visible),
                     points_bin: None,
+                    pen: None,
+                    after_id: None,
                 })
                 .collect(),
             touched: touched as u32,
             can_undo: doc.can_undo(),
             can_redo: doc.can_redo(),
+            selection: None,
         }
     }
 
@@ -239,16 +297,12 @@ impl InkDelta {
             appended_id: None,
             updates: strokes
                 .into_iter()
-                .map(|(unit_id, s)| InkUpdate {
-                    unit_id: unit_id.to_string(),
-                    object_id: s.object_id.to_string(),
-                    visible: ranges(s.visible_ranges()),
-                    points_bin: Some(s.page_points_bin()),
-                })
+                .map(|(unit_id, s)| InkUpdate::from_stroke(unit_id, s, None))
                 .collect(),
             touched: count as u32,
             can_undo: doc.can_undo(),
             can_redo: doc.can_redo(),
+            selection: None,
         }
     }
 }
@@ -621,30 +675,50 @@ impl NoteSession {
         }
         let pts: Vec<[f64; 2]> = polygon.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
         let hit = self.doc()?.lasso_select(id(&page)?, &pts)?;
-        Ok(LassoResult {
-            object_ids: hit.object_ids.into_iter().map(|u| u.to_string()).collect(),
-            bounds: hit.bounds.map(|[l, t, r, b]| InkWindow {
-                left: l as f32,
-                top: t as f32,
-                right: r as f32,
-                bottom: b as f32,
-            }),
-        })
+        Ok(hit.into())
     }
 
     pub fn translate_strokes(
         &self,
         page: String,
-        objects: Vec<String>,
+        items: Vec<SelectedStroke>,
         dx: f64,
         dy: f64,
     ) -> Result<InkDelta> {
         let page_id = id(&page)?;
-        let ids = objects.iter().map(|s| id(s)).collect::<Result<Vec<_>>>()?;
+        let selected: Vec<shared_core::SelectedStroke> = items
+            .into_iter()
+            .map(|item| {
+                Ok(shared_core::SelectedStroke {
+                    object_id: id(&item.object_id)?,
+                    spans: item
+                        .spans
+                        .into_iter()
+                        .map(|r| shared_core::InkRange {
+                            start: r.start,
+                            end: r.end,
+                        })
+                        .collect(),
+                    indices: item.indices.into_iter().map(|i| i as usize).collect(),
+                    whole: item.whole,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut doc = self.doc()?;
-        let moved = doc.translate_strokes(page_id, &ids, dx, dy)?;
-        let pairs = moved.into_iter().map(|s| (page_id, s)).collect();
-        Ok(InkDelta::from_strokes(&doc, pairs))
+        let res = doc.translate_strokes(page_id, &selected, dx, dy)?;
+        let count = res.strokes.len() as u32;
+        Ok(InkDelta {
+            appended_id: None,
+            updates: res
+                .strokes
+                .into_iter()
+                .map(|entry| InkUpdate::from_stroke(page_id, entry.stroke, entry.after_id))
+                .collect(),
+            touched: count,
+            can_undo: doc.can_undo(),
+            can_redo: doc.can_redo(),
+            selection: Some(res.selection.into()),
+        })
     }
 
     pub fn erase_strokes(&self, page: String, objects: Vec<String>) -> Result<String> {

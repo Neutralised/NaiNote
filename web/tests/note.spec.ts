@@ -733,6 +733,95 @@ test('lasso selects mixed normal and highlighter strokes, translates, erases at 
   await expect.poll(() => alphaAt(0.35, 0.25)).toBe(0)
 })
 
+test('lasso splits a partially erased stroke by component, rebinds selection, and undoes atomically', async ({ page }) => {
+  await blank(page)
+  const canvas = page.getByLabel('手写画布')
+  const box = (await canvas.boundingBox())!
+  const y = box.y + box.width * 0.25
+  // Draw one long horizontal stroke from u=0.15 to u=0.85 at v=0.25.
+  await page.mouse.move(box.x + box.width * 0.15, y)
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width * 0.85, y, { steps: 14 })
+  await page.mouse.up()
+  await expect(page.getByText('已保存到本机')).toBeVisible()
+
+  const alphaAt = (fx: number, fy: number) =>
+    page.getByLabel('已保存笔迹').evaluate(
+      (c: HTMLCanvasElement, [u, v]) =>
+        c.getContext('2d')!.getImageData(Math.round(c.width * u), Math.round(c.width * v), 1, 1).data[3],
+      [fx, fy] as const,
+    )
+  await expect.poll(() => alphaAt(0.25, 0.25)).toBe(255)
+  await expect.poll(() => alphaAt(0.50, 0.25)).toBe(255)
+  await expect.poll(() => alphaAt(0.75, 0.25)).toBe(255)
+
+  // Partially erase the middle (u=0.50), splitting the stroke into two surviving components.
+  await page.getByTitle('局部擦除', { exact: true }).click()
+  await page.mouse.move(box.x + box.width * 0.50, y - 20)
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width * 0.50, y + 20, { steps: 6 })
+  await page.mouse.up()
+  await expect(page.getByText('已保存到本机')).toBeVisible()
+  await expect.poll(() => alphaAt(0.50, 0.25)).toBe(0)
+  await expect.poll(() => alphaAt(0.25, 0.25)).toBe(255)
+  await expect.poll(() => alphaAt(0.75, 0.25)).toBe(255)
+
+  // Lasso ONLY the left component (u=0.10..0.42).
+  await page.getByTitle('套索', { exact: true }).click()
+  await page.mouse.move(box.x + box.width * 0.10, y - 30)
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width * 0.42, y - 30, { steps: 4 })
+  await page.mouse.move(box.x + box.width * 0.42, y + 30, { steps: 4 })
+  await page.mouse.move(box.x + box.width * 0.10, y + 30, { steps: 4 })
+  await page.mouse.up()
+  const selBox = page.getByLabel('套索选区')
+  await expect(selBox).toBeVisible()
+  const selRect = (await selBox.boundingBox())!
+  // Selection box must cover ONLY the left component (right edge well left of u=0.55).
+  expect(selRect.x + selRect.width).toBeLessThan(box.x + box.width * 0.55)
+
+  // Drag the left component down by +0.25 page widths (to v=0.50).
+  const dy = box.width * 0.25
+  await page.mouse.move(box.x + box.width * 0.25, y)
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width * 0.25, y + dy, { steps: 8 })
+  await page.mouse.up()
+  await expect(page.getByText('已保存到本机')).toBeVisible()
+
+  // Left moved to v=0.50, old left is empty, right component stayed put at (0.75, 0.25)!
+  await expect.poll(() => alphaAt(0.25, 0.25)).toBe(0)
+  await expect.poll(() => alphaAt(0.25, 0.50)).toBe(255)
+  await expect.poll(() => alphaAt(0.75, 0.25)).toBe(255)
+
+  // Drag the rebound selection a second time by another +0.20 (to v=0.70) without re-lassoing.
+  const dy2 = box.width * 0.20
+  await page.mouse.move(box.x + box.width * 0.25, y + dy)
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width * 0.25, y + dy + dy2, { steps: 6 })
+  await page.mouse.up()
+  await expect(page.getByText('已保存到本机')).toBeVisible()
+  await expect.poll(() => alphaAt(0.25, 0.50)).toBe(0)
+  await expect.poll(() => alphaAt(0.25, 0.70)).toBe(255)
+  await expect.poll(() => alphaAt(0.75, 0.25)).toBe(255)
+
+  // Undo drag 2, then undo drag 1 in ONE click each -> restores original left component!
+  await page.getByTitle('撤销').click()
+  await expect.poll(() => alphaAt(0.25, 0.50)).toBe(255)
+  await page.getByTitle('撤销').click()
+  await expect.poll(() => alphaAt(0.25, 0.25)).toBe(255)
+  await expect.poll(() => alphaAt(0.25, 0.50)).toBe(0)
+  await expect.poll(() => alphaAt(0.75, 0.25)).toBe(255)
+
+  // Redo drag 1 and reload to verify persistence.
+  await page.getByTitle('重做').click()
+  await expect.poll(() => alphaAt(0.25, 0.50)).toBe(255)
+  await page.reload()
+  await page.locator('nav .entry').first().click()
+  await expect.poll(() => alphaAt(0.25, 0.50)).toBe(255)
+  await expect.poll(() => alphaAt(0.25, 0.25)).toBe(0)
+  await expect.poll(() => alphaAt(0.75, 0.25)).toBe(255)
+})
+
 function twoPixels(page: Page, label = '已保存笔迹') {
   return page.getByLabel(label).evaluate((c: HTMLCanvasElement) =>
     [0, 50].map((dy) => c.getContext('2d')!.getImageData(c.width / 2,

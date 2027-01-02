@@ -293,9 +293,30 @@ function fillStroke(ctx: CanvasRenderingContext2D, path: Path2D, multiply: boole
   if (multiply) ctx.globalCompositeOperation = 'source-over'
 }
 
-function drawCachedStroke(ctx: CanvasRenderingContext2D, stroke: CachedStroke, clip?: Bounds) {
+/** Hidden parts per stroke id: `null` hides the whole stroke; `Set<number>` hides only those `parts` indices. */
+export type HiddenParts = Map<string, Set<number> | null>
+
+function drawCachedStroke(
+  ctx: CanvasRenderingContext2D,
+  stroke: CachedStroke,
+  clip?: Bounds,
+  partFilter?: (index: number) => boolean,
+) {
   if (!stroke.parts.length || (stroke.color >>> 24) === 0) return
   ctx.fillStyle = stroke.cssColor
+  if (partFilter) {
+    const path = new Path2D()
+    let any = false
+    for (let i = 0; i < stroke.parts.length; i++) {
+      if (!partFilter(i)) continue
+      const part = stroke.parts[i]
+      if (clip && !intersectsBounds(part.bounds, clip)) continue
+      path.addPath(part.path)
+      any = true
+    }
+    if (any) fillStroke(ctx, path, stroke.multiply)
+    return
+  }
   if (!stroke.multiply && (stroke.color >>> 24) === 255 && stroke.parts.length > 1 && clip) {
     for (const part of stroke.parts) {
       if (intersectsBounds(part.bounds, clip)) ctx.fill(part.path)
@@ -334,14 +355,16 @@ export function draw(
   strokes: CachedStroke[],
   space: PageSpace,
   backdrop?: HTMLCanvasElement,
-  hidden?: Set<string>,
+  hidden?: HiddenParts,
 ) {
   const ctx = ctx2d(canvas)
   resetLayer(canvas, backdrop)
   if (!strokes.length) return
   enterPage(ctx, space, canvas.width, 0, 0)
   for (const stroke of strokes) {
-    if (!hidden?.has(stroke.id)) drawCachedStroke(ctx, stroke)
+    const skip = hidden?.get(stroke.id)
+    if (skip === null) continue
+    drawCachedStroke(ctx, stroke, undefined, skip ? (i) => !skip.has(i) : undefined)
   }
 }
 
@@ -370,15 +393,16 @@ export function drawDetail(
   cropY: number,
   viewBounds: Bounds,
   backdrop?: HTMLCanvasElement,
-  hidden?: Set<string>,
+  hidden?: HiddenParts,
 ) {
   const ctx = ctx2d(canvas)
   resetLayer(canvas, backdrop)
   if (!strokes.length) return
   enterPage(ctx, space, pagePxWidth, cropX, cropY)
   for (const stroke of strokes) {
-    if (!hidden?.has(stroke.id) && stroke.bounds && intersectsBounds(stroke.bounds, viewBounds)) {
-      drawCachedStroke(ctx, stroke, viewBounds)
+    const skip = hidden?.get(stroke.id)
+    if (skip !== null && stroke.bounds && intersectsBounds(stroke.bounds, viewBounds)) {
+      drawCachedStroke(ctx, stroke, viewBounds, skip ? (i) => !skip.has(i) : undefined)
     }
   }
 }
@@ -414,7 +438,7 @@ export function drawLassoPath(
 export function drawLassoMovePreview(
   canvas: HTMLCanvasElement,
   strokes: CachedStroke[],
-  selected: Set<string>,
+  selected: HiddenParts,
   bounds: Bounds,
   dx: number,
   dy: number,
@@ -431,7 +455,9 @@ export function drawLassoMovePreview(
   enterPage(ctx, space, pagePxWidth, cropX, cropY)
   ctx.translate(dx, dy)
   for (const stroke of strokes) {
-    if (selected.has(stroke.id)) drawCachedStroke(ctx, stroke)
+    if (!selected.has(stroke.id)) continue
+    const only = selected.get(stroke.id)
+    drawCachedStroke(ctx, stroke, undefined, only ? (i) => only.has(i) : undefined)
   }
   const [l, t, r, b] = bounds
   ctx.strokeStyle = '#1a7f64'

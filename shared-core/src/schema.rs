@@ -322,8 +322,32 @@ pub fn append_stroke(
     points: Points,
     pen: Pen,
 ) -> Result<Uuid> {
+    let (object_id, _, erased) = insert_stroke_init(
+        ink,
+        ink.len(),
+        points,
+        brush(f64::from(pen.thinning()), pen.multiply),
+        f64::from(pen.width()),
+        pen.color,
+        identity_transform(),
+    )?;
+    reveal(doc, erased)?;
+    Ok(object_id)
+}
+
+/// Insert a new freehand stroke at `pos` with its `"init"` mask set, without
+/// committing yet so callers can batch multiple insertions into one `"init"` commit.
+pub fn insert_stroke_init(
+    ink: &LoroMovableList,
+    pos: usize,
+    points: Points,
+    brush_val: LoroValue,
+    width: f64,
+    color: u32,
+    transform: LoroValue,
+) -> Result<(Uuid, LoroMap, LoroMap)> {
     let object_id = Uuid::now_v7();
-    let stroke = ink.push_container(LoroMap::new())?;
+    let stroke = ink.insert_container(pos, LoroMap::new())?;
     stroke.insert("objectId", object_id.to_string())?;
     let erased = stroke.insert_container("erasedSpans", LoroMap::new())?;
     erased.insert("init", full_span(&points))?;
@@ -331,13 +355,12 @@ pub fn append_stroke(
         "geometry",
         loro_value!({"kind": "stroke", "pointsBin": LoroValue::Binary(points.0)}),
     )?;
-    stroke.insert("brush", brush(f64::from(pen.thinning()), pen.multiply))?;
-    stroke.insert("width", f64::from(pen.width()))?;
-    stroke.insert("color", pen.color)?;
+    stroke.insert("brush", brush_val)?;
+    stroke.insert("width", width)?;
+    stroke.insert("color", color)?;
     stroke.insert("fill", 0)?;
-    stroke.insert("transform", identity_transform())?;
-    reveal(doc, erased)?;
-    Ok(object_id)
+    stroke.insert("transform", transform)?;
+    Ok((object_id, stroke, erased))
 }
 
 pub fn points(fields: &LoroValue) -> Result<Points> {
@@ -1167,6 +1190,8 @@ impl Reader {
             object_id,
             erased_by: masks.whole,
             partial_erases: masks.partial,
+            split_by: masks.split_whole,
+            partial_splits: masks.split_partial,
             creation_undone: masks.init,
             points,
             pen,
@@ -1431,6 +1456,8 @@ fn validate_shape_geometry(
             if !full {
                 return Err(Error::Invalid("whole-stroke mask"));
             }
+        } else if let Some(target) = key.strip_prefix("split:") {
+            parse_id(target)?;
         } else {
             parse_id(key)?;
         }
@@ -1722,14 +1749,16 @@ pub struct Masks {
     replaced: bool,
     whole: BTreeSet<Uuid>,
     partial: BTreeMap<Uuid, Vec<InkRange>>,
+    split_whole: BTreeSet<Uuid>,
+    split_partial: BTreeMap<Uuid, Vec<InkRange>>,
 }
 
 impl Masks {
     pub fn visible_ranges(&self, end: f64) -> Vec<InkRange> {
-        if self.init || self.replaced || !self.whole.is_empty() {
+        if self.init || self.replaced || !self.whole.is_empty() || !self.split_whole.is_empty() {
             return Vec::new();
         }
-        crate::model::visible_ranges(&self.partial, end)
+        crate::model::visible_ranges_combined(&self.partial, &self.split_partial, end)
     }
 }
 
@@ -1752,6 +1781,13 @@ pub fn read_masks(map: &LoroMap, points: &Points) -> Result<Masks> {
         } else if let Some(target) = key.strip_prefix("replaced:") {
             parse_id(target)?;
             masks.replaced = true;
+        } else if let Some(target) = key.strip_prefix("split:") {
+            let target_id = parse_id(target)?;
+            if full || points.is_dot() {
+                masks.split_whole.insert(target_id);
+            } else {
+                masks.split_partial.insert(target_id, ranges);
+            }
         } else if full || points.is_dot() {
             // Earlier writers could save a partial range on a stationary multi-sample tap.
             masks.whole.insert(parse_id(key)?);

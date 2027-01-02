@@ -190,6 +190,38 @@ impl Points {
                 pressure: f32::from_le_bytes(bytes[8..12].try_into().unwrap()),
             })
     }
+
+    /// Slice a contiguous parameter span in local sample coordinates, interpolating endpoints.
+    pub(crate) fn slice(&self, span: InkRange) -> Result<Self> {
+        let end = crate::schema::domain_end(self);
+        if !(0.0 <= span.start && span.start < span.end && span.end <= end) {
+            return Err(Error::Invalid("split range"));
+        }
+        if self.is_dot() {
+            return Ok(self.clone());
+        }
+        let first = span.start.floor() as usize;
+        let last = span.end.ceil() as usize;
+        let mut samples: Vec<InkPoint> = self.iter().skip(first).take(last - first + 1).collect();
+        if samples.len() > 1 {
+            let n = samples.len() - 1;
+            let lerp = |a: InkPoint, b: InkPoint, f: f64| {
+                let mix =
+                    |x: f32, y: f32| (f64::from(x) + (f64::from(y) - f64::from(x)) * f) as f32;
+                InkPoint {
+                    u: mix(a.u, b.u),
+                    v: mix(a.v, b.v),
+                    pressure: mix(a.pressure, b.pressure).clamp(0.0, 1.0),
+                }
+            };
+            // Compute both endpoints before mutating; the span may lie inside one segment.
+            let start_pt = lerp(samples[0], samples[1], span.start - first as f64);
+            let end_pt = lerp(samples[n - 1], samples[n], span.end - (last - 1) as f64);
+            samples[0] = start_pt;
+            samples[n] = end_pt;
+        }
+        Self::new(&samples)
+    }
 }
 
 /// Solid, round freehand pen with linear pressure response. Color is ARGB.
@@ -301,6 +333,10 @@ pub struct Stroke {
     pub erased_by: BTreeSet<Uuid>,
     /// Remaining gestures, in original sample coordinates, grouped by gesture ID.
     pub partial_erases: BTreeMap<Uuid, Vec<InkRange>>,
+    /// Split-off target object IDs covering the entire stroke.
+    pub split_by: BTreeSet<Uuid>,
+    /// Partial split-off ranges, in original sample coordinates, keyed by target object ID.
+    pub partial_splits: BTreeMap<Uuid, Vec<InkRange>>,
 }
 
 /// Interval on the original stroke, before any erasures.
@@ -339,6 +375,24 @@ impl InkRange {
         result
     }
 
+    pub(crate) fn intersect(a: &[Self], b: &[Self]) -> Vec<Self> {
+        let mut result = Vec::new();
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            let start = a[i].start.max(b[j].start);
+            let end = a[i].end.min(b[j].end);
+            if start < end {
+                result.push(Self { start, end });
+            }
+            if a[i].end < b[j].end {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        result
+    }
+
     pub(crate) fn union(mut ranges: Vec<Self>) -> Vec<Self> {
         ranges.sort_unstable_by(|a, b| a.start.total_cmp(&b.start));
         let mut merged: Vec<Self> = Vec::new();
@@ -365,6 +419,8 @@ impl Stroke {
             creation_undone: false,
             erased_by: BTreeSet::new(),
             partial_erases: BTreeMap::new(),
+            split_by: BTreeSet::new(),
+            partial_splits: BTreeMap::new(),
         }
     }
 
@@ -391,11 +447,12 @@ impl Stroke {
     }
 
     pub fn visible_ranges(&self) -> Vec<InkRange> {
-        if self.creation_undone || !self.erased_by.is_empty() {
+        if self.creation_undone || !self.erased_by.is_empty() || !self.split_by.is_empty() {
             return Vec::new();
         }
-        visible_ranges(
+        visible_ranges_combined(
             &self.partial_erases,
+            &self.partial_splits,
             crate::schema::domain_end(&self.points),
         )
     }
@@ -403,11 +460,24 @@ impl Stroke {
     pub fn is_visible(&self) -> bool {
         !self.creation_undone
             && self.erased_by.is_empty()
-            && (self.partial_erases.len() < 2 || !self.visible_ranges().is_empty())
+            && self.split_by.is_empty()
+            && (self.partial_erases.len() + self.partial_splits.len() < 2
+                || !self.visible_ranges().is_empty())
     }
 }
 
-pub(crate) fn visible_ranges(masks: &BTreeMap<Uuid, Vec<InkRange>>, end: f64) -> Vec<InkRange> {
-    let cuts = InkRange::union(masks.values().flatten().copied().collect());
+pub(crate) fn visible_ranges_combined(
+    erases: &BTreeMap<Uuid, Vec<InkRange>>,
+    splits: &BTreeMap<Uuid, Vec<InkRange>>,
+    end: f64,
+) -> Vec<InkRange> {
+    let cuts = InkRange::union(
+        erases
+            .values()
+            .chain(splits.values())
+            .flatten()
+            .copied()
+            .collect(),
+    );
     InkRange::subtract(&[InkRange { start: 0., end }], &cuts)
 }

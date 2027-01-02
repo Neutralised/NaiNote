@@ -104,7 +104,7 @@ enum Action {
     Erase(EraseBatch),
     Translate {
         page: String,
-        objects: Vec<String>,
+        items: Vec<SelectedItem>,
         dx: f64,
         dy: f64,
     },
@@ -114,10 +114,47 @@ struct LassoQuery {
     page: String,
     polygon: Vec<[f64; 2]>,
 }
+#[derive(Serialize, Deserialize)]
+struct SelectedRange {
+    start: f64,
+    end: f64,
+}
+#[derive(Serialize, Deserialize)]
+struct SelectedItem {
+    id: String,
+    spans: Vec<SelectedRange>,
+    #[serde(default)]
+    indices: Vec<usize>,
+    whole: bool,
+}
 #[derive(Serialize)]
 struct LassoHit {
-    ids: Vec<String>,
+    items: Vec<SelectedItem>,
     bounds: Option<[f64; 4]>,
+}
+impl From<shared_core::LassoSelection> for LassoHit {
+    fn from(hit: shared_core::LassoSelection) -> Self {
+        Self {
+            items: hit
+                .items
+                .into_iter()
+                .map(|item| SelectedItem {
+                    id: item.object_id.to_string(),
+                    spans: item
+                        .spans
+                        .into_iter()
+                        .map(|r| SelectedRange {
+                            start: r.start,
+                            end: r.end,
+                        })
+                        .collect(),
+                    indices: item.indices,
+                    whole: item.whole,
+                })
+                .collect(),
+            bounds: hit.bounds,
+        }
+    }
 }
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -150,6 +187,12 @@ struct InkDelta {
     page: String,
     id: String,
     paths: Vec<Vec<[f64; 3]>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    color: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    multiply: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after: Option<String>,
 }
 fn points(raw: Vec<[f32; 3]>) -> shared_core::Result<Points> {
     Points::new(
@@ -172,6 +215,9 @@ impl ErasePreview {
             paths: self.strokes[&update.object_id]
                 .paths_for(update.visible.iter().copied())
                 .collect(),
+            color: None,
+            multiply: None,
+            after: None,
         }
     }
 }
@@ -271,6 +317,8 @@ enum Change {
     },
     Ink {
         changed: Vec<InkDelta>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        selection: Option<LassoHit>,
     },
     AddChapter {
         chapter: Box<Chapter>,
@@ -534,10 +582,7 @@ impl Session {
     pub fn lasso_select(&self, query: &str) -> Result<String> {
         let q: LassoQuery = serde_json::from_str(query)?;
         let hit = self.doc.lasso_select(parse_id(&q.page)?, &q.polygon)?;
-        Ok(serde_json::to_string(&LassoHit {
-            ids: hit.object_ids.into_iter().map(|u| u.to_string()).collect(),
-            bounds: hit.bounds,
-        })?)
+        Ok(serde_json::to_string(&LassoHit::from(hit))?)
     }
     pub fn edit(&mut self, action: &str, now: f64) -> Result<bool> {
         let before = self.doc.version();
@@ -551,8 +596,12 @@ impl Session {
                         page: page.clone(),
                         id: hit.object_id.to_string(),
                         paths: vec![],
+                        color: None,
+                        multiply: None,
+                        after: None,
                     })
                     .collect(),
+                selection: None,
             },
             Action::Markdown { version, edit } => {
                 let vv = shared_core::VersionVector::decode(&version)?;
@@ -600,8 +649,12 @@ impl Session {
                                 page: page.to_string(),
                                 id: stroke.object_id.to_string(),
                                 paths: stroke.visible_paths().collect(),
+                                color: Some(stroke.pen.color),
+                                multiply: Some(stroke.pen.multiply),
+                                after: None,
                             })
                             .collect(),
+                        selection: None,
                     }
                 }
             }
@@ -641,28 +694,48 @@ impl Session {
             }
             Action::Erase(batch) => Change::Ink {
                 changed: self.erase(batch, true)?,
+                selection: None,
             },
             Action::Translate {
                 page,
-                objects,
+                items,
                 dx,
                 dy,
             } => {
                 let page_id = parse_id(&page)?;
-                let ids: Vec<Uuid> = objects
-                    .iter()
-                    .map(|s| parse_id(s))
+                let selected: Vec<shared_core::SelectedStroke> = items
+                    .into_iter()
+                    .map(|item| {
+                        Ok(shared_core::SelectedStroke {
+                            object_id: parse_id(&item.id)?,
+                            spans: item
+                                .spans
+                                .into_iter()
+                                .map(|r| shared_core::InkRange {
+                                    start: r.start,
+                                    end: r.end,
+                                })
+                                .collect(),
+                            indices: item.indices,
+                            whole: item.whole,
+                        })
+                    })
                     .collect::<shared_core::Result<Vec<_>>>()?;
-                let moved = self.doc.translate_strokes(page_id, &ids, dx, dy)?;
+                let res = self.doc.translate_strokes(page_id, &selected, dx, dy)?;
                 Change::Ink {
-                    changed: moved
+                    changed: res
+                        .strokes
                         .into_iter()
-                        .map(|stroke| InkDelta {
+                        .map(|entry| InkDelta {
                             page: page.clone(),
-                            id: stroke.object_id.to_string(),
-                            paths: stroke.visible_paths().collect(),
+                            id: entry.stroke.object_id.to_string(),
+                            paths: entry.stroke.visible_paths().collect(),
+                            color: Some(entry.stroke.pen.color),
+                            multiply: Some(entry.stroke.pen.multiply),
+                            after: entry.after_id.map(|u| u.to_string()),
                         })
                         .collect(),
+                    selection: Some(LassoHit::from(res.selection)),
                 }
             }
         });
@@ -1110,7 +1183,8 @@ mod tests {
         let restored = edit(json!({"type":"undo"}));
         assert_eq!(
             restored["changed"],
-            json!([{"page":page,"id":ink["id"],"paths":ink["paths"]}])
+            json!([{"page":page,"id":ink["id"],"paths":ink["paths"],
+                    "color":ink["color"],"multiply":ink["multiply"]}])
         );
         assert_eq!(
             edit(json!({"type":"redo"}))["changed"][0]["paths"],

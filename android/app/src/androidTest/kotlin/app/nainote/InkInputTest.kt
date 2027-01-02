@@ -246,6 +246,63 @@ class InkInputTest {
         }
     }
 
+    @Test fun lassoSplitsPartiallyErasedStrokeByComponentAndUndoesAtomically() {
+        val line = Stroke(
+            listOf(InkPoint(.15f, .25f, .5f), InkPoint(.50f, .25f, .5f), InkPoint(.85f, .25f, .5f)),
+            width = .04f,
+            color = Color.BLUE,
+        )
+        withPage(listOf(line)) { view ->
+            // Partially erase the middle around x=0.50 -> 2 surviving components.
+            view.tools = InkTools(eraser = Eraser.Partial)
+            view.send(MotionEvent.ACTION_DOWN, 500f, 150f, .5f)
+            view.send(MotionEvent.ACTION_MOVE, 500f, 350f, .5f)
+            view.send(MotionEvent.ACTION_UP, 500f, 350f, .5f)
+            assertTrue(view.page.objects.first().visible.size == 2)
+            assertTrue(Color.alpha(view.image().getPixel(250, 250)) == 255)
+            assertTrue(Color.alpha(view.image().getPixel(500, 250)) == 0)
+            assertTrue(Color.alpha(view.image().getPixel(750, 250)) == 255)
+
+            // Lasso ONLY the right component (index 1, [0.58..0.90, 0.15..0.35]) and drag down to y=0.60.
+            // Using index 1 specifically guards against pre-rebind refreshSelectionBounds dropping non-leading indices.
+            view.tools = InkTools(lasso = true)
+            view.send(MotionEvent.ACTION_DOWN, 580f, 150f, .5f)
+            view.send(MotionEvent.ACTION_MOVE, 900f, 150f, .5f)
+            view.send(MotionEvent.ACTION_MOVE, 900f, 350f, .5f)
+            view.send(MotionEvent.ACTION_UP, 580f, 350f, .5f)
+
+            view.send(MotionEvent.ACTION_DOWN, 750f, 250f, .5f)
+            view.send(MotionEvent.ACTION_MOVE, 750f, 600f, .5f)
+            view.send(MotionEvent.ACTION_UP, 750f, 600f, .5f)
+
+            val moved = view.image()
+            assertTrue(view.page.objects.size == 2)
+            assertTrue(Color.alpha(moved.getPixel(750, 250)) == 0)
+            assertTrue(Color.alpha(moved.getPixel(750, 600)) == 255)
+            assertTrue(Color.alpha(moved.getPixel(250, 250)) == 255)
+
+            // Drag the rebound selection a second time down to y=0.75 without re-lassoing.
+            view.send(MotionEvent.ACTION_DOWN, 750f, 600f, .5f)
+            view.send(MotionEvent.ACTION_MOVE, 750f, 750f, .5f)
+            view.send(MotionEvent.ACTION_UP, 750f, 750f, .5f)
+            assertTrue(view.page.objects.size == 2)
+            assertTrue(Color.alpha(view.image().getPixel(750, 750)) == 255)
+            assertTrue(Color.alpha(view.image().getPixel(750, 600)) == 0)
+
+            // Undo drag 2, then undo drag 1 in ONE step -> restores original right component!
+            assertTrue(view.page.session.undo())
+            assertTrue(view.page.session.undo())
+            val undone = view.image()
+            assertTrue(Color.alpha(undone.getPixel(750, 250)) == 255)
+            assertTrue(Color.alpha(undone.getPixel(750, 600)) == 0)
+            assertTrue(Color.alpha(undone.getPixel(250, 250)) == 255)
+
+            // Redo drag 1 moves it back.
+            assertTrue(view.page.session.redo())
+            assertTrue(Color.alpha(view.image().getPixel(750, 600)) == 255)
+        }
+    }
+
     @Test fun readerHistoryStopsAtCoreLimitAndRestoresCanonicalIds() = withPage { view ->
         val session = view.page.session
         repeat(101) {

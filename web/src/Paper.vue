@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch, onMounted, onUnmounted } from 'vue'
-import type { PenEdit, TranslateEdit, EraseBatch, InkDelta, Point, Sheet } from './types'
+import type { PenEdit, EraseBatch, InkDelta, Point, SelectedItem, Sheet } from './types'
 import type { useEditor } from './useEditor'
 import {
   appendStroke,
@@ -24,6 +24,7 @@ import {
   unionBounds,
   type Bounds,
   type CachedStroke,
+  type HiddenParts,
   type PageSpace,
 } from './ink'
 import { openExternal } from './links'
@@ -82,10 +83,18 @@ const detailReady = ref(false)
 const previewStyle = ref<Record<string, string> | null>(null)
 const hasInk = ref(false)
 const space = computed(() => pageSpace(props.page.height, props.page.rotation))
-const selection = ref<{ ids: string[]; bounds: Bounds } | null>(null)
+const selection = ref<{ items: SelectedItem[]; bounds: Bounds } | null>(null)
 const moving = ref(false)
 let pendingTranslate = false
 let lassoTicket = 0
+
+function selectionToHidden(items: SelectedItem[]): HiddenParts {
+  const hidden: HiddenParts = new Map()
+  for (const item of items) {
+    hidden.set(item.id, item.whole ? null : new Set(item.indices))
+  }
+  return hidden
+}
 
 const selectionStyle = computed<Record<string, string> | null>(() => {
   if (!selection.value || moving.value || props.tool !== 'lasso') return null
@@ -101,17 +110,19 @@ const selectionStyle = computed<Record<string, string> | null>(() => {
 
 function refreshSelectionBounds() {
   if (!selection.value) return
-  const kept: string[] = []
+  const kept: SelectedItem[] = []
   let bounds: Bounds | undefined
-  for (const id of selection.value.ids) {
-    const idx = strokeIndex.get(id)
+  for (const item of selection.value.items) {
+    // Drop partial-component selections on external/history ink mutations so stale spans never desync.
+    if (!item.whole) continue
+    const idx = strokeIndex.get(item.id)
     if (idx === undefined) continue
     const stroke = renderedStrokes[idx]
     if (!stroke.bounds || !stroke.parts.length) continue
-    kept.push(id)
+    kept.push(item)
     bounds = unionBounds(bounds, stroke.bounds)
   }
-  selection.value = kept.length && bounds ? { ids: kept, bounds } : null
+  selection.value = kept.length && bounds ? { items: kept, bounds } : null
 }
 
 watch([() => props.tool, () => props.disabled, () => props.page.id], ([tool, disabled, pageId], [, , prevPageId]) => {
@@ -184,7 +195,7 @@ function syncStrokes(list: Sheet['ink'], previous: Sheet['ink']) {
   strokeIndex = new Map(renderedStrokes.map((s, i) => [s.id, i]))
   hasMultiply = renderedStrokes.some((s) => s.multiply)
   updateHasInk()
-  refreshSelectionBounds()
+  if (!pendingTranslate) refreshSelectionBounds()
 }
 
 function clearPreview() {
@@ -265,13 +276,13 @@ function needsHighResDetail(w: number): boolean {
   return w * devicePixelRatio > baseW + 2
 }
 
-function activeHidden(hidden?: Set<string>): Set<string> | undefined {
+function activeHidden(hidden?: HiddenParts): HiddenParts | undefined {
   if (hidden) return hidden
   if (gesture?.type === 'move') return gesture.hidden
-  return pendingTranslate && selection.value ? new Set(selection.value.ids) : undefined
+  return pendingTranslate && selection.value ? selectionToHidden(selection.value.items) : undefined
 }
 
-function paintDetailInk(crop: CropMetrics, hidden?: Set<string>) {
+function paintDetailInk(crop: CropMetrics, hidden?: HiddenParts) {
   if (!detailInk.value) return
   ensureSize(detailInk.value, crop.cropW, crop.cropH)
   const sp = space.value
@@ -286,7 +297,7 @@ function paintDetailInk(crop: CropMetrics, hidden?: Set<string>) {
     hasMultiply ? detailPdf.value : undefined, activeHidden(hidden))
 }
 
-function redrawInk(hidden?: Set<string>) {
+function redrawInk(hidden?: HiddenParts) {
   if (ink.value && near.value) {
     draw(ink.value, renderedStrokes, space.value, hasMultiply ? backdrop : undefined, activeHidden(hidden))
   }
@@ -567,8 +578,8 @@ type MoveGesture = {
   vp: PreviewViewport
   space: PageSpace
   page: string
-  ids: string[]
-  hidden: Set<string>
+  items: SelectedItem[]
+  hidden: HiddenParts
   bounds: Bounds
   startX: number
   startY: number
@@ -725,7 +736,7 @@ function start(e: PointerEvent) {
       y >= sel.bounds[1] - pad &&
       y <= sel.bounds[3] + pad
     ) {
-      const hidden = new Set(sel.ids)
+      const hidden = selectionToHidden(sel.items)
       moving.value = true
       redrawInk(hidden)
       if (detailReady.value && lastDetailCrop) paintDetailInk(lastDetailCrop, hidden)
@@ -736,7 +747,7 @@ function start(e: PointerEvent) {
         vp,
         space: sp,
         page,
-        ids: sel.ids,
+        items: sel.items,
         hidden,
         bounds: sel.bounds,
         startX: x,
@@ -926,7 +937,7 @@ function finish(e: PointerEvent) {
       void props.lassoSelect(g.page, g.points).then(
         (hit) => {
           if (ticket !== lassoTicket || props.tool !== 'lasso' || props.page.id !== g.page) return
-          selection.value = hit.ids.length && hit.bounds ? { ids: hit.ids, bounds: hit.bounds } : null
+          selection.value = hit.items.length && hit.bounds ? { items: hit.items, bounds: hit.bounds } : null
         },
         () => {},
       )
@@ -949,18 +960,25 @@ function finish(e: PointerEvent) {
       {
         type: 'translate',
         page: g.page,
-        objects: g.ids,
+        items: g.items,
         dx: g.dx,
         dy: g.dy,
       },
-      () => {
+      (rebound) => {
         pendingTranslate = false
         moving.value = false
         releaseHeld()
         if (ticket === lassoTicket) {
+          if (rebound) {
+            selection.value =
+              rebound.items.length && rebound.bounds
+                ? { items: rebound.items, bounds: rebound.bounds }
+                : null
+          } else {
+            refreshSelectionBounds()
+          }
           redrawInk()
           if (detailReady.value && lastDetailCrop) paintDetailInk(lastDetailCrop)
-          refreshSelectionBounds()
         }
       },
     )

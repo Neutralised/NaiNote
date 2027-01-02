@@ -621,6 +621,97 @@ fn changing_only_embedded_ink_blend_invalidates_the_published_layout_input() -> 
 }
 
 #[test]
+fn split_mask_validates_uuid_v7_dot_rule_and_transformed_split() -> Result<()> {
+    // 1. Invalid UUID after "split:" is rejected.
+    let (mut note, remote, _, stroke) = ink_fixture()?;
+    let masks = map(stroke.get("erasedSpans"));
+    masks.insert(
+        "split:not-a-uuid",
+        loro_value!([{"start": 0.0, "end": 1.0}]),
+    )?;
+    assert_invalid(&mut note, &remote)?;
+
+    // 2. Partial "split:<v7>" on a 1-point dot stroke is rejected.
+    let (mut note, remote, _, stroke) = ink_fixture()?;
+    let masks = map(stroke.get("erasedSpans"));
+    masks.insert(
+        &format!("split:{}", Uuid::now_v7()),
+        loro_value!([{"start": 0.0, "end": 0.5}]),
+    )?;
+    assert_invalid(&mut note, &remote)?;
+
+    // 3. Non-identity transform (scale=2, angle=pi/2) split preserves local pointsBin & scaled width.
+    let mut doc = NoteDoc::new()?;
+    let page = doc.add_page(PageKind::default())?;
+    let stroke_id = doc.add_stroke(
+        page,
+        Points::new(&[
+            shared_core::InkPoint {
+                u: 0.0,
+                v: 0.0,
+                pressure: 0.5,
+            },
+            shared_core::InkPoint {
+                u: 0.1,
+                v: 0.0,
+                pressure: 0.5,
+            },
+            shared_core::InkPoint {
+                u: 0.2,
+                v: 0.0,
+                pressure: 0.5,
+            },
+        ])?,
+        Pen::new(0xff3553cd, 0.01, 0.0)?,
+    )?;
+    let raw = doc.replica().fork_loro();
+    let st = first_stroke(&raw);
+    change_field(&st, "transform", "scale", 2.0.into())?;
+    change_field(
+        &st,
+        "transform",
+        "angle",
+        std::f64::consts::FRAC_PI_2.into(),
+    )?;
+    change_field(&st, "transform", "tx", 0.5.into())?;
+    change_field(&st, "transform", "ty", 0.2.into())?;
+    doc.merge(&raw.export(ExportMode::Snapshot)?)?;
+    // Projected line now goes vertically from (0.5, 0.2) to (0.5, 0.6) with scaled width 0.02.
+    // Erase middle [0.75, 1.25] -> top [0, 0.75] (y=0.2..0.35) and bottom [1.25, 2.0] (y=0.45..0.6).
+    doc.erase_ranges(
+        page,
+        [(
+            stroke_id,
+            vec![shared_core::InkRange {
+                start: 0.75,
+                end: 1.25,
+            }],
+        )]
+        .into(),
+    )?;
+    let sel = doc.lasso_select(page, &[[0.4, 0.15], [0.6, 0.15], [0.6, 0.40], [0.4, 0.40]])?;
+    assert_eq!(sel.items.len(), 1);
+    assert!(!sel.items[0].whole);
+    let moved = doc.translate_strokes(page, &sel.items, 0.2, 0.1)?;
+    let new_stroke = &moved
+        .strokes
+        .iter()
+        .find(|s| s.after_id == Some(stroke_id))
+        .unwrap()
+        .stroke;
+    // Scaled width must remain 0.02 (0.01 * 2.0), and start point must be at (0.7, 0.3).
+    assert!((new_stroke.pen.width() - 0.02).abs() < 1e-6);
+    let pts = new_stroke.visible_paths().next().unwrap();
+    assert!((pts[0][0] - 0.7).abs() < 1e-5 && (pts[0][1] - 0.3).abs() < 1e-5);
+    assert!(
+        (pts.last().unwrap()[0] - 0.7).abs() < 1e-5 && (pts.last().unwrap()[1] - 0.45).abs() < 1e-5
+    );
+    // Validate via NoteReplica::from_snapshot (v5 validator).
+    shared_core::NoteReplica::from_snapshot(&doc.snapshot()?)?;
+    Ok(())
+}
+
+#[test]
 fn rotated_ink_block_matches_wasm_layout_hash() -> Result<()> {
     let (mut doc, raw, stroke) = embedded_ink_fixture(true)?;
     // WebAssembly sourceHash for the same snapshots. Native sin_cos rounded

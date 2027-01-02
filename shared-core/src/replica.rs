@@ -15,7 +15,7 @@ use crate::{
 
 /// Bump whenever server-side operation or schema validation rules tighten so
 /// older checkpoints trigger a one-time full history check on cold load.
-pub const VALIDATOR_VERSION: i32 = 4;
+pub const VALIDATOR_VERSION: i32 = 5;
 
 /// One hidden asset reference inside a note: `unitId` for a hidden PDF page,
 /// or `(unitId, blockId)` for a hidden Markdown image block.

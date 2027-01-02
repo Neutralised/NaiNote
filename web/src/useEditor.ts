@@ -95,19 +95,25 @@ export function useEditor(client: () => Client, apply: (result: EditResult) => P
     retry.value = false
     return run(reload)
   }
-  async function save(action: Edit) {
+  async function save(action: Edit): Promise<EditResult> {
     status.value = '保存中…'
-    await apply(await client().edit(action))
+    const result = await client().edit(action)
+    await apply(result)
+    return result
   }
   function pen(action: PenEdit) {
-    enqueue(() => save(action), action)
-  }
-  function translate(action: TranslateEdit, onSettled?: () => void) {
     enqueue(async () => {
+      await save(action)
+    }, action)
+  }
+  function translate(action: TranslateEdit, onSettled?: (selection?: LassoResult) => void) {
+    enqueue(async () => {
+      let selection: LassoResult | undefined
       try {
-        await save(action)
+        const result = await save(action)
+        if ('selection' in result) selection = result.selection
       } finally {
-        onSettled?.()
+        onSettled?.(selection)
       }
     })
   }
@@ -151,7 +157,9 @@ export function useEditor(client: () => Client, apply: (result: EditResult) => P
         batch(async () => paint(await client().cancelErase()))
       },
       finish(input: EraseBatch) {
-        batch(() => save({ type: 'erase', ...input }))
+        batch(async () => {
+          await save({ type: 'erase', ...input })
+        })
       },
     }
   }

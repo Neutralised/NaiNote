@@ -470,7 +470,7 @@ test('highlighter multiplies the actual PDF once per stroke through preview, que
   }, point)
   await expect.poll(detailBlue).toBeCloseTo(118, -1)
   await page.getByTitle('局部擦除').click()
-  await page.getByLabel('仅荧光笔').check()
+  await page.getByRole('radio', { name: '仅正片叠底' }).click()
   await page.mouse.move(point.x, point.y)
   await page.mouse.down()
   await expect.poll(detailBlue).toBe(192)
@@ -499,9 +499,9 @@ test('compact toolbar keeps the palette visible and restores the pen on the same
   await stroke(page)
   await expect.poll(() => alpha(page)).toBe(128)
   await page.getByTitle('局部擦除').click()
-  await page.getByLabel('仅荧光笔').check()
+  await page.getByRole('radio', { name: '仅正片叠底' }).click()
   await page.getByTitle('整笔擦除').click()
-  await expect(page.getByLabel('仅荧光笔')).toBeChecked()
+  await expect(page.getByRole('radio', { name: '仅正片叠底' })).toBeChecked()
   await stroke(page, true)
   await expect.poll(() => alpha(page)).toBe(0)
   await page.getByTitle('压感笔').click()
@@ -558,9 +558,9 @@ for (const mode of ['整笔擦除', '局部擦除']) {
     const marked = await colors()
     expect(marked[0]).toBeCloseTo(126, 0)
     await page.getByTitle(mode).click()
-    const filter = page.getByLabel('仅荧光笔')
+    const filter = page.getByRole('radio', { name: '仅正片叠底' })
     await expect(filter).not.toBeChecked()
-    await filter.check()
+    await filter.click()
     const box = (await page.getByLabel('手写画布').boundingBox())!
     await page.mouse.move(box.x + box.width / 2, box.y + box.width / 4)
     await page.mouse.down()
@@ -573,11 +573,45 @@ for (const mode of ['整笔擦除', '局部擦除']) {
     await expect.poll(colors).toEqual(marked)
     await page.getByTitle('重做').click()
     await expect.poll(colors).toEqual(erased)
-    await filter.uncheck()
+    await page.getByRole('radio', { name: '全部' }).click()
     await stroke(page, true)
     await expect.poll(() => alpha(page)).toBe(0)
   })
 }
+
+test('brush presets support independent settings, reset, color slots, and normal-only erasing', async ({ page }) => {
+  await blank(page)
+  // Draw a normal stroke with ballpoint (uniform width, black by default).
+  await page.getByTitle('圆珠笔', { exact: true }).click()
+  await page.getByLabel('笔刷粗细').fill('4')
+  await stroke(page)
+  // Switch to highlighter, pick a color slot without losing highlighter selection, draw multiply stroke.
+  await page.getByTitle('荧光笔', { exact: true }).click()
+  await page.getByTitle('橙黄', { exact: true }).click()
+  await expect(page.getByTitle('荧光笔', { exact: true })).toHaveAttribute('aria-pressed', 'true')
+  // Open preset popover by clicking active highlighter again, toggle pressure, then reset to defaults.
+  await page.getByTitle('荧光笔', { exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '笔刷设置' })
+  await expect(dialog).toBeVisible()
+  await dialog.getByLabel('启用压感').check()
+  await expect(dialog.getByLabel('启用压感')).toBeChecked()
+  await dialog.getByRole('button', { name: '恢复默认' }).click()
+  await expect(dialog.getByLabel('启用压感')).not.toBeChecked()
+  await expect(dialog.getByLabel('正片叠底')).toBeChecked()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeHidden()
+  await stroke(page)
+  // Erase only normal strokes: ballpoint stroke disappears, multiply highlighter remains.
+  await page.getByTitle('整笔擦除').click()
+  await page.getByRole('radio', { name: '仅普通' }).click()
+  await stroke(page, true)
+  await expect.poll(() => alpha(page)).toBe(128)
+  // Verify ballpoint custom width persists across reload.
+  await page.reload()
+  await page.locator('nav .entry').first().click()
+  await page.getByTitle('圆珠笔', { exact: true }).click()
+  await expect(page.getByLabel('笔刷粗细')).toHaveValue('4')
+})
 
 function twoPixels(page: Page, label = '已保存笔迹') {
   return page.getByLabel(label).evaluate((c: HTMLCanvasElement) =>

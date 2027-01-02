@@ -49,17 +49,20 @@ test('desktop renders projected mixed ink and sends the selected brush and erase
   await input.click()
   await page.getByTitle('荧光笔', { exact: true }).click()
   await input.click()
+  await page.getByTitle('圆珠笔', { exact: true }).click()
+  await input.click()
   await page.getByTitle('整笔擦除').click()
-  await page.getByLabel('仅荧光笔').check()
+  await page.getByRole('radio', { name: '仅正片叠底' }).click()
   await input.hover()
   await page.mouse.down()
   await expect.poll(() => commands).toContainEqual(expect.objectContaining({
-    op: 'erase_preview', highlighterOnly: true, partial: false,
+    op: 'erase_preview', filter: 'multiply', partial: false,
   }))
   await page.mouse.up()
-  await expect.poll(() => commands.at(-1)).toMatchObject({ type: 'erase', highlighterOnly: true, partial: false })
-  expect(commands[0]).toMatchObject({ type: 'pen', multiply: false, width: 0.0045 })
-  expect(commands[1]).toMatchObject({ type: 'pen', multiply: true, width: 0.025, color: 0x80ffeb3b })
+  await expect.poll(() => commands.at(-1)).toMatchObject({ type: 'erase', filter: 'multiply', partial: false })
+  expect(commands[0]).toMatchObject({ type: 'pen', multiply: false, thinning: 5 / 9, width: 0.0045 })
+  expect(commands[1]).toMatchObject({ type: 'pen', multiply: true, thinning: 0, width: 0.025, color: 0x80ffeb3b })
+  expect(commands[2]).toMatchObject({ type: 'pen', multiply: false, thinning: 0, width: 0.0045, color: 0xff242b38 })
 })
 
 // Exercise the desktop bundle and its Tauri IPC contract. The SQLite tests

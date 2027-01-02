@@ -47,7 +47,7 @@ internal class InkPen {
 
     fun preview(canvas: Canvas, points: List<InkPoint>, tools: InkTools, color: Int, start: Int = 0, mask: Boolean = false) {
         if (points.size <= start) return
-        paintStroke(canvas, color, tools.highlighter && !mask) { path ->
+        paintStroke(canvas, color, tools.brush.multiply && !mask) { path ->
             draw(canvas, points, path, start, null) { tools.tip.diameter(tools.width, points[it].pressure) / 2 }
         }
     }

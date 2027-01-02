@@ -6,7 +6,7 @@ export function pressureOf(e: PointerEvent): number {
 }
 
 // Matches shared-core::Pen::default().thinning() and Android Freehand.
-const THINNING = 5 / 9
+export const DEFAULT_THINNING = 5 / 9
 
 export type Bounds = [number, number, number, number]
 
@@ -113,9 +113,9 @@ function ctx2d(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
   return canvas.getContext('2d', { willReadFrequently: true })!
 }
 
-export function tipRadius(width: number, pressure: number): number {
+export function tipRadius(width: number, pressure: number, thinning = DEFAULT_THINNING): number {
   const clamped = Math.min(1, Math.max(0.00001, width))
-  const gain = Math.min(2, Math.max(0.08, 1 + THINNING * (2 * pressure - 1)))
+  const gain = Math.min(2, Math.max(0.08, 1 + thinning * (2 * pressure - 1)))
   return (clamped * gain) / 2
 }
 
@@ -413,7 +413,8 @@ export function drawPreviewSegment(
   width: number,
   color: number,
   space: PageSpace,
-  mode: 'pen' | 'highlighter' | 'highlighterMask' = 'pen',
+  thinning = DEFAULT_THINNING,
+  multiply = false,
   pagePxWidth = canvas.width,
   cropX = 0,
   cropY = 0,
@@ -421,11 +422,11 @@ export function drawPreviewSegment(
   if (!samples.length || (color >>> 24) === 0) return
   const ctx = ctx2d(canvas)
   enterPage(ctx, space, pagePxWidth, cropX, cropY)
-  const tips: Point[] = samples.map(([u, v, p]) => [u, v, mode === 'pen' ? tipRadius(width, p) : width / 2])
+  const tips: Point[] = samples.map(([u, v, p]) => [u, v, tipRadius(width, p, thinning)])
   const path = new Path2D()
   component(path, tips)
   ctx.fillStyle = argbToCss(color)
-  fillStroke(ctx, path, mode === 'highlighter')
+  fillStroke(ctx, path, multiply)
 }
 
 export function drawEraserCursor(

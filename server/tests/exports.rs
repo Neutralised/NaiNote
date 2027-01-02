@@ -1336,6 +1336,8 @@ async fn markdown_zip_preserves_rich_text_assets_and_visible_order() {
                 samples: vec![[0.2, 0.1, 0.5], [0.3, 0.2, 0.8]],
                 color: 0x80335577,
                 width: 0.01,
+                thinning: None,
+                multiply: false,
             },
         );
         let block = note.replica().markdown().unwrap()[0].blocks[1].id.unwrap();

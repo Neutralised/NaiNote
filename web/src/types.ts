@@ -1,3 +1,5 @@
+import type { EraseFilter } from './palette'
+
 export const UNAUTHORIZED = 'REPLICA_UNAUTHORIZED'
 export const validId = (id: string) =>
   /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)
@@ -48,7 +50,7 @@ export type BlockEdit =
   | { op: 'moveBlock'; before: number }
   | { op: 'removeBlock' }
   | { op: 'resize'; size: number }
-  | { op: 'draw'; samples: Point[]; width: number; color: number }
+  | { op: 'draw'; samples: Point[]; width: number; color: number; thinning?: number; multiply?: boolean }
   | { op: 'caption'; text: string }
   | { op: 'check'; checked: boolean }
 type SourcePoint = { block: number; offset: number }
@@ -82,7 +84,7 @@ export type EraseBatch = {
   samples: Point[]
   radius: number
   partial: boolean
-  highlighterOnly: boolean
+  filter: EraseFilter
   window?: [number, number, number, number]
 }
 type Paper = {
@@ -143,6 +145,7 @@ export type Edit =
       page: string
       samples: Point[]
       color: number
+      thinning: number
       multiply: boolean
       width: number
     }

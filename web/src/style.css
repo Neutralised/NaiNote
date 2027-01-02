@@ -564,7 +564,58 @@ fieldset i {
     5px -5px,
     -5px 0;
 }
-.erase-filter,
+.erase-filter-group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--bg);
+  padding: 2px;
+  border-radius: 8px;
+}
+.erase-filter-group button {
+  padding: 4px 8px;
+  font-size: 12px;
+  border-radius: 6px;
+}
+.brush-popover {
+  width: 272px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 13px;
+}
+.brush-popover-head,
+.brush-popover-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.brush-popover-foot {
+  justify-content: flex-end;
+}
+.brush-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.brush-row input[type='range'] {
+  flex: 1;
+  accent-color: var(--green);
+}
+.brush-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.brush-toggle input {
+  accent-color: var(--green);
+}
 .size-chip {
   display: flex;
   align-items: center;
@@ -575,9 +626,6 @@ fieldset i {
 }
 .size-chip span {
   min-width: 38px;
-}
-.erase-filter input {
-  accent-color: var(--green);
 }
 .picker-backdrop {
   position: fixed;

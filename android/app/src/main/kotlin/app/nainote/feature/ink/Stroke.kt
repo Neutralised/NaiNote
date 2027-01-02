@@ -11,28 +11,59 @@ enum class ColorSlot(val label: String, val argb: Int) {
     Orange("橙黄", 0xFFF58B19.toInt()), Purple("紫罗兰", 0xFF8047CA.toInt())
 }
 
-data class Brush(val slot: ColorSlot = ColorSlot.Blue, val width: Float = 1f) {
-    init { require(width in WIDTHS) }
-    val baseWidth = width * .0045f
-    val preset = Freehand()
-    fun diameter(pressure: Float) = preset.diameter(baseWidth, pressure)
-
-    companion object { val WIDTHS = .25f..4f }
+enum class BrushPresetId(val label: String) {
+    Pressure("压感笔"),
+    Ballpoint("圆珠笔"),
+    Highlighter("荧光笔")
 }
 
-private val Highlighter = Freehand(thinning = 0f, multiply = true)
-private const val HIGHLIGHTER_WIDTH = .025f
-private val HighlighterColor = 0x80FFEB3B.toInt()
+enum class EraseFilter(val label: String) {
+    All("全部"),
+    NormalOnly("仅普通"),
+    MultiplyOnly("仅正片叠底")
+}
+
+data class Brush(
+    val slot: ColorSlot? = ColorSlot.Blue,
+    val width: Float = 1f,
+    val pressure: Boolean = true,
+    val multiply: Boolean = false,
+    val customColor: Int = ColorSlot.Blue.argb,
+) {
+    init { require(width in WIDTHS) }
+    val baseWidth = width * BASE_WIDTH
+    val preset = Freehand(thinning = if (pressure) 5f / 9f else 0f, multiply = multiply)
+    fun diameter(pressure: Float) = preset.diameter(baseWidth, pressure)
+    internal fun color(palette: InkPalette) = slot?.let { palette[it] } ?: customColor
+
+    companion object {
+        const val BASE_WIDTH = .0045f
+        val WIDTHS = .25f..8f
+        fun defaultFor(id: BrushPresetId) = when (id) {
+            BrushPresetId.Pressure -> Brush(ColorSlot.Blue, 1f, pressure = true, multiply = false, customColor = ColorSlot.Blue.argb)
+            BrushPresetId.Ballpoint -> Brush(ColorSlot.Black, 1f, pressure = false, multiply = false, customColor = ColorSlot.Black.argb)
+            BrushPresetId.Highlighter -> Brush(null, .025f / BASE_WIDTH, pressure = false, multiply = true, customColor = 0x80FFEB3B.toInt())
+        }
+    }
+}
 
 enum class Eraser(val label: String) { Whole("整笔擦除"), Partial("局部擦除") }
 
-data class InkTools(val brush: Brush = Brush(), val eraser: Eraser? = null, val eraserDiameterDp: Float = 20f,
-                    val highlighter: Boolean = false, val highlighterOnly: Boolean = false) {
-    internal val pressurePen get() = !erasing && !highlighter
-    internal val tip get() = if (highlighter) Highlighter else brush.preset
-    internal val width get() = if (highlighter) HIGHLIGHTER_WIDTH else brush.baseWidth
-    internal fun color(paletteColor: Int) = if (highlighter) HighlighterColor else paletteColor
+data class InkTools(
+    val activePreset: BrushPresetId = BrushPresetId.Pressure,
+    val presets: Map<BrushPresetId, Brush> = BrushPresetId.entries.associateWith(Brush::defaultFor),
+    val eraser: Eraser? = null,
+    val eraserDiameterDp: Float = 20f,
+    val eraseFilter: EraseFilter = EraseFilter.All,
+) {
+    val brush: Brush get() = presets.getValue(activePreset)
+    internal val tip get() = brush.preset
+    internal val width get() = brush.baseWidth
+    internal fun color(paletteColor: Int) = if (brush.slot != null) paletteColor else brush.customColor
     val erasing get() = eraser != null
+    fun withBrush(id: BrushPresetId = activePreset, update: (Brush) -> Brush) =
+        copy(presets = presets + (id to update(presets.getValue(id))))
+    fun resetPreset(id: BrushPresetId) = copy(presets = presets + (id to Brush.defaultFor(id)))
     init { require(eraserDiameterDp in DIAMETERS) }
 
     companion object { val DIAMETERS = 4f..64f }

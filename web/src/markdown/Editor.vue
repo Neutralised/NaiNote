@@ -53,6 +53,8 @@ const props = defineProps<{
   pen: boolean
   color: number
   width: number
+  thinning?: number
+  multiply?: boolean
   error: string
 }>()
 const emit = defineEmits<{ drawing: [boolean]; dirty: [boolean] }>()
@@ -552,6 +554,8 @@ defineExpose({ flush, focus: () => editor?.focus() })
         :pen="pen"
         :color="color"
         :width="width"
+        :thinning="thinning"
+        :multiply="multiply"
         @drawing="emit('drawing', $event)"
         :save="(edit) => act(edit, b.id!)"
         @edit="editField(i)"

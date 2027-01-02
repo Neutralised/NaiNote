@@ -195,6 +195,8 @@ fn ink_block_uses_the_page_template_and_path_without_changing_source_style() {
             samples: vec![[0.25, 0.15, 0.5], [0.5, 0.2, 0.5]],
             color: 0x80776655,
             width: 0.01,
+            thinning: None,
+            multiply: false,
         },
     ] {
         doc.edit_markdown(&WireVersion::from_vv(&doc.version()).unwrap(), op)

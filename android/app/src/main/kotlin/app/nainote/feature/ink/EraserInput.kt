@@ -8,7 +8,7 @@ internal class EraserInput(
     private val host: View,
     private val page: InkPage,
     private val mode: Eraser,
-    private val highlighterOnly: Boolean,
+    private val filter: EraseFilter,
     val radius: Float,
     private val window: InkWindow,
     private val onCommitted: (UInt) -> Unit
@@ -60,6 +60,6 @@ internal class EraserInput(
     private fun batch(finish: Boolean): InkChange.Erase {
         val pending = samples
         samples = mutableListOf()
-        return InkChange.Erase(page.unitId, mode, radius, window, pending, finish, highlighterOnly)
+        return InkChange.Erase(page.unitId, mode, radius, window, pending, finish, filter)
     }
 }

@@ -1293,7 +1293,7 @@ mod tests {
         let page = note["pages"][0]["id"].as_str().unwrap();
         let pen = json!({"type":"pen","page":page,"samples":[[0.1,0.2,0.2],[0.6,0.2,0.8]],"width":0.01,"color":2147483648u32});
         host.execute("edit", &pen.to_string(), 2.).unwrap();
-        let erase = json!({"type":"erase","page":page,"samples":[[0.3,0.2,0.5]],"partial":true,"highlighterOnly":false,"radius":0.03});
+        let erase = json!({"type":"erase","page":page,"samples":[[0.3,0.2,0.5]],"partial":true,"filter":"all","radius":0.03});
         let cut: Value =
             serde_json::from_str(&host.execute("edit", &erase.to_string(), 3.).unwrap()).unwrap();
         let visible: Value = serde_json::from_str(&host.execute("open", id, 3.).unwrap()).unwrap();

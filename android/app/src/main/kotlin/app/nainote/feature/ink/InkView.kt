@@ -124,7 +124,7 @@ class InkView(
                 val (x0, y0) = intrinsic(0f, 0f)
                 val (x1, y1) = intrinsic(1f, 1f)
                 val window = InkWindow(minOf(x0, x1), minOf(y0, y1), maxOf(x0, x1), maxOf(y0, y1))
-                EraserInput(this, page, mode, current.highlighterOnly, radius * space.displayWidth / (width * zoom.scale), window) {
+                EraserInput(this, page, mode, current.eraseFilter, radius * space.displayWidth / (width * zoom.scale), window) {
                     report("已擦除 $it 笔 · 本页 ${visibleCount} 笔")
                 }
             }
@@ -161,7 +161,7 @@ class InkView(
             if (visibleCount == 1 && zoom.scale > 1f) detail = InkLayer(width, height, zoom, space)
             val range = "%.2f–%.2f".format(preview.minOf { it.pressure }, preview.maxOf { it.pressure })
             return finish("本页 ${visibleCount} 笔 · ${preview.size} 点（历史 $historical）· 压力 $range")
-        } else if (mask == null && preview.size > 64 && currentColor ushr 24 < 255) {
+        } else if (mask == null && preview.size > 64 && (current.brush.multiply || currentColor ushr 24 < 255)) {
             // Short gestures use the original path. Allocate coverage only for long translucent ink.
             mask = InkLayer(width, height, zoom, space, Bitmap.Config.ALPHA_8)
         }
@@ -309,7 +309,7 @@ class InkView(
         canvas.restore()
         mask?.let { layer ->
             layer.extendMask(preview, current)
-            layer.drawMask(canvas, destination, currentColor, current.highlighter)
+            layer.drawMask(canvas, destination, currentColor, current.brush.multiply)
             return
         }
         canvas.save()

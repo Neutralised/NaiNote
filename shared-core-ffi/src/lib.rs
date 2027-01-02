@@ -143,6 +143,23 @@ impl TryFrom<Paper> for PageKind {
     }
 }
 
+#[derive(uniffi::Enum)]
+pub enum EraseFilter {
+    All,
+    NormalOnly,
+    MultiplyOnly,
+}
+
+impl From<EraseFilter> for shared_core::EraseFilter {
+    fn from(filter: EraseFilter) -> Self {
+        match filter {
+            EraseFilter::All => Self::All,
+            EraseFilter::NormalOnly => Self::NormalOnly,
+            EraseFilter::MultiplyOnly => Self::MultiplyOnly,
+        }
+    }
+}
+
 #[derive(uniffi::Record)]
 pub struct InkPen {
     pub color: u32,
@@ -534,12 +551,12 @@ impl NoteSession {
         window: InkWindow,
         samples: Vec<u8>,
         finish: bool,
-        highlighter_only: bool,
+        filter: EraseFilter,
     ) -> Result<InkDelta> {
         let mut doc = self.doc()?;
         let mode = shared_core::Eraser {
             partial,
-            highlighter_only,
+            filter: filter.into(),
         };
         let (changes, count) = doc.erase_batch(
             id(&page)?,

@@ -303,9 +303,7 @@ impl NoteDoc {
             return Err(Error::Invalid("eraser radius"));
         }
         let mut source = self.writing_page(page, true)?;
-        if mode.highlighter_only {
-            source.strokes.retain(|s| s.pen.multiply);
-        }
+        source.strokes.retain(|s| mode.filter.matches(s));
         self.gesture = Some(Gesture::new(&source, mode, radius));
         Ok(source.strokes)
     }

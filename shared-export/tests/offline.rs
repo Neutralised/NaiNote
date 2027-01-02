@@ -570,7 +570,7 @@ fn zip_keeps_one_svg_path_per_stroke_and_blends_only_highlights() {
         note.add_stroke(id, points.clone(), pen).unwrap();
     }
     let only = Eraser {
-        highlighter_only: true,
+        filter: shared_core::EraseFilter::MultiplyOnly,
         ..Eraser::PARTIAL
     };
     let gap = Points::new(&[point(0.2)]).unwrap();

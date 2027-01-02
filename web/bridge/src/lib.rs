@@ -99,17 +99,36 @@ enum Action {
         width: f32,
         color: u32,
         #[serde(default)]
+        thinning: Option<f32>,
+        #[serde(default)]
         multiply: bool,
     },
     Erase(EraseBatch),
+}
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum EraseFilter {
+    #[default]
+    All,
+    Normal,
+    Multiply,
+}
+impl From<EraseFilter> for shared_core::EraseFilter {
+    fn from(filter: EraseFilter) -> Self {
+        match filter {
+            EraseFilter::All => Self::All,
+            EraseFilter::Normal => Self::NormalOnly,
+            EraseFilter::Multiply => Self::MultiplyOnly,
+        }
+    }
 }
 #[derive(Deserialize)]
 struct EraseBatch {
     page: String,
     samples: Vec<[f32; 3]>,
     partial: bool,
-    #[serde(rename = "highlighterOnly")]
-    highlighter_only: bool,
+    #[serde(default)]
+    filter: EraseFilter,
     radius: f64,
     #[serde(default)]
     window: Option<[f64; 4]>,
@@ -448,7 +467,7 @@ impl Session {
         let page = parse_id(&batch.page)?;
         let mode = Eraser {
             partial: batch.partial,
-            highlighter_only: batch.highlighter_only,
+            filter: batch.filter.into(),
         };
         let samples = points(batch.samples)?;
         if self.preview.is_none() {
@@ -588,13 +607,10 @@ impl Session {
                 samples,
                 width,
                 color,
+                thinning,
                 multiply,
             } => {
-                let thinning = if multiply {
-                    0.
-                } else {
-                    Pen::default().thinning()
-                };
+                let thinning = thinning.unwrap_or_else(|| Pen::default().thinning());
                 let mut pen = Pen::new(color, width, thinning)?;
                 pen.multiply = multiply;
                 let points = points(samples)?;
@@ -898,8 +914,8 @@ mod tests {
         let mut session = Session::create(r#"{"title":"Ink","pages":[]}"#, 1., None).unwrap();
         let view = |s: &Session| serde_json::from_str::<Value>(&s.view().unwrap()).unwrap();
         let page = view(&session)["pages"][0]["id"].clone();
-        for multiply in [false, true] {
-            let pen = json!({"type":"pen","page":page,"multiply":multiply,"color":0x80ffeb3bu32,
+        for (multiply, thinning) in [(false, 5.0 / 9.0), (true, 0.0)] {
+            let pen = json!({"type":"pen","page":page,"multiply":multiply,"thinning":thinning,"color":0x80ffeb3bu32,
                              "samples":[[0.1,0.5,0.1],[0.9,0.5,0.9]],"width":0.025});
             assert!(session.edit(&pen.to_string(), 2.).unwrap());
         }
@@ -909,8 +925,16 @@ mod tests {
         assert_eq!(ink[0]["multiply"], false);
         assert_eq!(ink[1]["multiply"], true);
         assert_eq!(ink[1]["paths"][0][0][2], ink[1]["paths"][0][1][2]);
+        let erase_normal = json!({"type":"erase","page":page,"samples":[[0.5,0.5,0.5]],
+                           "partial":false,"filter":"normal","radius":0.02})
+        .to_string();
+        let normal_changes: Value =
+            serde_json::from_str(&copy.erase_preview(&erase_normal).unwrap()).unwrap();
+        assert_eq!(normal_changes.as_array().unwrap().len(), 1);
+        assert_eq!(normal_changes[0]["id"], ink[0]["id"]);
+        copy.cancel_erase().unwrap();
         let erase = json!({"type":"erase","page":page,"samples":[[0.5,0.5,0.5]],
-                           "partial":false,"highlighterOnly":true,"radius":0.02})
+                           "partial":false,"filter":"multiply","radius":0.02})
         .to_string();
         let changes: Value = serde_json::from_str(&copy.erase_preview(&erase).unwrap()).unwrap();
         assert_eq!(changes.as_array().unwrap().len(), 1);
@@ -945,7 +969,7 @@ mod tests {
             "page": page,
             "samples": [[0.5, 0.4, 0.5], [0.5, 0.6, 0.5]],
             "partial": true,
-            "highlighterOnly": false,
+            "filter": "all",
             "radius": 0.04
         });
         let deltas: Value =
@@ -970,7 +994,7 @@ mod tests {
             "page": page,
             "samples": [[0.5, 0.6, 0.5]],
             "partial": true,
-            "highlighterOnly": false,
+            "filter": "all",
             "radius": 0.04
         });
         assert!(session.edit(&finish.to_string(), 3.).unwrap());
@@ -999,7 +1023,7 @@ mod tests {
             assert!(session.edit(&pen.to_string(), 2.).unwrap());
         }
         let batch = |y: f32| {
-            json!({"type":"erase","page":page,"samples":[[0.5,y,0.5]],"partial":false,"highlighterOnly":false,"radius":0.04}).to_string()
+            json!({"type":"erase","page":page,"samples":[[0.5,y,0.5]],"partial":false,"filter":"all","radius":0.04}).to_string()
         };
         session.erase_preview(&batch(0.2)).unwrap();
         assert!(session.edit(&batch(0.8), 3.).unwrap());
@@ -1028,7 +1052,7 @@ mod tests {
             json!({"type":"pen","page":page,"samples":[[0.5,0.5,0.5]],"width":0.01,"color":0xff305cb8u32}),
         );
         edit(
-            json!({"type":"erase","page":page,"samples":[[0.5,0.5,0.5]],"partial":false,"highlighterOnly":false,"radius":0.04}),
+            json!({"type":"erase","page":page,"samples":[[0.5,0.5,0.5]],"partial":false,"filter":"all","radius":0.04}),
         );
         let added = edit(json!({"type":"add"}));
         let back = edit(json!({"type":"undo"}));

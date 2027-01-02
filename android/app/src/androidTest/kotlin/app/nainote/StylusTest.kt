@@ -91,9 +91,9 @@ class StylusTest {
         click("压感笔")
         write(MotionEvent.ACTION_UP, wide = true)
         click("整笔擦除")
-        click("仅荧光笔")
+        click("仅正片叠底")
         click("局部擦除")
-        ui.onNodeWithText("仅荧光笔").assertIsSelected()
+        ui.onNodeWithText("仅正片叠底").assertIsSelected()
         val note = currentNote()
         val page = ui.runOnIdle { note.session.page(checkNotNull(note.reader.document).pages.first().unitId) }
         fun awaitParts(count: Int) {

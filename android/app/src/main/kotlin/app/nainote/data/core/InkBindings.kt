@@ -1,8 +1,10 @@
 package app.nainote.data.core
 
+import app.nainote.core.EraseFilter as CoreEraseFilter
 import app.nainote.core.InkPen
 import app.nainote.core.InkStroke
 import app.nainote.core.NoteSession
+import app.nainote.feature.ink.EraseFilter
 import app.nainote.feature.ink.Freehand
 import app.nainote.feature.ink.PointCodec
 import app.nainote.feature.ink.InkChange
@@ -22,7 +24,11 @@ fun InkStroke.toStroke() = Stroke(PointCodec.decode(pointsBin), objectId, Freeha
 internal fun NoteSession.execute(change: InkChange) = when (change) {
     is InkChange.Append -> appendInk(change.unitId, change.stroke.pointsBin, change.stroke.pen())
     is InkChange.Erase -> eraseBatch(change.unitId, change.mode == Eraser.Partial, change.radius.toDouble(),
-        change.window, PointCodec.encode(change.samples), change.finish, change.highlighterOnly)
+        change.window, PointCodec.encode(change.samples), change.finish, when (change.filter) {
+            EraseFilter.All -> CoreEraseFilter.ALL
+            EraseFilter.NormalOnly -> CoreEraseFilter.NORMAL_ONLY
+            EraseFilter.MultiplyOnly -> CoreEraseFilter.MULTIPLY_ONLY
+        })
     InkChange.Cancel -> cancelErase()
     is InkChange.History -> inkHistory(change.redo)
 }

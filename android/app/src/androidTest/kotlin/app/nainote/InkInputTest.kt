@@ -7,9 +7,12 @@ import android.view.MotionEvent
 import android.view.ViewGroup
 import androidx.core.graphics.createBitmap
 import androidx.test.core.app.ActivityScenario
+import app.nainote.core.EraseFilter as CoreEraseFilter
 import app.nainote.core.NoteSession
 import app.nainote.core.InkRange
 import app.nainote.core.InkWindow
+import app.nainote.feature.ink.BrushPresetId
+import app.nainote.feature.ink.EraseFilter
 import app.nainote.feature.ink.Eraser
 import app.nainote.feature.ink.Freehand
 import app.nainote.feature.ink.InkTools
@@ -58,7 +61,7 @@ class InkInputTest {
                 assertTrue(bitmap.getPixel(x, 515) == paper)
             }
         }
-        view.tools = InkTools(highlighter = true)
+        view.tools = InkTools(activePreset = BrushPresetId.Highlighter)
         view.inkColor = Color.TRANSPARENT
         view.send(MotionEvent.ACTION_DOWN, 100f, 500f, 0f)
         view.send(MotionEvent.ACTION_MOVE, 900f, 500f, 1f)
@@ -68,7 +71,7 @@ class InkInputTest {
         checkInk(144, 123)
         view.send(MotionEvent.ACTION_UP, 900f, 500f, 1f)
         checkInk(144, 123)
-        view.tools = InkTools(highlighter = true)
+        view.tools = InkTools(activePreset = BrushPresetId.Highlighter)
         view.send(MotionEvent.ACTION_DOWN, 100f, 500f, 1f)
         view.send(MotionEvent.ACTION_UP, 900f, 500f, 0f)
         checkInk(138, 76)
@@ -108,14 +111,14 @@ class InkInputTest {
             assertTrue(Color.blue(pixels.getPixel(350, 500)) in 155..158)
         }
         view.setViewport(2f, -.5f, -.5f)
-        view.tools = InkTools(highlighter = true)
+        view.tools = InkTools(activePreset = BrushPresetId.Highlighter)
         view.send(MotionEvent.ACTION_DOWN, 100f, 500f, .2f)
         view.send(MotionEvent.ACTION_UP, 900f, 500f, 1f)
         checkBlue(157)
         view.setViewport(2f, -.55f, -.5f)
         checkBlue(157)
         view.setViewport(2f, -.5f, -.5f)
-        view.tools = InkTools(eraser = Eraser.Partial, highlighterOnly = true)
+        view.tools = InkTools(eraser = Eraser.Partial, eraseFilter = EraseFilter.MultiplyOnly)
         view.send(MotionEvent.ACTION_DOWN, 500f, 400f, .5f)
         view.send(MotionEvent.ACTION_UP, 500f, 600f, .5f)
         checkBlue(255)
@@ -146,7 +149,7 @@ class InkInputTest {
                 }
             }
             checkPixels(127, 127)
-            view.tools = InkTools(eraser = mode, highlighterOnly = true)
+            view.tools = InkTools(eraser = mode, eraseFilter = EraseFilter.MultiplyOnly)
             view.send(MotionEvent.ACTION_DOWN, 400f, 500f, .5f)
             view.tools = InkTools(eraser = mode)
             view.send(MotionEvent.ACTION_UP, 600f, 500f, .5f)
@@ -188,7 +191,7 @@ class InkInputTest {
                 val image = view.image()
                 for (y in listOf(390, 410, 590, 610)) {
                     val tap = PointCodec.encode(listOf(InkPoint(.35f, y / 1000f, .5f)))
-                    val hit = core.eraseBatch(page.unitId, false, .0001, InkWindow(0f, 0f, 1f, 1f), tap, false, false).touched > 0u
+                    val hit = core.eraseBatch(page.unitId, false, .0001, InkWindow(0f, 0f, 1f, 1f), tap, false, CoreEraseFilter.ALL).touched > 0u
                     core.cancelErase()
                     assertTrue("Unexpected core hit at $y", hit == (y in 400..600))
                     assertTrue("Incorrect side at $y", (Color.alpha(image.getPixel(350, y)) > 100) == hit)
@@ -208,7 +211,7 @@ class InkInputTest {
                 val image = view.image()
                 for (y in listOf(602, 606)) {
                     val tap = PointCodec.encode(listOf(InkPoint(.5f, y / 1000f, .5f)))
-                    val hit = core.eraseBatch(page.unitId, false, .0001, window, tap, false, false).touched > 0u
+                    val hit = core.eraseBatch(page.unitId, false, .0001, window, tap, false, CoreEraseFilter.ALL).touched > 0u
                     core.cancelErase()
                     assertTrue(hit == (y == 602))
                     assertTrue((Color.alpha(image.getPixel(500, y)) > 100) == hit)

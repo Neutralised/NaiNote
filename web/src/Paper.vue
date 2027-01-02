@@ -23,6 +23,7 @@ import {
   type PageSpace,
 } from './ink'
 import { openExternal } from './links'
+import { isBrushTool, type EraseFilter } from './palette'
 import { readLinks, renderPage, renderCrop, type Link, type Pdf } from './pdf'
 
 async function followLink(target: string) {
@@ -38,8 +39,10 @@ const props = defineProps<{
   tool: string
   color: number
   width: number
+  thinning: number
+  multiply: boolean
   eraserDiameter: number
-  highlighterOnly: boolean
+  eraseFilter: EraseFilter
   zoom: number
   readerEl?: HTMLElement
   disabled: boolean
@@ -290,7 +293,7 @@ watch([() => props.pens, width, queued], ([list, w, canvas]) => {
   // Tool changes are locked while saving, so all queued pens share a blend mode.
   canvas.style.mixBlendMode = list[0].multiply ? 'multiply' : 'normal'
   for (const p of list) {
-    drawPreviewSegment(canvas, p.samples, p.width, p.color, space.value, p.multiply ? 'highlighter' : 'pen')
+    drawPreviewSegment(canvas, p.samples, p.width, p.color, space.value, p.thinning, p.multiply)
   }
 }, { flush: 'post' })
 
@@ -473,6 +476,7 @@ type PenGesture = {
   space: PageSpace
   page: string
   multiply: boolean
+  thinning: number
   color: number
   width: number
   samples: Point[]
@@ -604,8 +608,8 @@ function start(e: PointerEvent) {
   releaseHeld()
   const vp = preparePreviewViewport(rect)
   const sp = space.value
-  if (props.tool === 'pen' || props.tool === 'highlighter') {
-    const multiply = props.tool === 'highlighter'
+  if (isBrushTool(props.tool)) {
+    const multiply = props.multiply
     // Composite the whole stroke once so self-overlaps retain the selected opacity.
     previewStyle.value = {
       ...previewStyle.value,
@@ -621,6 +625,7 @@ function start(e: PointerEvent) {
       page,
       color: props.color >>> 0,
       width: props.width,
+      thinning: props.thinning,
       multiply,
       samples: [],
     }
@@ -635,7 +640,7 @@ function start(e: PointerEvent) {
       batch: {
         page,
         partial: props.tool === 'partial',
-        highlighterOnly: props.highlighterOnly,
+        filter: props.eraseFilter,
         radius: props.eraserDiameter / 2 / rect.width * sp.displayWidth,
         window: eraseWindow(rect, sp),
         samples: [],
@@ -680,7 +685,8 @@ function sample(e: PointerEvent) {
       gesture.width,
       gesture.color | 0xff000000,
       sp,
-      gesture.multiply ? 'highlighterMask' : 'pen',
+      gesture.thinning,
+      false,
       vp.fullW,
       vp.cropX,
       vp.cropY,
@@ -742,6 +748,7 @@ function finish(e: PointerEvent) {
       page: g.page,
       samples: g.samples,
       color: g.color,
+      thinning: g.thinning,
       multiply: g.multiply,
       width: g.width,
     })

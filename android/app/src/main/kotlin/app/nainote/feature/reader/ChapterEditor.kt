@@ -108,8 +108,7 @@ internal class ChapterEditor(
         if (brush != tools) {
             brush = tools
             val selected = tools.tools
-            // Inline blocks accept pressure-pen edits only, just like the web editor.
-            js("brush(${selected.pressurePen},${tools.color.toUInt()},${selected.brush.baseWidth})")
+            js("brush(${!selected.erasing},${tools.color.toUInt()},${selected.width},${selected.tip.thinning},${selected.tip.multiply})")
         }
         // AndroidView may still hold the previous composition when the save callback
         // acknowledges a patch. Never pair that stale section with the new version.

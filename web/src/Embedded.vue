@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch, watchEffect, onUnmounted } from 'vue'
 import type { Client, Paragraph, BlockEdit, Point } from './types'
-import { buildStroke, draw, drawPreviewSegment, pageSpace, pressureOf } from './ink'
+import { buildStroke, DEFAULT_THINNING, draw, drawPreviewSegment, pageSpace, pressureOf } from './ink'
 const props = defineProps<{
   index: number
   count: number
@@ -14,6 +14,8 @@ const props = defineProps<{
   pen: boolean
   width: number
   color: number
+  thinning?: number
+  multiply?: boolean
 }>()
 const emit = defineEmits<{ edit: []; drawing: [boolean] }>()
 const picker = ref<HTMLInputElement>()
@@ -99,12 +101,18 @@ function move(e: PointerEvent) {
       pressureOf(v),
     ])
   }
+  const thinning = props.thinning ?? DEFAULT_THINNING
+  const multiply = !!props.multiply
+  const needsFull = multiply || (props.color >>> 24) < 255
+  if (needsFull) paint()
   drawPreviewSegment(
     el,
-    samples.slice(start),
+    needsFull ? samples : samples.slice(start),
     props.width,
     props.color,
     pageSpace(props.block.style.height!),
+    thinning,
+    multiply,
   )
 }
 function end(commit: boolean, e?: PointerEvent) {
@@ -113,9 +121,18 @@ function end(commit: boolean, e?: PointerEvent) {
   emit('drawing', false)
   // Keep the preview until the committed projection replaces it.
   if (commit)
-    void props.save({ op: 'draw', samples, width: props.width, color: props.color }).then((ok) => {
-      if (!ok) paint()
-    })
+    void props
+      .save({
+        op: 'draw',
+        samples,
+        width: props.width,
+        color: props.color,
+        thinning: props.thinning ?? DEFAULT_THINNING,
+        multiply: !!props.multiply,
+      })
+      .then((ok) => {
+        if (!ok) paint()
+      })
   else paint()
   samples = []
 }
@@ -169,7 +186,7 @@ onUnmounted(() => end(false))
       @pointercancel="end(false, $event)"
     />
     <footer>
-      <small v-if="block.style.height">选压感笔书写 · 撤销可退回上一笔</small>
+      <small v-if="block.style.height">选笔刷书写 · 撤销可退回上一笔</small>
       <input
         v-if="block.style.height || block.style.source"
         type="range"

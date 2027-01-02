@@ -16,7 +16,7 @@ const blocks = shallowRef<Paragraph[]>([]),
   busy = ref(false),
   error = ref('')
 const historyState = ref({ undo: false, redo: false })
-const brush = ref({ pen: false, color: 0, width: 0.0045 })
+const brush = ref({ pen: false, color: 0, width: 0.0045, thinning: 5 / 9, multiply: false })
 const editor = ref<InstanceType<typeof Editor>>()
 let pending: { promise: Promise<boolean>; resolve: (saved: boolean) => void } | undefined,
   picked: ((image?: ImageSource) => void) | undefined
@@ -141,8 +141,8 @@ Object.assign(window, {
   noteHistory(undo: boolean, redo: boolean) {
     historyState.value = { undo, redo }
   },
-  brush(pen: boolean, color: number, width: number) {
-    brush.value = { pen, color, width }
+  brush(pen: boolean, color: number, width: number, thinning = 5 / 9, multiply = false) {
+    brush.value = { pen, color, width, thinning, multiply }
   },
   async flush() {
     // Blurring commits an IME composition before we inspect the editor document.

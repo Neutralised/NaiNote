@@ -495,7 +495,7 @@ fn transformed_highlighter_uses_page_coordinates_and_keeps_local_samples() -> Re
         );
     }
     let mode = Eraser {
-        highlighter_only: true,
+        filter: shared_core::EraseFilter::MultiplyOnly,
         ..Eraser::PARTIAL
     };
     let tap = |x, y| Points::new(&[at(x, y)]);
@@ -552,7 +552,7 @@ fn parallel_eraser_just_outside_translated_line_does_not_cut_it() -> Result<()> 
     doc.merge(&remote.export(ExportMode::Snapshot)?)?;
     // f64::from(0.3f32) + 0.2 is just above 0.5. Rounding to f32 would erase the whole line.
     let mode = Eraser {
-        highlighter_only: true,
+        filter: shared_core::EraseFilter::MultiplyOnly,
         ..Eraser::PARTIAL
     };
     assert_eq!(
@@ -589,6 +589,8 @@ fn changing_only_embedded_ink_blend_invalidates_the_published_layout_input() -> 
             samples: vec![[0.25, 0.15, 0.5]],
             color: 0x80ffeb3b,
             width: 0.025,
+            thinning: None,
+            multiply: false,
         },
     ] {
         doc.edit_markdown(&WireVersion::from_vv(&doc.version())?, edit)?;

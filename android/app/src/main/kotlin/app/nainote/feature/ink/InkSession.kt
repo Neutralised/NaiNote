@@ -134,7 +134,7 @@ class InkPage internal constructor(internal val session: InkSession, val unitId:
 internal sealed interface InkChange {
     class Append(val unitId: String, val stroke: Stroke) : InkChange
     class Erase(val unitId: String, val mode: Eraser, val radius: Float, val window: InkWindow,
-                val samples: List<InkPoint>, val finish: Boolean, val highlighterOnly: Boolean) : InkChange
+                val samples: List<InkPoint>, val finish: Boolean, val filter: EraseFilter) : InkChange
     data object Cancel : InkChange
     class History(val redo: Boolean) : InkChange
 }

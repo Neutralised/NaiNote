@@ -336,23 +336,34 @@ fn visible_paths_interpolate_clamped_radii_and_keep_one_disk_for_a_dot() -> Resu
 
 #[test]
 fn highlighter_filter_survives_preview_undo_redo_and_concurrent_cuts() -> Result<()> {
+    use shared_core::EraseFilter;
     let mut doc = NoteDoc::new()?;
     let page = doc.add_page(PageKind::default())?;
     let mut style = Pen::new(0x80ffeb3b, 0.025, 0.)?;
-    doc.add_stroke(page, line(), style)?;
+    let normal_id = doc.add_stroke(page, line(), style)?;
     style.multiply = true;
     let id = doc.add_stroke(page, line(), style)?;
     let mut peer = NoteDoc::from_snapshot(&doc.snapshot()?)?;
     let only = Eraser {
-        highlighter_only: true,
+        filter: EraseFilter::MultiplyOnly,
         ..Eraser::PARTIAL
     };
     let (preview, count) = doc.erase_batch(page, only, 0.02, None, &sweep(&[0.25]), false)?;
     assert_eq!(count, 1);
     assert_eq!(preview[0].object_id, id);
     assert_eq!(doc.cancel_erase()[0].visible, [range(0., 1.)]);
+    let normal_only = Eraser {
+        filter: EraseFilter::NormalOnly,
+        ..Eraser::WHOLE
+    };
+    let (normal_preview, normal_count) =
+        doc.erase_batch(page, normal_only, 0.02, None, &sweep(&[0.25]), false)?;
+    assert_eq!(normal_count, 1);
+    assert_eq!(normal_preview[0].object_id, normal_id);
+    assert!(normal_preview[0].visible.is_empty());
+    assert_eq!(doc.cancel_erase()[0].visible, [range(0., 1.)]);
     let whole = Eraser {
-        highlighter_only: true,
+        filter: EraseFilter::MultiplyOnly,
         ..Eraser::WHOLE
     };
     let (hits, count) = doc.erase_batch(page, whole, 0.02, None, &sweep(&[0.25]), true)?;

@@ -3,20 +3,38 @@
 use crate::{InkPoint, InkRange, Page, PageKind, Points, Stroke, Uuid};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EraseFilter {
+    #[default]
+    All,
+    NormalOnly,
+    MultiplyOnly,
+}
+
+impl EraseFilter {
+    pub fn matches(self, stroke: &Stroke) -> bool {
+        match self {
+            Self::All => true,
+            Self::NormalOnly => !stroke.pen.multiply,
+            Self::MultiplyOnly => stroke.pen.multiply,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Eraser {
     pub partial: bool,
-    pub highlighter_only: bool,
+    pub filter: EraseFilter,
 }
 
 impl Eraser {
     pub const WHOLE: Self = Self {
         partial: false,
-        highlighter_only: false,
+        filter: EraseFilter::All,
     };
     pub const PARTIAL: Self = Self {
         partial: true,
-        highlighter_only: false,
+        filter: EraseFilter::All,
     };
 }
 

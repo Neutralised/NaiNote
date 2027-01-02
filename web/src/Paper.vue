@@ -1,17 +1,21 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch, onMounted, onUnmounted } from 'vue'
-import type { PenEdit, EraseBatch, InkDelta, Point, Sheet } from './types'
+import type { PenEdit, TranslateEdit, EraseBatch, InkDelta, Point, Sheet } from './types'
 import type { useEditor } from './useEditor'
 import {
   appendStroke,
   buildStroke,
+  clampTranslation,
   pressureOf,
   clearCanvas,
   displayRectToIntrinsic,
   draw,
   drawDetail,
   drawEraserCursor,
+  drawLassoMovePreview,
+  drawLassoPath,
   drawPreviewSegment,
+  intrinsicBoundsToDisplay,
   pageSpace,
   repair,
   repairDetail,
@@ -49,8 +53,15 @@ const props = defineProps<{
   canStart: () => boolean
   pens?: PenEdit[]
   beginErase: ReturnType<typeof useEditor>['beginErase']
+  lassoSelect: ReturnType<typeof useEditor>['lassoSelect']
+  onTranslate: ReturnType<typeof useEditor>['translate']
 }>()
-const emit = defineEmits<{ pen: [PenEdit]; drawing: [boolean]; jump: [number]; pdfError: [] }>()
+const emit = defineEmits<{
+  pen: [PenEdit]
+  drawing: [boolean]
+  jump: [number]
+  pdfError: []
+}>()
 
 const surface = ref<HTMLDivElement>(),
   back = ref<HTMLCanvasElement>(),
@@ -71,6 +82,44 @@ const detailReady = ref(false)
 const previewStyle = ref<Record<string, string> | null>(null)
 const hasInk = ref(false)
 const space = computed(() => pageSpace(props.page.height, props.page.rotation))
+const selection = ref<{ ids: string[]; bounds: Bounds } | null>(null)
+const moving = ref(false)
+let pendingTranslate = false
+let lassoTicket = 0
+
+const selectionStyle = computed<Record<string, string> | null>(() => {
+  if (!selection.value || moving.value || props.tool !== 'lasso') return null
+  const sp = space.value
+  const [l, t, r, b] = intrinsicBoundsToDisplay(sp, selection.value.bounds)
+  return {
+    left: `${(l / sp.displayWidth) * 100}%`,
+    top: `${(t / sp.displayHeight) * 100}%`,
+    width: `${((r - l) / sp.displayWidth) * 100}%`,
+    height: `${((b - t) / sp.displayHeight) * 100}%`,
+  }
+})
+
+function refreshSelectionBounds() {
+  if (!selection.value) return
+  const kept: string[] = []
+  let bounds: Bounds | undefined
+  for (const id of selection.value.ids) {
+    const idx = strokeIndex.get(id)
+    if (idx === undefined) continue
+    const stroke = renderedStrokes[idx]
+    if (!stroke.bounds || !stroke.parts.length) continue
+    kept.push(id)
+    bounds = unionBounds(bounds, stroke.bounds)
+  }
+  selection.value = kept.length && bounds ? { ids: kept, bounds } : null
+}
+
+watch([() => props.tool, () => props.disabled, () => props.page.id], ([tool, disabled, pageId], [, , prevPageId]) => {
+  if (tool !== 'lasso' || disabled || pageId !== prevPageId) {
+    lassoTicket++
+    selection.value = null
+  }
+})
 
 type CropMetrics = {
   rotation: number
@@ -135,6 +184,7 @@ function syncStrokes(list: Sheet['ink'], previous: Sheet['ink']) {
   strokeIndex = new Map(renderedStrokes.map((s, i) => [s.id, i]))
   hasMultiply = renderedStrokes.some((s) => s.multiply)
   updateHasInk()
+  refreshSelectionBounds()
 }
 
 function clearPreview() {
@@ -215,7 +265,13 @@ function needsHighResDetail(w: number): boolean {
   return w * devicePixelRatio > baseW + 2
 }
 
-function paintDetailInk(crop: CropMetrics) {
+function activeHidden(hidden?: Set<string>): Set<string> | undefined {
+  if (hidden) return hidden
+  if (gesture?.type === 'move') return gesture.hidden
+  return pendingTranslate && selection.value ? new Set(selection.value.ids) : undefined
+}
+
+function paintDetailInk(crop: CropMetrics, hidden?: Set<string>) {
   if (!detailInk.value) return
   ensureSize(detailInk.value, crop.cropW, crop.cropH)
   const sp = space.value
@@ -227,11 +283,13 @@ function paintDetailInk(crop: CropMetrics) {
     crop.bottomF * sp.displayHeight,
   )
   drawDetail(detailInk.value, renderedStrokes, sp, crop.fullW, crop.cropX, crop.cropY, viewBounds,
-    hasMultiply ? detailPdf.value : undefined)
+    hasMultiply ? detailPdf.value : undefined, activeHidden(hidden))
 }
 
-function redrawInk() {
-  if (ink.value && near.value) draw(ink.value, renderedStrokes, space.value, hasMultiply ? backdrop : undefined)
+function redrawInk(hidden?: Set<string>) {
+  if (ink.value && near.value) {
+    draw(ink.value, renderedStrokes, space.value, hasMultiply ? backdrop : undefined, activeHidden(hidden))
+  }
 }
 
 // Single watcher for ink canvas sizing + rendering (no double-draw).
@@ -493,7 +551,31 @@ type EraseGesture = {
   raf: number
   inflight: boolean
 }
-type Gesture = PenGesture | EraseGesture
+type LassoGesture = {
+  type: 'lasso'
+  pointer: number
+  rect: DOMRect
+  vp: PreviewViewport
+  space: PageSpace
+  page: string
+  points: [number, number][]
+}
+type MoveGesture = {
+  type: 'move'
+  pointer: number
+  rect: DOMRect
+  vp: PreviewViewport
+  space: PageSpace
+  page: string
+  ids: string[]
+  hidden: Set<string>
+  bounds: Bounds
+  startX: number
+  startY: number
+  dx: number
+  dy: number
+}
+type Gesture = PenGesture | EraseGesture | LassoGesture | MoveGesture
 
 let gesture: Gesture | undefined
 
@@ -629,6 +711,52 @@ function start(e: PointerEvent) {
       multiply,
       samples: [],
     }
+  } else if (props.tool === 'lasso') {
+    if (pendingTranslate) return
+    const i = ((e.clientX - rect.left) / rect.width) * sp.displayWidth
+    const j = ((e.clientY - rect.top) / rect.width) * sp.displayWidth
+    const [x, y] = toIntrinsic(sp, i, j)
+    const sel = selection.value
+    const pad = 0.015
+    if (
+      sel &&
+      x >= sel.bounds[0] - pad &&
+      x <= sel.bounds[2] + pad &&
+      y >= sel.bounds[1] - pad &&
+      y <= sel.bounds[3] + pad
+    ) {
+      const hidden = new Set(sel.ids)
+      moving.value = true
+      redrawInk(hidden)
+      if (detailReady.value && lastDetailCrop) paintDetailInk(lastDetailCrop, hidden)
+      gesture = {
+        type: 'move',
+        pointer: e.pointerId,
+        rect,
+        vp,
+        space: sp,
+        page,
+        ids: sel.ids,
+        hidden,
+        bounds: sel.bounds,
+        startX: x,
+        startY: y,
+        dx: 0,
+        dy: 0,
+      }
+    } else {
+      lassoTicket++
+      selection.value = null
+      gesture = {
+        type: 'lasso',
+        pointer: e.pointerId,
+        rect,
+        vp,
+        space: sp,
+        page,
+        points: [],
+      }
+    }
   } else {
     // Keep detail-layer active at 1:1 native DPR during erasing; applyDeltas repairs detailInk directly.
     const g: EraseGesture = {
@@ -691,6 +819,40 @@ function sample(e: PointerEvent) {
       vp.cropX,
       vp.cropY,
     )
+  } else if (gesture.type === 'lasso') {
+    for (const p of list) {
+      const i = ((p.clientX - rect.left) / rect.width) * sp.displayWidth
+      const j = ((p.clientY - rect.top) / rect.width) * sp.displayWidth
+      gesture.points.push(toIntrinsic(sp, i, j))
+    }
+    previewDirty = true
+    drawLassoPath(c, gesture.points, sp, vp.fullW, vp.cropX, vp.cropY)
+  } else if (gesture.type === 'move') {
+    const p = list[list.length - 1]
+    const i = ((p.clientX - rect.left) / rect.width) * sp.displayWidth
+    const j = ((p.clientY - rect.top) / rect.width) * sp.displayWidth
+    const [x, y] = toIntrinsic(sp, i, j)
+    const [dx, dy] = clampTranslation(
+      gesture.bounds,
+      props.page.height,
+      x - gesture.startX,
+      y - gesture.startY,
+    )
+    gesture.dx = dx
+    gesture.dy = dy
+    previewDirty = true
+    drawLassoMovePreview(
+      c,
+      renderedStrokes,
+      gesture.hidden,
+      gesture.bounds,
+      dx,
+      dy,
+      sp,
+      vp.fullW,
+      vp.cropX,
+      vp.cropY,
+    )
   } else {
     let lastX = 0,
       lastY = 0
@@ -731,6 +893,11 @@ function cancel(e?: PointerEvent) {
   endGesture(g)
   if (surface.value) width.value = surface.value.getBoundingClientRect().width
   if (g.type === 'erase' && g.prevFlushed) g.eraser.cancel(applyDeltas)
+  if (g.type === 'move') {
+    moving.value = false
+    redrawInk()
+    if (detailReady.value && lastDetailCrop) paintDetailInk(lastDetailCrop)
+  }
 }
 
 function finish(e: PointerEvent) {
@@ -752,6 +919,51 @@ function finish(e: PointerEvent) {
       multiply: g.multiply,
       width: g.width,
     })
+  } else if (g.type === 'lasso') {
+    endGesture(g)
+    if (g.points.length >= 3) {
+      const ticket = ++lassoTicket
+      void props.lassoSelect(g.page, g.points).then(
+        (hit) => {
+          if (ticket !== lassoTicket || props.tool !== 'lasso' || props.page.id !== g.page) return
+          selection.value = hit.ids.length && hit.bounds ? { ids: hit.ids, bounds: hit.bounds } : null
+        },
+        () => {},
+      )
+    }
+  } else if (g.type === 'move') {
+    gesture = undefined
+    emit('drawing', false)
+    if (g.dx === 0 && g.dy === 0) {
+      clearPreview()
+      moving.value = false
+      redrawInk()
+      if (detailReady.value && lastDetailCrop) paintDetailInk(lastDetailCrop)
+      return
+    }
+    // Keep the moved preview held until the translate transaction settles (zero flicker / safe rollback on error).
+    pendingTranslate = true
+    held.value = true
+    const ticket = lassoTicket
+    props.onTranslate(
+      {
+        type: 'translate',
+        page: g.page,
+        objects: g.ids,
+        dx: g.dx,
+        dy: g.dy,
+      },
+      () => {
+        pendingTranslate = false
+        moving.value = false
+        releaseHeld()
+        if (ticket === lassoTicket) {
+          redrawInk()
+          if (detailReady.value && lastDetailCrop) paintDetailInk(lastDetailCrop)
+          refreshSelectionBounds()
+        }
+      },
+    )
   } else {
     endGesture(g)
     g.eraser.finish(g.batch)
@@ -788,6 +1000,12 @@ function finish(e: PointerEvent) {
         ref="preview"
         class="preview-canvas"
         :style="previewStyle ?? undefined"
+      />
+      <div
+        v-if="selectionStyle"
+        class="lasso-box"
+        aria-label="套索选区"
+        :style="selectionStyle"
       />
       <div
         class="input-layer"

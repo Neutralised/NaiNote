@@ -385,3 +385,152 @@ fn highlighter_filter_survives_preview_undo_redo_and_concurrent_cuts() -> Result
     assert_eq!(doc.ink_history(false)?[0].visible, peer_ranges);
     Ok(())
 }
+
+fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> [[f64; 2]; 4] {
+    [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+}
+
+#[test]
+fn lasso_select_enforces_half_arc_length_dot_and_erased_exclusion() -> Result<()> {
+    let mut doc = NoteDoc::new()?;
+    let page = doc.add_page(PageKind::default())?;
+    // Horizontal segment from x=0.0 to x=1.0 at y=0.5 (length 1.0).
+    let seg = doc.add_stroke(
+        page,
+        Points::new(&[point(0., 0.5), point(1., 0.5)])?,
+        pen(0.01),
+    )?;
+    // Single-point dot at (0.2, 0.2).
+    let dot = doc.add_stroke(page, Points::new(&[point(0.2, 0.2)])?, pen(0.01))?;
+
+    // Slightly below 50% (0.49 inside): NOT selected.
+    assert!(
+        doc.lasso_select(page, &rect(0.0, 0.4, 0.49, 0.6))?
+            .object_ids
+            .is_empty()
+    );
+    // Exactly 50% (0.50 inside): SELECTED.
+    assert_eq!(
+        doc.lasso_select(page, &rect(0.0, 0.4, 0.50, 0.6))?
+            .object_ids,
+        [seg]
+    );
+    // Slightly above 50% (0.51 inside): SELECTED.
+    assert_eq!(
+        doc.lasso_select(page, &rect(0.0, 0.4, 0.51, 0.6))?
+            .object_ids,
+        [seg]
+    );
+    // Dot inside vs outside.
+    assert_eq!(
+        doc.lasso_select(page, &rect(0.15, 0.15, 0.25, 0.25))?
+            .object_ids,
+        [dot]
+    );
+    assert!(
+        doc.lasso_select(page, &rect(0.25, 0.15, 0.35, 0.25))?
+            .object_ids
+            .is_empty()
+    );
+
+    // Erase the left half [0.0, 0.5] of seg; remaining visible arc is [0.5, 1.0] (length 0.5).
+    doc.erase_ranges(page, [(seg, vec![range(0.0, 0.5)])].into())?;
+    // Polygon covering [0.0, 0.74] covers 0.24 / 0.5 = 48% of visible arc -> NOT selected.
+    assert!(
+        doc.lasso_select(page, &rect(0.0, 0.4, 0.74, 0.6))?
+            .object_ids
+            .is_empty()
+    );
+    // Polygon covering [0.0, 0.75] covers 0.25 / 0.5 = 50% of visible arc -> SELECTED.
+    assert_eq!(
+        doc.lasso_select(page, &rect(0.0, 0.4, 0.75, 0.6))?
+            .object_ids,
+        [seg]
+    );
+    Ok(())
+}
+
+#[test]
+fn lasso_translate_clamps_erases_at_new_position_and_merges_with_remote_erase() -> Result<()> {
+    let mut tablet = NoteDoc::new()?;
+    let page = tablet.add_page(PageKind::default())?;
+    let mut hl = Pen::new(0x80ffeb3b, 0.025, 0.)?;
+    hl.multiply = true;
+    let normal = tablet.add_stroke(
+        page,
+        Points::new(&[point(0.2, 0.2), point(0.4, 0.2)])?,
+        pen(0.01),
+    )?;
+    let marker = tablet.add_stroke(
+        page,
+        Points::new(&[point(0.2, 0.25), point(0.4, 0.25)])?,
+        hl,
+    )?;
+    let mut pc = NoteDoc::from_snapshot(&tablet.snapshot()?)?;
+
+    // Mixed selection of normal + multiply highlighter.
+    let sel = tablet.lasso_select(page, &rect(0.15, 0.15, 0.45, 0.30))?;
+    assert_eq!(sel.object_ids, [normal, marker]);
+
+    // Translate offline on tablet by (+0.3, +0.4) -> now at x=[0.5, 0.7], y=0.6/0.65.
+    let moved = tablet.translate_strokes(page, &sel.object_ids, 0.3, 0.4)?;
+    assert_eq!(moved.len(), 2);
+    let moved_normal = moved.iter().find(|s| s.object_id == normal).unwrap();
+    let moved_marker = moved.iter().find(|s| s.object_id == marker).unwrap();
+    assert!(!moved_normal.pen.multiply && moved_marker.pen.multiply);
+    assert!((moved_normal.visible_paths().next().unwrap()[0][0] - 0.5).abs() < 1e-6);
+    assert!((moved_normal.visible_paths().next().unwrap()[0][1] - 0.6).abs() < 1e-6);
+
+    // Old position (0.3, 0.2) must NOT be hit by eraser; new position (0.6, 0.6) IS hit.
+    let (_, old_hits) = tablet.erase_batch(
+        page,
+        Eraser::PARTIAL,
+        0.02,
+        None,
+        &Points::new(&[point(0.3, 0.2)])?,
+        true,
+    )?;
+    assert_eq!(old_hits, 0);
+
+    // Meanwhile PC partially erases the original normal stroke at (0.3, 0.2).
+    let (_, pc_hits) = pc.erase_batch(
+        page,
+        Eraser::PARTIAL,
+        0.02,
+        None,
+        &Points::new(&[point(0.3, 0.2)])?,
+        true,
+    )?;
+    assert_eq!(pc_hits, 1);
+
+    // Merge both directions: both translation AND partial erase gap survive!
+    let t_snap = tablet.snapshot()?;
+    let p_snap = pc.snapshot()?;
+    tablet.merge(&p_snap)?;
+    pc.merge(&t_snap)?;
+    let view = tablet.view()?;
+    assert_eq!(view, pc.view()?);
+    let merged_normal = view.pages[0]
+        .strokes
+        .iter()
+        .find(|s| s.object_id == normal)
+        .unwrap();
+    assert_eq!(merged_normal.visible_ranges().len(), 2);
+    assert!((merged_normal.visible_paths().next().unwrap()[0][0] - 0.5).abs() < 1e-6);
+
+    // Undoing the translation on tablet reverts position back to 0.2 while keeping PC's erase gap!
+    let undone = tablet.stroke_history(false)?;
+    assert_eq!(undone.len(), 2);
+    let undone_normal = undone.iter().find(|(_, s)| s.object_id == normal).unwrap();
+    assert_eq!(undone_normal.1.visible_ranges().len(), 2);
+    assert!((undone_normal.1.visible_paths().next().unwrap()[0][0] - 0.2).abs() < 1e-6);
+
+    // Clamping test: requesting dx=+10, dy=+10 clamps inside [0, 1] x [0, page_height].
+    let clamped = tablet.translate_strokes(page, &[normal], 10.0, 10.0)?;
+    let pts: Vec<_> = clamped[0].visible_paths().flatten().collect();
+    let h = view.pages[0].kind.height();
+    for [x, y, r] in pts {
+        assert!(x + r <= 1.0 + 1e-6 && y + r <= h + 1e-6);
+    }
+    Ok(())
+}

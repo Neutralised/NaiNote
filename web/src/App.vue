@@ -14,6 +14,7 @@ import {
   PenLine,
   Highlighter,
   Eraser,
+  Lasso,
   MousePointer2,
   ChevronLeft,
   ChevronRight,
@@ -94,6 +95,8 @@ const {
   waitForWork,
   saveAgain,
   pen,
+  translate,
+  lassoSelect,
   beginErase,
 } = useEditor(
   () => client,
@@ -302,6 +305,7 @@ const tools = [
   ['highlighter', '荧光笔', Highlighter],
   ['partial', '局部擦除', Eraser, '局部'],
   ['whole', '整笔擦除', Eraser, '整笔'],
+  ['lasso', '套索', Lasso],
 ] as const
 const eraseFilters: readonly [EraseFilter, string][] = [
   ['all', '全部'],
@@ -806,8 +810,10 @@ const paperProps = computed(() => ({
   canStart,
   tool: effectiveTool.value,
   beginErase,
+  lassoSelect,
   onDrawing: (value: boolean) => (writing.value = value),
   onPen: pen,
+  onTranslate: translate,
 }))
 const chapters = useChapters(current, () => client, frozen, retry, writable, saveChapter)
 const accountMenuOpen = ref(false),

@@ -52,8 +52,8 @@ internal fun InkToolbar(
                 val presetColor = Color(preset.color(palette))
                 ToolChip(
                     label = presetId.label,
-                    selected = !tools.erasing && tools.activePreset == presetId,
-                    select = { select(tools.copy(activePreset = presetId, eraser = null)) },
+                    selected = tools.activeBrush && tools.activePreset == presetId,
+                    select = { select(tools.copy(activePreset = presetId, eraser = null, lasso = false)) },
                     onReset = { updatePreset(presetId) { Brush.defaultFor(presetId) } },
                 ) {
                     SizeControl("笔刷粗细", preset.width, Brush.WIDTHS, "%.2f×".format(preset.width),
@@ -88,7 +88,7 @@ internal fun InkToolbar(
                 Spacer(Modifier.width(6.dp))
             }
             for (mode in Eraser.entries) {
-                ToolChip(mode.label, tools.eraser == mode, { select(tools.copy(eraser = mode)) }) {
+                ToolChip(mode.label, tools.eraser == mode, { select(tools.copy(eraser = mode, lasso = false)) }) {
                     val diameter = tools.eraserDiameterDp
                     SizeControl("橡皮擦直径", diameter, InkTools.DIAMETERS, "%.1f dp".format(diameter),
                         { select(tools.copy(eraserDiameterDp = it)) }) {
@@ -102,6 +102,12 @@ internal fun InkToolbar(
                 }
                 Spacer(Modifier.width(6.dp))
             }
+            FilterChip(
+                selected = tools.lasso,
+                onClick = { select(tools.copy(lasso = true, eraser = null)) },
+                label = { Text("套索") },
+            )
+            Spacer(Modifier.width(6.dp))
             if (tools.erasing) {
                 for (filter in EraseFilter.entries) {
                     FilterChip(
@@ -113,9 +119,9 @@ internal fun InkToolbar(
                 }
             }
             DividerMark()
-            ColorSlots(palette, if (!tools.erasing) brush.slot else null) { slot ->
+            ColorSlots(palette, if (tools.activeBrush) brush.slot else null) { slot ->
                 updatePreset(tools.activePreset) { it.copy(slot = slot) }
-                select(tools.copy(eraser = null))
+                select(tools.copy(eraser = null, lasso = false))
             }
             if (onAddPage != null || onManagePages != null) {
                 DividerMark()

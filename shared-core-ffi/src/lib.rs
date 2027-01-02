@@ -191,10 +191,18 @@ pub struct InkWindow {
 }
 
 #[derive(uniffi::Record)]
+pub struct LassoResult {
+    pub object_ids: Vec<String>,
+    pub bounds: Option<InkWindow>,
+}
+
+#[derive(uniffi::Record)]
 pub struct InkUpdate {
     pub unit_id: String,
     pub object_id: String,
     pub visible: Vec<InkRange>,
+    #[uniffi(default = None)]
+    pub points_bin: Option<Vec<u8>>,
 }
 
 #[derive(uniffi::Record)]
@@ -216,9 +224,29 @@ impl InkDelta {
                     unit_id: c.unit_id.to_string(),
                     object_id: c.object_id.to_string(),
                     visible: ranges(c.visible),
+                    points_bin: None,
                 })
                 .collect(),
             touched: touched as u32,
+            can_undo: doc.can_undo(),
+            can_redo: doc.can_redo(),
+        }
+    }
+
+    fn from_strokes(doc: &NoteDoc, strokes: Vec<(Uuid, shared_core::Stroke)>) -> Self {
+        let count = strokes.len();
+        Self {
+            appended_id: None,
+            updates: strokes
+                .into_iter()
+                .map(|(unit_id, s)| InkUpdate {
+                    unit_id: unit_id.to_string(),
+                    object_id: s.object_id.to_string(),
+                    visible: ranges(s.visible_ranges()),
+                    points_bin: Some(s.page_points_bin()),
+                })
+                .collect(),
+            touched: count as u32,
             can_undo: doc.can_undo(),
             can_redo: doc.can_redo(),
         }
@@ -583,9 +611,40 @@ impl NoteSession {
 
     pub fn ink_history(&self, redo: bool) -> Result<InkDelta> {
         let mut doc = self.doc()?;
-        let changes = doc.ink_history(redo)?;
-        let count = changes.len();
-        Ok(InkDelta::new(&doc, changes, count))
+        let strokes = doc.stroke_history(redo)?;
+        Ok(InkDelta::from_strokes(&doc, strokes))
+    }
+
+    pub fn lasso_select(&self, page: String, polygon: Vec<f64>) -> Result<LassoResult> {
+        if !polygon.len().is_multiple_of(2) {
+            return Err(Error::Invalid("lasso polygon").into());
+        }
+        let pts: Vec<[f64; 2]> = polygon.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+        let hit = self.doc()?.lasso_select(id(&page)?, &pts)?;
+        Ok(LassoResult {
+            object_ids: hit.object_ids.into_iter().map(|u| u.to_string()).collect(),
+            bounds: hit.bounds.map(|[l, t, r, b]| InkWindow {
+                left: l as f32,
+                top: t as f32,
+                right: r as f32,
+                bottom: b as f32,
+            }),
+        })
+    }
+
+    pub fn translate_strokes(
+        &self,
+        page: String,
+        objects: Vec<String>,
+        dx: f64,
+        dy: f64,
+    ) -> Result<InkDelta> {
+        let page_id = id(&page)?;
+        let ids = objects.iter().map(|s| id(s)).collect::<Result<Vec<_>>>()?;
+        let mut doc = self.doc()?;
+        let moved = doc.translate_strokes(page_id, &ids, dx, dy)?;
+        let pairs = moved.into_iter().map(|s| (page_id, s)).collect();
+        Ok(InkDelta::from_strokes(&doc, pairs))
     }
 
     pub fn erase_strokes(&self, page: String, objects: Vec<String>) -> Result<String> {

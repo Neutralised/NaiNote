@@ -276,6 +276,34 @@ fn brush(thinning: f64, multiply: bool) -> LoroValue {
     })
 }
 
+pub fn read_transform(stroke: &LoroMap) -> Result<(f64, f64, f64, f64)> {
+    parse_transform(&stroke.get_value()["transform"])
+}
+
+fn parse_transform(transform: &LoroValue) -> Result<(f64, f64, f64, f64)> {
+    exact_fields(
+        transform,
+        &["scale", "angle", "tx", "ty"],
+        "stroke transform",
+    )?;
+    let scale = number(&transform["scale"])?;
+    if scale <= 0.0 {
+        return Err(Error::Invalid("transform scale"));
+    }
+    let angle = number(&transform["angle"])?;
+    let tx = number(&transform["tx"])?;
+    let ty = number(&transform["ty"])?;
+    Ok((scale, angle, tx, ty))
+}
+
+pub fn make_transform(scale: f64, angle: f64, tx: f64, ty: f64) -> LoroValue {
+    loro_value!({"scale": scale, "angle": angle, "tx": tx, "ty": ty})
+}
+
+pub fn read_stroke(stroke: &LoroMap) -> Result<Option<Stroke>> {
+    Reader::new().stroke(stroke)
+}
+
 fn identity_transform() -> LoroValue {
     loro_value!({"scale": 1.0, "angle": 0.0, "tx": 0.0, "ty": 0.0})
 }
@@ -1092,19 +1120,7 @@ impl Reader {
         exact_fields(&fields, STROKE_FIELDS, "stroke fields")?;
         let object_id = self.entity_id(string(&fields["objectId"])?)?;
         let mut pen = self.pen(&fields)?;
-        let transform = &fields["transform"];
-        exact_fields(
-            transform,
-            &["scale", "angle", "tx", "ty"],
-            "stroke transform",
-        )?;
-        let scale = number(&transform["scale"])?;
-        if scale <= 0.0 {
-            return Err(Error::Invalid("transform scale"));
-        }
-        let angle = number(&transform["angle"])?;
-        let tx = number(&transform["tx"])?;
-        let ty = number(&transform["ty"])?;
+        let (scale, angle, tx, ty) = parse_transform(&fields["transform"])?;
         let fill = unsigned(&fields["fill"])?;
         let erased = child_map(stroke, "erasedSpans")?;
         if matches!(
@@ -1457,7 +1473,10 @@ pub fn history_stroke(
         return Ok(None);
     };
     let (page, stroke, key) = match path.as_slice() {
-        [_, (page, _), _, (stroke, _), (_, Index::Key(key))] => (page, stroke, key),
+        [_, (page, _), _, (stroke, _), (_, Index::Key(key))] => (page, stroke, key.as_str()),
+        [_, (page, _), (_, Index::Key(ink)), (stroke, _)] if ink.as_str() == "ink" => {
+            (page, stroke, "stroke")
+        }
         [
             _,
             (unit, _),
@@ -1467,29 +1486,47 @@ pub fn history_stroke(
             (stroke, _),
             (_, Index::Key(key)),
         ] if layers.as_str() == "layers" => {
-            // Resolve aliases once per touched chapter, including a whole surplus-page undo.
-            if !chapter_layers.contains_key(layer) {
-                let Some(Container::Map(parent)) = doc.get_container(unit.clone()) else {
-                    return Err(Error::Invalid("history section"));
-                };
-                for group in crate::layout::groups(&parent)?.into_values() {
-                    for item in &group {
-                        chapter_layers.insert(item.id(), group[0].clone());
-                    }
-                }
-            }
-            let first = chapter_layers
-                .get(layer)
-                .ok_or(Error::Invalid("history layer"))?
-                .clone();
+            let first = resolve_history_layer(doc, unit, layer, chapter_layers)?;
             return history_update(doc, first, stroke, key.as_str());
+        }
+        [
+            _,
+            (unit, _),
+            (_, Index::Key(layers)),
+            (layer, _),
+            (_, Index::Key(ink)),
+            (stroke, _),
+        ] if layers.as_str() == "layers" && ink.as_str() == "ink" => {
+            let first = resolve_history_layer(doc, unit, layer, chapter_layers)?;
+            return history_update(doc, first, stroke, "stroke");
         }
         _ => return Ok(None),
     };
     let Some(Container::Map(page)) = doc.get_container(page.clone()) else {
         return Err(Error::Invalid("history page"));
     };
-    history_update(doc, page, stroke, key.as_str())
+    history_update(doc, page, stroke, key)
+}
+fn resolve_history_layer(
+    doc: &LoroDoc,
+    unit: &ContainerID,
+    layer: &ContainerID,
+    chapter_layers: &mut std::collections::HashMap<ContainerID, LoroMap>,
+) -> Result<LoroMap> {
+    if !chapter_layers.contains_key(layer) {
+        let Some(Container::Map(parent)) = doc.get_container(unit.clone()) else {
+            return Err(Error::Invalid("history section"));
+        };
+        for group in crate::layout::groups(&parent)?.into_values() {
+            for item in &group {
+                chapter_layers.insert(item.id(), group[0].clone());
+            }
+        }
+    }
+    chapter_layers
+        .get(layer)
+        .ok_or(Error::Invalid("history layer"))
+        .cloned()
 }
 fn history_update(
     doc: &LoroDoc,
@@ -1497,7 +1534,7 @@ fn history_update(
     stroke: &ContainerID,
     key: &str,
 ) -> Result<Option<(Uuid, Stroke)>> {
-    if key != "erasedSpans" {
+    if key != "erasedSpans" && key != "stroke" {
         return Ok(None);
     }
     let Some(Container::Map(stroke)) = doc.get_container(stroke.clone()) else {

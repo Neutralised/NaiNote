@@ -291,6 +291,83 @@ impl NoteDoc {
         self.edit(false, |doc| schema::append_stroke(doc, &ink, points, pen))
     }
 
+    /// Select visible strokes on a page whose visible centreline lies at least 50%
+    /// inside the closed lasso polygon.
+    pub fn lasso_select(
+        &self,
+        unit_id: Uuid,
+        polygon: &[[f64; 2]],
+    ) -> Result<crate::LassoSelection> {
+        let page = self.writing_page(unit_id, true)?;
+        crate::ink::lasso_select(&page, polygon)
+    }
+
+    /// Translate selected visible strokes on a page in one atomic Loro transaction,
+    /// clamping the drop inside `[0, 1] x [0, page_height]`.
+    pub fn translate_strokes(
+        &mut self,
+        unit_id: Uuid,
+        object_ids: &[Uuid],
+        dx: f64,
+        dy: f64,
+    ) -> Result<Vec<crate::Stroke>> {
+        if !dx.is_finite() || !dy.is_finite() {
+            return Err(Error::Invalid("translation delta"));
+        }
+        if object_ids.is_empty() {
+            return Err(Error::Invalid("empty selection"));
+        }
+        let page = self.writing_page(unit_id, true)?;
+        let mut wanted: std::collections::BTreeSet<Uuid> = object_ids.iter().copied().collect();
+        let mut selected = Vec::with_capacity(wanted.len());
+        for stroke in &page.strokes {
+            if wanted.contains(&stroke.object_id) {
+                if !stroke.is_visible() {
+                    return Err(Error::Invalid("cannot move hidden stroke"));
+                }
+                selected.push(stroke);
+            }
+        }
+        if selected.len() != wanted.len() {
+            let found: std::collections::BTreeSet<Uuid> =
+                selected.iter().map(|s| s.object_id).collect();
+            let missing = wanted.difference(&found).next().copied().unwrap();
+            return Err(Error::StrokeNotFound(missing));
+        }
+        let Some(bounds) = crate::ink::visible_bounds(&selected) else {
+            return Ok(vec![]);
+        };
+        let [dx, dy] = crate::ink::clamp_translation(bounds, page.kind.height(), dx, dy);
+        if dx == 0.0 && dy == 0.0 {
+            return Ok(vec![]);
+        }
+        let mut targets = Vec::with_capacity(wanted.len());
+        for layer in self.writing_layers(unit_id, true)? {
+            let ink = schema::ink(&layer)?;
+            for stroke in schema::maps(&ink) {
+                let stroke = stroke?;
+                if wanted.remove(&schema::id(&stroke, "objectId")?) {
+                    let (scale, angle, tx, ty) = schema::read_transform(&stroke)?;
+                    let value = schema::make_transform(scale, angle, tx + dx, ty + dy);
+                    targets.push((stroke, value));
+                    if wanted.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        self.edit(false, |_| {
+            let mut updated = Vec::with_capacity(targets.len());
+            for (stroke, value) in &targets {
+                stroke.insert("transform", value.clone())?;
+                if let Some(projected) = schema::read_stroke(stroke)? {
+                    updated.push(projected);
+                }
+            }
+            Ok(updated)
+        })
+    }
+
     /// Start a gesture and hand the renderer the same page samples used for hit testing.
     pub fn begin_erase(
         &mut self,
@@ -491,6 +568,7 @@ impl NoteDoc {
             }
         }
         updates.sort_unstable_by_key(|(_, stroke)| stroke.object_id);
+        updates.dedup_by_key(|(_, stroke)| stroke.object_id);
         Ok(updates)
     }
 

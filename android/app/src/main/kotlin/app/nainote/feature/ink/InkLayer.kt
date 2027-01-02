@@ -86,7 +86,13 @@ internal class InkLayer(private val width: Int, private val height: Int, val win
 
     // A hidden layer can accumulate several edits before the next pan or zoom.
     private val pending = RectF()
+    private var hidden: Set<String> = emptySet()
     fun markDirty(changed: RectF) = pending.union(changed)
+    fun setHidden(ids: Set<String>, dirty: RectF) {
+        if (hidden == ids) return
+        hidden = ids
+        pending.union(dirty)
+    }
 
     fun catchUp(strokes: List<Stroke>) {
         while (count < strokes.size) append(strokes[count])
@@ -105,6 +111,7 @@ internal class InkLayer(private val width: Int, private val height: Int, val win
             // Keep an extra pixel of geometry for antialiasing at the rounded clip edge.
             dirty.inset(-pixel, -pixel)
             for (stroke in strokes) {
+                if (stroke.objectId in hidden) continue
                 if (stroke.visible.any { dirty.intersects(it.left, it.top, it.right, it.bottom) }) {
                     draw(stroke, dirty)
                 }

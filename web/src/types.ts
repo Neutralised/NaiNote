@@ -150,7 +150,10 @@ export type Edit =
       width: number
     }
   | ({ type: 'erase' } & EraseBatch)
+  | { type: 'translate'; page: string; objects: string[]; dx: number; dy: number }
 export type PenEdit = Extract<Edit, { type: 'pen' }>
+export type TranslateEdit = Extract<Edit, { type: 'translate' }>
+export type LassoResult = { ids: string[]; bounds: [number, number, number, number] | null }
 export type DirectoryItem = {
   parent: string | null
   folder: boolean
@@ -217,6 +220,7 @@ export interface Client {
   deletedInk(page: string): Promise<Ink[]>
   erasePreview(batch: EraseBatch): Promise<InkDelta[]>
   cancelErase(): Promise<InkDelta[]>
+  lassoSelect(page: string, polygon: [number, number][]): Promise<LassoResult>
   retry(): Promise<View>
   asset(key: string, mode?: 'open' | 'check' | 'recover'): Promise<ArrayBuffer>
   restoreAsset(key: string, file: File): Promise<ArrayBuffer>

@@ -102,6 +102,22 @@ enum Action {
         multiply: bool,
     },
     Erase(EraseBatch),
+    Translate {
+        page: String,
+        objects: Vec<String>,
+        dx: f64,
+        dy: f64,
+    },
+}
+#[derive(Deserialize)]
+struct LassoQuery {
+    page: String,
+    polygon: Vec<[f64; 2]>,
+}
+#[derive(Serialize)]
+struct LassoHit {
+    ids: Vec<String>,
+    bounds: Option<[f64; 4]>,
 }
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -515,6 +531,14 @@ impl Session {
             .collect();
         Ok(serde_json::to_string(&deltas)?)
     }
+    pub fn lasso_select(&self, query: &str) -> Result<String> {
+        let q: LassoQuery = serde_json::from_str(query)?;
+        let hit = self.doc.lasso_select(parse_id(&q.page)?, &q.polygon)?;
+        Ok(serde_json::to_string(&LassoHit {
+            ids: hit.object_ids.into_iter().map(|u| u.to_string()).collect(),
+            bounds: hit.bounds,
+        })?)
+    }
     pub fn edit(&mut self, action: &str, now: f64) -> Result<bool> {
         let before = self.doc.version();
         self.change = Some(match serde_json::from_str(action)? {
@@ -618,6 +642,29 @@ impl Session {
             Action::Erase(batch) => Change::Ink {
                 changed: self.erase(batch, true)?,
             },
+            Action::Translate {
+                page,
+                objects,
+                dx,
+                dy,
+            } => {
+                let page_id = parse_id(&page)?;
+                let ids: Vec<Uuid> = objects
+                    .iter()
+                    .map(|s| parse_id(s))
+                    .collect::<shared_core::Result<Vec<_>>>()?;
+                let moved = self.doc.translate_strokes(page_id, &ids, dx, dy)?;
+                Change::Ink {
+                    changed: moved
+                        .into_iter()
+                        .map(|stroke| InkDelta {
+                            page: page.clone(),
+                            id: stroke.object_id.to_string(),
+                            paths: stroke.visible_paths().collect(),
+                        })
+                        .collect(),
+                }
+            }
         });
         if self.doc.version() == before {
             return Ok(false);
@@ -864,6 +911,9 @@ mod browser {
         }
         pub fn abort_erase(&mut self) -> std::result::Result<String, String> {
             self.cancel_erase().map_err(|e| e.to_string())
+        }
+        pub fn select_lasso(&self, query: &str) -> std::result::Result<String, String> {
+            self.lasso_select(query).map_err(|e| e.to_string())
         }
         pub fn read_edit(&mut self) -> std::result::Result<String, String> {
             self.edit_view().map_err(|e| e.to_string())

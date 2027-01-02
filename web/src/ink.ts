@@ -71,7 +71,7 @@ export function displayRectToIntrinsic(
   return [Math.min(u1, u2), Math.min(v1, v2), Math.max(u1, u2), Math.max(v1, v2)]
 }
 
-function intrinsicBoundsToDisplay(space: PageSpace, b: Bounds): Bounds {
+export function intrinsicBoundsToDisplay(space: PageSpace, b: Bounds): Bounds {
   const [x1, y1] = toDisplay(space, b[0], b[1])
   const [x2, y2] = toDisplay(space, b[2], b[3])
   return [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)]
@@ -315,17 +315,34 @@ function resetLayer(canvas: HTMLCanvasElement, backdrop?: HTMLCanvasElement) {
   }
 }
 
+export function clampTranslation(
+  bounds: Bounds,
+  pageHeight: number,
+  dx: number,
+  dy: number,
+): [number, number] {
+  const [minX, minY, maxX, maxY] = bounds
+  const loX = Math.min(-minX, 1 - maxX)
+  const hiX = Math.max(-minX, 1 - maxX)
+  const loY = Math.min(-minY, pageHeight - maxY)
+  const hiY = Math.max(-minY, pageHeight - maxY)
+  return [Math.min(hiX, Math.max(loX, dx)), Math.min(hiY, Math.max(loY, dy))]
+}
+
 export function draw(
   canvas: HTMLCanvasElement,
   strokes: CachedStroke[],
   space: PageSpace,
   backdrop?: HTMLCanvasElement,
+  hidden?: Set<string>,
 ) {
   const ctx = ctx2d(canvas)
   resetLayer(canvas, backdrop)
   if (!strokes.length) return
   enterPage(ctx, space, canvas.width, 0, 0)
-  for (const stroke of strokes) drawCachedStroke(ctx, stroke)
+  for (const stroke of strokes) {
+    if (!hidden?.has(stroke.id)) drawCachedStroke(ctx, stroke)
+  }
 }
 
 export function appendStroke(canvas: HTMLCanvasElement, stroke: CachedStroke, space: PageSpace) {
@@ -353,16 +370,75 @@ export function drawDetail(
   cropY: number,
   viewBounds: Bounds,
   backdrop?: HTMLCanvasElement,
+  hidden?: Set<string>,
 ) {
   const ctx = ctx2d(canvas)
   resetLayer(canvas, backdrop)
   if (!strokes.length) return
   enterPage(ctx, space, pagePxWidth, cropX, cropY)
   for (const stroke of strokes) {
-    if (stroke.bounds && intersectsBounds(stroke.bounds, viewBounds)) {
+    if (!hidden?.has(stroke.id) && stroke.bounds && intersectsBounds(stroke.bounds, viewBounds)) {
       drawCachedStroke(ctx, stroke, viewBounds)
     }
   }
+}
+
+export function drawLassoPath(
+  canvas: HTMLCanvasElement,
+  points: [number, number][],
+  space: PageSpace,
+  pagePxWidth: number,
+  cropX = 0,
+  cropY = 0,
+) {
+  clearCanvas(canvas)
+  if (points.length < 2) return
+  const ctx = ctx2d(canvas)
+  const units = Math.max(1, pagePxWidth) / space.displayWidth
+  const dpr = globalThis.devicePixelRatio || 1
+  ctx.save()
+  enterPage(ctx, space, pagePxWidth, cropX, cropY)
+  ctx.beginPath()
+  ctx.moveTo(points[0][0], points[0][1])
+  for (let i = 1; i < points.length; i++) ctx.lineTo(points[i][0], points[i][1])
+  ctx.closePath()
+  ctx.fillStyle = 'rgba(26, 127, 100, 0.08)'
+  ctx.fill()
+  ctx.strokeStyle = '#1a7f64'
+  ctx.lineWidth = (1.75 * dpr) / units
+  ctx.setLineDash([(6 * dpr) / units, (4 * dpr) / units])
+  ctx.stroke()
+  ctx.restore()
+}
+
+export function drawLassoMovePreview(
+  canvas: HTMLCanvasElement,
+  strokes: CachedStroke[],
+  selected: Set<string>,
+  bounds: Bounds,
+  dx: number,
+  dy: number,
+  space: PageSpace,
+  pagePxWidth: number,
+  cropX = 0,
+  cropY = 0,
+) {
+  clearCanvas(canvas)
+  const ctx = ctx2d(canvas)
+  const units = Math.max(1, pagePxWidth) / space.displayWidth
+  const dpr = globalThis.devicePixelRatio || 1
+  ctx.save()
+  enterPage(ctx, space, pagePxWidth, cropX, cropY)
+  ctx.translate(dx, dy)
+  for (const stroke of strokes) {
+    if (selected.has(stroke.id)) drawCachedStroke(ctx, stroke)
+  }
+  const [l, t, r, b] = bounds
+  ctx.strokeStyle = '#1a7f64'
+  ctx.lineWidth = (1.75 * dpr) / units
+  ctx.setLineDash([(6 * dpr) / units, (4 * dpr) / units])
+  ctx.strokeRect(l, t, Math.max(0, r - l), Math.max(0, b - t))
+  ctx.restore()
 }
 
 export function repairDetail(

@@ -1,5 +1,14 @@
 import { computed, ref, shallowReactive, watch } from 'vue'
-import type { Client, Edit, EditResult, EraseBatch, InkDelta, PenEdit } from './types'
+import type {
+  Client,
+  Edit,
+  EditResult,
+  EraseBatch,
+  InkDelta,
+  LassoResult,
+  PenEdit,
+  TranslateEdit,
+} from './types'
 
 type Work = () => Promise<void>
 type Job = { run: Work; pen?: PenEdit }
@@ -93,6 +102,27 @@ export function useEditor(client: () => Client, apply: (result: EditResult) => P
   function pen(action: PenEdit) {
     enqueue(() => save(action), action)
   }
+  function translate(action: TranslateEdit, onSettled?: () => void) {
+    enqueue(async () => {
+      try {
+        await save(action)
+      } finally {
+        onSettled?.()
+      }
+    })
+  }
+  function lassoSelect(page: string, polygon: [number, number][]): Promise<LassoResult> {
+    return new Promise((resolve, reject) => {
+      enqueue(async () => {
+        try {
+          resolve(await client().lassoSelect(page, polygon))
+        } catch (e) {
+          reject(e)
+          throw e
+        }
+      })
+    })
+  }
 
   // A single replica owns the live preview. Queue batches, cancellation and the final
   // edit in pointer order, even when the next gesture has already started sampling.
@@ -127,6 +157,6 @@ export function useEditor(client: () => Client, apply: (result: EditResult) => P
   }
   return {
     busy, retry, writing, writable, status, error, disabled, canStart, frozen, pensByPage,
-    autosaving, run, waitForWork, saveAgain, pen, beginErase,
+    autosaving, run, waitForWork, saveAgain, pen, translate, lassoSelect, beginErase,
   }
 }

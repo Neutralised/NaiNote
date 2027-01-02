@@ -216,6 +216,36 @@ class InkInputTest {
         assertTrue(InkPresetStore(prefs).presets[id] == Brush.defaultFor(id).copy(pressure = true, multiply = true))
     }
 
+    @Test fun lassoSelectsTranslatesAndUndoesMixedStrokes() {
+        val normal = Stroke(listOf(InkPoint(.2f, .2f, .5f), InkPoint(.4f, .2f, .5f)), width = .04f, color = Color.BLUE)
+        val marker = Stroke(listOf(InkPoint(.2f, .25f, .5f), InkPoint(.4f, .25f, .5f)),
+            brush = Freehand(0f, multiply = true), width = .04f, color = 0x80ff0000.toInt())
+        withPage(listOf(normal, marker)) { view ->
+            assertTrue(Color.alpha(view.image().getPixel(300, 200)) == 255)
+            view.tools = InkTools(lasso = true)
+            // Encircle both strokes [0.15..0.45, 0.15..0.30].
+            view.send(MotionEvent.ACTION_DOWN, 150f, 150f, .5f)
+            view.send(MotionEvent.ACTION_MOVE, 450f, 150f, .5f)
+            view.send(MotionEvent.ACTION_MOVE, 450f, 300f, .5f)
+            view.send(MotionEvent.ACTION_UP, 150f, 300f, .5f)
+            // Drag selection right by +0.30 and down by +0.40 -> now around (0.60, 0.60).
+            view.send(MotionEvent.ACTION_DOWN, 300f, 220f, .5f)
+            view.send(MotionEvent.ACTION_MOVE, 600f, 620f, .5f)
+            view.send(MotionEvent.ACTION_UP, 600f, 620f, .5f)
+            val moved = view.image()
+            assertTrue(Color.alpha(moved.getPixel(300, 200)) == 0)
+            assertTrue(Color.alpha(moved.getPixel(600, 600)) == 255)
+            // Undo restores strokes to original position.
+            assertTrue(view.page.session.undo())
+            val undone = view.image()
+            assertTrue(Color.alpha(undone.getPixel(300, 200)) == 255)
+            assertTrue(Color.alpha(undone.getPixel(600, 600)) == 0)
+            // Redo moves them back.
+            assertTrue(view.page.session.redo())
+            assertTrue(Color.alpha(view.image().getPixel(600, 600)) == 255)
+        }
+    }
+
     @Test fun readerHistoryStopsAtCoreLimitAndRestoresCanonicalIds() = withPage { view ->
         val session = view.page.session
         repeat(101) {

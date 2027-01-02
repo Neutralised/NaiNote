@@ -672,6 +672,67 @@ test('brush presets support independent settings, reset, color slots, and normal
   await expect(page.getByLabel('笔刷粗细')).toHaveValue('4')
 })
 
+test('lasso selects mixed normal and highlighter strokes, translates, erases at new position, and undoes', async ({ page }) => {
+  await blank(page)
+  const canvas = page.getByLabel('手写画布')
+  const box = (await canvas.boundingBox())!
+  const cx = box.x + box.width * 0.35
+  const cy = box.y + box.width * 0.25
+  // Draw a normal stroke and a multiply highlighter stroke at the same position.
+  await page.mouse.move(cx - 35, cy)
+  await page.mouse.down()
+  await page.mouse.move(cx + 35, cy, { steps: 6 })
+  await page.mouse.up()
+  await page.getByTitle('荧光笔', { exact: true }).click()
+  await page.mouse.move(cx - 35, cy + 8)
+  await page.mouse.down()
+  await page.mouse.move(cx + 35, cy + 8, { steps: 6 })
+  await page.mouse.up()
+  await expect(page.getByText('已保存到本机')).toBeVisible()
+
+  const alphaAt = (fx: number, fy: number) =>
+    page.getByLabel('已保存笔迹').evaluate(
+      (c: HTMLCanvasElement, [u, v]) =>
+        c.getContext('2d')!.getImageData(Math.round(c.width * u), Math.round(c.width * v), 1, 1).data[3],
+      [fx, fy] as const,
+    )
+  await expect.poll(() => alphaAt(0.35, 0.25)).toBe(255)
+
+  // Switch to lasso, encircle both strokes, verify selection box appears.
+  await page.getByTitle('套索', { exact: true }).click()
+  await page.mouse.move(cx - 55, cy - 30)
+  await page.mouse.down()
+  await page.mouse.move(cx + 55, cy - 30, { steps: 4 })
+  await page.mouse.move(cx + 55, cy + 35, { steps: 4 })
+  await page.mouse.move(cx - 55, cy + 35, { steps: 4 })
+  await page.mouse.up()
+  await expect(page.getByLabel('套索选区')).toBeVisible()
+
+  // Drag inside the selection box right by 0.30 page widths (to u=0.65).
+  const shift = box.width * 0.3
+  await page.mouse.move(cx, cy)
+  await page.mouse.down()
+  await page.mouse.move(cx + shift, cy, { steps: 8 })
+  await page.mouse.up()
+  await expect(page.getByText('已保存到本机')).toBeVisible()
+  // Old position is now empty; new position has ink.
+  await expect.poll(() => alphaAt(0.35, 0.25)).toBe(0)
+  await expect.poll(() => alphaAt(0.65, 0.25)).toBe(255)
+
+  // Undo restores ink to original position.
+  await page.getByTitle('撤销').click()
+  await expect.poll(() => alphaAt(0.35, 0.25)).toBe(255)
+  await expect.poll(() => alphaAt(0.65, 0.25)).toBe(0)
+
+  // Redo moves it back and survives reload.
+  await page.getByTitle('重做').click()
+  await expect.poll(() => alphaAt(0.65, 0.25)).toBe(255)
+  await page.reload()
+  await page.locator('nav .entry').first().click()
+  await expect.poll(() => alphaAt(0.65, 0.25)).toBe(255)
+  await expect.poll(() => alphaAt(0.35, 0.25)).toBe(0)
+})
+
 function twoPixels(page: Page, label = '已保存笔迹') {
   return page.getByLabel(label).evaluate((c: HTMLCanvasElement) =>
     [0, 50].map((dy) => c.getContext('2d')!.getImageData(c.width / 2,

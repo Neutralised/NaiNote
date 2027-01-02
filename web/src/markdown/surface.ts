@@ -33,11 +33,13 @@ export type Surface = {
   focus: () => void
   destroy: () => void
 }
+export type DisplayMathEnter = 'newline' | 'exit'
 type Options = {
   root: HTMLElement
   doc: Document
   selection: Selection
   writable: boolean
+  displayMathEnter?: DisplayMathEnter
   boundary: () => void
   input: (text: string) => void
   object: (index: number) => HTMLElement
@@ -281,7 +283,10 @@ export function instant(o: Options): Surface {
           done.setAttribute('aria-label', '完成公式编辑')
           done.onmousedown = (e) => e.preventDefault()
           done.onclick = () => finish()
-          done.title = '完成公式编辑 (Ctrl+Enter)，Shift+Enter 在公式内换行'
+          done.title =
+            (o.displayMathEnter ?? 'newline') === 'exit'
+              ? '完成公式编辑 (Ctrl+Enter)，Shift+Enter 在公式内换行'
+              : '完成公式编辑 (Ctrl+Enter)，Enter 在公式内换行'
           active.push(
             Decoration.widget(start, done, {
               side: -1,
@@ -544,9 +549,13 @@ export function instant(o: Options): Surface {
         finish()
         return true
       }
-      if (!e.shiftKey && finishLastLine(v, v.state.selection.from, v.state.selection.to))
+      if (
+        (o.displayMathEnter ?? 'newline') === 'exit' &&
+        !e.shiftKey &&
+        finishLastLine(v, v.state.selection.from, v.state.selection.to)
+      )
         return true
-      if (!e.shiftKey && paragraphKey(v, v.state.selection.from, v.state.selection.to, false))
+      if (!editing?.display && !e.shiftKey && paragraphKey(v, v.state.selection.from, v.state.selection.to, false))
         return true
       if (openDisplay(v, v.state.selection.from, v.state.selection.to)) return true
       v.dispatch(v.state.tr.insertText('\n').scrollIntoView())

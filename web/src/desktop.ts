@@ -8,6 +8,7 @@ import {
   type DirectoryItem,
   type Ink,
   type InkDelta,
+  type LassoResult,
   type PurgePreview,
   type View,
   type EditResult,
@@ -158,6 +159,8 @@ export async function connect(account: Account, events: Events): Promise<Client>
     deletedInk: (page) => call<Ink[]>('deleted_ink', page),
     erasePreview: (batch) => call<InkDelta[]>('erase_preview', JSON.stringify(batch)),
     cancelErase: () => call<InkDelta[]>('cancel_erase'),
+    lassoSelect: (page, polygon) =>
+      call<LassoResult>('lasso_select', JSON.stringify({ page, polygon })),
     async retry() {
       const result = await call('retry')
       events.changed(result.entry.id)

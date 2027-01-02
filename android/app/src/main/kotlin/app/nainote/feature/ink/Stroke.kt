@@ -52,6 +52,7 @@ data class InkTools(
     val activePreset: BrushPresetId = BrushPresetId.Pressure,
     val presets: Map<BrushPresetId, Brush> = BrushPresetId.entries.associateWith(Brush::defaultFor),
     val eraser: Eraser? = null,
+    val lasso: Boolean = false,
     val eraserDiameterDp: Float = 20f,
     val eraseFilter: EraseFilter = EraseFilter.All,
 ) {
@@ -59,9 +60,18 @@ data class InkTools(
     internal val tip get() = brush.preset
     internal val width get() = brush.baseWidth
     val erasing get() = eraser != null
+    val activeBrush get() = !erasing && !lasso
     init { require(eraserDiameterDp in DIAMETERS) }
 
     companion object { val DIAMETERS = 4f..64f }
+}
+
+internal fun clampTranslation(bounds: RectF, pageHeight: Float, dx: Float, dy: Float): Pair<Float, Float> {
+    val loX = minOf(-bounds.left, 1f - bounds.right)
+    val hiX = maxOf(-bounds.left, 1f - bounds.right)
+    val loY = minOf(-bounds.top, pageHeight - bounds.bottom)
+    val hiY = maxOf(-bounds.top, pageHeight - bounds.bottom)
+    return dx.coerceIn(loX, hiX) to dy.coerceIn(loY, hiY)
 }
 
 /** Read-only drawing data. The core owns masks and returns the visible ranges.
@@ -92,6 +102,13 @@ class Stroke private constructor(val points: List<InkPoint>, val brush: Freehand
     }
 
     internal fun projected(ranges: List<InkRange>) = Stroke(points, brush, width, color, objectId, ranges, visible)
+
+    internal fun withPoints(newPoints: List<InkPoint>, ranges: List<InkRange>) =
+        Stroke(newPoints, brush, width, color, objectId, ranges)
+
+    internal fun bounds(out: RectF) {
+        for (part in visible) out.union(part.left, part.top, part.right, part.bottom)
+    }
 
     // Merge visibility boundaries solely for raster invalidation. Between consecutive
     // unmatched boundaries the before/after pixels can differ, including both caps.

@@ -31,4 +31,5 @@ internal fun NoteSession.execute(change: InkChange) = when (change) {
         })
     InkChange.Cancel -> cancelErase()
     is InkChange.History -> inkHistory(change.redo)
+    is InkChange.Translate -> translateStrokes(change.unitId, change.items, change.dx, change.dy)
 }

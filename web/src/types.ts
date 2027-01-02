@@ -78,7 +78,22 @@ export type Header = {
 }
 export type Point = [number, number, number]
 export type Ink = { id: string; color: number; multiply: boolean; paths: Point[][] }
-export type InkDelta = { page: string; id: string; paths: Point[][] }
+export type InkDelta = {
+  page: string
+  id: string
+  paths: Point[][]
+  color?: number
+  multiply?: boolean
+  after?: string
+}
+export type SelectedRange = { start: number; end: number }
+export type SelectedItem = {
+  id: string
+  spans: SelectedRange[]
+  indices: number[]
+  whole: boolean
+}
+export type LassoResult = { items: SelectedItem[]; bounds: [number, number, number, number] | null }
 export type EraseBatch = {
   page: string
   samples: Point[]
@@ -113,7 +128,7 @@ export type EditResult = Pick<View, 'entry' | 'undo' | 'redo'> &
         sections?: Chapter[]
       })
     | { page: string; appended: Ink }
-    | { changed: InkDelta[] }
+    | { changed: InkDelta[]; selection?: LassoResult }
     | (Order & { chapter: Chapter })
     | (Order & { added: Sheet })
     | {
@@ -150,7 +165,9 @@ export type Edit =
       width: number
     }
   | ({ type: 'erase' } & EraseBatch)
+  | { type: 'translate'; page: string; items: SelectedItem[]; dx: number; dy: number }
 export type PenEdit = Extract<Edit, { type: 'pen' }>
+export type TranslateEdit = Extract<Edit, { type: 'translate' }>
 export type DirectoryItem = {
   parent: string | null
   folder: boolean
@@ -217,6 +234,7 @@ export interface Client {
   deletedInk(page: string): Promise<Ink[]>
   erasePreview(batch: EraseBatch): Promise<InkDelta[]>
   cancelErase(): Promise<InkDelta[]>
+  lassoSelect(page: string, polygon: [number, number][]): Promise<LassoResult>
   retry(): Promise<View>
   asset(key: string, mode?: 'open' | 'check' | 'recover'): Promise<ArrayBuffer>
   restoreAsset(key: string, file: File): Promise<ArrayBuffer>

@@ -52,14 +52,20 @@ internal class InkPen {
         }
     }
 
-    fun draw(canvas: Canvas, stroke: Stroke, clip: RectF? = null, underlay: Canvas? = null) =
-        paintStroke(canvas, stroke.color, stroke.brush.multiply, underlay) { path ->
-            for (part in stroke.visible) {
-                if (clip == null || clip.intersects(part.left, part.top, part.right, part.bottom)) {
-                    draw(canvas, part.points, path, 0, clip, part::radius)
-                }
+    fun draw(
+        canvas: Canvas,
+        stroke: Stroke,
+        clip: RectF? = null,
+        underlay: Canvas? = null,
+        partFilter: ((Int) -> Boolean)? = null,
+    ) = paintStroke(canvas, stroke.color, stroke.brush.multiply, underlay) { path ->
+        stroke.visible.forEachIndexed { index, part ->
+            if (partFilter != null && !partFilter(index)) return@forEachIndexed
+            if (clip == null || clip.intersects(part.left, part.top, part.right, part.bottom)) {
+                draw(canvas, part.points, path, 0, clip, part::radius)
             }
         }
+    }
 
     private inline fun paintStroke(canvas: Canvas, color: Int, multiply: Boolean,
                                    underlay: Canvas? = null, build: (Path?) -> Unit) {

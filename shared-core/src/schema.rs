@@ -276,6 +276,34 @@ fn brush(thinning: f64, multiply: bool) -> LoroValue {
     })
 }
 
+pub fn read_transform(stroke: &LoroMap) -> Result<(f64, f64, f64, f64)> {
+    parse_transform(&stroke.get_value()["transform"])
+}
+
+fn parse_transform(transform: &LoroValue) -> Result<(f64, f64, f64, f64)> {
+    exact_fields(
+        transform,
+        &["scale", "angle", "tx", "ty"],
+        "stroke transform",
+    )?;
+    let scale = number(&transform["scale"])?;
+    if scale <= 0.0 {
+        return Err(Error::Invalid("transform scale"));
+    }
+    let angle = number(&transform["angle"])?;
+    let tx = number(&transform["tx"])?;
+    let ty = number(&transform["ty"])?;
+    Ok((scale, angle, tx, ty))
+}
+
+pub fn make_transform(scale: f64, angle: f64, tx: f64, ty: f64) -> LoroValue {
+    loro_value!({"scale": scale, "angle": angle, "tx": tx, "ty": ty})
+}
+
+pub fn read_stroke(stroke: &LoroMap) -> Result<Option<Stroke>> {
+    Reader::new().stroke(stroke)
+}
+
 fn identity_transform() -> LoroValue {
     loro_value!({"scale": 1.0, "angle": 0.0, "tx": 0.0, "ty": 0.0})
 }
@@ -294,8 +322,32 @@ pub fn append_stroke(
     points: Points,
     pen: Pen,
 ) -> Result<Uuid> {
+    let (object_id, _, erased) = insert_stroke_init(
+        ink,
+        ink.len(),
+        points,
+        brush(f64::from(pen.thinning()), pen.multiply),
+        f64::from(pen.width()),
+        pen.color,
+        identity_transform(),
+    )?;
+    reveal(doc, erased)?;
+    Ok(object_id)
+}
+
+/// Insert a new freehand stroke at `pos` with its `"init"` mask set, without
+/// committing yet so callers can batch multiple insertions into one `"init"` commit.
+pub fn insert_stroke_init(
+    ink: &LoroMovableList,
+    pos: usize,
+    points: Points,
+    brush_val: LoroValue,
+    width: f64,
+    color: u32,
+    transform: LoroValue,
+) -> Result<(Uuid, LoroMap, LoroMap)> {
     let object_id = Uuid::now_v7();
-    let stroke = ink.push_container(LoroMap::new())?;
+    let stroke = ink.insert_container(pos, LoroMap::new())?;
     stroke.insert("objectId", object_id.to_string())?;
     let erased = stroke.insert_container("erasedSpans", LoroMap::new())?;
     erased.insert("init", full_span(&points))?;
@@ -303,13 +355,12 @@ pub fn append_stroke(
         "geometry",
         loro_value!({"kind": "stroke", "pointsBin": LoroValue::Binary(points.0)}),
     )?;
-    stroke.insert("brush", brush(f64::from(pen.thinning()), pen.multiply))?;
-    stroke.insert("width", f64::from(pen.width()))?;
-    stroke.insert("color", pen.color)?;
+    stroke.insert("brush", brush_val)?;
+    stroke.insert("width", width)?;
+    stroke.insert("color", color)?;
     stroke.insert("fill", 0)?;
-    stroke.insert("transform", identity_transform())?;
-    reveal(doc, erased)?;
-    Ok(object_id)
+    stroke.insert("transform", transform)?;
+    Ok((object_id, stroke, erased))
 }
 
 pub fn points(fields: &LoroValue) -> Result<Points> {
@@ -1092,19 +1143,7 @@ impl Reader {
         exact_fields(&fields, STROKE_FIELDS, "stroke fields")?;
         let object_id = self.entity_id(string(&fields["objectId"])?)?;
         let mut pen = self.pen(&fields)?;
-        let transform = &fields["transform"];
-        exact_fields(
-            transform,
-            &["scale", "angle", "tx", "ty"],
-            "stroke transform",
-        )?;
-        let scale = number(&transform["scale"])?;
-        if scale <= 0.0 {
-            return Err(Error::Invalid("transform scale"));
-        }
-        let angle = number(&transform["angle"])?;
-        let tx = number(&transform["tx"])?;
-        let ty = number(&transform["ty"])?;
+        let (scale, angle, tx, ty) = parse_transform(&fields["transform"])?;
         let fill = unsigned(&fields["fill"])?;
         let erased = child_map(stroke, "erasedSpans")?;
         if matches!(
@@ -1151,6 +1190,8 @@ impl Reader {
             object_id,
             erased_by: masks.whole,
             partial_erases: masks.partial,
+            split_by: masks.split_whole,
+            partial_splits: masks.split_partial,
             creation_undone: masks.init,
             points,
             pen,
@@ -1415,6 +1456,8 @@ fn validate_shape_geometry(
             if !full {
                 return Err(Error::Invalid("whole-stroke mask"));
             }
+        } else if let Some(target) = key.strip_prefix("split:") {
+            parse_id(target)?;
         } else {
             parse_id(key)?;
         }
@@ -1457,7 +1500,10 @@ pub fn history_stroke(
         return Ok(None);
     };
     let (page, stroke, key) = match path.as_slice() {
-        [_, (page, _), _, (stroke, _), (_, Index::Key(key))] => (page, stroke, key),
+        [_, (page, _), _, (stroke, _), (_, Index::Key(key))] => (page, stroke, key.as_str()),
+        [_, (page, _), (_, Index::Key(ink)), (stroke, _)] if ink.as_str() == "ink" => {
+            (page, stroke, "stroke")
+        }
         [
             _,
             (unit, _),
@@ -1467,29 +1513,47 @@ pub fn history_stroke(
             (stroke, _),
             (_, Index::Key(key)),
         ] if layers.as_str() == "layers" => {
-            // Resolve aliases once per touched chapter, including a whole surplus-page undo.
-            if !chapter_layers.contains_key(layer) {
-                let Some(Container::Map(parent)) = doc.get_container(unit.clone()) else {
-                    return Err(Error::Invalid("history section"));
-                };
-                for group in crate::layout::groups(&parent)?.into_values() {
-                    for item in &group {
-                        chapter_layers.insert(item.id(), group[0].clone());
-                    }
-                }
-            }
-            let first = chapter_layers
-                .get(layer)
-                .ok_or(Error::Invalid("history layer"))?
-                .clone();
+            let first = resolve_history_layer(doc, unit, layer, chapter_layers)?;
             return history_update(doc, first, stroke, key.as_str());
+        }
+        [
+            _,
+            (unit, _),
+            (_, Index::Key(layers)),
+            (layer, _),
+            (_, Index::Key(ink)),
+            (stroke, _),
+        ] if layers.as_str() == "layers" && ink.as_str() == "ink" => {
+            let first = resolve_history_layer(doc, unit, layer, chapter_layers)?;
+            return history_update(doc, first, stroke, "stroke");
         }
         _ => return Ok(None),
     };
     let Some(Container::Map(page)) = doc.get_container(page.clone()) else {
         return Err(Error::Invalid("history page"));
     };
-    history_update(doc, page, stroke, key.as_str())
+    history_update(doc, page, stroke, key)
+}
+fn resolve_history_layer(
+    doc: &LoroDoc,
+    unit: &ContainerID,
+    layer: &ContainerID,
+    chapter_layers: &mut std::collections::HashMap<ContainerID, LoroMap>,
+) -> Result<LoroMap> {
+    if !chapter_layers.contains_key(layer) {
+        let Some(Container::Map(parent)) = doc.get_container(unit.clone()) else {
+            return Err(Error::Invalid("history section"));
+        };
+        for group in crate::layout::groups(&parent)?.into_values() {
+            for item in &group {
+                chapter_layers.insert(item.id(), group[0].clone());
+            }
+        }
+    }
+    chapter_layers
+        .get(layer)
+        .ok_or(Error::Invalid("history layer"))
+        .cloned()
 }
 fn history_update(
     doc: &LoroDoc,
@@ -1497,7 +1561,7 @@ fn history_update(
     stroke: &ContainerID,
     key: &str,
 ) -> Result<Option<(Uuid, Stroke)>> {
-    if key != "erasedSpans" {
+    if key != "erasedSpans" && key != "stroke" {
         return Ok(None);
     }
     let Some(Container::Map(stroke)) = doc.get_container(stroke.clone()) else {
@@ -1685,14 +1749,16 @@ pub struct Masks {
     replaced: bool,
     whole: BTreeSet<Uuid>,
     partial: BTreeMap<Uuid, Vec<InkRange>>,
+    split_whole: BTreeSet<Uuid>,
+    split_partial: BTreeMap<Uuid, Vec<InkRange>>,
 }
 
 impl Masks {
     pub fn visible_ranges(&self, end: f64) -> Vec<InkRange> {
-        if self.init || self.replaced || !self.whole.is_empty() {
+        if self.init || self.replaced || !self.whole.is_empty() || !self.split_whole.is_empty() {
             return Vec::new();
         }
-        crate::model::visible_ranges(&self.partial, end)
+        crate::model::visible_ranges_combined(&self.partial, &self.split_partial, end)
     }
 }
 
@@ -1715,6 +1781,13 @@ pub fn read_masks(map: &LoroMap, points: &Points) -> Result<Masks> {
         } else if let Some(target) = key.strip_prefix("replaced:") {
             parse_id(target)?;
             masks.replaced = true;
+        } else if let Some(target) = key.strip_prefix("split:") {
+            let target_id = parse_id(target)?;
+            if full || points.is_dot() {
+                masks.split_whole.insert(target_id);
+            } else {
+                masks.split_partial.insert(target_id, ranges);
+            }
         } else if full || points.is_dot() {
             // Earlier writers could save a partial range on a stationary multi-sample tap.
             masks.whole.insert(parse_id(key)?);

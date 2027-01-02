@@ -1,5 +1,14 @@
 import { computed, ref, shallowReactive, watch } from 'vue'
-import type { Client, Edit, EditResult, EraseBatch, InkDelta, PenEdit } from './types'
+import type {
+  Client,
+  Edit,
+  EditResult,
+  EraseBatch,
+  InkDelta,
+  LassoResult,
+  PenEdit,
+  TranslateEdit,
+} from './types'
 
 type Work = () => Promise<void>
 type Job = { run: Work; pen?: PenEdit }
@@ -86,12 +95,39 @@ export function useEditor(client: () => Client, apply: (result: EditResult) => P
     retry.value = false
     return run(reload)
   }
-  async function save(action: Edit) {
+  async function save(action: Edit): Promise<EditResult> {
     status.value = '保存中…'
-    await apply(await client().edit(action))
+    const result = await client().edit(action)
+    await apply(result)
+    return result
   }
   function pen(action: PenEdit) {
-    enqueue(() => save(action), action)
+    enqueue(async () => {
+      await save(action)
+    }, action)
+  }
+  function translate(action: TranslateEdit, onSettled?: (selection?: LassoResult) => void) {
+    enqueue(async () => {
+      let selection: LassoResult | undefined
+      try {
+        const result = await save(action)
+        if ('selection' in result) selection = result.selection
+      } finally {
+        onSettled?.(selection)
+      }
+    })
+  }
+  function lassoSelect(page: string, polygon: [number, number][]): Promise<LassoResult> {
+    return new Promise((resolve, reject) => {
+      enqueue(async () => {
+        try {
+          resolve(await client().lassoSelect(page, polygon))
+        } catch (e) {
+          reject(e)
+          throw e
+        }
+      })
+    })
   }
 
   // A single replica owns the live preview. Queue batches, cancellation and the final
@@ -121,12 +157,14 @@ export function useEditor(client: () => Client, apply: (result: EditResult) => P
         batch(async () => paint(await client().cancelErase()))
       },
       finish(input: EraseBatch) {
-        batch(() => save({ type: 'erase', ...input }))
+        batch(async () => {
+          await save({ type: 'erase', ...input })
+        })
       },
     }
   }
   return {
     busy, retry, writing, writable, status, error, disabled, canStart, frozen, pensByPage,
-    autosaving, run, waitForWork, saveAgain, pen, beginErase,
+    autosaving, run, waitForWork, saveAgain, pen, translate, lassoSelect, beginErase,
   }
 }

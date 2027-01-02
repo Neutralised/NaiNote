@@ -787,6 +787,13 @@ impl Store {
             "cancel_erase" => {
                 return self.session.as_mut().ok_or("open a note")?.cancel_erase();
             }
+            "lasso_select" => {
+                return self
+                    .session
+                    .as_ref()
+                    .ok_or("open a note")?
+                    .lasso_select(arg);
+            }
             "edit" => self.pending = self.session.as_mut().ok_or("open a note")?.edit(arg, now)?,
             "retry" => (),
             _ => return Err("unknown operation".into()),

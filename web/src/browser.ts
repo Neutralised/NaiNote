@@ -29,6 +29,7 @@ import {
   type Header,
   type Events,
   type InkDelta,
+  type LassoResult,
   type PurgePreview,
   type View,
   type EditResult,
@@ -1143,6 +1144,10 @@ export async function connect(account: Account, events: Events): Promise<Client>
     async cancelErase() {
       if (!active) return []
       return JSON.parse(active.abort_erase()) as InkDelta[]
+    },
+    async lassoSelect(page: string, polygon: [number, number][]) {
+      if (!active || !release) throw Error('本页只读')
+      return JSON.parse(active.select_lasso(JSON.stringify({ page, polygon }))) as LassoResult
     },
     retry: commit,
     asset,

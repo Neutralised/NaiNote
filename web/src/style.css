@@ -942,6 +942,14 @@ input[type='range'] {
 .preview-canvas {
   pointer-events: none;
 }
+.lasso-box {
+  position: absolute;
+  pointer-events: none;
+  border: 1.75px dashed var(--green);
+  background: rgba(26, 127, 100, 0.06);
+  border-radius: 3px;
+  z-index: 4;
+}
 .input-layer {
   position: absolute;
   inset: 0;

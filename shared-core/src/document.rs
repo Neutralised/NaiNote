@@ -291,6 +291,294 @@ impl NoteDoc {
         self.edit(false, |doc| schema::append_stroke(doc, &ink, points, pen))
     }
 
+    /// Select visible strokes on a page whose visible centreline lies at least 50%
+    /// inside the closed lasso polygon.
+    pub fn lasso_select(
+        &self,
+        unit_id: Uuid,
+        polygon: &[[f64; 2]],
+    ) -> Result<crate::LassoSelection> {
+        let page = self.writing_page(unit_id, true)?;
+        crate::ink::lasso_select(&page, polygon)
+    }
+
+    /// Translate selected visible stroke components on a page in one atomic user
+    /// transaction (using a preceding `"init"` commit excluded from undo when any
+    /// partially-selected stroke is split), clamping the drop inside `[0, 1] x [0, page_height]`.
+    pub fn translate_strokes(
+        &mut self,
+        unit_id: Uuid,
+        selection: &[crate::SelectedStroke],
+        dx: f64,
+        dy: f64,
+    ) -> Result<crate::TranslateResult> {
+        if !dx.is_finite() || !dy.is_finite() {
+            return Err(Error::Invalid("translation delta"));
+        }
+        if selection.is_empty() {
+            return Err(Error::Invalid("empty selection"));
+        }
+        let mut requested: BTreeMap<Uuid, Vec<InkRange>> = BTreeMap::new();
+        for item in selection {
+            if item.spans.is_empty()
+                || item
+                    .spans
+                    .iter()
+                    .any(|r| !r.start.is_finite() || !r.end.is_finite() || r.start >= r.end)
+            {
+                return Err(Error::Invalid("selection range"));
+            }
+            requested
+                .entry(item.object_id)
+                .or_default()
+                .extend(item.spans.iter().copied());
+        }
+
+        let page = self.writing_page(unit_id, true)?;
+        let mut resolved: BTreeMap<Uuid, (Vec<InkRange>, bool)> = BTreeMap::new();
+        let mut bounds = None;
+        for stroke in &page.strokes {
+            if let Some(raw_spans) = requested.get(&stroke.object_id) {
+                let visible = stroke.visible_ranges();
+                if visible.is_empty() {
+                    return Err(Error::Invalid("cannot move hidden stroke"));
+                }
+                let merged = InkRange::union(raw_spans.clone());
+                let selected_spans = InkRange::intersect(&visible, &merged);
+                if selected_spans.is_empty() {
+                    return Err(Error::Invalid("cannot move hidden stroke"));
+                }
+                let whole = InkRange::subtract(&visible, &selected_spans).is_empty();
+                for &span in &selected_spans {
+                    crate::ink::accumulate_span_bounds(&mut bounds, stroke, span);
+                }
+                resolved.insert(stroke.object_id, (selected_spans, whole));
+            }
+        }
+        if resolved.len() != requested.len() {
+            let missing = requested
+                .keys()
+                .find(|id| !resolved.contains_key(id))
+                .copied()
+                .unwrap();
+            return Err(Error::StrokeNotFound(missing));
+        }
+        let Some(bounds) = bounds else {
+            return Ok(crate::TranslateResult::default());
+        };
+        let [dx, dy] = crate::ink::clamp_translation(bounds, page.kind.height(), dx, dy);
+        if dx == 0.0 && dy == 0.0 {
+            let items = page
+                .strokes
+                .iter()
+                .filter_map(|s| {
+                    resolved.get(&s.object_id).map(|(spans, whole)| {
+                        let visible = s.visible_ranges();
+                        let indices = visible
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, v)| {
+                                spans.iter().any(|sp| v.start < sp.end && sp.start < v.end)
+                            })
+                            .map(|(i, _)| i)
+                            .collect();
+                        crate::SelectedStroke {
+                            object_id: s.object_id,
+                            spans: spans.clone(),
+                            indices,
+                            whole: *whole,
+                        }
+                    })
+                })
+                .collect();
+            return Ok(crate::TranslateResult {
+                strokes: vec![],
+                selection: crate::LassoSelection {
+                    items,
+                    bounds: Some(bounds),
+                },
+            });
+        }
+
+        struct WholeTarget {
+            stroke: LoroMap,
+            transform: loro::LoroValue,
+        }
+        struct SplitTarget {
+            ink: loro::LoroMovableList,
+            orig_index: usize,
+            source_id: Uuid,
+            source_stroke: LoroMap,
+            source_erased: LoroMap,
+            source_points: Points,
+            brush: loro::LoroValue,
+            width: f64,
+            color: u32,
+            transform: loro::LoroValue,
+            pieces: Vec<(InkRange, Points)>,
+        }
+
+        let mut whole_targets = Vec::new();
+        let mut split_layers: Vec<Vec<SplitTarget>> = Vec::new();
+        let mut remaining = resolved;
+
+        for layer in self.writing_layers(unit_id, true)? {
+            let ink = schema::ink(&layer)?;
+            let mut layer_splits = Vec::new();
+            for (orig_index, stroke_res) in schema::maps(&ink).enumerate() {
+                let stroke = stroke_res?;
+                let obj_id = schema::id(&stroke, "objectId")?;
+                if let Some((spans, whole)) = remaining.remove(&obj_id) {
+                    let (scale, angle, tx, ty) = schema::read_transform(&stroke)?;
+                    let transform = schema::make_transform(scale, angle, tx + dx, ty + dy);
+                    if whole {
+                        whole_targets.push(WholeTarget { stroke, transform });
+                    } else {
+                        let fields = stroke.get_value();
+                        let source_points = schema::points(&fields)?;
+                        let source_erased = schema::child_map(&stroke, "erasedSpans")?;
+                        let width = schema::number(&fields["width"])?;
+                        let color = schema::unsigned(&fields["color"])?;
+                        let brush = fields["brush"].clone();
+                        let mut pieces = Vec::with_capacity(spans.len());
+                        for span in spans {
+                            let sliced = source_points.slice(span)?;
+                            pieces.push((span, sliced));
+                        }
+                        layer_splits.push(SplitTarget {
+                            ink: ink.clone(),
+                            orig_index,
+                            source_id: obj_id,
+                            source_stroke: stroke,
+                            source_erased,
+                            source_points,
+                            brush,
+                            width,
+                            color,
+                            transform,
+                            pieces,
+                        });
+                    }
+                    if remaining.is_empty() {
+                        break;
+                    }
+                }
+            }
+            if !layer_splits.is_empty() {
+                split_layers.push(layer_splits);
+            }
+        }
+
+        self.edit(false, |doc| {
+            struct CreatedSplit {
+                new_id: Uuid,
+                new_stroke: LoroMap,
+                new_erased: LoroMap,
+                after_id: Uuid,
+                source_erased: LoroMap,
+                encoded_span: loro::LoroValue,
+            }
+            let mut created = Vec::new();
+            let mut split_sources = Vec::new();
+
+            // Phase 1: insert all newly split strokes with "init" mask, zero edits to existing strokes.
+            for layer_splits in split_layers {
+                let mut shift = 0usize;
+                for target in layer_splits {
+                    split_sources.push(target.source_stroke.clone());
+                    let mut prev_id = target.source_id;
+                    for (span, sliced_points) in target.pieces {
+                        let insert_pos = target.orig_index + 1 + shift;
+                        let (new_id, new_stroke, new_erased) = schema::insert_stroke_init(
+                            &target.ink,
+                            insert_pos,
+                            sliced_points,
+                            target.brush.clone(),
+                            target.width,
+                            target.color,
+                            target.transform.clone(),
+                        )?;
+                        shift += 1;
+                        let encoded_span =
+                            schema::encode_ranges(&target.source_points, vec![span])?;
+                        created.push(CreatedSplit {
+                            new_id,
+                            new_stroke,
+                            new_erased,
+                            after_id: prev_id,
+                            source_erased: target.source_erased.clone(),
+                            encoded_span,
+                        });
+                        prev_id = new_id;
+                    }
+                }
+            }
+
+            if !created.is_empty() {
+                doc.set_next_commit_origin("init");
+                doc.commit();
+            }
+
+            // Phase 2: single user commit reveals new strokes, masks split spans on sources, and
+            // updates transforms on whole-moved strokes.
+            for item in &created {
+                item.new_erased.delete("init")?;
+                item.source_erased
+                    .insert(&format!("split:{}", item.new_id), item.encoded_span.clone())?;
+            }
+            for target in &whole_targets {
+                target
+                    .stroke
+                    .insert("transform", target.transform.clone())?;
+            }
+
+            let mut strokes =
+                Vec::with_capacity(whole_targets.len() + split_sources.len() + created.len());
+            let mut new_items = Vec::with_capacity(whole_targets.len() + created.len());
+            let mut new_bounds = None;
+
+            for (map, after_id) in whole_targets
+                .iter()
+                .map(|t| (&t.stroke, None))
+                .chain(created.iter().map(|c| (&c.new_stroke, Some(c.after_id))))
+            {
+                if let Some(projected) = schema::read_stroke(map)? {
+                    let vis = projected.visible_ranges();
+                    for &span in &vis {
+                        crate::ink::accumulate_span_bounds(&mut new_bounds, &projected, span);
+                    }
+                    let indices = (0..vis.len()).collect();
+                    new_items.push(crate::SelectedStroke {
+                        object_id: projected.object_id,
+                        spans: vis,
+                        indices,
+                        whole: true,
+                    });
+                    strokes.push(crate::TranslatedStroke {
+                        stroke: projected,
+                        after_id,
+                    });
+                }
+            }
+            for source in &split_sources {
+                if let Some(projected) = schema::read_stroke(source)? {
+                    strokes.push(crate::TranslatedStroke {
+                        stroke: projected,
+                        after_id: None,
+                    });
+                }
+            }
+
+            Ok(crate::TranslateResult {
+                strokes,
+                selection: crate::LassoSelection {
+                    items: new_items,
+                    bounds: new_bounds,
+                },
+            })
+        })
+    }
+
     /// Start a gesture and hand the renderer the same page samples used for hit testing.
     pub fn begin_erase(
         &mut self,
@@ -491,6 +779,7 @@ impl NoteDoc {
             }
         }
         updates.sort_unstable_by_key(|(_, stroke)| stroke.object_id);
+        updates.dedup_by_key(|(_, stroke)| stroke.object_id);
         Ok(updates)
     }
 

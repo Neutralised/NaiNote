@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.DashPathEffect
+import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Paint
@@ -12,6 +14,7 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import app.nainote.core.InkWindow
+import app.nainote.core.SelectedStroke
 import app.nainote.feature.reader.PdfWindow
 import app.nainote.feature.reader.PageSpace
 import androidx.lifecycle.findViewTreeLifecycleOwner
@@ -32,9 +35,10 @@ class InkView(
     var page: InkPage = page
         private set
     private val strokes get() = page.objects
-    private val refresh: (RectF) -> Unit = { dirty ->
-        history?.markDirty(dirty)
-        detail?.markDirty(dirty)
+    private val refresh: (RectF, List<Int>) -> Unit = { dirty, insertedAt ->
+        history?.markDirty(dirty, insertedAt)
+        detail?.markDirty(dirty, insertedAt)
+        if (!pendingTranslate) refreshSelectionBounds()
         requestDetail()
         invalidate()
     }
@@ -48,6 +52,7 @@ class InkView(
     fun bind(next: InkPage) {
         if (page === next) return
         if (active != MotionEvent.INVALID_POINTER_ID) cancel("已取消 · 页面切换")
+        clearSelection()
         stashBaseLayer()
         if (isAttachedToWindow) page.listeners.remove(refresh)
         page = next
@@ -63,6 +68,7 @@ class InkView(
     }
     fun resetForReuse() {
         if (active != MotionEvent.INVALID_POINTER_ID) cancel("已取消 · 页面离开视口")
+        clearSelection()
         stashBaseLayer()
         removeCallbacks(renderDetail)
         redraw?.cancel()
@@ -82,6 +88,13 @@ class InkView(
 
     private val pen = InkPen()
     var tools = InkTools()
+        set(value) {
+            field = value
+            if (!value.lasso && (selectedItems.isNotEmpty() || selectionBounds != null)) {
+                clearSelection()
+                invalidate()
+            }
+        }
     var inkColor = ColorSlot.Blue.argb
     private var currentColor = inkColor
     private var current = tools
@@ -90,6 +103,61 @@ class InkView(
         style = Paint.Style.STROKE
         strokeWidth = 2f * resources.displayMetrics.density
         color = 0xFF00685C.toInt()
+    }
+    private val lassoFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0x1400685C
+    }
+    private val lassoPath = Path()
+    private var selectedItems: List<SelectedStroke> = emptyList()
+    private var selectionBounds: RectF? = null
+    private var lassoPoints = mutableListOf<InkPoint>()
+    private var draggingLasso = false
+    private var pendingTranslate = false
+    private var dragStartX = 0f
+    private var dragStartY = 0f
+    private var dragDx = 0f
+    private var dragDy = 0f
+    private var lassoTicket = 0
+
+    private fun hiddenMap(items: List<SelectedStroke>): Map<String, Set<Int>?> =
+        items.associate { item ->
+            item.objectId to if (item.whole) null else item.indices.map { it.toInt() }.toSet()
+        }
+
+    private fun clearSelection() {
+        lassoTicket++
+        selectionBounds?.let { b ->
+            history?.setHidden(emptyMap(), b)
+            detail?.setHidden(emptyMap(), b)
+        }
+        selectedItems = emptyList()
+        selectionBounds = null
+        draggingLasso = false
+        pendingTranslate = false
+        dragDx = 0f
+        dragDy = 0f
+    }
+
+    private fun refreshSelectionBounds() {
+        if (selectedItems.isEmpty()) return
+        val byId = strokes.mapNotNull { s -> s.objectId?.let { it to s } }.toMap()
+        val kept = mutableListOf<SelectedStroke>()
+        val bounds = RectF()
+        for (item in selectedItems) {
+            // Drop partial-component selections on external/history ink mutations so stale spans never desync.
+            if (!item.whole) continue
+            val stroke = byId[item.objectId] ?: continue
+            if (stroke.visible.isEmpty()) continue
+            kept.add(item)
+            stroke.bounds(bounds)
+        }
+        if (kept.isEmpty() || bounds.isEmpty) {
+            clearSelection()
+        } else {
+            selectedItems = kept
+            selectionBounds = bounds
+        }
     }
     private var eraser: EraserInput? = null
     private val visibleCount get() = strokes.count { it.visible.isNotEmpty() }
@@ -115,7 +183,7 @@ class InkView(
             if (event.getToolType(changed) != MotionEvent.TOOL_TYPE_STYLUS ||
                 event.getX(changed) !in 0f..width.toFloat() || event.getY(changed) !in 0f..height.toFloat()) return false
             val color = inkColor
-            if (!tools.erasing && color ushr 24 == 0) return false
+            if (tools.activeBrush && color ushr 24 == 0) return false
             if (!page.session.begin()) return false
             active = event.getPointerId(changed)
             current = tools
@@ -126,6 +194,30 @@ class InkView(
                 val window = InkWindow(minOf(x0, x1), minOf(y0, y1), maxOf(x0, x1), maxOf(y0, y1))
                 EraserInput(this, page, mode, current.eraseFilter, radius * space.displayWidth / (width * zoom.scale), window) {
                     report("已擦除 $it 笔 · 本页 ${visibleCount} 笔")
+                }
+            }
+            if (current.lasso) {
+                if (pendingTranslate) {
+                    active = MotionEvent.INVALID_POINTER_ID
+                    page.session.finish()
+                    return false
+                }
+                val (x, y) = intrinsic(event.getX(changed) / width, event.getY(changed) / height)
+                val b = selectionBounds
+                val pad = 0.015f
+                if (b != null && selectedItems.isNotEmpty() &&
+                    x in (b.left - pad)..(b.right + pad) && y in (b.top - pad)..(b.bottom + pad)) {
+                    draggingLasso = true
+                    dragStartX = x
+                    dragStartY = y
+                    dragDx = 0f
+                    dragDy = 0f
+                    val maskMap = hiddenMap(selectedItems)
+                    history?.setHidden(maskMap, b)
+                    detail?.setHidden(maskMap, b)
+                } else {
+                    clearSelection()
+                    lassoPoints = mutableListOf()
                 }
             }
             historical = 0
@@ -155,6 +247,72 @@ class InkView(
                 return finish(null)
             }
             input.schedulePreview()
+        } else if (current.lasso) {
+            if (draggingLasso) {
+                val b = selectionBounds
+                if (up) {
+                    val items = selectedItems
+                    val dx = dragDx
+                    val dy = dragDy
+                    draggingLasso = false
+                    if (b != null && (dx != 0f || dy != 0f)) {
+                        pendingTranslate = true
+                        val ticket = lassoTicket
+                        page.session.send(InkChange.Translate(page.unitId, items, dx.toDouble(), dy.toDouble())) { delta ->
+                            if (ticket != lassoTicket) return@send
+                            pendingTranslate = false
+                            dragDx = 0f
+                            dragDy = 0f
+                            history?.setHidden(emptyMap(), b)
+                            detail?.setHidden(emptyMap(), b)
+                            val rebound = delta.selection
+                            if (rebound != null) {
+                                val rb = rebound.bounds
+                                if (rebound.items.isNotEmpty() && rb != null) {
+                                    selectedItems = rebound.items
+                                    selectionBounds = RectF(rb.left, rb.top, rb.right, rb.bottom)
+                                } else {
+                                    clearSelection()
+                                }
+                            } else {
+                                refreshSelectionBounds()
+                            }
+                            invalidate()
+                        }
+                        return finish("已移动 ${items.size} 笔")
+                    }
+                    dragDx = 0f
+                    dragDy = 0f
+                    if (b != null) {
+                        history?.setHidden(emptyMap(), b)
+                        detail?.setHidden(emptyMap(), b)
+                    }
+                    return finish(null)
+                }
+            } else if (up) {
+                val pts = lassoPoints.toList()
+                lassoPoints = mutableListOf()
+                if (pts.size >= 3) {
+                    val ticket = ++lassoTicket
+                    val flat = ArrayList<Double>(pts.size * 2).apply {
+                        for (pt in pts) { add(pt.x.toDouble()); add(pt.y.toDouble()) }
+                    }
+                    val targetPage = page.unitId
+                    page.session.lassoSelect(targetPage, flat) { hit ->
+                        if (ticket != lassoTicket || !tools.lasso || page.unitId != targetPage) return@lassoSelect
+                        val b = hit.bounds
+                        if (hit.items.isNotEmpty() && b != null) {
+                            selectedItems = hit.items
+                            selectionBounds = RectF(b.left, b.top, b.right, b.bottom)
+                            report("已选中 ${hit.items.size} 笔")
+                        } else {
+                            clearSelection()
+                        }
+                        invalidate()
+                    }
+                }
+                return finish(null)
+            }
         } else if (preview.size > PointCodec.MAX_POINTS) return cancel("笔迹过长 · 请分段书写")
         else if (up) {
             page.add(Stroke(preview, brush = current.tip, width = current.width, color = currentColor))
@@ -178,7 +336,17 @@ class InkView(
         val (u, v) = intrinsic(x / width, y / height)
         if (!u.isFinite() || !v.isFinite()) return false
         val point = InkPoint(u, v, normalized.coerceIn(0f, 1f))
-        eraser?.add(point) ?: preview.add(point)
+        when {
+            eraser != null -> eraser!!.add(point)
+            current.lasso && draggingLasso -> {
+                val b = selectionBounds ?: return true
+                val (dx, dy) = clampTranslation(b, space.height, u - dragStartX, v - dragStartY)
+                dragDx = dx
+                dragDy = dy
+            }
+            current.lasso -> lassoPoints.add(point)
+            else -> preview.add(point)
+        }
         return true
     }
 
@@ -188,6 +356,16 @@ class InkView(
 
     private fun cancel(message: String): Boolean {
         eraser?.cancel()
+        if (draggingLasso) {
+            selectionBounds?.let { b ->
+                history?.setHidden(emptyMap(), b)
+                detail?.setHidden(emptyMap(), b)
+            }
+            draggingLasso = false
+            dragDx = 0f
+            dragDy = 0f
+        }
+        lassoPoints = mutableListOf()
         return finish(message)
     }
 
@@ -231,7 +409,7 @@ class InkView(
         redraw = findViewTreeLifecycleOwner()?.lifecycleScope?.launch {
             // Rendering uses immutable samples and ranges while the UI accepts more edits.
             val snapshot = strokes.toList()
-            detail = withContext(Dispatchers.Default) {
+            val built = withContext(Dispatchers.Default) {
                 val layer = InkLayer(w, h, window, geometry)
                 for (stroke in snapshot) {
                     ensureActive()
@@ -239,6 +417,10 @@ class InkView(
                 }
                 layer
             }
+            if (draggingLasso || pendingTranslate) {
+                selectionBounds?.let { built.setHidden(hiddenMap(selectedItems), it) }
+            }
+            detail = built
             invalidate()
         }
     }
@@ -318,12 +500,49 @@ class InkView(
         canvas.scale(zoom.scale, zoom.scale)
         canvas.enterPage(space, width)
         val input = eraser
+        val unit = space.displayWidth / (width * zoom.scale)
         if (input != null) {
             input.cursor?.let {
-                val unit = space.displayWidth / (width * zoom.scale)
+                cursor.pathEffect = null
                 cursor.strokeWidth = 2f * resources.displayMetrics.density * unit
                 canvas.drawCircle(it.x, it.y, input.radius, cursor)
             }
+        } else if (current.lasso || (tools.lasso && selectionBounds != null)) {
+            val dash = 6f * resources.displayMetrics.density * unit
+            val gap = 4f * resources.displayMetrics.density * unit
+            cursor.strokeWidth = 1.75f * resources.displayMetrics.density * unit
+            cursor.pathEffect = DashPathEffect(floatArrayOf(dash, gap), 0f)
+            if (draggingLasso || pendingTranslate) {
+                val b = selectionBounds
+                if (b != null) {
+                    val selMap = hiddenMap(selectedItems)
+                    canvas.save()
+                    canvas.translate(dragDx, dragDy)
+                    for (stroke in strokes) {
+                        val id = stroke.objectId ?: continue
+                        if (id !in selMap) continue
+                        val only = selMap[id]
+                        if (only == null) pen.draw(canvas, stroke)
+                        else pen.draw(canvas, stroke) { idx -> idx in only }
+                    }
+                    canvas.drawRect(b, lassoFill)
+                    canvas.drawRect(b, cursor)
+                    canvas.restore()
+                }
+            } else if (lassoPoints.size >= 2) {
+                lassoPath.rewind()
+                lassoPath.moveTo(lassoPoints[0].x, lassoPoints[0].y)
+                for (i in 1 until lassoPoints.size) lassoPath.lineTo(lassoPoints[i].x, lassoPoints[i].y)
+                lassoPath.close()
+                canvas.drawPath(lassoPath, lassoFill)
+                canvas.drawPath(lassoPath, cursor)
+            } else {
+                selectionBounds?.let { b ->
+                    canvas.drawRect(b, lassoFill)
+                    canvas.drawRect(b, cursor)
+                }
+            }
+            cursor.pathEffect = null
         } else pen.preview(canvas, preview, current, currentColor)
         canvas.restore()
     }

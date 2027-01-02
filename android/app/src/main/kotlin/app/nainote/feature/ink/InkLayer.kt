@@ -79,14 +79,26 @@ internal class InkLayer(private val width: Int, private val height: Int, val win
         count++
     }
 
-    private fun draw(stroke: Stroke, clip: RectF?) {
-        if (stroke.brush.multiply) pen.draw(highlightCanvas, stroke, clip, underlay = canvas)
-        else pen.draw(canvas, stroke, clip)
+    private fun draw(stroke: Stroke, clip: RectF?, partFilter: ((Int) -> Boolean)? = null) {
+        if (stroke.brush.multiply) pen.draw(highlightCanvas, stroke, clip, underlay = canvas, partFilter = partFilter)
+        else pen.draw(canvas, stroke, clip, partFilter = partFilter)
     }
 
     // A hidden layer can accumulate several edits before the next pan or zoom.
     private val pending = RectF()
-    fun markDirty(changed: RectF) = pending.union(changed)
+    // null value hides the entire stroke; non-null set hides only those visible-part indices.
+    private var hidden: Map<String, Set<Int>?> = emptyMap()
+    fun markDirty(changed: RectF, insertedAt: List<Int> = emptyList()) {
+        pending.union(changed)
+        for (pos in insertedAt) {
+            if (pos < count) count++
+        }
+    }
+    fun setHidden(map: Map<String, Set<Int>?>, dirty: RectF) {
+        if (hidden == map) return
+        hidden = map
+        pending.union(dirty)
+    }
 
     fun catchUp(strokes: List<Stroke>) {
         while (count < strokes.size) append(strokes[count])
@@ -105,8 +117,13 @@ internal class InkLayer(private val width: Int, private val height: Int, val win
             // Keep an extra pixel of geometry for antialiasing at the rounded clip edge.
             dirty.inset(-pixel, -pixel)
             for (stroke in strokes) {
+                val id = stroke.objectId
+                val hasHidden = id != null && id in hidden
+                val skip = if (hasHidden) hidden[id] else null
+                if (hasHidden && skip == null) continue
                 if (stroke.visible.any { dirty.intersects(it.left, it.top, it.right, it.bottom) }) {
-                    draw(stroke, dirty)
+                    if (skip == null) draw(stroke, dirty)
+                    else draw(stroke, dirty) { idx -> idx !in skip }
                 }
             }
             markers?.restore()

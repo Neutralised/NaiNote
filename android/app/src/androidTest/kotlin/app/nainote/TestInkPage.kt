@@ -26,7 +26,10 @@ internal fun NoteSession.testPage(strokes: List<Stroke> = emptyList(), gap: InkR
 
 internal fun NoteSession.loadTestPage(): InkPage {
     val sheet = view().pages.single()
-    val page = InkSession { change, accept -> accept(execute(change)) }.page(sheet.unitId)
+    val page = InkSession(
+        { change, accept -> accept(execute(change)) },
+        { pageId, poly, accept -> accept(lassoSelect(pageId, poly)) },
+    ).page(sheet.unitId)
     sheet.strokes.forEach { page.add(it.toStroke()) }
     return page
 }

@@ -9,6 +9,8 @@ import androidx.compose.runtime.setValue
 import app.nainote.core.InkDelta
 import app.nainote.core.InkUpdate
 import app.nainote.core.InkWindow
+import app.nainote.core.LassoResult
+import app.nainote.core.SelectedStroke
 import app.nainote.feature.reader.PageSpace
 
 internal class CachedBaseLayer(
@@ -21,7 +23,12 @@ internal class CachedBaseLayer(
 
 /** Main-thread render cache. History availability comes from the same native
  * call that applied the edit. Never speculate about which step Loro will undo. */
-class InkSession internal constructor(private val submit: (InkChange, (InkDelta) -> Unit) -> Unit) {
+class InkSession internal constructor(
+    private val submit: (InkChange, (InkDelta) -> Unit) -> Unit,
+    private val queryLasso: (String, List<Double>, (LassoResult) -> Unit) -> Unit = { _, _, cb ->
+        cb(LassoResult(emptyList(), null))
+    },
+) {
     private val pages = mutableMapOf<String, InkPage>()
     // Keep the same four-bitmap budget when pages also cache a multiplier.
     private val baseCache = object : LruCache<String, CachedBaseLayer>(4) {
@@ -80,6 +87,11 @@ class InkSession internal constructor(private val submit: (InkChange, (InkDelta)
         }
     }
 
+    internal fun lassoSelect(unitId: String, polygon: List<Double>, accept: (LassoResult) -> Unit) {
+        if (closed) return
+        queryLasso(unitId, polygon, accept)
+    }
+
     fun undo(onPage: (String?) -> Unit = {}) = move(false, onPage)
     fun redo(onPage: (String?) -> Unit = {}) = move(true, onPage)
 
@@ -98,7 +110,7 @@ class InkPage internal constructor(internal val session: InkSession, val unitId:
     val objects: List<Stroke> get() = strokes
     var revision by mutableIntStateOf(0)
         private set
-    internal val listeners = mutableSetOf<(RectF) -> Unit>()
+    internal val listeners = mutableSetOf<(RectF, List<Int>) -> Unit>()
     private val slots = mutableMapOf<String, Int>()
 
     internal fun add(stroke: Stroke) {
@@ -110,23 +122,53 @@ class InkPage internal constructor(internal val session: InkSession, val unitId:
         if (id != null) slots[id] = index
         else session.send(InkChange.Append(unitId, stroke)) { delta ->
             val assigned = checkNotNull(delta.appendedId)
-            slots[assigned] = index
+            val currentIdx = strokes.indexOf(stroke)
+            if (currentIdx >= 0) slots[assigned] = currentIdx
             stroke.objectId = assigned
         }
     }
 
     internal fun applyUpdates(updates: List<InkUpdate>) {
         val dirty = RectF()
+        val insertedAt = mutableListOf<Int>()
         for (update in updates) {
-            val index = slots.getValue(update.objectId)
-            val old = strokes[index]
-            val new = old.projected(update.visible)
-            strokes[index] = new
-            old.damage(new, dirty)
+            val index = slots[update.objectId]
+            if (index != null) {
+                val old = strokes[index]
+                val pts = update.pointsBin
+                val new = if (pts != null) old.withPoints(PointCodec.decode(pts), update.visible)
+                else old.projected(update.visible)
+                strokes[index] = new
+                if (pts != null) {
+                    old.bounds(dirty)
+                    new.bounds(dirty)
+                } else {
+                    old.damage(new, dirty)
+                }
+            } else {
+                val pts = update.pointsBin ?: continue
+                val pen = update.pen ?: continue
+                val created = Stroke(
+                    PointCodec.decode(pts),
+                    update.objectId,
+                    Freehand(pen.thinning, pen.multiply),
+                    pen.width,
+                    pen.color.toInt(),
+                    update.visible,
+                )
+                val anchor = update.afterId?.let { slots[it] }
+                val insertAt = if (anchor != null) anchor + 1 else strokes.size
+                strokes.add(insertAt, created)
+                for (k in insertAt until strokes.size) {
+                    strokes[k].objectId?.let { slots[it] = k }
+                }
+                created.bounds(dirty)
+                insertedAt.add(insertAt)
+            }
         }
         if (!dirty.isEmpty) {
             revision++
-            listeners.forEach { it(dirty) }
+            listeners.forEach { it(dirty, insertedAt) }
         }
     }
 }
@@ -137,4 +179,5 @@ internal sealed interface InkChange {
                 val samples: List<InkPoint>, val finish: Boolean, val filter: EraseFilter) : InkChange
     data object Cancel : InkChange
     class History(val redo: Boolean) : InkChange
+    class Translate(val unitId: String, val items: List<SelectedStroke>, val dx: Double, val dy: Double) : InkChange
 }

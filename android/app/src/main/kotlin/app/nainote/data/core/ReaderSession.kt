@@ -2,6 +2,7 @@ package app.nainote.data.core
 
 import app.nainote.core.CoreException
 import app.nainote.core.InkDelta
+import app.nainote.core.LassoResult
 import app.nainote.core.NoteSession
 import app.nainote.core.Paper
 import android.database.sqlite.SQLiteException
@@ -42,6 +43,7 @@ internal sealed interface PageOp {
 internal class ReaderSession(private val saved: (Boolean) -> Unit = {}) {
     private sealed interface Command {
         class Edit(val change: InkChange, val accept: (InkDelta) -> Unit) : Command
+        class Lasso(val unitId: String, val polygon: List<Double>, val accept: (LassoResult) -> Unit) : Command
         class PageAction(
             val op: PageOp,
             val accept: (NoteView) -> Unit,
@@ -89,7 +91,7 @@ internal class ReaderSession(private val saved: (Boolean) -> Unit = {}) {
         retry.close()
     }
 
-    var ink by mutableStateOf(InkSession(::submit))
+    var ink by mutableStateOf(InkSession(::submit, ::queryLasso))
         private set
 
     val canEditPage get() = opened && !closing && !ink.paused && !ink.editing && !ink.busy &&
@@ -110,6 +112,11 @@ internal class ReaderSession(private val saved: (Boolean) -> Unit = {}) {
         if (change is InkChange.History) ink.paused = true
         // A detached view may deliver a final gesture after the worker stops.
         val result = commands.trySend(Command.Edit(change, accept))
+        if (!result.isClosed) result.getOrThrow()
+    }
+
+    private fun queryLasso(unitId: String, polygon: List<Double>, accept: (LassoResult) -> Unit) {
+        val result = commands.trySend(Command.Lasso(unitId, polygon, accept))
         if (!result.isClosed) result.getOrThrow()
     }
 
@@ -171,6 +178,14 @@ internal class ReaderSession(private val saved: (Boolean) -> Unit = {}) {
                             command.accept(delta)
                         }
                     }
+                    is Command.Lasso -> {
+                        val hit = try {
+                            core.lassoSelect(command.unitId, command.polygon)
+                        } catch (_: CoreException) {
+                            LassoResult(emptyList(), null)
+                        }
+                        withContext(Dispatchers.Main) { command.accept(hit) }
+                    }
                     is Command.PageAction -> {
                         try {
                             var added: org.json.JSONObject? = null
@@ -218,7 +233,7 @@ internal class ReaderSession(private val saved: (Boolean) -> Unit = {}) {
                     }
                     is Command.Remote -> {
                         try {
-                            val cache = InkSession(::submit)
+                            val cache = InkSession(::submit, ::queryLasso)
                             val next = if (local.receive(command.update, core)) {
                                 core.project(template, loadInk = true, cache = cache)
                             } else null

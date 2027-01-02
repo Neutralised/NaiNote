@@ -1,7 +1,190 @@
 //! Erase against the geometry at pointer down. Batches only extend the raw
 //! centreline hits. Round-cap compensation never feeds back into hit testing.
-use crate::{InkPoint, InkRange, Page, PageKind, Points, Stroke, Uuid};
+use crate::{Error, InkPoint, InkRange, Page, PageKind, Points, Result, Stroke, Uuid};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectedStroke {
+    pub object_id: Uuid,
+    pub spans: Vec<InkRange>,
+    /// 0-based indices of `spans` within the stroke's current `visible_ranges()`.
+    pub indices: Vec<usize>,
+    pub whole: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LassoSelection {
+    pub items: Vec<SelectedStroke>,
+    pub bounds: Option<[f64; 4]>,
+}
+
+impl LassoSelection {
+    pub fn object_ids(&self) -> Vec<Uuid> {
+        self.items.iter().map(|item| item.object_id).collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranslatedStroke {
+    pub stroke: Stroke,
+    /// When newly created by splitting a stroke, the immediately preceding object ID in the layer.
+    pub after_id: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TranslateResult {
+    pub strokes: Vec<TranslatedStroke>,
+    pub selection: LassoSelection,
+}
+
+/// Clamp a page-space translation so the selection stays within `[0, 1] x [0, page_height]`.
+/// When a selection is wider/taller than the page, allow sliding across the page without losing it.
+pub(crate) fn clamp_translation(bounds: [f64; 4], page_height: f64, dx: f64, dy: f64) -> [f64; 2] {
+    let [min_x, min_y, max_x, max_y] = bounds;
+    let lo_x = (-min_x).min(1.0 - max_x);
+    let hi_x = (-min_x).max(1.0 - max_x);
+    let lo_y = (-min_y).min(page_height - max_y);
+    let hi_y = (-min_y).max(page_height - max_y);
+    [dx.clamp(lo_x, hi_x), dy.clamp(lo_y, hi_y)]
+}
+
+fn point_in_polygon(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
+    let [px, py] = p;
+    let mut inside = false;
+    let n = poly.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let [xi, yi] = poly[i];
+        let [xj, yj] = poly[j];
+        if (yi > py) != (yj > py) {
+            let x_int = xi + (py - yi) * (xj - xi) / (yj - yi);
+            if px < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+fn segment_inside_length(a: [f64; 2], b: [f64; 2], poly: &[[f64; 2]]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len = dx.hypot(dy);
+    if len == 0.0 {
+        return 0.0;
+    }
+    let mut ts = Vec::with_capacity(8);
+    ts.push(0.0);
+    ts.push(1.0);
+    let n = poly.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let c = poly[j];
+        let d = poly[i];
+        let ex = d[0] - c[0];
+        let ey = d[1] - c[1];
+        let denom = dx * ey - dy * ex;
+        let acx = c[0] - a[0];
+        let acy = c[1] - a[1];
+        if denom.abs() > 1e-12 {
+            let t = (acx * ey - acy * ex) / denom;
+            let u = (acx * dy - acy * dx) / denom;
+            if t > 1e-12 && t < 1.0 - 1e-12 && u >= -1e-12 && u <= 1.0 + 1e-12 {
+                ts.push(t);
+            }
+        }
+        j = i;
+    }
+    ts.sort_by(f64::total_cmp);
+    let mut inside = 0.0;
+    for pair in ts.windows(2) {
+        let (t0, t1) = (pair[0], pair[1]);
+        if t1 - t0 <= 1e-12 {
+            continue;
+        }
+        let tm = 0.5 * (t0 + t1);
+        if point_in_polygon([a[0] + dx * tm, a[1] + dy * tm], poly) {
+            inside += (t1 - t0) * len;
+        }
+    }
+    inside
+}
+
+pub(crate) fn accumulate_span_bounds(
+    bounds: &mut Option<[f64; 4]>,
+    stroke: &Stroke,
+    span: InkRange,
+) {
+    for v in stroke.path(span) {
+        let b = [v.x - v.r, v.y - v.r, v.x + v.r, v.y + v.r];
+        *bounds = Some(match *bounds {
+            None => b,
+            Some([l, t, r, bot]) => [l.min(b[0]), t.min(b[1]), r.max(b[2]), bot.max(b[3])],
+        });
+    }
+}
+
+/// Select visible stroke components whose centreline lies at least 50% inside the
+/// closed lasso polygon (single points test their centre).
+pub fn lasso_select(page: &Page, polygon: &[[f64; 2]]) -> Result<LassoSelection> {
+    if polygon
+        .iter()
+        .any(|p| !p[0].is_finite() || !p[1].is_finite())
+    {
+        return Err(Error::Invalid("lasso polygon"));
+    }
+    if polygon.len() < 3 {
+        return Ok(LassoSelection::default());
+    }
+    let mut items = Vec::new();
+    let mut bounds = None;
+    for stroke in &page.strokes {
+        let visible = stroke.visible_ranges();
+        if visible.is_empty() {
+            continue;
+        }
+        let mut hit_spans = Vec::new();
+        let mut hit_indices = Vec::new();
+        for (idx, &span) in visible.iter().enumerate() {
+            let path = stroke.path(span);
+            let mut total_len = 0.0;
+            let mut inside_len = 0.0;
+            let first_pt = path.first().map(|first| [first.x, first.y]);
+            for seg in path.windows(2) {
+                let a = [seg[0].x, seg[0].y];
+                let b = [seg[1].x, seg[1].y];
+                let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+                total_len += len;
+                if len > 0.0 {
+                    inside_len += segment_inside_length(a, b, polygon);
+                }
+            }
+            let hit = if total_len == 0.0 {
+                first_pt.is_some_and(|pt| point_in_polygon(pt, polygon))
+            } else {
+                inside_len * 2.0 >= total_len - 1e-12
+            };
+            if hit {
+                hit_spans.push(span);
+                hit_indices.push(idx);
+            }
+        }
+        if !hit_spans.is_empty() {
+            let whole = hit_spans.len() == visible.len();
+            for &span in &hit_spans {
+                accumulate_span_bounds(&mut bounds, stroke, span);
+            }
+            items.push(SelectedStroke {
+                object_id: stroke.object_id,
+                spans: hit_spans,
+                indices: hit_indices,
+                whole,
+            });
+        }
+    }
+    Ok(LassoSelection { items, bounds })
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EraseFilter {

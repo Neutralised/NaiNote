@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test'
 import { resolve } from 'node:path'
+import PDFDocument from 'pdfkit'
 async function blank(page: Page, title = '线性代数', pages = 1) {
   page.on('pageerror', (e) => console.error(e))
   await page.goto('/')
@@ -355,6 +356,227 @@ async function pauseSave(page: Page, fail: boolean) {
     }
     await expect(page.getByText('已保存到本机')).toBeVisible()
   }
+}
+
+async function openColorPdf(page: Page, brokenLink = false) {
+  const pdf = new PDFDocument({ size: [600, 600] })
+  const chunks: Buffer[] = []
+  pdf.on('data', (data) => chunks.push(data))
+  const ready = new Promise<void>((resolve) => pdf.on('end', resolve))
+  pdf.rect(0, 0, 300, 600).fill('#000000').rect(300, 0, 300, 600).fill('#4080c0')
+  if (brokenLink) {
+    // A real indirect reference, but the destination is not a page.
+    const invalid = pdf.ref({ Type: 'Font' })
+    invalid.end(null)
+    const link = { Subtype: 'Link', A: { S: 'GoTo', D: [invalid, 'Fit'] } }
+    pdf.annotate(20, 20, 40, 20, link)
+  }
+  pdf.end()
+  await ready
+  await page.goto('/')
+  await expect(page.getByText('新建空白笔记')).toBeEnabled()
+  await page.locator('input[type=file]').setInputFiles({
+    name: 'multiply.pdf', mimeType: 'application/pdf', buffer: Buffer.concat(chunks),
+  })
+}
+
+test('broken PDF link preserves the backdrop for highlighter on append and redraw', async ({ page }) => {
+  await openColorPdf(page, true)
+  const warning = page.getByText(/链接或批注解析失败/)
+  await expect(warning).toBeVisible()
+  await page.getByTitle('荧光笔', { exact: true }).click()
+  await stroke(page)
+  const pixel = () => page.getByLabel('已保存笔迹').evaluate((c: HTMLCanvasElement) =>
+    Array.from(c.getContext('2d')!.getImageData(c.width * 0.55, c.width / 4, 1, 1).data),
+  )
+  await expect.poll(pixel).toEqual([64, 123, 118, 255])
+  await page.reload()
+  await page.locator('nav .entry').click()
+  await expect(warning).toBeVisible()
+  await expect.poll(pixel).toEqual([64, 123, 118, 255])
+  await page.getByTitle('压感笔').click()
+  await page.getByLabel('笔刷粗细').fill('4')
+  await stroke(page)
+  await expect.poll(pixel).toEqual([53, 83, 205, 255])
+})
+
+test('highlighter multiplies the actual PDF once per stroke through preview, queue and reload', async ({ page }) => {
+  await openColorPdf(page)
+  await page.getByTitle('荧光笔', { exact: true }).click()
+  const box = (await page.getByLabel('手写画布').boundingBox())!
+  const x = Math.round(box.x + box.width / 2), y = Math.round(box.y + box.width / 4)
+  // Sample the composited screen, including all CSS layers, before and after saving.
+  const pixels = async () => {
+    const png = await page.screenshot({ clip: { x: x - 50, y, width: 101, height: 1 } })
+    return page.evaluate(async (bytes) => {
+      const image = await createImageBitmap(new Blob([new Uint8Array(bytes)]))
+      const ctx = new OffscreenCanvas(101, 1).getContext('2d')!
+      ctx.drawImage(image, 0, 0)
+      return [0, 100].flatMap((i) => Array.from(ctx.getImageData(i, 0, 1, 1).data.slice(0, 3)))
+    }, [...png])
+  }
+  async function check(green: number, blue: number) {
+    const expected = [0, 0, 0, 64, green, blue]
+    await expect.poll(async () => Math.max(...(await pixels()).map((v, i) => Math.abs(v - expected[i])))).toBeLessThanOrEqual(2)
+  }
+  await check(128, 192)
+  const resume = await pauseSave(page, false)
+  await page.mouse.move(x - 100, y)
+  await page.mouse.down()
+  await page.mouse.move(x + 100, y)
+  await page.mouse.move(x - 100, y)
+  await check(123, 118)
+  await page.mouse.up()
+  await check(123, 118)
+  await page.mouse.down()
+  await page.mouse.move(x + 100, y)
+  await page.mouse.up()
+  await expect(page.getByLabel('待保存笔迹')).toBeVisible()
+  await check(118, 72)
+  await resume()
+  await check(118, 72)
+  await page.getByTitle('撤销').click()
+  await check(123, 118)
+  await page.reload()
+  await page.locator('nav .entry').click()
+  await expect(page.getByLabel('已保存笔迹')).toBeVisible()
+  await check(123, 118)
+  await page.getByTitle('压感笔').click()
+  await page.getByLabel('笔刷粗细').fill('4')
+  await stroke(page)
+  await expect.poll(pixels).toEqual([53, 83, 205, 53, 83, 205])
+  await page.getByTitle('撤销').click()
+  await check(123, 118)
+  await page.getByTitle('页面管理', { exact: true }).click()
+  await expect.poll(() => page.locator('.thumb-ink').evaluate((c: HTMLCanvasElement) =>
+    c.getContext('2d')!.getImageData(c.width * 0.55, c.width / 4, 1, 1).data[2],
+  )).toBeCloseTo(118, -1)
+  await page.getByTitle('关闭页面管理').click()
+  for (let i = 0; i < 8; i++) await page.getByTitle('放大').click()
+  await page.locator('.reader').evaluate((pane) => {
+    const sheet = pane.querySelector('.sheet')!.getBoundingClientRect()
+    const rect = pane.getBoundingClientRect()
+    pane.scrollBy(sheet.x + sheet.width / 2 - rect.x - rect.width / 2,
+      sheet.y + sheet.width / 4 - rect.y - rect.height / 2)
+  })
+  const detail = page.locator('.detail-layer canvas').last()
+  await expect(detail).toBeVisible()
+  const zoomed = (await page.getByLabel('手写画布').boundingBox())!
+  const point = { x: zoomed.x + zoomed.width * 0.55, y: zoomed.y + zoomed.width / 4 }
+  const detailBlue = () => detail.evaluate((c: HTMLCanvasElement, p) => {
+    const rect = c.getBoundingClientRect()
+    return c.getContext('2d')!.getImageData((p.x - rect.x) * c.width / rect.width,
+      (p.y - rect.y) * c.height / rect.height, 1, 1).data[2]
+  }, point)
+  await expect.poll(detailBlue).toBeCloseTo(118, -1)
+  await page.getByTitle('局部擦除').click()
+  await page.getByLabel('仅荧光笔').check()
+  await page.mouse.move(point.x, point.y)
+  await page.mouse.down()
+  await expect.poll(detailBlue).toBe(192)
+  await page.getByLabel('手写画布').dispatchEvent('pointercancel', { pointerId: 1 })
+  await page.mouse.up()
+  await expect.poll(detailBlue).toBeCloseTo(118, -1)
+})
+
+test('compact toolbar keeps the palette visible and restores the pen on the same sheet', async ({ page }) => {
+  await page.setViewportSize({ width: 960, height: 820 })
+  await blank(page)
+  await expect(page.getByTitle('局部擦除').getByText('局部', { exact: true })).toBeVisible()
+  await expect(page.getByTitle('整笔擦除').getByText('整笔', { exact: true })).toBeVisible()
+  const colors = page.locator('.swatch > span')
+  await expect(colors).toHaveCount(6)
+  const palette = () => colors.evaluateAll((nodes) => nodes.map((node) => {
+    const rect = node.getBoundingClientRect()
+    return rect.width && rect.height && getComputedStyle(node).backgroundColor
+  }))
+  const initial = await palette()
+  expect(new Set(initial).size).toBe(6)
+  expect(initial.every(Boolean)).toBe(true)
+  await page.getByTitle('朱红', { exact: true }).click()
+  await page.getByLabel('笔刷粗细').fill('3')
+  await page.getByTitle('荧光笔', { exact: true }).click()
+  await stroke(page)
+  await expect.poll(() => alpha(page)).toBe(128)
+  await page.getByTitle('局部擦除').click()
+  await page.getByLabel('仅荧光笔').check()
+  await page.getByTitle('整笔擦除').click()
+  await expect(page.getByLabel('仅荧光笔')).toBeChecked()
+  await stroke(page, true)
+  await expect.poll(() => alpha(page)).toBe(0)
+  await page.getByTitle('压感笔').click()
+  await expect(page.getByLabel('笔刷粗细')).toHaveValue('3')
+  await expect(page.getByRole('radio', { name: /朱红/ })).toBeChecked()
+  expect(await palette()).toEqual(initial)
+  await stroke(page)
+  await expect.poll(() => alpha(page)).toBe(255)
+})
+
+test('highlighter width stays constant at low and high pen pressure in preview and saved ink', async ({ page }) => {
+  await blank(page)
+  await page.getByTitle('荧光笔', { exact: true }).click()
+  const input = page.getByLabel('手写画布')
+  const box = (await input.boundingBox())!
+  const x = box.x + box.width / 2, y = box.y + box.width / 4
+  await page.mouse.move(x - 160, y)
+  await page.mouse.down()
+  for (const offset of [-120, -40, 40, 120]) {
+    await input.dispatchEvent('pointermove', {
+      pointerId: 1, pointerType: 'pen', pressure: offset < 0 ? 0.05 : 1,
+      clientX: x + offset, clientY: y, buttons: 1,
+    })
+  }
+  const widths = (selector: string) => page.locator(selector).evaluate((c: HTMLCanvasElement, center) => {
+    const rect = c.getBoundingClientRect()
+    const ctx = c.getContext('2d')!
+    return [-80, 80].map((dx) => {
+      const data = ctx.getImageData((center + dx - rect.x) * c.width / rect.width, 0, 1, c.height).data
+      return data.filter((v, i) => i % 4 === 3 && v > 0).length
+    })
+  }, x)
+  for (const layer of ['.preview-canvas', '[aria-label="已保存笔迹"]']) {
+    for (const size of await widths(layer)) expect(Math.abs(size - box.width * 0.025)).toBeLessThan(3)
+    if (layer === '.preview-canvas') {
+      await page.mouse.move(x + 160, y)
+      await page.mouse.up()
+      await expect(page.getByLabel('已保存笔迹')).toBeVisible()
+    }
+  }
+})
+
+for (const mode of ['整笔擦除', '局部擦除']) {
+  test(`highlighter-only ${mode} preserves the pen during preview, finish and undo`, async ({ page }) => {
+    await blank(page)
+    await page.getByLabel('笔刷粗细').fill('4')
+    await stroke(page)
+    await page.getByTitle('荧光笔', { exact: true }).click()
+    await stroke(page)
+    const colors = () => page.getByLabel('已保存笔迹').evaluate((c: HTMLCanvasElement) => {
+      const ctx = c.getContext('2d')!
+      return [0, 60].map((dx) => ctx.getImageData(c.width / 2 + dx, c.width / 4, 1, 1).data[2])
+    })
+    const marked = await colors()
+    expect(marked[0]).toBeCloseTo(126, 0)
+    await page.getByTitle(mode).click()
+    const filter = page.getByLabel('仅荧光笔')
+    await expect(filter).not.toBeChecked()
+    await filter.check()
+    const box = (await page.getByLabel('手写画布').boundingBox())!
+    await page.mouse.move(box.x + box.width / 2, box.y + box.width / 4)
+    await page.mouse.down()
+    const erased = [205, mode === '整笔擦除' ? 205 : marked[1]]
+    await expect.poll(colors).toEqual(erased)
+    await page.mouse.up()
+    await expect(page.getByText('已保存到本机')).toBeVisible()
+    expect(await colors()).toEqual(erased)
+    await page.getByTitle('撤销').click()
+    await expect.poll(colors).toEqual(marked)
+    await page.getByTitle('重做').click()
+    await expect.poll(colors).toEqual(erased)
+    await filter.uncheck()
+    await stroke(page, true)
+    await expect.poll(() => alpha(page)).toBe(0)
+  })
 }
 
 function twoPixels(page: Page, label = '已保存笔迹') {
@@ -745,7 +967,9 @@ $$\frac{1}{2}$$
   const sheets = chapter.locator('.fixed-page')
   await expect(sheets.nth(1)).toBeVisible({ timeout: 15000 })
   await sheets.nth(1).scrollIntoViewIfNeeded()
+  await page.getByTitle('荧光笔', { exact: true }).click()
   await sheets.nth(1).getByLabel('手写画布').click()
+  await page.getByTitle('压感笔').click()
   const first = sheets.first()
   await first.scrollIntoViewIfNeeded()
   const background = first.locator('canvas').first()

@@ -12,6 +12,7 @@ import {
   Undo2,
   Redo2,
   PenLine,
+  Highlighter,
   Eraser,
   MousePointer2,
   ChevronLeft,
@@ -107,6 +108,7 @@ const page = ref(0),
   tool = ref('pen'),
   width = ref(1),
   eraserDiameter = ref(20),
+  highlighterOnly = ref(false),
   palette = ref<number[]>(loadPalette()),
   slot = ref(1),
   editingSlot = ref<number | null>(null),
@@ -243,8 +245,9 @@ const filtered = computed(() => {
 const tools = [
   ['read', '阅读与链接', MousePointer2],
   ['pen', '压感笔', PenLine],
-  ['partial', '局部擦除', Eraser],
-  ['whole', '整笔擦除', Eraser],
+  ['highlighter', '荧光笔', Highlighter],
+  ['partial', '局部擦除', Eraser, '局部'],
+  ['whole', '整笔擦除', Eraser, '整笔'],
 ] as const
 const date = new Intl.DateTimeFormat('zh-CN', {
   month: 'short',
@@ -709,8 +712,9 @@ async function saveChapter(action: Edit) {
 const effectiveTool = computed(() => writable.value ? tool.value : 'read')
 watch(writable, (enabled) => { if (!enabled) editingSlot.value = null })
 const paperProps = computed(() => ({
-  color: activeColor.value,
-  width: width.value,
+  color: effectiveTool.value === 'highlighter' ? 0x80ffeb3b : activeColor.value,
+  width: effectiveTool.value === 'highlighter' ? 0.025 : width.value * 0.0045,
+  highlighterOnly: highlighterOnly.value,
   eraserDiameter: eraserDiameter.value,
   zoom: zoom.value,
   readerEl: reader.value,
@@ -1252,14 +1256,17 @@ onUnmounted(() => {
             </button>
             <i />
             <button
-              v-for="[id, label, icon] in tools"
+              v-for="[id, label, icon, short] in tools"
               :key="id"
               :class="{ on: effectiveTool === id }"
+              :aria-pressed="effectiveTool === id"
+              :aria-label="label"
               :title="label"
               @click="selectTool(id)"
             >
               <component :is="icon" />
-              <span>{{ label }}</span>
+              <span class="tool-label">{{ label }}</span>
+              <span v-if="short" class="tool-short">{{ short }}</span>
             </button>
             <template v-if="effectiveTool === 'pen'">
               <i />
@@ -1295,6 +1302,10 @@ onUnmounted(() => {
               </label>
             </template>
             <template v-else-if="effectiveTool === 'partial' || effectiveTool === 'whole'">
+              <i />
+              <label class="erase-filter">
+                <input type="checkbox" v-model="highlighterOnly" />仅荧光笔
+              </label>
               <i />
               <label class="size-chip" title="橡皮擦直径">
                 <input

@@ -47,7 +47,7 @@ internal fun InkToolbar(
                 session.redo { onHistory(it, "已重做") }
             }) { Text("重做") }
             DividerMark()
-            ToolChip("压感笔", !tools.erasing, { select(tools.copy(eraser = null)) }) {
+            ToolChip("压感笔", tools.pressurePen, { select(tools.copy(eraser = null, highlighter = false)) }) {
                 SizeControl("笔刷粗细", brush.width, Brush.WIDTHS, "%.2f×".format(brush.width),
                     { select(tools.copy(brush = brush.copy(width = it))) }) {
                     val contrast = color.alpha < 1f || color.luminance() > .75f
@@ -64,6 +64,9 @@ internal fun InkToolbar(
                 }
             }
             Spacer(Modifier.width(6.dp))
+            FilterChip(selected = tools.highlighter && !tools.erasing,
+                onClick = { select(tools.copy(highlighter = true, eraser = null)) }, label = { Text("荧光笔") })
+            Spacer(Modifier.width(6.dp))
             for (mode in Eraser.entries) ToolChip(mode.label, tools.eraser == mode, { select(tools.copy(eraser = mode)) }) {
                 val diameter = tools.eraserDiameterDp
                 SizeControl("橡皮擦直径", diameter, InkTools.DIAMETERS, "%.1f dp".format(diameter),
@@ -76,9 +79,15 @@ internal fun InkToolbar(
                     }
                 }
             }
+            if (tools.erasing) {
+                Spacer(Modifier.width(6.dp))
+                FilterChip(selected = tools.highlighterOnly,
+                    onClick = { select(tools.copy(highlighterOnly = !tools.highlighterOnly)) },
+                    label = { Text("仅荧光笔") })
+            }
             DividerMark()
-            ColorSlots(palette, if (tools.erasing) null else brush.slot) { slot ->
-                select(tools.copy(brush = brush.copy(slot = slot), eraser = null))
+            ColorSlots(palette, if (tools.pressurePen) brush.slot else null) { slot ->
+                select(tools.copy(brush = brush.copy(slot = slot), eraser = null, highlighter = false))
             }
             if (onAddPage != null || onManagePages != null) {
                 DividerMark()

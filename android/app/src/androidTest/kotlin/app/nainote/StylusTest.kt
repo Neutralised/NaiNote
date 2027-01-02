@@ -70,6 +70,50 @@ class StylusTest {
         ui.onNodeWithText(text).performScrollTo().performClick()
     }
 
+    @Test fun highlighterMultipliesPdfAndFilterSurvivesModeSwitch() {
+        val pdf = hasContentDescription("课件第 1 页")
+        ui.waitUntil(10000) { ui.onAllNodes(pdf).fetchSemanticsNodes().isNotEmpty() }
+        // The visible midpoint can differ from the physical page center on short screens.
+        fun pixels() = ui.onNode(pdf).captureToImage().toPixelMap()
+        val before = pixels()
+        val y = before.height / 2
+        val x = (before.width / 5..before.width * 4 / 5).minBy { before[it, y].red }
+        val paper = before[x, y]
+        click("荧光笔")
+        write(MotionEvent.ACTION_UP, wide = true)
+        val marker = firstStroke().pen
+        assertTrue(marker.multiply && marker.color == 0x80FFEB3Bu && marker.width == .025f && marker.thinning == 0f)
+        val ink = pixels()[x, y]
+        assertTrue("Expected colored PDF, found $paper", paper.red < .95f || paper.green < .9f)
+        assertEquals(paper.red, ink.red, .015f)
+        assertEquals(paper.green * .961f, ink.green, .015f)
+        assertEquals(paper.blue * .614f, ink.blue, .015f)
+        click("压感笔")
+        write(MotionEvent.ACTION_UP, wide = true)
+        click("整笔擦除")
+        click("仅荧光笔")
+        click("局部擦除")
+        ui.onNodeWithText("仅荧光笔").assertIsSelected()
+        val note = currentNote()
+        val page = ui.runOnIdle { note.session.page(checkNotNull(note.reader.document).pages.first().unitId) }
+        fun awaitParts(count: Int) {
+            ui.waitUntil(5000) {
+                ui.runOnUiThread {
+                    page.objects.single { it.brush.multiply }.visible.size == count &&
+                        page.objects.single { !it.brush.multiply }.visible.size == 1
+                }
+            }
+        }
+        write(MotionEvent.ACTION_CANCEL, beforeLift = { awaitParts(2) })
+        awaitParts(1)
+        write(MotionEvent.ACTION_UP)
+        NoteSession.fromSnapshot(snapshot()).use { saved ->
+            val strokes = saved.view().pages.first().strokes
+            assertEquals(2, strokes.single { it.pen.multiply }.toStroke().visible.size)
+            assertTrue(strokes.single { !it.pen.multiply }.partialErases.isEmpty())
+        }
+    }
+
     @Test fun writingWithoutThePdfSurvivesRestorationUndoAndReopen() {
         val library = storage.library()
         val source = java.io.File.createTempFile("missing", ".pdf", storage.context.cacheDir)

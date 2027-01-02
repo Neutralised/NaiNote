@@ -148,6 +148,8 @@ pub struct InkPen {
     pub color: u32,
     pub width: f32,
     pub thinning: f32,
+    #[uniffi(default = false)]
+    pub multiply: bool,
 }
 #[derive(uniffi::Record)]
 pub struct InkRange {
@@ -257,11 +259,12 @@ impl From<shared_core::Page> for Sheet {
                 .map(|s| InkStroke {
                     visible: ranges(s.visible_ranges()),
                     object_id: s.object_id.to_string(),
-                    points_bin: s.points.as_bytes().to_vec(),
+                    points_bin: s.page_points_bin(),
                     pen: InkPen {
                         color: s.pen.color,
                         width: s.pen.width(),
                         thinning: s.pen.thinning(),
+                        multiply: s.pen.multiply,
                     },
                     creation_undone: s.creation_undone,
                     partial_erases: s
@@ -522,6 +525,7 @@ impl NoteSession {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn erase_batch(
         &self,
         page: String,
@@ -530,12 +534,12 @@ impl NoteSession {
         window: InkWindow,
         samples: Vec<u8>,
         finish: bool,
+        highlighter_only: bool,
     ) -> Result<InkDelta> {
         let mut doc = self.doc()?;
-        let mode = if partial {
-            shared_core::Eraser::Partial
-        } else {
-            shared_core::Eraser::Whole
+        let mode = shared_core::Eraser {
+            partial,
+            highlighter_only,
         };
         let (changes, count) = doc.erase_batch(
             id(&page)?,
@@ -616,8 +620,9 @@ impl NoteSession {
 
 fn append(doc: &mut NoteDoc, page: String, points_bin: Vec<u8>, pen: InkPen) -> Result<String> {
     let points = Points::from_bytes(points_bin)?;
-    let pen = Pen::new(pen.color, pen.width, pen.thinning)?;
-    Ok(doc.add_stroke(id(&page)?, points, pen)?.to_string())
+    let mut style = Pen::new(pen.color, pen.width, pen.thinning)?;
+    style.multiply = pen.multiply;
+    Ok(doc.add_stroke(id(&page)?, points, style)?.to_string())
 }
 
 #[derive(uniffi::Record)]

@@ -118,7 +118,13 @@ fn paint(out: &mut impl Write, cmd: Command<'_>, height: f64) -> io::Result<()> 
             r#"<path {} stroke-width="{RULE_WIDTH}" d="M{x} {y}L{a} {b}"/>"#,
             color("stroke", c)
         ),
-        BeginInk(c) => write!(out, r#"<path {} d=""#, color("fill", c)),
+        BeginInk(c, multiply) => {
+            write!(out, r#"<path {}"#, color("fill", c))?;
+            if multiply {
+                out.write_all(br#" style="mix-blend-mode: multiply""#)?;
+            }
+            out.write_all(br#" d=""#)
+        }
         Move([x, y]) => write!(out, "M{x} {y}"),
         Line([x, y]) => write!(out, "L{x} {y}"),
         Cubic([a, b], [c, d], [x, y]) => write!(out, "C{a} {b} {c} {d} {x} {y}"),

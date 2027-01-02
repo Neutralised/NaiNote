@@ -14,16 +14,22 @@ fn map(value: Option<ValueOrContainer>) -> LoroMap {
     map
 }
 
+fn first_stroke(remote: &LoroDoc) -> LoroMap {
+    let page = map(remote.get_movable_list("units").get(0));
+    let Some(ValueOrContainer::Container(Container::MovableList(ink))) = page.get("ink") else {
+        panic!("expected an ink layer");
+    };
+    map(ink.get(0))
+}
+
 fn ink_fixture() -> Result<(NoteDoc, LoroDoc, LoroMap, LoroMap)> {
     let mut note = NoteDoc::new()?;
     let page_id = note.add_page(PageKind::default())?;
     note.add_stroke(page_id, Points::from_bytes([0; 12])?, Pen::default())?;
     let remote = LoroDoc::from_snapshot(&note.snapshot()?)?;
     let page = map(remote.get_movable_list("units").get(0));
-    let Some(ValueOrContainer::Container(Container::MovableList(ink))) = page.get("ink") else {
-        panic!("expected an ink layer");
-    };
-    Ok((note, remote, page, map(ink.get(0))))
+    let stroke = first_stroke(&remote);
+    Ok((note, remote, page, stroke))
 }
 
 #[test]
@@ -444,6 +450,164 @@ fn page_fields_are_exclusive_on_initial_load_and_cannot_be_added_later() -> Resu
             NoteDoc::recover(Some(&checkpoint), [delta.as_slice()], None),
             Err(Error::Invalid(_))
         ));
+    }
+    Ok(())
+}
+
+#[test]
+fn transformed_highlighter_uses_page_coordinates_and_keeps_local_samples() -> Result<()> {
+    use shared_core::{Eraser, InkPoint};
+    let mut doc = NoteDoc::new()?;
+    let page = doc.add_page(PageKind::default())?;
+    let at = |u, v| InkPoint {
+        u,
+        v,
+        pressure: 0.5,
+    };
+    let local = Points::new(&[at(0.1, 0.1), at(0.3, 0.1)])?;
+    let mut pen = Pen::new(0x80ffeb3b, 0.025, 0.)?;
+    pen.multiply = true;
+    let id = doc.add_stroke(page, local, pen)?;
+    doc.add_stroke(
+        page,
+        Points::new(&[at(0.6, 0.3), at(0.6, 0.7)])?,
+        Pen::default(),
+    )?;
+    let remote = LoroDoc::from_snapshot(&doc.snapshot()?)?;
+    let stroke = first_stroke(&remote);
+    assert_eq!(stroke.get_value()["brush"]["blend"], "multiply".into());
+    let angle = std::f64::consts::FRAC_PI_2;
+    stroke.insert(
+        "transform",
+        loro_value!({"scale":2.0,"angle":angle,"tx":0.8,"ty":0.1}),
+    )?;
+    doc.merge(&remote.export(ExportMode::Snapshot)?)?;
+    let view = doc.view()?;
+    let ink = &view.pages[0].strokes[0];
+    assert!(ink.pen.multiply);
+    let android = Points::from_bytes(ink.page_points_bin())?;
+    assert_eq!(android.iter().next().unwrap(), at(0.6, 0.3));
+    let path = ink.visible_paths().next().unwrap();
+    assert_eq!(path.len(), 2);
+    for ([x, y, r], expected_y) in path.into_iter().zip([0.3, 0.7]) {
+        assert!(
+            (x - 0.6).abs() < 1e-6 && (y - expected_y).abs() < 1e-6 && (r - 0.025).abs() < 1e-6
+        );
+    }
+    let mode = Eraser {
+        highlighter_only: true,
+        ..Eraser::PARTIAL
+    };
+    let tap = |x, y| Points::new(&[at(x, y)]);
+    assert_eq!(
+        doc.erase_batch(page, mode, 0.015, None, &tap(0.2, 0.1)?, true)?
+            .1,
+        0
+    );
+    let (hits, count) = doc.erase_batch(page, mode, 0.015, None, &tap(0.6, 0.5)?, true)?;
+    assert_eq!(count, 1);
+    assert_eq!(hits[0].object_id, id);
+    assert_eq!(doc.view()?.pages[0].strokes[1], view.pages[0].strokes[1]);
+    assert!((hits[0].visible[0].end - 0.4).abs() < 1e-6);
+    let snapshot = doc.snapshot()?;
+    let saved = LoroDoc::from_snapshot(&snapshot)?;
+    assert_eq!(
+        first_stroke(&saved).get_value()["geometry"],
+        stroke.get_value()["geometry"]
+    );
+    assert_eq!(NoteDoc::from_snapshot(&snapshot)?.view()?, doc.view()?);
+    Ok(())
+}
+
+#[test]
+fn finite_transform_outside_client_range_remains_valid_on_server() -> Result<()> {
+    let (_, remote, _, stroke) = ink_fixture()?;
+    change_field(&stroke, "transform", "tx", f64::MAX.into())?;
+    let snapshot = remote.export(ExportMode::Snapshot)?;
+    shared_core::NoteReplica::from_snapshot(&snapshot)?;
+    assert!(matches!(
+        NoteDoc::from_snapshot(&snapshot),
+        Err(Error::UnsupportedFeature(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn parallel_eraser_just_outside_translated_line_does_not_cut_it() -> Result<()> {
+    use shared_core::{Eraser, InkPoint};
+    let mut doc = NoteDoc::new()?;
+    let page = doc.add_page(PageKind::default())?;
+    let line = |y| {
+        Points::new(&[0.1, 0.9].map(|u| InkPoint {
+            u,
+            v: y,
+            pressure: 0.5,
+        }))
+    };
+    let mut pen = Pen::new(0x80ffeb3b, 0.025, 0.)?;
+    pen.multiply = true;
+    doc.add_stroke(page, line(0.3)?, pen)?;
+    let remote = doc.replica().fork_loro();
+    change_field(&first_stroke(&remote), "transform", "ty", 0.2.into())?;
+    doc.merge(&remote.export(ExportMode::Snapshot)?)?;
+    // f64::from(0.3f32) + 0.2 is just above 0.5. Rounding to f32 would erase the whole line.
+    let mode = Eraser {
+        highlighter_only: true,
+        ..Eraser::PARTIAL
+    };
+    assert_eq!(
+        doc.erase_batch(page, mode, 0.015625, None, &line(0.484375)?, true)?
+            .1,
+        0
+    );
+    assert_eq!(
+        doc.erase_batch(page, mode, 0.015625, None, &line(0.484376)?, true)?
+            .1,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn changing_only_embedded_ink_blend_invalidates_the_published_layout_input() -> Result<()> {
+    use shared_core::{
+        WireVersion,
+        markdown::{Edit, EmbedContent},
+    };
+    let mut doc = NoteDoc::from_markdown("A".into())?;
+    let id = doc.replica().markdown()?[0].id;
+    for edit in [
+        Edit::Embed {
+            id,
+            block: 0,
+            offset: 1,
+            content: EmbedContent::InkBlock,
+        },
+        Edit::Draw {
+            id,
+            block: 1,
+            samples: vec![[0.25, 0.15, 0.5]],
+            color: 0x80ffeb3b,
+            width: 0.025,
+        },
+    ] {
+        doc.edit_markdown(&WireVersion::from_vv(&doc.version())?, edit)?;
+    }
+    let original = doc.replica().markdown()?.remove(0);
+    let raw = doc.replica().fork_loro();
+    let unit = map(raw.get_movable_list("units").get(0));
+    let blocks = map(unit.get("blocks"));
+    let block = map(blocks.get(&original.blocks[1].id.unwrap().to_string()));
+    let Some(ValueOrContainer::Container(Container::MovableList(ink))) = block.get("ink") else {
+        panic!()
+    };
+    let stroke = map(ink.get(0));
+    for (blend, multiply) in [("multiply", true), ("normal", false)] {
+        change_field(&stroke, "brush", "blend", blend.into())?;
+        doc.merge(&raw.export(ExportMode::Snapshot)?)?;
+        let current = doc.replica().markdown()?.remove(0);
+        assert_eq!(current.blocks[1].ink[0].multiply, multiply);
+        assert_eq!(current.source_hash != original.source_hash, multiply);
     }
     Ok(())
 }

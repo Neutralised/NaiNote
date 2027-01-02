@@ -23,9 +23,10 @@ internal class CachedBaseLayer(
  * call that applied the edit. Never speculate about which step Loro will undo. */
 class InkSession internal constructor(private val submit: (InkChange, (InkDelta) -> Unit) -> Unit) {
     private val pages = mutableMapOf<String, InkPage>()
-    // Keep up to 4 rendered base InkLayers across LazyColumn detach/reattach cycles
-    // so scrolling back to pages with ink never re-allocates or re-rasterizes on UI thread.
-    private val baseCache = LruCache<String, CachedBaseLayer>(4)
+    // Keep the same four-bitmap budget when pages also cache a multiplier.
+    private val baseCache = object : LruCache<String, CachedBaseLayer>(4) {
+        override fun sizeOf(key: String, value: CachedBaseLayer) = value.layer.bitmapCount
+    }
     internal var editing by mutableStateOf(false)
         private set
     private var pending by mutableIntStateOf(0)
@@ -133,7 +134,7 @@ class InkPage internal constructor(internal val session: InkSession, val unitId:
 internal sealed interface InkChange {
     class Append(val unitId: String, val stroke: Stroke) : InkChange
     class Erase(val unitId: String, val mode: Eraser, val radius: Float, val window: InkWindow,
-                val samples: List<InkPoint>, val finish: Boolean) : InkChange
+                val samples: List<InkPoint>, val finish: Boolean, val highlighterOnly: Boolean) : InkChange
     data object Cancel : InkChange
     class History(val redo: Boolean) : InkChange
 }

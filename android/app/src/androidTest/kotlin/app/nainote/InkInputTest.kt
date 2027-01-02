@@ -41,6 +41,127 @@ class InkInputTest {
 
     private fun InkView.image() = createBitmap(width, height).also { draw(Canvas(it)) }
 
+    @Test fun highlighterPreviewAndHistoryMultiplyOncePerObject() = withPage { view ->
+        val bitmap = createBitmap(1000, 1000)
+        val paper = Color.rgb(80, 150, 200)
+        fun checkInk(green: Int, blue: Int) {
+            bitmap.eraseColor(paper)
+            val canvas = Canvas(bitmap)
+            canvas.drawRect(490f, 450f, 510f, 550f, android.graphics.Paint().apply { color = Color.BLACK })
+            view.draw(canvas)
+            assertTrue(bitmap.getPixel(500, 500) == Color.BLACK)
+            for (x in listOf(250, 750)) {
+                val pixel = bitmap.getPixel(x, 510)
+                assertTrue("Unexpected ink ${Integer.toHexString(pixel)}", Color.alpha(pixel) == 255 &&
+                    Color.red(pixel) == 80 && Color.green(pixel) in green - 2..green + 2 &&
+                    Color.blue(pixel) in blue - 2..blue + 2)
+                assertTrue(bitmap.getPixel(x, 515) == paper)
+            }
+        }
+        view.tools = InkTools(highlighter = true)
+        view.inkColor = Color.TRANSPARENT
+        view.send(MotionEvent.ACTION_DOWN, 100f, 500f, 0f)
+        view.send(MotionEvent.ACTION_MOVE, 900f, 500f, 1f)
+        checkInk(144, 123)
+        view.tools = InkTools()
+        view.send(MotionEvent.ACTION_MOVE, 100f, 500f, 0f, extra = 70)
+        checkInk(144, 123)
+        view.send(MotionEvent.ACTION_UP, 900f, 500f, 1f)
+        checkInk(144, 123)
+        view.tools = InkTools(highlighter = true)
+        view.send(MotionEvent.ACTION_DOWN, 100f, 500f, 1f)
+        view.send(MotionEvent.ACTION_UP, 900f, 500f, 0f)
+        checkInk(138, 76)
+        assertTrue(view.page.session.undo())
+        checkInk(144, 123)
+        assertTrue(view.page.session.redo())
+        checkInk(138, 76)
+        view.setViewport(2f, -.5f, -.5f)
+        view.send(MotionEvent.ACTION_DOWN, 100f, 500f, .5f)
+        view.send(MotionEvent.ACTION_MOVE, 900f, 500f, .5f, extra = 70)
+        view.send(MotionEvent.ACTION_CANCEL, 900f, 500f, .5f)
+        view.setViewport(1f, 0f, 0f)
+        checkInk(138, 76)
+    }
+
+    @Test fun translucentInkKeepsItsAlphaUnderRepeatedMarkerSegments() {
+        val a = InkPoint(.1f, .5f, .5f)
+        val b = InkPoint(.9f, .5f, .5f)
+        val blue = Stroke(listOf(a, b), width = .04f, color = 0x800000ff.toInt())
+        val marker = Stroke(listOf(a, b, a), brush = Freehand(0f, multiply = true),
+            width = .04f, color = 0x80ff0000.toInt())
+        withPage(listOf(blue, marker)) { view ->
+            val image = createBitmap(1000, 1000)
+            image.eraseColor(Color.WHITE)
+            view.draw(Canvas(image))
+            val pixel = image.getPixel(500, 500)
+            assertTrue(Color.red(pixel) in 126..128 && Color.green(pixel) in 62..65 && Color.blue(pixel) in 126..128)
+        }
+    }
+
+    @Test fun zoomedHighlighterRepairsBothCachesAcrossUndoAndReuse() = withPage { view ->
+        val pixels = createBitmap(1000, 1000)
+        fun checkBlue(center: Int) {
+            pixels.eraseColor(Color.BLUE)
+            view.draw(Canvas(pixels))
+            assertTrue(Color.blue(pixels.getPixel(500, 500)) in center - 1..center + 1)
+            assertTrue(Color.blue(pixels.getPixel(350, 500)) in 155..158)
+        }
+        view.setViewport(2f, -.5f, -.5f)
+        view.tools = InkTools(highlighter = true)
+        view.send(MotionEvent.ACTION_DOWN, 100f, 500f, .2f)
+        view.send(MotionEvent.ACTION_UP, 900f, 500f, 1f)
+        checkBlue(157)
+        view.setViewport(2f, -.55f, -.5f)
+        checkBlue(157)
+        view.setViewport(2f, -.5f, -.5f)
+        view.tools = InkTools(eraser = Eraser.Partial, highlighterOnly = true)
+        view.send(MotionEvent.ACTION_DOWN, 500f, 400f, .5f)
+        view.send(MotionEvent.ACTION_UP, 500f, 600f, .5f)
+        checkBlue(255)
+        view.setViewport(1f, 0f, 0f)
+        checkBlue(255)
+        view.resetForReuse()
+        checkBlue(255)
+        assertTrue(view.page.session.undo())
+        checkBlue(157)
+        assertTrue(view.page.session.redo())
+        checkBlue(255)
+    }
+
+    @Test fun bothErasersFilterByBlendAndRepairOverlappingInk() {
+        val points = listOf(InkPoint(.1f, .5f, .5f), InkPoint(.9f, .5f, .5f))
+        val normal = Stroke(points, width = .06f, color = Color.BLUE)
+        val marker = Stroke(points, brush = Freehand(0f, multiply = true), width = .05f, color = 0x80ff0000.toInt())
+        val top = Stroke(listOf(InkPoint(.2f, .5f, .5f)), width = .05f, color = Color.GREEN)
+        for (mode in Eraser.entries) withPage(listOf(normal, marker, top)) { view ->
+            view.setPageSpace(PageSpace(1f, 90))
+            fun checkPixels(center: Int, side: Int) {
+                val image = view.image()
+                assertTrue(image.getPixel(500, 200) == Color.GREEN)
+                for ((y, expected) in listOf(500 to center, 750 to side)) {
+                    val pixel = image.getPixel(500, y)
+                    assertTrue("Unexpected pixel ${Integer.toHexString(pixel)} at $y", Color.alpha(pixel) == 255 &&
+                        Color.red(pixel) == 0 && Color.blue(pixel) in expected - 1..expected + 1)
+                }
+            }
+            checkPixels(127, 127)
+            view.tools = InkTools(eraser = mode, highlighterOnly = true)
+            view.send(MotionEvent.ACTION_DOWN, 400f, 500f, .5f)
+            view.tools = InkTools(eraser = mode)
+            view.send(MotionEvent.ACTION_UP, 600f, 500f, .5f)
+            val side = if (mode == Eraser.Partial) 127 else 255
+            checkPixels(255, side)
+            assertTrue(view.page.session.undo())
+            checkPixels(127, 127)
+            assertTrue(view.page.session.redo())
+            checkPixels(255, side)
+            view.send(MotionEvent.ACTION_DOWN, 400f, 500f, .5f)
+            view.send(MotionEvent.ACTION_UP, 600f, 500f, .5f)
+            assertTrue(view.image().getPixel(500, 500) == Color.TRANSPARENT)
+        }
+    }
+
     @Test fun readerHistoryStopsAtCoreLimitAndRestoresCanonicalIds() = withPage { view ->
         val session = view.page.session
         repeat(101) {
@@ -67,7 +188,7 @@ class InkInputTest {
                 val image = view.image()
                 for (y in listOf(390, 410, 590, 610)) {
                     val tap = PointCodec.encode(listOf(InkPoint(.35f, y / 1000f, .5f)))
-                    val hit = core.eraseBatch(page.unitId, false, .0001, InkWindow(0f, 0f, 1f, 1f), tap, false).touched > 0u
+                    val hit = core.eraseBatch(page.unitId, false, .0001, InkWindow(0f, 0f, 1f, 1f), tap, false, false).touched > 0u
                     core.cancelErase()
                     assertTrue("Unexpected core hit at $y", hit == (y in 400..600))
                     assertTrue("Incorrect side at $y", (Color.alpha(image.getPixel(350, y)) > 100) == hit)
@@ -87,7 +208,7 @@ class InkInputTest {
                 val image = view.image()
                 for (y in listOf(602, 606)) {
                     val tap = PointCodec.encode(listOf(InkPoint(.5f, y / 1000f, .5f)))
-                    val hit = core.eraseBatch(page.unitId, false, .0001, window, tap, false).touched > 0u
+                    val hit = core.eraseBatch(page.unitId, false, .0001, window, tap, false, false).touched > 0u
                     core.cancelErase()
                     assertTrue(hit == (y == 602))
                     assertTrue((Color.alpha(image.getPixel(500, y)) > 100) == hit)

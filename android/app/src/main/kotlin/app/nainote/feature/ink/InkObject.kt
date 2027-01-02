@@ -1,15 +1,21 @@
 package app.nainote.feature.ink
 
-import android.graphics.RectF
+import android.graphics.BlendMode
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
-import kotlin.math.sqrt
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.RectF
+import android.os.Build
+import androidx.core.graphics.ColorUtils
 import app.nainote.feature.reader.PageSpace
+import kotlin.math.sqrt
 
 /** Expanded parameters for the preview's solid, linear, round freehand preset.
  * No filtering or taper. These defaults reproduce 0.002..0.007 page widths. */
-data class Freehand(val thinning: Float = 5f / 9f) {
+data class Freehand(val thinning: Float = 5f / 9f, val multiply: Boolean = false) {
     init { require(thinning in -1f..1f) }
     fun diameter(width: Float, pressure: Float) = width * (1 + thinning * (2 * pressure - 1)).coerceIn(.08f, 2f)
 }
@@ -21,35 +27,57 @@ internal fun Canvas.enterPage(space: PageSpace, widthPx: Int) {
     scale(units, units)
 }
 
+// PorterDuff MULTIPLY is premultiplied modulation. An opaque source preserves
+// the destination alpha while multiplying its RGB by (1 - a) + a * C.
+private val modulate = PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
+
+internal fun Paint.inkBlend(multiply: Boolean) {
+    if (Build.VERSION.SDK_INT >= 29) blendMode = if (multiply) BlendMode.MULTIPLY else BlendMode.SRC_OVER
+    else xfermode = if (multiply) modulate else null
+}
+
 /** The sweep of linearly interpolated disks is the convex hull of the endpoint disks. */
 internal class InkPen {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val modulation by lazy { Paint(Paint.ANTI_ALIAS_FLAG).apply { xfermode = modulate } }
     private val strip = Path()
 
     // A single nonzero-winding fill blends translucent ink once, even across erased parts.
     private val outline by lazy { Path() }
 
-    fun preview(canvas: Canvas, points: List<InkPoint>, brush: Brush, color: Int, start: Int = 0) {
+    fun preview(canvas: Canvas, points: List<InkPoint>, tools: InkTools, color: Int, start: Int = 0, mask: Boolean = false) {
         if (points.size <= start) return
-        paintStroke(canvas, color) { path ->
-            draw(canvas, points, path, start, null) { brush.diameter(points[it].pressure) / 2 }
+        paintStroke(canvas, color, tools.highlighter && !mask) { path ->
+            draw(canvas, points, path, start, null) { tools.tip.diameter(tools.width, points[it].pressure) / 2 }
         }
     }
 
-    fun draw(canvas: Canvas, stroke: Stroke, clip: RectF? = null) = paintStroke(canvas, stroke.color) { path ->
-        for (part in stroke.visible) {
-            if (clip == null || clip.intersects(part.left, part.top, part.right, part.bottom)) {
-                draw(canvas, part.points, path, 0, clip, part::radius)
+    fun draw(canvas: Canvas, stroke: Stroke, clip: RectF? = null, underlay: Canvas? = null) =
+        paintStroke(canvas, stroke.color, stroke.brush.multiply, underlay) { path ->
+            for (part in stroke.visible) {
+                if (clip == null || clip.intersects(part.left, part.top, part.right, part.bottom)) {
+                    draw(canvas, part.points, path, 0, clip, part::radius)
+                }
             }
         }
-    }
 
-    private inline fun paintStroke(canvas: Canvas, color: Int, build: (Path?) -> Unit) {
+    private inline fun paintStroke(canvas: Canvas, color: Int, multiply: Boolean,
+                                   underlay: Canvas? = null, build: (Path?) -> Unit) {
+        if (Color.alpha(color) == 0) return
+        paint.inkBlend(multiply)
         paint.color = color
-        if (paint.alpha == 255) return build(null)
-        if (paint.alpha == 0) return
+        if (!multiply && paint.alpha == 255) return build(null)
         outline.rewind()
         build(outline)
+        if (multiply) {
+            // On API 26–28 the page multiplier is stored against white.
+            val coefficient = ColorUtils.compositeColors(color, Color.WHITE)
+            if (underlay != null) {
+                modulation.color = coefficient
+                underlay.drawPath(outline, modulation)
+            }
+            paint.color = if (Build.VERSION.SDK_INT >= 29) color else coefficient
+        }
         canvas.drawPath(outline, paint)
     }
 

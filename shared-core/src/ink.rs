@@ -1,12 +1,23 @@
 //! Erase against the geometry at pointer down. Batches only extend the raw
 //! centreline hits. Round-cap compensation never feeds back into hit testing.
-use crate::{InkPoint, InkRange, Page, PageKind, Pen, Points, Stroke, Uuid};
+use crate::{InkPoint, InkRange, Page, PageKind, Points, Stroke, Uuid};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Eraser {
-    Whole,
-    Partial,
+pub struct Eraser {
+    pub partial: bool,
+    pub highlighter_only: bool,
+}
+
+impl Eraser {
+    pub const WHOLE: Self = Self {
+        partial: false,
+        highlighter_only: false,
+    };
+    pub const PARTIAL: Self = Self {
+        partial: true,
+        highlighter_only: false,
+    };
 }
 
 /// A drawing delta refers to samples the renderer already owns.
@@ -26,12 +37,14 @@ struct Vertex {
 }
 
 impl Vertex {
-    fn sample(p: InkPoint, t: usize, pen: Pen) -> Self {
+    fn sample(p: InkPoint, t: usize, stroke: &Stroke) -> Self {
+        let [x, y] = stroke.page_point(p);
+        let pen = stroke.pen;
         let d = pen.width().clamp(0.00001, 1.)
             * (1. + pen.thinning() * (2. * p.pressure - 1.)).clamp(0.08, 2.);
         Self {
-            x: p.u.into(),
-            y: p.v.into(),
+            x,
+            y,
             r: f64::from(d) / 2.,
             t: t as f64,
         }
@@ -67,7 +80,7 @@ impl Stroke {
             .enumerate()
             .skip(first)
             .take(last - first + 1)
-            .map(|(i, p)| Vertex::sample(p, i, self.pen));
+            .map(|(i, p)| Vertex::sample(p, i, self));
         // Keep the original parameter domain for masks, but test a stationary
         // press as one disk even when the device delivered many pressure samples.
         let mut path: Vec<_> = if span.start == 0. && self.points.is_dot() {
@@ -150,7 +163,7 @@ impl Part {
         }
         for pair in self.path.windows(2) {
             if let Some(cut) = sweep.cut(pair[0], pair[1], mode) {
-                if mode == Eraser::Whole {
+                if !mode.partial {
                     self.raw = vec![self.span];
                     return;
                 }
@@ -271,15 +284,11 @@ impl Sweep {
         };
         (x - u * self.dx).hypot(y - u * self.dy)
             - self.radius
-            - if mode == Eraser::Whole { p.r } else { 0. }
+            - if !mode.partial { p.r } else { 0. }
     }
 
     fn cut(&self, a: Vertex, b: Vertex, mode: Eraser) -> Option<InkRange> {
-        let pad = if mode == Eraser::Whole {
-            a.r.max(b.r)
-        } else {
-            0.
-        };
+        let pad = if !mode.partial { a.r.max(b.r) } else { 0. };
         if !self.overlaps([
             a.x.min(b.x) - pad,
             a.y.min(b.y) - pad,
@@ -325,12 +334,12 @@ impl Sweep {
             }
             hit
         };
-        let start = if first || mode == Eraser::Whole {
+        let start = if first || !mode.partial {
             a.t
         } else {
             boundary(a.t)
         };
-        let end = if last || mode == Eraser::Whole {
+        let end = if last || !mode.partial {
             b.t
         } else {
             boundary(b.t)

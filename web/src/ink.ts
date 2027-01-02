@@ -102,7 +102,7 @@ export type CachedStroke = {
   id: string
   color: number
   cssColor: string
-  opaque: boolean
+  multiply: boolean
   parts: CachedPart[]
   bounds: Bounds | null
   maxRadius: number
@@ -240,7 +240,7 @@ export function buildStroke(ink: Ink, prev?: CachedStroke): CachedStroke {
     id: ink.id,
     color: ink.color,
     cssColor,
-    opaque: (ink.color >>> 24) === 255,
+    multiply: ink.multiply,
     parts,
     bounds: bounds ?? null,
     maxRadius,
@@ -287,24 +287,51 @@ function combinedPath(stroke: CachedStroke): Path2D {
   return path
 }
 
+function fillStroke(ctx: CanvasRenderingContext2D, path: Path2D, multiply: boolean) {
+  if (multiply) ctx.globalCompositeOperation = 'multiply'
+  ctx.fill(path)
+  if (multiply) ctx.globalCompositeOperation = 'source-over'
+}
+
 function drawCachedStroke(ctx: CanvasRenderingContext2D, stroke: CachedStroke, clip?: Bounds) {
   if (!stroke.parts.length || (stroke.color >>> 24) === 0) return
   ctx.fillStyle = stroke.cssColor
-  if (stroke.opaque && stroke.parts.length > 1 && clip) {
+  if (!stroke.multiply && (stroke.color >>> 24) === 255 && stroke.parts.length > 1 && clip) {
     for (const part of stroke.parts) {
       if (intersectsBounds(part.bounds, clip)) ctx.fill(part.path)
     }
     return
   }
-  ctx.fill(combinedPath(stroke))
+  // One nonzero fill for the entire object, including overlapping surviving parts.
+  fillStroke(ctx, combinedPath(stroke), stroke.multiply)
 }
 
-export function draw(canvas: HTMLCanvasElement, strokes: CachedStroke[], space: PageSpace, append = false) {
+// Multiply needs the actual PDF pixels below the ink. Rebuild the same backdrop
+// inside the device-pixel clip when repairing an erased region.
+function resetLayer(canvas: HTMLCanvasElement, backdrop?: HTMLCanvasElement) {
+  clearCanvas(canvas)
+  if (backdrop?.width && backdrop.height) {
+    ctx2d(canvas).drawImage(backdrop, 0, 0, canvas.width, canvas.height)
+  }
+}
+
+export function draw(
+  canvas: HTMLCanvasElement,
+  strokes: CachedStroke[],
+  space: PageSpace,
+  backdrop?: HTMLCanvasElement,
+) {
   const ctx = ctx2d(canvas)
-  if (!append) clearCanvas(canvas)
+  resetLayer(canvas, backdrop)
   if (!strokes.length) return
   enterPage(ctx, space, canvas.width, 0, 0)
   for (const stroke of strokes) drawCachedStroke(ctx, stroke)
+}
+
+export function appendStroke(canvas: HTMLCanvasElement, stroke: CachedStroke, space: PageSpace) {
+  const ctx = ctx2d(canvas)
+  enterPage(ctx, space, canvas.width)
+  drawCachedStroke(ctx, stroke)
 }
 
 export function repair(
@@ -312,8 +339,9 @@ export function repair(
   strokes: CachedStroke[],
   space: PageSpace,
   dirty: Bounds,
+  backdrop?: HTMLCanvasElement,
 ) {
-  repairDetail(canvas, strokes, space, canvas.width, 0, 0, dirty)
+  repairDetail(canvas, strokes, space, canvas.width, 0, 0, dirty, backdrop)
 }
 
 export function drawDetail(
@@ -324,10 +352,10 @@ export function drawDetail(
   cropX: number,
   cropY: number,
   viewBounds: Bounds,
+  backdrop?: HTMLCanvasElement,
 ) {
   const ctx = ctx2d(canvas)
-  ctx.setTransform(1, 0, 0, 1, 0, 0)
-  ctx.clearRect(0, 0, canvas.width, canvas.height)
+  resetLayer(canvas, backdrop)
   if (!strokes.length) return
   enterPage(ctx, space, pagePxWidth, cropX, cropY)
   for (const stroke of strokes) {
@@ -345,6 +373,7 @@ export function repairDetail(
   cropX: number,
   cropY: number,
   dirty: Bounds,
+  backdrop?: HTMLCanvasElement,
 ) {
   const units = Math.max(1, pagePxWidth) / space.displayWidth
   const dispDirty = intrinsicBoundsToDisplay(space, dirty)
@@ -361,7 +390,7 @@ export function repairDetail(
   ctx.beginPath()
   ctx.rect(pxL, pxT, pxR - pxL, pxB - pxT)
   ctx.clip()
-  ctx.clearRect(pxL, pxT, pxR - pxL, pxB - pxT)
+  resetLayer(canvas, backdrop)
   enterPage(ctx, space, pagePxWidth, cropX, cropY)
   const geoClip = displayRectToIntrinsic(
     space,
@@ -384,6 +413,7 @@ export function drawPreviewSegment(
   width: number,
   color: number,
   space: PageSpace,
+  mode: 'pen' | 'highlighter' | 'highlighterMask' = 'pen',
   pagePxWidth = canvas.width,
   cropX = 0,
   cropY = 0,
@@ -391,11 +421,11 @@ export function drawPreviewSegment(
   if (!samples.length || (color >>> 24) === 0) return
   const ctx = ctx2d(canvas)
   enterPage(ctx, space, pagePxWidth, cropX, cropY)
-  const tips: Point[] = samples.map(([u, v, p]) => [u, v, tipRadius(width, p)])
+  const tips: Point[] = samples.map(([u, v, p]) => [u, v, mode === 'pen' ? tipRadius(width, p) : width / 2])
   const path = new Path2D()
   component(path, tips)
   ctx.fillStyle = argbToCss(color)
-  ctx.fill(path)
+  fillStroke(ctx, path, mode === 'highlighter')
 }
 
 export function drawEraserCursor(

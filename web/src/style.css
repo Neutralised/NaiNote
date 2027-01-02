@@ -472,6 +472,7 @@ h3 {
   clip-path: polygon(0 0, 100% 0, 50% 100%);
 }
 .bar {
+  container-type: inline-size;
   display: flex;
   align-items: center;
   overflow: auto;
@@ -484,6 +485,30 @@ h3 {
 .bar > button {
   flex: none;
   margin-right: auto;
+}
+@container (max-width: 1110px) {
+  .bar fieldset {
+    gap: 2px;
+  }
+  .bar button:not(.swatch-btn) {
+    gap: 4px;
+    padding-inline: 6px;
+  }
+  .bar fieldset i {
+    margin-inline: 3px;
+  }
+}
+.tool-short {
+  display: none;
+}
+@container (max-width: 1000px) {
+  .tool-label,
+  .bar > button > span {
+    display: none;
+  }
+  .tool-short {
+    display: inline;
+  }
 }
 fieldset {
   border: 0;
@@ -539,6 +564,7 @@ fieldset i {
     5px -5px,
     -5px 0;
 }
+.erase-filter,
 .size-chip {
   display: flex;
   align-items: center;
@@ -549,6 +575,9 @@ fieldset i {
 }
 .size-chip span {
   min-width: 38px;
+}
+.erase-filter input {
+  accent-color: var(--green);
 }
 .picker-backdrop {
   position: fixed;
@@ -938,9 +967,6 @@ form div {
   .art {
     transform: scale(0.8);
     margin-right: 0;
-  }
-  .bar button span {
-    display: none;
   }
   .choices button {
     padding: 16px 12px;

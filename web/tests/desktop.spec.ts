@@ -1,5 +1,67 @@
 import { expect, test, type Page } from '@playwright/test'
 
+test('desktop renders projected mixed ink and sends the selected brush and erase filter', async ({ page }) => {
+  const commands: Record<string, unknown>[] = []
+  await page.exposeFunction('recordInk', (command: Record<string, unknown>) => commands.push(command))
+  await page.addInitScript(() => {
+    const entry = {
+      id: crypto.randomUUID(), title: '混合笔迹', parent: null, folder: false, trashed: false,
+      modified: 1, pages: 1, version: [1], position: 0, asset: null,
+    }
+    const paths = [[[0.2, 0.25, 0.02], [0.8, 0.25, 0.02]]]
+    const ink = [
+      { id: 'base', color: 0xff4080c0, multiply: false, paths },
+      { id: 'mark', color: 0x80ffeb3b, multiply: true, paths: [...paths, ...paths] },
+      { id: 'red', color: 0x80ff0000, multiply: false, paths: [[[0.5, 0.25, 0.01]]] },
+    ]
+    const history = { entry, undo: false, redo: false }
+    const sheet = { id: 'sheet', pdf: null, rotation: 0, height: 1.4, ink }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        async invoke(command: string, { op, arg }: { op: string; arg: string }) {
+          if (command === 'enter') return { instance: 'test' }
+          if (command !== 'notes') throw Error(command)
+          if (op === 'list') return JSON.stringify([[entry], [entry]])
+          if (op === 'open') return JSON.stringify({
+            ...history, pages: [sheet], sections: [], deleted: [],
+            order: [{ id: sheet.id, deleted: false, sheets: null }],
+          })
+          if (op === 'edit' || op === 'erase_preview') {
+            await (window as Window & typeof globalThis & {
+              recordInk: (action: object) => Promise<void>
+            }).recordInk({ op, ...JSON.parse(arg) })
+            return op === 'edit' ? JSON.stringify({ ...history, changed: [] }) : '[]'
+          }
+          throw Error(op)
+        },
+      },
+    })
+  })
+  await page.goto('/')
+  await page.locator('nav .entry').click()
+  const canvas = page.getByLabel('已保存笔迹')
+  await expect(canvas).toBeVisible()
+  const pixels = await canvas.evaluate((c: HTMLCanvasElement) => [0.3, 0.5].map((x) =>
+    Array.from(c.getContext('2d')!.getImageData(c.width * x, c.width / 4, 1, 1).data),
+  ))
+  expect(pixels).toEqual([[64, 123, 118, 255], [160, 61, 59, 255]])
+  const input = page.getByLabel('手写画布')
+  await input.click()
+  await page.getByTitle('荧光笔', { exact: true }).click()
+  await input.click()
+  await page.getByTitle('整笔擦除').click()
+  await page.getByLabel('仅荧光笔').check()
+  await input.hover()
+  await page.mouse.down()
+  await expect.poll(() => commands).toContainEqual(expect.objectContaining({
+    op: 'erase_preview', highlighterOnly: true, partial: false,
+  }))
+  await page.mouse.up()
+  await expect.poll(() => commands.at(-1)).toMatchObject({ type: 'erase', highlighterOnly: true, partial: false })
+  expect(commands[0]).toMatchObject({ type: 'pen', multiply: false, width: 0.0045 })
+  expect(commands[1]).toMatchObject({ type: 'pen', multiply: true, width: 0.025, color: 0x80ffeb3b })
+})
+
 // Exercise the desktop bundle and its Tauri IPC contract. The SQLite tests
 // exercise the native side of the same distinction between open and closed notes.
 test('desktop applies a closed note while the live Markdown editor is composing', async ({

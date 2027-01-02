@@ -38,19 +38,15 @@ function pageViewport(page: PDFPageProxy, width: number, extraRotation: number) 
   const scale = width / page.getViewport({ scale: 1, rotation }).width
   return page.getViewport({ scale, rotation })
 }
-export async function render(
+export async function readLinks(
   pdf: Pdf,
-  index: number,
-  width: number,
-  canvas: HTMLCanvasElement,
+  { page, viewport }: Awaited<ReturnType<typeof renderPage>>,
   signal: AbortSignal,
-  extraRotation = 0,
-  source?: Source,
 ) {
-  const { page, viewport } = await renderPage(pdf, index, width, canvas, signal, extraRotation, source)
   const links: Link[] = []
   let warning = false
   for (const a of await page.getAnnotations({ intent: 'display' })) {
+    signal.throwIfAborted()
     if (a.subtype !== 'Link') {
       if (!a.hasAppearance && a.subtype !== 'Popup' && !(a.annotationFlags & 34)) warning = true
       continue
@@ -60,6 +56,7 @@ export async function render(
     if (url) target = url
     else {
       const dest = typeof a.dest === 'string' ? await pdf.getDestination(a.dest) : a.dest
+      signal.throwIfAborted()
       if (!dest?.length) continue
       target = typeof dest[0] === 'number' ? dest[0] : await pdf.getPageIndex(dest[0])
     }

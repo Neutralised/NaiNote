@@ -53,7 +53,7 @@ fn cap_compensation_is_independent_of_event_batching_and_survives_reload() -> Re
     doc.add_stroke(page, line(), pen(0.02))?;
     let (once, count) = doc.erase_batch(
         page,
-        Eraser::Partial,
+        Eraser::PARTIAL,
         0.00525,
         None,
         &sweep(&[0.5, 0.53, 0.538]),
@@ -65,15 +65,15 @@ fn cap_compensation_is_independent_of_event_batching_and_survives_reload() -> Re
     assert_eq!(doc.ink_history(false)?[0].visible, [range(0., 1.)]);
     let before = doc.version();
     for x in [0.5, 0.53] {
-        doc.erase_batch(page, Eraser::Partial, 0.00525, None, &sweep(&[x]), false)?;
+        doc.erase_batch(page, Eraser::PARTIAL, 0.00525, None, &sweep(&[x]), false)?;
     }
     assert_eq!(before, doc.version());
     let (split, _) =
-        doc.erase_batch(page, Eraser::Partial, 0.00525, None, &sweep(&[0.538]), true)?;
+        doc.erase_batch(page, Eraser::PARTIAL, 0.00525, None, &sweep(&[0.538]), true)?;
     assert_eq!(once, split);
     let reopened = NoteDoc::from_snapshot(&doc.snapshot()?)?.view()?;
     assert_eq!(reopened.pages[0].strokes[0].visible_ranges(), *shown);
-    let (left, _) = doc.erase_batch(page, Eraser::Whole, 0.01, None, &sweep(&[0.25]), true)?;
+    let (left, _) = doc.erase_batch(page, Eraser::WHOLE, 0.01, None, &sweep(&[0.25]), true)?;
     assert_eq!(left[0].visible, [shown[1]]);
     assert_eq!(doc.ink_history(false)?, once);
     Ok(())
@@ -98,11 +98,11 @@ fn partial_requires_centreline_and_cancel_or_empty_sweep_preserves_redo() -> Res
         );
         let side = Points::new(&[point(0.7, 0.52), point(0.9, 0.52)])?;
         assert_eq!(
-            doc.erase_batch(page, Eraser::Partial, 0.015, None, &side, true)?
+            doc.erase_batch(page, Eraser::PARTIAL, 0.015, None, &side, true)?
                 .1,
             0
         );
-        let (preview, _) = doc.erase_batch(page, Eraser::Whole, 0.015, None, &side, false)?;
+        let (preview, _) = doc.erase_batch(page, Eraser::WHOLE, 0.015, None, &side, false)?;
         assert_eq!(preview[0].visible, [range(0., 0.2)]);
         assert_eq!(doc.cancel_erase()[0].visible.len(), 2);
         assert_eq!(before, doc.version());
@@ -121,12 +121,12 @@ fn a_stationary_pen_uses_peak_radius_and_always_erases_as_one_dot() -> Result<()
     }))?;
     let id = doc.add_stroke(page, dot, pen(0.018))?;
     assert_eq!(
-        doc.erase_batch(page, Eraser::Partial, 0.002, None, &sweep(&[0.51]), true)?
+        doc.erase_batch(page, Eraser::PARTIAL, 0.002, None, &sweep(&[0.51]), true)?
             .1,
         0
     );
     assert!(
-        doc.erase_batch(page, Eraser::Whole, 0.002, None, &sweep(&[0.51]), true)?
+        doc.erase_batch(page, Eraser::WHOLE, 0.002, None, &sweep(&[0.51]), true)?
             .0[0]
             .visible
             .is_empty()
@@ -154,7 +154,7 @@ fn fast_sweep_cuts_sparse_pressure_line_and_undo_restores_both_targets() -> Resu
     doc.add_stroke(page, samples, pen(0.1))?;
     doc.add_stroke(page, sweep(&[0.5]), pen(0.01))?;
     let path = Points::new(&[point(0.5, 0.), point(0.5, 1.)])?;
-    let (edits, count) = doc.erase_batch(page, Eraser::Partial, 0.05, None, &path, true)?;
+    let (edits, count) = doc.erase_batch(page, Eraser::PARTIAL, 0.05, None, &path, true)?;
     assert_eq!(count, 2);
     let parts = &edits
         .iter()
@@ -185,11 +185,11 @@ fn leaving_and_reentering_a_rotated_pdf_does_not_erase_along_the_edge() -> Resul
     let exit = Points::new(&[point(0.3, 0.2), point(0.3, 0.51)])?;
     let back = Points::new(&[point(0.7, 0.51), point(0.7, 0.2)])?;
     assert_eq!(
-        doc.erase_batch(page, Eraser::Whole, 0.03, None, &exit, false)?
+        doc.erase_batch(page, Eraser::WHOLE, 0.03, None, &exit, false)?
             .1,
         1
     );
-    let (delta, count) = doc.erase_batch(page, Eraser::Whole, 0.03, None, &back, true)?;
+    let (delta, count) = doc.erase_batch(page, Eraser::WHOLE, 0.03, None, &back, true)?;
     assert_eq!((delta.len(), count), (1, 2));
     let view = doc.view()?;
     let strokes = &view.pages[0].strokes;
@@ -206,7 +206,7 @@ fn cutting_inside_a_fractional_component_keeps_original_sample_indices() -> Resu
     let page = doc.add_page(PageKind::default())?;
     let id = doc.add_stroke(page, line(), pen(0.02))?;
     doc.erase_ranges(page, [(id, vec![range(0., 0.25), range(0.75, 1.)])].into())?;
-    let (delta, _) = doc.erase_batch(page, Eraser::Partial, 0.04, None, &sweep(&[0.5]), true)?;
+    let (delta, _) = doc.erase_batch(page, Eraser::PARTIAL, 0.04, None, &sweep(&[0.5]), true)?;
     let parts = &delta[0].visible;
     assert_eq!(parts.len(), 2);
     assert_eq!((parts[0].start, parts[1].end), (0.25, 0.75));
@@ -215,7 +215,7 @@ fn cutting_inside_a_fractional_component_keeps_original_sample_indices() -> Resu
     let before = doc.version();
     // A single tangent at the endpoint has no interval to remove.
     assert_eq!(
-        doc.erase_batch(page, Eraser::Partial, 0.125, None, &sweep(&[0.125]), true)?
+        doc.erase_batch(page, Eraser::PARTIAL, 0.125, None, &sweep(&[0.125]), true)?
             .1,
         0
     );
@@ -245,7 +245,7 @@ fn rendering_and_hit_testing_interpolate_the_same_clamped_radii() -> Result<()> 
     for (v, expected) in [(0.553, 0), (0.551, 1)] {
         let tap = Points::new(&[point(0.5, v)])?;
         assert_eq!(
-            doc.erase_batch(page, Eraser::Whole, 0.0001, None, &tap, true)?
+            doc.erase_batch(page, Eraser::WHOLE, 0.0001, None, &tap, true)?
                 .1,
             expected
         );
@@ -260,12 +260,12 @@ fn repeating_a_committed_sweep_preserves_redo_across_all_batch_splits() -> Resul
     doc.add_stroke(page, line(), pen(0.02))?;
     let path = [0.22, 0.29, 0.25, 0.25, 0.32];
     let baseline = doc.snapshot()?;
-    let (expected, _) = doc.erase_batch(page, Eraser::Partial, 0.01, None, &sweep(&path), true)?;
+    let (expected, _) = doc.erase_batch(page, Eraser::PARTIAL, 0.01, None, &sweep(&path), true)?;
     for split in 1..path.len() {
         let mut copy = NoteDoc::from_snapshot(&baseline)?;
         let (mut actual, _) = copy.erase_batch(
             page,
-            Eraser::Partial,
+            Eraser::PARTIAL,
             0.01,
             None,
             &sweep(&path[..split]),
@@ -273,7 +273,7 @@ fn repeating_a_committed_sweep_preserves_redo_across_all_batch_splits() -> Resul
         )?;
         let (last, count) = copy.erase_batch(
             page,
-            Eraser::Partial,
+            Eraser::PARTIAL,
             0.01,
             None,
             &sweep(&path[split..]),
@@ -287,7 +287,7 @@ fn repeating_a_committed_sweep_preserves_redo_across_all_batch_splits() -> Resul
         copy.add_stroke(page, line(), pen(0.01))?;
         assert!(copy.undo()?);
         let before = copy.version();
-        let result = copy.erase_batch(page, Eraser::Partial, 0.01, None, &sweep(&path), true)?;
+        let result = copy.erase_batch(page, Eraser::PARTIAL, 0.01, None, &sweep(&path), true)?;
         assert_eq!(result, (vec![], 0));
         assert_eq!(before, copy.version());
         assert!(copy.redo()?);
@@ -331,5 +331,46 @@ fn visible_paths_interpolate_clamped_radii_and_keep_one_disk_for_a_dot() -> Resu
         strokes[1].visible_paths().collect::<Vec<_>>(),
         [vec![[0., 0.5, 0.125]]]
     );
+    Ok(())
+}
+
+#[test]
+fn highlighter_filter_survives_preview_undo_redo_and_concurrent_cuts() -> Result<()> {
+    let mut doc = NoteDoc::new()?;
+    let page = doc.add_page(PageKind::default())?;
+    let mut style = Pen::new(0x80ffeb3b, 0.025, 0.)?;
+    doc.add_stroke(page, line(), style)?;
+    style.multiply = true;
+    let id = doc.add_stroke(page, line(), style)?;
+    let mut peer = NoteDoc::from_snapshot(&doc.snapshot()?)?;
+    let only = Eraser {
+        highlighter_only: true,
+        ..Eraser::PARTIAL
+    };
+    let (preview, count) = doc.erase_batch(page, only, 0.02, None, &sweep(&[0.25]), false)?;
+    assert_eq!(count, 1);
+    assert_eq!(preview[0].object_id, id);
+    assert_eq!(doc.cancel_erase()[0].visible, [range(0., 1.)]);
+    let whole = Eraser {
+        highlighter_only: true,
+        ..Eraser::WHOLE
+    };
+    let (hits, count) = doc.erase_batch(page, whole, 0.02, None, &sweep(&[0.25]), true)?;
+    assert_eq!(count, 1);
+    assert_eq!(hits[0].object_id, id);
+    assert!(hits[0].visible.is_empty());
+    assert_eq!(doc.ink_history(false)?[0].visible, [range(0., 1.)]);
+    assert_eq!(doc.ink_history(true)?, hits);
+    doc.undo()?;
+    doc.erase_batch(page, only, 0.02, None, &sweep(&[0.25]), true)?;
+    peer.erase_batch(page, only, 0.02, None, &sweep(&[0.75]), true)?;
+    let peer_ranges = peer.view()?.pages[0].strokes[1].visible_ranges();
+    doc.merge(&peer.snapshot()?)?;
+    peer.merge(&doc.snapshot()?)?;
+    let merged = doc.view()?;
+    assert_eq!(merged, peer.view()?);
+    assert_eq!(merged.pages[0].strokes[0].visible_ranges(), [range(0., 1.)]);
+    assert_eq!(merged.pages[0].strokes[1].visible_ranges().len(), 3);
+    assert_eq!(doc.ink_history(false)?[0].visible, peer_ranges);
     Ok(())
 }

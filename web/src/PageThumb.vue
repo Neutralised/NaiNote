@@ -34,6 +34,7 @@ const thumbStyle = computed(() => {
 
 let observer: IntersectionObserver | undefined
 let strokeCache = new Map<string, CachedStroke>()
+let composite: CachedStroke[] | undefined
 
 onMounted(() => {
   if (!box.value) return
@@ -41,7 +42,10 @@ onMounted(() => {
   observer = new IntersectionObserver(
     ([entry]) => {
       near.value = entry.isIntersecting
-      if (!entry.isIntersecting) strokeCache.clear()
+      if (!entry.isIntersecting) {
+        strokeCache.clear()
+        composite = undefined
+      }
     },
     { root, rootMargin: '240px 0px' },
   )
@@ -72,13 +76,15 @@ function paintInk(canvas: HTMLCanvasElement, list: Ink[], cachePaths: boolean) {
     return built
   })
   strokeCache = nextCache
-  draw(canvas, strokes, space.value)
+  composite = strokes.some((s) => s.multiply) ? strokes : undefined
+  draw(canvas, strokes, space.value, composite ? backCanvas.value : undefined)
 }
 
 watch(
   [near, () => props.ink, () => props.deleted, () => props.rotation, () => props.height],
   ([isNear, ink, deleted], _, onCleanup) => {
     inkFailed.value = false
+    composite = undefined
     const canvas = inkCanvas.value
     if (!isNear || !canvas) return
     if (ink) return paintInk(canvas, ink, true)
@@ -108,8 +114,10 @@ watch(
   ([isNear, docId, pageIndex, rotation, pdf], _, onCleanup) => {
     const canvas = backCanvas.value
     pdfFailed.value = false
-    if (!isNear || pageIndex === null || !canvas) return
-    canvas.width = 0
+    if (!isNear) return
+    if (canvas) canvas.width = 0
+    if (composite && inkCanvas.value) draw(inkCanvas.value, composite, space.value)
+    if (pageIndex === null || !canvas) return
     if (!pdf && !props.loadLayout) return
     const [width] = thumbPixels()
     const ctrl = new AbortController()
@@ -128,6 +136,7 @@ watch(
         canvas.width = src.width
         canvas.height = src.height
         canvas.getContext('2d')!.drawImage(src, 0, 0)
+        if (composite && inkCanvas.value) draw(inkCanvas.value, composite, space.value, canvas)
       } catch (error) {
         if (ctrl.signal.aborted || (error instanceof DOMException && error.name === 'AbortError'))
           return

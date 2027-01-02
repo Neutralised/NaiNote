@@ -3,6 +3,7 @@ import { computed, nextTick, ref, watch, onMounted, onUnmounted } from 'vue'
 import type { PenEdit, EraseBatch, InkDelta, Point, Sheet } from './types'
 import type { useEditor } from './useEditor'
 import {
+  appendStroke,
   buildStroke,
   pressureOf,
   clearCanvas,
@@ -22,7 +23,7 @@ import {
   type PageSpace,
 } from './ink'
 import { openExternal } from './links'
-import { render, renderCrop, type Link, type Pdf } from './pdf'
+import { readLinks, renderPage, renderCrop, type Link, type Pdf } from './pdf'
 
 async function followLink(target: string) {
   try {
@@ -38,6 +39,7 @@ const props = defineProps<{
   color: number
   width: number
   eraserDiameter: number
+  highlighterOnly: boolean
   zoom: number
   readerEl?: HTMLElement
   disabled: boolean
@@ -62,6 +64,7 @@ const width = ref(0),
 
 const detailStyle = ref<Record<string, string> | null>(null)
 const detailActive = ref(false)
+const detailReady = ref(false)
 const previewStyle = ref<Record<string, string> | null>(null)
 const hasInk = ref(false)
 const space = computed(() => pageSpace(props.page.height, props.page.rotation))
@@ -81,6 +84,8 @@ type CropMetrics = {
 }
 
 let renderedStrokes: CachedStroke[] = []
+let hasMultiply = false
+let backdrop: HTMLCanvasElement | undefined
 let strokeIndex = new Map<string, number>()
 let previewDirty = false
 let detailTimer: number | undefined
@@ -125,6 +130,7 @@ function syncStrokes(list: Sheet['ink'], previous: Sheet['ink']) {
     return previous[index] === s ? cached : buildStroke(s, cached)
   })
   strokeIndex = new Map(renderedStrokes.map((s, i) => [s.id, i]))
+  hasMultiply = renderedStrokes.some((s) => s.multiply)
   updateHasInk()
 }
 
@@ -217,11 +223,12 @@ function paintDetailInk(crop: CropMetrics) {
     crop.rightF * sp.displayWidth,
     crop.bottomF * sp.displayHeight,
   )
-  drawDetail(detailInk.value, renderedStrokes, sp, crop.fullW, crop.cropX, crop.cropY, viewBounds)
+  drawDetail(detailInk.value, renderedStrokes, sp, crop.fullW, crop.cropX, crop.cropY, viewBounds,
+    hasMultiply ? detailPdf.value : undefined)
 }
 
 function redrawInk() {
-  if (ink.value && near.value) draw(ink.value, renderedStrokes, space.value)
+  if (ink.value && near.value) draw(ink.value, renderedStrokes, space.value, hasMultiply ? backdrop : undefined)
 }
 
 // Single watcher for ink canvas sizing + rendering (no double-draw).
@@ -243,14 +250,20 @@ watch(
       prev.ink.every((stroke, i) => stroke === page.ink[i])
     if (append) {
       const stroke = buildStroke(page.ink[prev.ink.length])
+      const firstHighlight = stroke.multiply && !hasMultiply
       strokeIndex.set(stroke.id, renderedStrokes.length)
       renderedStrokes.push(stroke)
+      hasMultiply ||= stroke.multiply
       hasInk.value ||= stroke.parts.length > 0
-    } else syncStrokes(page.ink, prev.ink)
-
-    draw(ink.value, append ? renderedStrokes.slice(-1) : renderedStrokes, space.value, append)
+      // The first highlight on a PDF changes the transparent layer into a composite.
+      if (firstHighlight && backdrop) redrawInk()
+      else appendStroke(ink.value, stroke, space.value)
+    } else {
+      syncStrokes(page.ink, prev.ink)
+      redrawInk()
+    }
     // Immediately keep detailInk in sync on stroke commit / undo / redo without waiting 120ms.
-    if (detailActive.value && lastDetailCrop && needsHighResDetail(w)) {
+    if (detailReady.value && lastDetailCrop && needsHighResDetail(w)) {
       if (lastDetailCrop.rotation === space.value.rotation) {
         paintDetailInk(lastDetailCrop)
       } else {
@@ -274,7 +287,11 @@ watch([() => props.pens, width, queued], ([list, w, canvas]) => {
   if (!canvas || !w) return
   const [cw, ch] = pageSize(w)
   if (!ensureSize(canvas, cw, ch)) clearCanvas(canvas)
-  for (const p of list) drawPreviewSegment(canvas, p.samples, p.width, p.color, space.value)
+  // Tool changes are locked while saving, so all queued pens share a blend mode.
+  canvas.style.mixBlendMode = list[0].multiply ? 'multiply' : 'normal'
+  for (const p of list) {
+    drawPreviewSegment(canvas, p.samples, p.width, p.color, space.value, p.multiply ? 'highlighter' : 'pen')
+  }
 }, { flush: 'post' })
 
 // Dedicated watcher for base PDF background rendering only.
@@ -283,27 +300,40 @@ watch(
   async ([w, isNear], _, onCleanup) => {
     links.value = []
     warning.value = ''
-    if (!isNear || !w || props.page.pdf === null || !props.pdf) return
-    if (!back.value) return
+    if (backdrop) {
+      backdrop = undefined
+      if (hasMultiply) redrawInk()
+    }
+    if (!isNear || !w) return
+    const pdf = props.pdf
+    const canvas = back.value
+    if (props.page.pdf === null || !pdf || !canvas) return
     const [size] = pageSize(w)
     const abort = new AbortController()
     onCleanup(() => abort.abort())
     try {
-      const result = await render(
-        props.pdf,
+      const rendered = await renderPage(
+        pdf,
         props.page.pdf,
         size,
-        back.value,
+        canvas,
         abort.signal,
         props.page.rotation,
         props.page.source,
       )
-      if (!abort.signal.aborted) {
-        links.value = result.links
-        if (result.warning) warning.value = '部分批注缺少外观，请查看原件'
-      }
+      if (abort.signal.aborted || canvas !== back.value) return
+      // The bitmap is usable even if resolving a link destination later fails.
+      backdrop = canvas
+      if (hasMultiply) redrawInk()
+      const result = await readLinks(pdf, rendered, abort.signal)
+      if (abort.signal.aborted) return
+      links.value = result.links
+      if (result.warning) warning.value = '部分批注缺少外观，请查看原件'
     } catch (e) {
-      if (!abort.signal.aborted) {
+      if (abort.signal.aborted) return
+      if (backdrop === canvas) {
+        warning.value = '链接或批注解析失败 · ' + e
+      } else {
         warning.value = '底图渲染失败 · ' + e
         emit('pdfError')
       }
@@ -327,6 +357,7 @@ function hideDetail() {
   if (detailPdf.value) detailPdf.value.width = detailPdf.value.height = 0
   detailWarning.value = ''
   detailActive.value = false
+  detailReady.value = false
   detailStyle.value = null
   lastDetailCrop = null
 }
@@ -354,6 +385,7 @@ async function renderDetail() {
   lastDetailCrop = crop
   detailStyle.value = crop.style
   detailActive.value = true
+  detailReady.value = false
   const { pdf, page: { pdf: index, rotation } } = props
   const abort = new AbortController()
   detailAbort = abort
@@ -362,7 +394,6 @@ async function renderDetail() {
   await nextTick()
   if (abort.signal.aborted || props.pdf !== pdf || props.page.pdf !== index || props.page.rotation !== rotation) return
 
-  paintDetailInk(crop)
   if (index !== null && pdf && detailPdf.value) {
     try {
       await renderCrop(
@@ -383,8 +414,12 @@ async function renderDetail() {
       if (abort.signal.aborted) return
       hideDetail()
       detailWarning.value = '高清底图渲染失败 · ' + e
+      return
     }
   }
+  if (abort.signal.aborted) return
+  paintDetailInk(crop)
+  detailReady.value = true
 }
 
 // Only nearby sheets need viewport detail updates during scrolling.
@@ -437,6 +472,7 @@ type PenGesture = {
   vp: PreviewViewport
   space: PageSpace
   page: string
+  multiply: boolean
   color: number
   width: number
   samples: Point[]
@@ -465,15 +501,15 @@ function applyDeltas(deltas: InkDelta[], eraseHint?: { samples: Point[]; radius:
     const idx = strokeIndex.get(d.id)
     if (idx === undefined) continue
     const prev = renderedStrokes[idx]
-    const next = buildStroke({ id: prev.id, color: prev.color, paths: d.paths }, prev)
+    const next = buildStroke({ id: prev.id, color: prev.color, multiply: prev.multiply, paths: d.paths }, prev)
     dirty = unionBounds(dirty, strokeDamage(prev, next, eraseHint))
     renderedStrokes[idx] = next
   }
   if (dirty) {
     updateHasInk()
     const sp = space.value
-    repair(ink.value, renderedStrokes, sp, dirty)
-    if (detailActive.value && lastDetailCrop && detailInk.value) {
+    repair(ink.value, renderedStrokes, sp, dirty, hasMultiply ? backdrop : undefined)
+    if (detailReady.value && lastDetailCrop && detailInk.value) {
       repairDetail(
         detailInk.value,
         renderedStrokes,
@@ -482,6 +518,7 @@ function applyDeltas(deltas: InkDelta[], eraseHint?: { samples: Point[]; radius:
         lastDetailCrop.cropX,
         lastDetailCrop.cropY,
         dirty,
+        hasMultiply ? detailPdf.value : undefined,
       )
     }
   }
@@ -509,7 +546,7 @@ function restoreInk(g: EraseGesture) {
   if (!near.value) return
   syncStrokes(props.page.ink, [])
   redrawInk()
-  if (lastDetailCrop) paintDetailInk(lastDetailCrop)
+  if (detailReady.value && lastDetailCrop) paintDetailInk(lastDetailCrop)
 }
 
 function preparePreviewViewport(rect: DOMRect): PreviewViewport {
@@ -567,9 +604,14 @@ function start(e: PointerEvent) {
   releaseHeld()
   const vp = preparePreviewViewport(rect)
   const sp = space.value
-  if (props.tool === 'pen') {
+  if (props.tool === 'pen' || props.tool === 'highlighter') {
+    const multiply = props.tool === 'highlighter'
     // Composite the whole stroke once so self-overlaps retain the selected opacity.
-    previewStyle.value = { ...previewStyle.value, opacity: String((props.color >>> 24) / 255) }
+    previewStyle.value = {
+      ...previewStyle.value,
+      opacity: String((props.color >>> 24) / 255),
+      mixBlendMode: multiply ? 'multiply' : 'normal',
+    }
     gesture = {
       type: 'pen',
       pointer: e.pointerId,
@@ -578,7 +620,8 @@ function start(e: PointerEvent) {
       space: sp,
       page,
       color: props.color >>> 0,
-      width: props.width * 0.0045,
+      width: props.width,
+      multiply,
       samples: [],
     }
   } else {
@@ -592,6 +635,7 @@ function start(e: PointerEvent) {
       batch: {
         page,
         partial: props.tool === 'partial',
+        highlighterOnly: props.highlighterOnly,
         radius: props.eraserDiameter / 2 / rect.width * sp.displayWidth,
         window: eraseWindow(rect, sp),
         samples: [],
@@ -636,6 +680,7 @@ function sample(e: PointerEvent) {
       gesture.width,
       gesture.color | 0xff000000,
       sp,
+      gesture.multiply ? 'highlighterMask' : 'pen',
       vp.fullW,
       vp.cropX,
       vp.cropY,
@@ -697,6 +742,7 @@ function finish(e: PointerEvent) {
       page: g.page,
       samples: g.samples,
       color: g.color,
+      multiply: g.multiply,
       width: g.width,
     })
   } else {
@@ -722,6 +768,7 @@ function finish(e: PointerEvent) {
       />
       <div
         v-if="detailActive && detailStyle"
+        v-show="detailReady"
         class="detail-layer"
         :class="{ blank: page.pdf === null || !pdf }"
         :style="detailStyle"

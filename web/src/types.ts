@@ -75,13 +75,14 @@ export type Header = {
   asset: string | null
 }
 export type Point = [number, number, number]
-export type Ink = { id: string; color: number; paths: Point[][] }
+export type Ink = { id: string; color: number; multiply: boolean; paths: Point[][] }
 export type InkDelta = { page: string; id: string; paths: Point[][] }
 export type EraseBatch = {
   page: string
   samples: Point[]
   radius: number
   partial: boolean
+  highlighterOnly: boolean
   window?: [number, number, number, number]
 }
 type Paper = {
@@ -142,6 +143,7 @@ export type Edit =
       page: string
       samples: Point[]
       color: number
+      multiply: boolean
       width: number
     }
   | ({ type: 'erase' } & EraseBatch)

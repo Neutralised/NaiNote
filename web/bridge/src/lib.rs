@@ -11,7 +11,7 @@ pub use shared_core::{
     ContentDigest, MediaType, NoteAssets, WorkspaceEntryKind,
     transfer::{UploadPlan, original_media},
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::error::Error;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -98,6 +98,8 @@ enum Action {
         samples: Vec<[f32; 3]>,
         width: f32,
         color: u32,
+        #[serde(default)]
+        multiply: bool,
     },
     Erase(EraseBatch),
 }
@@ -106,6 +108,8 @@ struct EraseBatch {
     page: String,
     samples: Vec<[f32; 3]>,
     partial: bool,
+    #[serde(rename = "highlighterOnly")]
+    highlighter_only: bool,
     radius: f64,
     #[serde(default)]
     window: Option<[f64; 4]>,
@@ -143,6 +147,7 @@ impl ErasePreview {
 #[derive(Serialize)]
 struct Ink {
     id: String,
+    multiply: bool,
     color: u32,
     paths: Vec<Vec<[f64; 3]>>,
 }
@@ -151,6 +156,7 @@ impl From<&Stroke> for Ink {
         Self {
             id: s.object_id.to_string(),
             color: s.pen.color,
+            multiply: s.pen.multiply,
             paths: s.visible_paths().collect(),
         }
     }
@@ -440,10 +446,9 @@ impl Session {
     }
     fn erase(&mut self, batch: EraseBatch, finish: bool) -> Result<Vec<InkDelta>> {
         let page = parse_id(&batch.page)?;
-        let mode = if batch.partial {
-            Eraser::Partial
-        } else {
-            Eraser::Whole
+        let mode = Eraser {
+            partial: batch.partial,
+            highlighter_only: batch.highlighter_only,
         };
         let samples = points(batch.samples)?;
         if self.preview.is_none() {
@@ -583,20 +588,20 @@ impl Session {
                 samples,
                 width,
                 color,
+                multiply,
             } => {
-                let pen = Pen::new(color, width, Pen::default().thinning())?;
+                let thinning = if multiply {
+                    0.
+                } else {
+                    Pen::default().thinning()
+                };
+                let mut pen = Pen::new(color, width, thinning)?;
+                pen.multiply = multiply;
                 let points = points(samples)?;
                 let object_id = self.doc.add_stroke(parse_id(&page)?, points.clone(), pen)?;
                 Change::Append {
                     page,
-                    appended: Ink::from(&Stroke {
-                        object_id,
-                        points,
-                        pen,
-                        creation_undone: false,
-                        erased_by: BTreeSet::new(),
-                        partial_erases: BTreeMap::new(),
-                    }),
+                    appended: Ink::from(&Stroke::fresh(object_id, points, pen)),
                 }
             }
             Action::Erase(batch) => Change::Ink {
@@ -889,6 +894,32 @@ mod tests {
     use serde_json::{Value, json};
 
     #[test]
+    fn highlighter_survives_download_and_filtered_erase() {
+        let mut session = Session::create(r#"{"title":"Ink","pages":[]}"#, 1., None).unwrap();
+        let view = |s: &Session| serde_json::from_str::<Value>(&s.view().unwrap()).unwrap();
+        let page = view(&session)["pages"][0]["id"].clone();
+        for multiply in [false, true] {
+            let pen = json!({"type":"pen","page":page,"multiply":multiply,"color":0x80ffeb3bu32,
+                             "samples":[[0.1,0.5,0.1],[0.9,0.5,0.9]],"width":0.025});
+            assert!(session.edit(&pen.to_string(), 2.).unwrap());
+        }
+        let mut copy =
+            Session::download(&session.entry().id, &session.snapshot().unwrap(), 3.).unwrap();
+        let ink = &view(&copy)["pages"][0]["ink"];
+        assert_eq!(ink[0]["multiply"], false);
+        assert_eq!(ink[1]["multiply"], true);
+        assert_eq!(ink[1]["paths"][0][0][2], ink[1]["paths"][0][1][2]);
+        let erase = json!({"type":"erase","page":page,"samples":[[0.5,0.5,0.5]],
+                           "partial":false,"highlighterOnly":true,"radius":0.02})
+        .to_string();
+        let changes: Value = serde_json::from_str(&copy.erase_preview(&erase).unwrap()).unwrap();
+        assert_eq!(changes.as_array().unwrap().len(), 1);
+        assert_eq!(changes[0]["id"], ink[1]["id"]);
+        assert!(copy.edit(&erase, 4.).unwrap());
+        assert_eq!(view(&copy)["pages"][0]["ink"][0], ink[0]);
+    }
+
+    #[test]
     fn erase_preview_updates_and_cancel_restores_without_saving() {
         let mut session = Session::create(r#"{"title":"Ink","pages":[]}"#, 1., None).unwrap();
         let initial: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
@@ -914,6 +945,7 @@ mod tests {
             "page": page,
             "samples": [[0.5, 0.4, 0.5], [0.5, 0.6, 0.5]],
             "partial": true,
+            "highlighterOnly": false,
             "radius": 0.04
         });
         let deltas: Value =
@@ -938,6 +970,7 @@ mod tests {
             "page": page,
             "samples": [[0.5, 0.6, 0.5]],
             "partial": true,
+            "highlighterOnly": false,
             "radius": 0.04
         });
         assert!(session.edit(&finish.to_string(), 3.).unwrap());
@@ -966,7 +999,7 @@ mod tests {
             assert!(session.edit(&pen.to_string(), 2.).unwrap());
         }
         let batch = |y: f32| {
-            json!({"type":"erase","page":page,"samples":[[0.5,y,0.5]],"partial":false,"radius":0.04}).to_string()
+            json!({"type":"erase","page":page,"samples":[[0.5,y,0.5]],"partial":false,"highlighterOnly":false,"radius":0.04}).to_string()
         };
         session.erase_preview(&batch(0.2)).unwrap();
         assert!(session.edit(&batch(0.8), 3.).unwrap());
@@ -995,7 +1028,7 @@ mod tests {
             json!({"type":"pen","page":page,"samples":[[0.5,0.5,0.5]],"width":0.01,"color":0xff305cb8u32}),
         );
         edit(
-            json!({"type":"erase","page":page,"samples":[[0.5,0.5,0.5]],"partial":false,"radius":0.04}),
+            json!({"type":"erase","page":page,"samples":[[0.5,0.5,0.5]],"partial":false,"highlighterOnly":false,"radius":0.04}),
         );
         let added = edit(json!({"type":"add"}));
         let back = edit(json!({"type":"undo"}));

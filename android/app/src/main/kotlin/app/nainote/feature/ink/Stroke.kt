@@ -20,9 +20,18 @@ data class Brush(val slot: ColorSlot = ColorSlot.Blue, val width: Float = 1f) {
     companion object { val WIDTHS = .25f..4f }
 }
 
+private val Highlighter = Freehand(thinning = 0f, multiply = true)
+private const val HIGHLIGHTER_WIDTH = .025f
+private val HighlighterColor = 0x80FFEB3B.toInt()
+
 enum class Eraser(val label: String) { Whole("整笔擦除"), Partial("局部擦除") }
 
-data class InkTools(val brush: Brush = Brush(), val eraser: Eraser? = null, val eraserDiameterDp: Float = 20f) {
+data class InkTools(val brush: Brush = Brush(), val eraser: Eraser? = null, val eraserDiameterDp: Float = 20f,
+                    val highlighter: Boolean = false, val highlighterOnly: Boolean = false) {
+    internal val pressurePen get() = !erasing && !highlighter
+    internal val tip get() = if (highlighter) Highlighter else brush.preset
+    internal val width get() = if (highlighter) HIGHLIGHTER_WIDTH else brush.baseWidth
+    internal fun color(paletteColor: Int) = if (highlighter) HighlighterColor else paletteColor
     val erasing get() = eraser != null
     init { require(eraserDiameterDp in DIAMETERS) }
 

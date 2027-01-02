@@ -584,7 +584,7 @@ class StylusTest {
 
     @Test fun toolbarStyleSurvivesZoomAndCancelledErase() {
         ui.onNodeWithContentDescription("朱红").performScrollTo().performClick()
-        ui.onNodeWithText("压感笔").performClick()
+        ui.onNodeWithText("压感笔").performScrollTo().performClick()
         ui.onNodeWithContentDescription("笔刷粗细").performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(1.8f)) }
         ui.onNodeWithText("完成").performClick()
         write(MotionEvent.ACTION_UP)
@@ -682,11 +682,11 @@ class StylusTest {
             slider.performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(value)) }
             ui.onNodeWithText("完成").performClick()
         }
-        ui.onNodeWithText("压感笔").performClick()
+        ui.onNodeWithText("压感笔").performScrollTo().performClick()
         adjust("笔刷粗细", "原比例压感预览", 1.37f)
-        ui.onNodeWithText("整笔擦除").performClick()
+        ui.onNodeWithText("整笔擦除").performScrollTo().performClick()
         ui.onNodeWithContentDescription("橡皮擦直径").assertDoesNotExist()
-        ui.onNodeWithText("整笔擦除").performClick()
+        ui.onNodeWithText("整笔擦除").performScrollTo().performClick()
         adjust("橡皮擦直径", "擦除范围预览", 31.5f)
         ui.onNodeWithContentDescription("朱红").performScrollTo().performClick()
         ui.onNodeWithText("压感笔").performScrollTo().performClick()

@@ -969,6 +969,31 @@ test('embedded code, equation, local image and ink survive reopening', async ({p
  await expect.poll(drawn).toBeTruthy()
 })
 
+test('embedded ink block uses active highlighter preset and survives reload', async ({ page }) => {
+ await blank(page)
+ await page.getByText('＋ 页后批注').click()
+ const details = page.locator('.chapters details')
+ await page.getByLabel('即时编辑正文').focus()
+ await details.getByRole('button', { name: '插入', exact: true }).click()
+ await details.getByRole('button', { name: '手写块', exact: true }).click()
+ await page.getByTitle('荧光笔', { exact: true }).click()
+ const block = page.getByLabel('批注手写块')
+ await block.scrollIntoViewIfNeeded()
+ await block.click()
+ await expect(page.getByText('已保存到本机')).toBeVisible()
+ const hasHighlighterInk = () =>
+  block.evaluate((el: HTMLCanvasElement) => {
+   const d = el.getContext('2d')!.getImageData(0, 0, el.width, el.height).data
+   for (let i = 0; i < d.length; i += 4) if (d[i + 3] > 0 && d[i] > 200 && d[i + 1] > 180 && d[i + 2] < 120) return true
+   return false
+  })
+ await expect.poll(hasHighlighterInk).toBeTruthy()
+ await page.reload()
+ await page.locator('button.recent').first().click()
+ await page.getByText('编辑 Markdown', { exact: true }).click()
+ await expect.poll(hasHighlighterInk).toBeTruthy()
+})
+
 test('offline chapter reflows in place and retains ink through reload and undo', async ({
   page,
   context,

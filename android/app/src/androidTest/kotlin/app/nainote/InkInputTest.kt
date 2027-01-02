@@ -165,6 +165,53 @@ class InkInputTest {
         }
     }
 
+    @Test fun normalOnlyEraserPreservesMultiplyAndBallpointUsesUniformWidth() {
+        val points = listOf(InkPoint(.1f, .5f, .5f), InkPoint(.9f, .5f, .5f))
+        val normal = Stroke(points, width = .06f, color = Color.BLUE)
+        val marker = Stroke(points, brush = Freehand(0f, multiply = true), width = .05f, color = 0x80ff0000.toInt())
+        for (mode in Eraser.entries) withPage(listOf(normal, marker)) { view ->
+            view.tools = InkTools(eraser = mode, eraseFilter = EraseFilter.NormalOnly)
+            view.send(MotionEvent.ACTION_DOWN, 500f, 400f, .5f)
+            view.send(MotionEvent.ACTION_UP, 500f, 600f, .5f)
+            val center = view.image().getPixel(500, 500)
+            // Normal blue stroke is erased at center while translucent red multiply stroke survives.
+            assertTrue("Expected surviving red marker at center, got ${Integer.toHexString(center)}",
+                Color.alpha(center) in 126..130 && Color.red(center) > 250 && Color.blue(center) == 0)
+            assertTrue(view.page.session.undo())
+            val restored = view.image().getPixel(500, 500)
+            assertTrue(Color.alpha(restored) == 255 && Color.blue(restored) in 126..129)
+        }
+        withPage { view ->
+            view.tools = InkTools(activePreset = BrushPresetId.Ballpoint)
+            view.inkColor = Color.BLACK
+            view.send(MotionEvent.ACTION_DOWN, 100f, 500f, 0f)
+            view.send(MotionEvent.ACTION_UP, 900f, 500f, 1f)
+            val stroke = view.page.objects.single()
+            assertTrue(!stroke.brush.multiply && stroke.brush.thinning == 0f)
+            assertTrue(stroke.brush.diameter(stroke.width, 0f) == stroke.brush.diameter(stroke.width, 1f))
+        }
+    }
+
+    @Test fun presetStorePersistsChangesAndRecoversFromCorruption() {
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        val prefs = context.getSharedPreferences("ink_presets_test", android.content.Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        val store = app.nainote.feature.ink.InkPresetStore(prefs)
+        val custom = app.nainote.feature.ink.Brush(
+            slot = app.nainote.feature.ink.ColorSlot.entries[3], width = 4.5f, pressure = true, multiply = true, customColor = 0x80FF00FF.toInt())
+        store.save(BrushPresetId.Ballpoint, custom)
+        val loaded = store.load()
+        assertTrue(loaded.getValue(BrushPresetId.Ballpoint) == custom)
+        assertTrue(loaded.getValue(BrushPresetId.Pressure) == app.nainote.feature.ink.Brush.defaultFor(BrushPresetId.Pressure))
+        // Corrupt width and slot out of bounds; load() must fall back per-field safely.
+        prefs.edit().putFloat("Ballpoint_width", 999f).putString("Ballpoint_slot", "UNKNOWN_SLOT").commit()
+        val recovered = store.load().getValue(BrushPresetId.Ballpoint)
+        assertTrue(recovered.width == app.nainote.feature.ink.Brush.defaultFor(BrushPresetId.Ballpoint).width)
+        assertTrue(recovered.slot == app.nainote.feature.ink.Brush.defaultFor(BrushPresetId.Ballpoint).slot)
+        assertTrue(recovered.pressure && recovered.multiply)
+        prefs.edit().clear().commit()
+    }
+
     @Test fun readerHistoryStopsAtCoreLimitAndRestoresCanonicalIds() = withPage { view ->
         val session = view.page.session
         repeat(101) {

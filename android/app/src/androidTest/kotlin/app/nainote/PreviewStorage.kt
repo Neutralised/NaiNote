@@ -18,10 +18,14 @@ class PreviewStorage : ExternalResource() {
     fun library() = NoteLibrary(context, name).also { resources.add(it) }
     internal fun database() = NoteDatabase.acquire(context, name).also { resources.add(it) }.db
 
-    override fun before() { PreviewInk.databaseName = name }
+    override fun before() {
+        PreviewInk.databaseName = name
+        context.getSharedPreferences("ink_presets", android.content.Context.MODE_PRIVATE).edit().clear().commit()
+    }
 
     override fun after() {
         PreviewInk.databaseName = previous
+        context.getSharedPreferences("ink_presets", android.content.Context.MODE_PRIVATE).edit().clear().commit()
         runBlocking {
             withTimeout(10000) {
                 for (lock in PreviewInk.locks.values) lock.withLock { /* wait for the last commit */ }

@@ -568,7 +568,7 @@ fieldset i {
   display: flex;
   align-items: center;
   gap: 2px;
-  background: var(--soft);
+  background: #f0f4f3;
   padding: 2px;
   border-radius: 8px;
 }

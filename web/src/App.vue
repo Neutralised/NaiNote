@@ -105,7 +105,10 @@ const {
   },
 )
 // Showing or clearing an inline error moves the paper and cancels pointer capture.
-const presetWarning = ref('')
+const unsavedPresets = ref(new Set<BrushPresetId>())
+const presetWarning = computed(() =>
+  unsavedPresets.value.size ? '无法保存笔刷设置，本次更改仅在当前窗口生效。' : '',
+)
 const alertMessage = computed<string>((shown) =>
   writing.value ? (shown ?? '') : error.value || presetWarning.value,
 )
@@ -155,8 +158,9 @@ function updatePreset(id: BrushPresetId, patch: Partial<BrushPreset>) {
   presets.value[id] = next
   try {
     saveBrushPreset(id, next)
+    unsavedPresets.value.delete(id)
   } catch {
-    presetWarning.value = '无法保存笔刷设置，本次更改仅在当前窗口生效。'
+    unsavedPresets.value.add(id)
   }
 }
 function resetPreset(id: BrushPresetId) {
@@ -1248,7 +1252,7 @@ onUnmounted(() => {
         {{ alertMessage }}
         <button v-if="retry" :disabled="writing" @click="retryAll">重试保存</button>
         <button v-else-if="error" @click="error = ''"><X /></button>
-        <button v-else aria-label="关闭笔刷提示" @click="presetWarning = ''"><X /></button>
+        <button v-else aria-label="关闭笔刷提示" @click="unsavedPresets.clear()"><X /></button>
       </div>
       <div v-if="!current" class="library">
         <section>

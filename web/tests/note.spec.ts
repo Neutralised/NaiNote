@@ -501,6 +501,9 @@ test('compact toolbar keeps the palette visible and restores the pen on the same
   await stroke(page)
   await expect.poll(() => alpha(page)).toBe(128)
   await page.getByTitle('局部擦除').click()
+  const track = page.getByRole('radiogroup', { name: '擦除筛选' })
+  const background = await track.evaluate(el => getComputedStyle(el).backgroundColor)
+  await expect(track.getByRole('radio', { name: '全部', checked: true })).not.toHaveCSS('background-color', background)
   await page.getByRole('radio', { name: '仅正片叠底' }).click()
   await page.getByTitle('整笔擦除').click()
   await expect(page.getByRole('radio', { name: '仅正片叠底' })).toBeChecked()
@@ -600,18 +603,36 @@ test('a stale tab changing one preset preserves another tab’s saved width', as
 
 test('a full preference store warns without disabling the active brush', async ({ page }) => {
   await blank(page)
-  await page.evaluate(() => {
+  const failNextWrite = () => page.evaluate(() => {
     const write = Storage.prototype.setItem
     Storage.prototype.setItem = function (key, value) {
-      if (key.startsWith('nainote:')) throw new DOMException('full', 'QuotaExceededError')
+      if (key.startsWith('nainote:brush_presets:')) {
+        Storage.prototype.setItem = write
+        throw new DOMException('full', 'QuotaExceededError')
+      }
       write.call(this, key, value)
     }
   })
+  await failNextWrite()
   await page.getByLabel('笔刷粗细').fill('4')
   await expect(page.getByRole('alert')).toContainText('无法保存笔刷设置')
   await expect(page.getByLabel('笔刷粗细')).toHaveValue('4')
   await stroke(page)
   await expect.poll(() => alpha(page)).toBe(255)
+  await page.getByTitle('圆珠笔', { exact: true }).click()
+  await failNextWrite()
+  await page.getByLabel('笔刷粗细').fill('3')
+  // Saving the ballpoint again must not clear the pressure pen's warning.
+  await page.getByLabel('笔刷粗细').fill('2')
+  await expect(page.getByRole('alert')).toContainText('无法保存笔刷设置')
+  await page.getByTitle('压感笔', { exact: true }).click()
+  await page.getByLabel('笔刷粗细').fill('5')
+  await expect(page.getByRole('alert')).toBeHidden()
+  await page.reload()
+  await page.locator('nav .entry').first().click()
+  await expect(page.getByLabel('笔刷粗细')).toHaveValue('5')
+  await failNextWrite()
+  await page.getByLabel('笔刷粗细').fill('3')
   await page.getByLabel('关闭笔刷提示').click()
   await expect(page.getByRole('alert')).toBeHidden()
 })

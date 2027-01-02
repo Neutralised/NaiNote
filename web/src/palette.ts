@@ -56,20 +56,13 @@ export function isBrushTool(tool: string): tool is BrushPresetId {
   return tool === 'pen' || tool === 'ballpoint' || tool === 'highlighter'
 }
 
-export function defaultBrushPresets(): Record<BrushPresetId, BrushPreset> {
-  return {
-    pen: { ...BRUSH_PRESETS[0].defaults },
-    ballpoint: { ...BRUSH_PRESETS[1].defaults },
-    highlighter: { ...BRUSH_PRESETS[2].defaults },
-  }
-}
-
 const STORAGE_KEY = 'nainote:ink_palette'
 const PRESETS_KEY = 'nainote:brush_presets'
 
 export function loadBrushPresets(): Record<BrushPresetId, BrushPreset> {
-  const result = defaultBrushPresets()
+  const result = {} as Record<BrushPresetId, BrushPreset>
   for (const { id, defaults } of BRUSH_PRESETS) {
+    result[id] = { ...defaults }
     try {
       const raw = localStorage.getItem(`${PRESETS_KEY}:${id}`)
       if (!raw) continue

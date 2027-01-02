@@ -212,7 +212,7 @@ class InkInputTest {
         val loaded = InkPresetStore(prefs).presets
         assertTrue(loaded[id] == custom)
         assertTrue(loaded[BrushPresetId.Pressure] == Brush.defaultFor(BrushPresetId.Pressure))
-        prefs.edit().putFloat("Ballpoint_width", 999f).putString("Ballpoint_slot", "UNKNOWN_SLOT").apply()
+        assertTrue(prefs.edit().putFloat("Ballpoint_width", 999f).putString("Ballpoint_slot", "UNKNOWN_SLOT").commit())
         assertTrue(InkPresetStore(prefs).presets[id] == Brush.defaultFor(id).copy(pressure = true, multiply = true))
     }
 

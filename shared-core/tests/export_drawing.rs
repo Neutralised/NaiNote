@@ -72,10 +72,10 @@ fn rotated_paper_and_pdf_share_the_same_clip_and_ink() {
             color: 0xff556677
         }
     );
-    assert_eq!(canvas[3], Command::BeginInk(0x80ff0000));
+    assert_eq!(canvas[3], Command::BeginInk(0x80ff0000, false));
     assert!(canvas.iter().any(|c| matches!(c, Command::Cubic(..))));
     assert_eq!(canvas.iter().filter(|c| **c == Command::Fill).count(), 2);
-    assert!(canvas.contains(&Command::BeginInk(0xff0000ff)));
+    assert!(canvas.contains(&Command::BeginInk(0xff0000ff, false)));
     assert_eq!(canvas.last(), Some(&Command::Restore));
     assert_eq!(Frame::pdf(&sheet, 600.).size(), [600., 800.]);
     for pattern in [
@@ -195,6 +195,8 @@ fn ink_block_uses_the_page_template_and_path_without_changing_source_style() {
             samples: vec![[0.25, 0.15, 0.5], [0.5, 0.2, 0.5]],
             color: 0x80776655,
             width: 0.01,
+            thinning: shared_core::Pen::default().thinning(),
+            multiply: false,
         },
     ] {
         doc.edit_markdown(&WireVersion::from_vv(&doc.version()).unwrap(), op)
@@ -216,7 +218,7 @@ fn ink_block_uses_the_page_template_and_path_without_changing_source_style() {
     draw_block(block, |c| cmds.push(c));
     assert_eq!(cmds[0], Command::Clip { width: 1., height });
     assert_eq!(cmds[1], Command::Background(paper.paper_color));
-    assert_eq!(cmds[2], Command::BeginInk(0x80776655));
+    assert_eq!(cmds[2], Command::BeginInk(0x80776655, false));
     assert!(cmds.iter().any(|c| matches!(c, Command::Cubic(..))));
     assert!(cmds.ends_with(&[Command::Fill, Command::Restore]));
 }

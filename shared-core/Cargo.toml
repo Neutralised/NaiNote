@@ -8,6 +8,7 @@ base64 = "0.22"
 crc32fast = "1"
 hayro-syntax = "0.10"
 imagesize = "0.15"
+libm = "0.2.16"
 loro = "1.21.1"
 pulldown-cmark = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }

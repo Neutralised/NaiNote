@@ -14,6 +14,8 @@ const props = defineProps<{
   pen: boolean
   width: number
   color: number
+  thinning: number
+  multiply: boolean
 }>()
 const emit = defineEmits<{ edit: []; drawing: [boolean] }>()
 const picker = ref<HTMLInputElement>()
@@ -44,6 +46,7 @@ async function restore(file?: File) {
 }
 const url = ref(''),
   canvas = ref<HTMLCanvasElement>(),
+  preview = ref<HTMLCanvasElement>(),
   missing = ref(false)
 watch(
   [() => props.block.style.source?.hash, revision],
@@ -76,17 +79,25 @@ function paint() {
 }
 watchEffect(paint, { flush: 'post' })
 const stylus = ref(false)
-let id: number | undefined,
-  samples: Point[] = []
+type Brush = Pick<typeof props, 'width' | 'color' | 'thinning' | 'multiply'>
+let gesture: (Brush & { id: number; samples: Point[] }) | undefined
 function down(e: PointerEvent) {
-  if (id !== undefined || e.pointerType === 'touch' || !props.writable || !props.pen || props.busy || e.button !== 0) return
-  id = e.pointerId
-  canvas.value!.setPointerCapture(id)
+  if (gesture || e.pointerType === 'touch' || !props.writable || !props.pen || props.busy || e.button !== 0) return
+  const { color, width, thinning, multiply } = props
+  gesture = { id: e.pointerId, samples: [], color, width, thinning, multiply }
+  const el = canvas.value!, layer = preview.value!
+  el.setPointerCapture(e.pointerId)
+  layer.width = el.width
+  layer.height = el.height
+  // Composite the opaque incremental path once, including at self-intersections.
+  layer.style.opacity = String((color >>> 24) / 255)
+  layer.style.mixBlendMode = multiply ? 'multiply' : 'normal'
   emit('drawing', true)
   move(e)
 }
 function move(e: PointerEvent) {
-  if (id !== e.pointerId) return
+  if (gesture?.id !== e.pointerId) return
+  const { samples, width, color, thinning } = gesture
   const el = canvas.value!,
     rect = el.getBoundingClientRect()
   const events = e.getCoalescedEvents?.() ?? []
@@ -100,24 +111,20 @@ function move(e: PointerEvent) {
     ])
   }
   drawPreviewSegment(
-    el,
-    samples.slice(start),
-    props.width,
-    props.color,
-    pageSpace(props.block.style.height!),
+    preview.value!, samples.slice(start), width, color | 0xff000000,
+    pageSpace(props.block.style.height!), thinning, false,
   )
 }
-function end(commit: boolean, e?: PointerEvent) {
-  if (id === undefined || (e && id !== e.pointerId)) return
-  id = undefined
+async function end(commit: boolean, e?: PointerEvent) {
+  if (!gesture || (e && gesture.id !== e.pointerId)) return
+  const { samples, width, color, thinning, multiply } = gesture
+  gesture = undefined
   emit('drawing', false)
-  // Keep the preview until the committed projection replaces it.
-  if (commit)
-    void props.save({ op: 'draw', samples, width: props.width, color: props.color }).then((ok) => {
-      if (!ok) paint()
-    })
-  else paint()
-  samples = []
+  try {
+    if (commit) await props.save({ op: 'draw', samples, width, color, thinning, multiply })
+  } finally {
+    if (preview.value && !gesture) preview.value.width = 0
+  }
 }
 onUnmounted(() => end(false))
 </script>
@@ -153,23 +160,25 @@ onUnmounted(() => end(false))
       </div>
       <figcaption>{{ block.text }}</figcaption>
     </figure>
-    <canvas
-      v-if="block.style.height"
-      ref="canvas"
-      aria-label="批注手写块"
-      :width="1024"
-      :height="Math.round(1024 * block.style.height)"
-      :style="{ touchAction: pen && stylus ? 'none' : 'pan-x pan-y' }"
-      @pointerenter="stylus = $event.pointerType === 'pen'"
-      @pointerleave="stylus = false"
-      @pointerdown="down"
-      @pointermove="move"
-      @pointerup="end(true, $event)"
-      @lostpointercapture="end(false, $event)"
-      @pointercancel="end(false, $event)"
-    />
+    <div v-if="block.style.height" class="ink-block">
+      <canvas
+        ref="canvas"
+        aria-label="批注手写块"
+        :width="1024"
+        :height="Math.round(1024 * block.style.height)"
+        :style="{ touchAction: pen && stylus ? 'none' : 'pan-x pan-y' }"
+        @pointerenter="stylus = $event.pointerType === 'pen'"
+        @pointerleave="stylus = false"
+        @pointerdown="down"
+        @pointermove="move"
+        @pointerup="end(true, $event)"
+        @lostpointercapture="end(false, $event)"
+        @pointercancel="end(false, $event)"
+      />
+      <canvas ref="preview" class="preview" aria-hidden="true" width="0" />
+    </div>
     <footer>
-      <small v-if="block.style.height">选压感笔书写 · 撤销可退回上一笔</small>
+      <small v-if="block.style.height">选笔刷书写 · 撤销可退回上一笔</small>
       <input
         v-if="block.style.height || block.style.source"
         type="range"
@@ -205,11 +214,21 @@ section {
   margin: 8px 0;
   min-width: 0;
 }
+.ink-block {
+  position: relative;
+  isolation: isolate;
+  background: white;
+  outline: 1px dashed #b5c9c5;
+}
 canvas {
   width: 100%;
   display: block;
-  background: white;
-  outline: 1px dashed #b5c9c5;
+}
+.preview {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  pointer-events: none;
 }
 footer {
   display: flex;

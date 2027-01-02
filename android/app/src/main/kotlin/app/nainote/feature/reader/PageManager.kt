@@ -2,6 +2,7 @@ package app.nainote.feature.reader
 
 import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Rect
 import android.util.LruCache
 import app.nainote.data.pdf.OpenPdf
 import androidx.compose.foundation.Image
@@ -340,7 +341,8 @@ private fun PageThumb(
         }
     }
 
-    val inkBitmap by produceState<Bitmap?>(null, page.unitId, page.space, revision) {
+    val background = bitmap
+    val thumbnail by produceState<Bitmap?>(null, page.unitId, page.space, revision, background) {
         val snapshot = strokes.filter { it.visible.isNotEmpty() }
         if (snapshot.isEmpty()) {
             value = null
@@ -350,6 +352,8 @@ private fun PageThumb(
             val height = ceil(width / ratio).toInt().coerceAtLeast(1)
             val bmp = createBitmap(width, height, Bitmap.Config.ARGB_8888)
             val canvas = AndroidCanvas(bmp)
+            canvas.drawColor(android.graphics.Color.WHITE)
+            if (background != null) canvas.drawBitmap(background, null, Rect(0, 0, width, height), null)
             canvas.enterPage(page.space, width)
             val pen = InkPen()
             for (s in snapshot) pen.draw(canvas, s)
@@ -365,19 +369,10 @@ private fun PageThumb(
                 .background(Color.White)
                 .border(1.dp, ThumbBorderColor, ThumbShape),
         ) {
-            val img = bitmap
+            val img = thumbnail ?: background
             if (img != null) {
                 Image(
                     img.asImageBitmap(),
-                    contentDescription = null,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.FillBounds,
-                )
-            }
-            val inkImg = inkBitmap
-            if (inkImg != null) {
-                Image(
-                    inkImg.asImageBitmap(),
                     contentDescription = null,
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.FillBounds,

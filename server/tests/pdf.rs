@@ -412,6 +412,8 @@ async fn mixed_pdf_preserves_order_links_and_static_appearances() {
                 samples: vec![[0.2, 0.1, 0.5], [0.3, 0.2, 0.8]],
                 color: 0x80335577,
                 width: 0.01,
+                thinning: shared_core::Pen::default().thinning(),
+                multiply: false,
             },
         );
         let pdf = download_pdf(&app, &token, note.replica()).await;
@@ -1028,4 +1030,63 @@ async fn pdf_keeps_inline_formula_links() {
         assert!(rect[2] > rect[0] && rect[3] > rect[1]);
     })
     .await;
+}
+
+#[test]
+fn highlighter_blends_once_per_stroke_and_restores_normal_alpha() {
+    use shared_core::{ExportUnit, InkPoint, Pen, Points};
+    use std::sync::Arc;
+
+    let mut note = NoteDoc::new().unwrap();
+    let id = note.add_page(Default::default()).unwrap();
+    let mut draw = |color, multiply, coords: &[[f32; 2]]| {
+        let mut pen = Pen::new(color, 0.04, 0.).unwrap();
+        pen.multiply = multiply;
+        let samples: Vec<_> = coords
+            .iter()
+            .map(|&[u, v]| InkPoint {
+                u,
+                v,
+                pressure: 0.5,
+            })
+            .collect();
+        note.add_stroke(id, Points::new(&samples).unwrap(), pen)
+            .unwrap();
+    };
+    draw(0xff4080c0, false, &[[0.1, 0.3], [0.9, 0.3]]);
+    // Retrace part of the first highlight, then cross it with a separate stroke.
+    draw(0x80ffff00, true, &[[0.1, 0.3], [0.9, 0.3], [0.5, 0.3]]);
+    draw(0x80ffff00, true, &[[0.6, 0.2], [0.6, 0.4]]);
+    draw(0x80ffff00, false, &[[0.8, 0.2], [0.8, 0.4]]);
+
+    let view = note.replica().export_view().unwrap();
+    let alive = Arc::new(());
+    let (mut book, _) = shared_export::pdf::Book::new(
+        &view,
+        Default::default(),
+        Vec::new(),
+        Arc::downgrade(&alive),
+    )
+    .unwrap();
+    let ExportUnit::Page(page, paper) = &view.units[0] else {
+        panic!()
+    };
+    book.page(page, *paper).unwrap();
+    let pdf = hayro_syntax::Pdf::new(book.finish("Ink", vec![]).unwrap()).unwrap();
+    let (image, _) = render_page(&pdf, 0);
+    let scale = image.width() as f32;
+    let check = |x: f32, expected: [u8; 3]| {
+        let pixel = image.get_pixel((x * scale) as u32, (0.3 * scale) as u32);
+        assert!(
+            expected
+                .iter()
+                .enumerate()
+                .all(|(i, c)| pixel[i].abs_diff(*c) <= 3),
+            "x={x}: {pixel:?}"
+        );
+    };
+    check(0.2, [64, 128, 96]);
+    check(0.7, [64, 128, 96]);
+    check(0.6, [64, 128, 48]);
+    check(0.8, [160, 192, 48]);
 }

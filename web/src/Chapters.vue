@@ -19,6 +19,8 @@ const props = defineProps<{
   pen: boolean
   width: number
   color: number
+  thinning: number
+  multiply: boolean
   chapter?: Chapter
   insert: boolean
   create: (anchor: string | null) => void
@@ -91,6 +93,8 @@ async function fold(event: MouseEvent, id: string) {
           :pen="pen"
           :width="width"
           :color="color"
+          :thinning="thinning"
+          :multiply="multiply"
           :idle="session.idle"
           :send="send"
           @dirty="session.state.dirty = $event"

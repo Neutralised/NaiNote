@@ -623,7 +623,7 @@ mod tests {
         // Both writers start from the cached page and draw before either reconnects.
         let page = &note["pages"][0]["id"];
         for (host, instance, offset) in [(&a, x, 0.2), (&b, y, 0.5)] {
-            let pen = json!({"type":"pen","page":page,"samples":[[offset,0.1,1],[offset,0.4,1]],"width":0.01,"color":123});
+            let pen = json!({"type":"pen","page":page,"thinning":5.0/9.0,"multiply":false,"samples":[[offset,0.1,1],[offset,0.4,1]],"width":0.01,"color":123});
             host.with_store(instance, |s| s.execute("edit", &pen.to_string(), 5.))
                 .unwrap();
         }
@@ -649,7 +649,7 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        let pen = json!({"type":"pen","page":published["sections"][0]["sheets"][0]["id"],"samples":[[0.3,0.1,1],[0.3,0.4,1]],"width":0.01,"color":123});
+        let pen = json!({"type":"pen","page":published["sections"][0]["sheets"][0]["id"],"thinning":5.0/9.0,"multiply":false,"samples":[[0.3,0.1,1],[0.3,0.4,1]],"width":0.01,"color":123});
         b.with_store(y, |s| s.execute("edit", &pen.to_string(), 7.))
             .unwrap();
         drop(b);

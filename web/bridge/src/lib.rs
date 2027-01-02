@@ -11,7 +11,7 @@ pub use shared_core::{
     ContentDigest, MediaType, NoteAssets, WorkspaceEntryKind,
     transfer::{UploadPlan, original_media},
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::error::Error;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -98,14 +98,33 @@ enum Action {
         samples: Vec<[f32; 3]>,
         width: f32,
         color: u32,
+        thinning: f32,
+        multiply: bool,
     },
     Erase(EraseBatch),
+}
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum EraseFilter {
+    All,
+    Normal,
+    Multiply,
+}
+impl From<EraseFilter> for shared_core::EraseFilter {
+    fn from(filter: EraseFilter) -> Self {
+        match filter {
+            EraseFilter::All => Self::All,
+            EraseFilter::Normal => Self::NormalOnly,
+            EraseFilter::Multiply => Self::MultiplyOnly,
+        }
+    }
 }
 #[derive(Deserialize)]
 struct EraseBatch {
     page: String,
     samples: Vec<[f32; 3]>,
     partial: bool,
+    filter: EraseFilter,
     radius: f64,
     #[serde(default)]
     window: Option<[f64; 4]>,
@@ -143,6 +162,7 @@ impl ErasePreview {
 #[derive(Serialize)]
 struct Ink {
     id: String,
+    multiply: bool,
     color: u32,
     paths: Vec<Vec<[f64; 3]>>,
 }
@@ -151,6 +171,7 @@ impl From<&Stroke> for Ink {
         Self {
             id: s.object_id.to_string(),
             color: s.pen.color,
+            multiply: s.pen.multiply,
             paths: s.visible_paths().collect(),
         }
     }
@@ -440,10 +461,9 @@ impl Session {
     }
     fn erase(&mut self, batch: EraseBatch, finish: bool) -> Result<Vec<InkDelta>> {
         let page = parse_id(&batch.page)?;
-        let mode = if batch.partial {
-            Eraser::Partial
-        } else {
-            Eraser::Whole
+        let mode = Eraser {
+            partial: batch.partial,
+            filter: batch.filter.into(),
         };
         let samples = points(batch.samples)?;
         if self.preview.is_none() {
@@ -583,20 +603,16 @@ impl Session {
                 samples,
                 width,
                 color,
+                thinning,
+                multiply,
             } => {
-                let pen = Pen::new(color, width, Pen::default().thinning())?;
+                let mut pen = Pen::new(color, width, thinning)?;
+                pen.multiply = multiply;
                 let points = points(samples)?;
                 let object_id = self.doc.add_stroke(parse_id(&page)?, points.clone(), pen)?;
                 Change::Append {
                     page,
-                    appended: Ink::from(&Stroke {
-                        object_id,
-                        points,
-                        pen,
-                        creation_undone: false,
-                        erased_by: BTreeSet::new(),
-                        partial_erases: BTreeMap::new(),
-                    }),
+                    appended: Ink::from(&Stroke::fresh(object_id, points, pen)),
                 }
             }
             Action::Erase(batch) => Change::Ink {
@@ -889,12 +905,48 @@ mod tests {
     use serde_json::{Value, json};
 
     #[test]
+    fn highlighter_survives_download_and_filtered_erase() {
+        let mut session = Session::create(r#"{"title":"Ink","pages":[]}"#, 1., None).unwrap();
+        let view = |s: &Session| serde_json::from_str::<Value>(&s.view().unwrap()).unwrap();
+        let page = view(&session)["pages"][0]["id"].clone();
+        for (multiply, thinning) in [(false, 5.0 / 9.0), (true, 0.0)] {
+            let pen = json!({"type":"pen","page":page,"multiply":multiply,"thinning":thinning,"color":0x80ffeb3bu32,
+                             "samples":[[0.1,0.5,0.1],[0.9,0.5,0.9]],"width":0.025});
+            assert!(session.edit(&pen.to_string(), 2.).unwrap());
+        }
+        let mut copy =
+            Session::download(&session.entry().id, &session.snapshot().unwrap(), 3.).unwrap();
+        let ink = &view(&copy)["pages"][0]["ink"];
+        assert_eq!(ink[0]["multiply"], false);
+        assert_eq!(ink[1]["multiply"], true);
+        assert_eq!(ink[1]["paths"][0][0][2], ink[1]["paths"][0][1][2]);
+        let erase_normal = json!({"type":"erase","page":page,"samples":[[0.5,0.5,0.5]],
+                           "partial":false,"filter":"normal","radius":0.02})
+        .to_string();
+        let normal_changes: Value =
+            serde_json::from_str(&copy.erase_preview(&erase_normal).unwrap()).unwrap();
+        assert_eq!(normal_changes.as_array().unwrap().len(), 1);
+        assert_eq!(normal_changes[0]["id"], ink[0]["id"]);
+        copy.cancel_erase().unwrap();
+        let erase = json!({"type":"erase","page":page,"samples":[[0.5,0.5,0.5]],
+                           "partial":false,"filter":"multiply","radius":0.02})
+        .to_string();
+        let changes: Value = serde_json::from_str(&copy.erase_preview(&erase).unwrap()).unwrap();
+        assert_eq!(changes.as_array().unwrap().len(), 1);
+        assert_eq!(changes[0]["id"], ink[1]["id"]);
+        assert!(copy.edit(&erase, 4.).unwrap());
+        assert_eq!(view(&copy)["pages"][0]["ink"][0], ink[0]);
+    }
+
+    #[test]
     fn erase_preview_updates_and_cancel_restores_without_saving() {
         let mut session = Session::create(r#"{"title":"Ink","pages":[]}"#, 1., None).unwrap();
         let initial: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
         let page = initial["pages"][0]["id"].as_str().unwrap().to_owned();
         let pen = json!({
             "type": "pen",
+            "thinning": 5.0 / 9.0,
+            "multiply": false,
             "page": page,
             "samples": [[0.1, 0.5, 0.5], [0.9, 0.5, 0.5]],
             "width": 0.01,
@@ -914,6 +966,7 @@ mod tests {
             "page": page,
             "samples": [[0.5, 0.4, 0.5], [0.5, 0.6, 0.5]],
             "partial": true,
+            "filter": "all",
             "radius": 0.04
         });
         let deltas: Value =
@@ -938,6 +991,7 @@ mod tests {
             "page": page,
             "samples": [[0.5, 0.6, 0.5]],
             "partial": true,
+            "filter": "all",
             "radius": 0.04
         });
         assert!(session.edit(&finish.to_string(), 3.).unwrap());
@@ -962,11 +1016,11 @@ mod tests {
         let view: Value = serde_json::from_str(&session.view().unwrap()).unwrap();
         let page = &view["pages"][0]["id"];
         for y in [0.2, 0.8] {
-            let pen = json!({"type":"pen","page":page,"samples":[[0.5,y,0.5]],"width":0.01,"color":0xff305cb8u32});
+            let pen = json!({"type":"pen","page":page,"thinning":5.0/9.0,"multiply":false,"samples":[[0.5,y,0.5]],"width":0.01,"color":0xff305cb8u32});
             assert!(session.edit(&pen.to_string(), 2.).unwrap());
         }
         let batch = |y: f32| {
-            json!({"type":"erase","page":page,"samples":[[0.5,y,0.5]],"partial":false,"radius":0.04}).to_string()
+            json!({"type":"erase","page":page,"samples":[[0.5,y,0.5]],"partial":false,"filter":"all","radius":0.04}).to_string()
         };
         session.erase_preview(&batch(0.2)).unwrap();
         assert!(session.edit(&batch(0.8), 3.).unwrap());
@@ -992,10 +1046,10 @@ mod tests {
             serde_json::from_str(&session.edit_view().unwrap()).unwrap()
         };
         let pen = edit(
-            json!({"type":"pen","page":page,"samples":[[0.5,0.5,0.5]],"width":0.01,"color":0xff305cb8u32}),
+            json!({"type":"pen","page":page,"thinning":5.0/9.0,"multiply":false,"samples":[[0.5,0.5,0.5]],"width":0.01,"color":0xff305cb8u32}),
         );
         edit(
-            json!({"type":"erase","page":page,"samples":[[0.5,0.5,0.5]],"partial":false,"radius":0.04}),
+            json!({"type":"erase","page":page,"samples":[[0.5,0.5,0.5]],"partial":false,"filter":"all","radius":0.04}),
         );
         let added = edit(json!({"type":"add"}));
         let back = edit(json!({"type":"undo"}));
@@ -1044,6 +1098,8 @@ mod tests {
         let p1 = v0["pages"][1]["id"].as_str().unwrap().to_owned();
         let pen = json!({
             "type": "pen",
+            "thinning": 5.0 / 9.0,
+            "multiply": false,
             "page": p0,
             "samples": [[0.2, 0.3, 0.5], [0.7, 0.3, 0.5]],
             "width": 0.01,

@@ -107,7 +107,8 @@ internal class ChapterEditor(
         }
         if (brush != tools) {
             brush = tools
-            js("brush(${!tools.tools.erasing},${tools.color.toLong() and 0xffffffffL},${tools.tools.brush.baseWidth})")
+            val selected = tools.tools
+            js("brush(${!selected.erasing},${tools.color.toUInt()},${selected.width},${selected.tip.thinning},${selected.tip.multiply})")
         }
         // AndroidView may still hold the previous composition when the save callback
         // acknowledges a patch. Never pair that stale section with the new version.

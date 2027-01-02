@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 @Composable
 internal fun InkToolbar(
     tools: InkTools,
+    updatePreset: (BrushPresetId, (Brush) -> Brush) -> Unit,
     palette: InkPalette,
     session: InkSession,
     onHistory: (String?, String) -> Unit,
@@ -33,7 +34,6 @@ internal fun InkToolbar(
     onManagePages: (() -> Unit)? = null,
 ) {
     val brush = tools.brush
-    val color = Color(palette[brush.slot])
     val locked = pageBusy || session.editing || session.busy || session.paused
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         // Match the unzoomed reader column, including its horizontal page margins.
@@ -47,38 +47,75 @@ internal fun InkToolbar(
                 session.redo { onHistory(it, "已重做") }
             }) { Text("重做") }
             DividerMark()
-            ToolChip("压感笔", !tools.erasing, { select(tools.copy(eraser = null)) }) {
-                SizeControl("笔刷粗细", brush.width, Brush.WIDTHS, "%.2f×".format(brush.width),
-                    { select(tools.copy(brush = brush.copy(width = it))) }) {
-                    val contrast = color.alpha < 1f || color.luminance() > .75f
-                    Canvas(Modifier.fillMaxSize().clipToBounds().drawBehind { if (contrast) checkerboard() }
-                        .alpha(color.alpha).semantics { contentDescription = "原比例压感预览" }) {
-                        val count = 96
-                        for (i in 1..count) {
-                            val t = i.toFloat() / count
-                            val pressure = 1f - kotlin.math.abs(2f * t - 1f)
-                            drawLine(color.copy(alpha = 1f), Offset(size.width * (i - 1) / count, center.y),
-                                Offset(size.width * t, center.y), pageWidth.toPx() * brush.diameter(pressure), StrokeCap.Round)
+            for (presetId in BrushPresetId.entries) {
+                val preset = tools.presets.getValue(presetId)
+                val presetColor = Color(preset.color(palette))
+                ToolChip(
+                    label = presetId.label,
+                    selected = !tools.erasing && tools.activePreset == presetId,
+                    select = { select(tools.copy(activePreset = presetId, eraser = null)) },
+                    onReset = { updatePreset(presetId) { Brush.defaultFor(presetId) } },
+                ) {
+                    SizeControl("笔刷粗细", preset.width, Brush.WIDTHS, "%.2f×".format(preset.width),
+                        { w -> updatePreset(presetId) { it.copy(width = w) } }) {
+                        val contrast = presetColor.alpha < 1f || presetColor.luminance() > .75f
+                        Canvas(Modifier.fillMaxSize().clipToBounds().drawBehind { if (contrast) checkerboard() }
+                            .alpha(presetColor.alpha).semantics { contentDescription = "原比例压感预览" }) {
+                            val count = 96
+                            for (i in 1..count) {
+                                val t = i.toFloat() / count
+                                val pressure = 1f - kotlin.math.abs(2f * t - 1f)
+                                drawLine(presetColor.copy(alpha = 1f), Offset(size.width * (i - 1) / count, center.y),
+                                    Offset(size.width * t, center.y), pageWidth.toPx() * preset.diameter(pressure), StrokeCap.Round)
+                            }
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text("启用压感", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                        Switch(checked = preset.pressure,
+                            modifier = Modifier.semantics { contentDescription = "启用压感" },
+                            onCheckedChange = { enabled -> updatePreset(presetId) { it.copy(pressure = enabled) } })
+                    }
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text("正片叠底", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                        Switch(checked = preset.multiply,
+                            modifier = Modifier.semantics { contentDescription = "正片叠底" },
+                            onCheckedChange = { enabled -> updatePreset(presetId) { it.copy(multiply = enabled) } })
+                    }
+                }
+                Spacer(Modifier.width(6.dp))
+            }
+            for (mode in Eraser.entries) {
+                ToolChip(mode.label, tools.eraser == mode, { select(tools.copy(eraser = mode)) }) {
+                    val diameter = tools.eraserDiameterDp
+                    SizeControl("橡皮擦直径", diameter, InkTools.DIAMETERS, "%.1f dp".format(diameter),
+                        { select(tools.copy(eraserDiameterDp = it)) }) {
+                        val color = MaterialTheme.colorScheme.primary
+                        Canvas(Modifier.fillMaxSize().semantics { contentDescription = "擦除范围预览" }) {
+                            val radius = diameter.dp.toPx() / 2
+                            drawCircle(color.copy(alpha = .12f), radius)
+                            drawCircle(color, radius, style = Outline(2.dp.toPx()))
                         }
                     }
                 }
+                Spacer(Modifier.width(6.dp))
             }
-            Spacer(Modifier.width(6.dp))
-            for (mode in Eraser.entries) ToolChip(mode.label, tools.eraser == mode, { select(tools.copy(eraser = mode)) }) {
-                val diameter = tools.eraserDiameterDp
-                SizeControl("橡皮擦直径", diameter, InkTools.DIAMETERS, "%.1f dp".format(diameter),
-                    { select(tools.copy(eraserDiameterDp = it)) }) {
-                    val color = MaterialTheme.colorScheme.primary
-                    Canvas(Modifier.fillMaxSize().semantics { contentDescription = "擦除范围预览" }) {
-                        val radius = diameter.dp.toPx() / 2
-                        drawCircle(color.copy(alpha = .12f), radius)
-                        drawCircle(color, radius, style = Outline(2.dp.toPx()))
-                    }
+            if (tools.erasing) {
+                for (filter in EraseFilter.entries) {
+                    FilterChip(
+                        selected = tools.eraseFilter == filter,
+                        onClick = { select(tools.copy(eraseFilter = filter)) },
+                        label = { Text(filter.label) },
+                    )
+                    Spacer(Modifier.width(4.dp))
                 }
             }
             DividerMark()
-            ColorSlots(palette, if (tools.erasing) null else brush.slot) { slot ->
-                select(tools.copy(brush = brush.copy(slot = slot), eraser = null))
+            ColorSlots(palette, if (!tools.erasing) brush.slot else null) { slot ->
+                updatePreset(tools.activePreset) { it.copy(slot = slot) }
+                select(tools.copy(eraser = null))
             }
             if (onAddPage != null || onManagePages != null) {
                 DividerMark()
@@ -99,13 +136,23 @@ internal fun InkToolbar(
 }
 
 @Composable
-private fun ToolChip(label: String, selected: Boolean, select: () -> Unit, content: @Composable () -> Unit) {
+private fun ToolChip(
+    label: String,
+    selected: Boolean,
+    select: () -> Unit,
+    onReset: (() -> Unit)? = null,
+    content: @Composable () -> Unit,
+) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         FilterChip(selected, { if (selected) expanded = true else select() }, { Text(label) })
         DropdownMenu(expanded, { expanded = false }, Modifier.width(288.dp)) {
             content()
-            TextButton(onClick = { expanded = false }, modifier = Modifier.align(Alignment.End)) { Text("完成") }
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                if (onReset != null) TextButton(onClick = onReset) { Text("恢复默认") }
+                else Spacer(Modifier.width(1.dp))
+                TextButton(onClick = { expanded = false }) { Text("完成") }
+            }
         }
     }
 }

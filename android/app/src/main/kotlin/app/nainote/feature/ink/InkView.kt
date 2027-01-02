@@ -101,7 +101,6 @@ class InkView(
     private var detail: InkLayer? = null
     private var redraw: Job? = null
     private val destination = Rect()
-    private val filter = Paint(Paint.FILTER_BITMAP_FLAG)
     private var active = MotionEvent.INVALID_POINTER_ID
     private var preview = mutableListOf<InkPoint>()
     private var historical = 0
@@ -115,16 +114,17 @@ class InkView(
             if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_POINTER_DOWN) return false
             if (event.getToolType(changed) != MotionEvent.TOOL_TYPE_STYLUS ||
                 event.getX(changed) !in 0f..width.toFloat() || event.getY(changed) !in 0f..height.toFloat()) return false
-            if (!tools.erasing && inkColor ushr 24 == 0) return false
+            val color = inkColor
+            if (!tools.erasing && color ushr 24 == 0) return false
             if (!page.session.begin()) return false
             active = event.getPointerId(changed)
             current = tools
-            currentColor = inkColor
+            currentColor = color
             eraser = current.eraser?.let { mode ->
                 val (x0, y0) = intrinsic(0f, 0f)
                 val (x1, y1) = intrinsic(1f, 1f)
                 val window = InkWindow(minOf(x0, x1), minOf(y0, y1), maxOf(x0, x1), maxOf(y0, y1))
-                EraserInput(this, page, mode, radius * space.displayWidth / (width * zoom.scale), window) {
+                EraserInput(this, page, mode, current.eraseFilter, radius * space.displayWidth / (width * zoom.scale), window) {
                     report("已擦除 $it 笔 · 本页 ${visibleCount} 笔")
                 }
             }
@@ -157,12 +157,11 @@ class InkView(
             input.schedulePreview()
         } else if (preview.size > PointCodec.MAX_POINTS) return cancel("笔迹过长 · 请分段书写")
         else if (up) {
-            val brush = current.brush
-            page.add(Stroke(preview, brush = brush.preset, width = brush.baseWidth, color = currentColor))
+            page.add(Stroke(preview, brush = current.tip, width = current.width, color = currentColor))
             if (visibleCount == 1 && zoom.scale > 1f) detail = InkLayer(width, height, zoom, space)
             val range = "%.2f–%.2f".format(preview.minOf { it.pressure }, preview.maxOf { it.pressure })
             return finish("本页 ${visibleCount} 笔 · ${preview.size} 点（历史 $historical）· 压力 $range")
-        } else if (mask == null && preview.size > 64 && currentColor ushr 24 < 255) {
+        } else if (mask == null && preview.size > 64 && (current.brush.multiply || currentColor ushr 24 < 255)) {
             // Short gestures use the original path. Allocate coverage only for long translucent ink.
             mask = InkLayer(width, height, zoom, space, Bitmap.Config.ALPHA_8)
         }
@@ -287,14 +286,14 @@ class InkView(
         canvas.clipRect(0, 0, width, height)
         if (sharp != null && sharp.window == zoom) {
             sharp.catchUp(strokes)
-            canvas.drawBitmap(sharp.bitmap, null, destination, filter)
+            sharp.composite(canvas, destination)
         } else if (sharp != null) {
             sharp.catchUp(strokes)
             val delta = zoom.relativeTo(sharp.window)
             canvas.save()
             canvas.translate(delta.x * width, delta.y * height)
             canvas.scale(delta.scale, delta.scale)
-            canvas.drawBitmap(sharp.bitmap, null, destination, filter)
+            sharp.composite(canvas, destination)
             canvas.restore()
             canvas.clipOutRect(delta.x * width, delta.y * height,
                 (delta.x + delta.scale) * width, (delta.y + delta.scale) * height)
@@ -305,14 +304,12 @@ class InkView(
             historyRevision = page.revision
             canvas.translate(zoom.x * width, zoom.y * height)
             canvas.scale(zoom.scale, zoom.scale)
-            canvas.drawBitmap(base.bitmap, null, destination, filter)
+            base.composite(canvas, destination)
         }
         canvas.restore()
         mask?.let { layer ->
-            layer.extendMask(preview, current.brush)
-            filter.color = currentColor
-            canvas.drawBitmap(layer.bitmap, null, destination, filter)
-            filter.color = android.graphics.Color.BLACK
+            layer.extendMask(preview, current)
+            layer.drawMask(canvas, destination, currentColor, current.brush.multiply)
             return
         }
         canvas.save()
@@ -327,7 +324,7 @@ class InkView(
                 cursor.strokeWidth = 2f * resources.displayMetrics.density * unit
                 canvas.drawCircle(it.x, it.y, input.radius, cursor)
             }
-        } else pen.preview(canvas, preview, current.brush, currentColor)
+        } else pen.preview(canvas, preview, current, currentColor)
         canvas.restore()
     }
 }

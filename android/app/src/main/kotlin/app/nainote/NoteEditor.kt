@@ -20,6 +20,7 @@ import app.nainote.feature.ink.InkToolbar
 import app.nainote.feature.ink.InkTools
 import app.nainote.feature.ink.PenRouter
 import app.nainote.feature.ink.rememberInkPalette
+import app.nainote.feature.ink.rememberInkPresets
 import app.nainote.data.pdf.OpenPdf
 import app.nainote.feature.reader.PageManagerPanel
 import androidx.compose.foundation.lazy.LazyColumn
@@ -36,11 +37,14 @@ import java.io.File
 
 @Composable
 internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
-                        tools: InkTools, select: (InkTools) -> Unit, status: String,
+                        selection: InkTools, select: (InkTools) -> Unit, status: String,
                         pdfRevision: Int = 0, onPdfFailure: ((String) -> Unit)? = null,
                         owner: Chapters? = null, report: (String) -> Unit) {
     val session = reader.ink
     val palette = rememberInkPalette()
+    val presetStore = rememberInkPresets()
+    val tools = selection.copy(presets = presetStore.presets)
+    val activeColor = tools.brush.color(palette)
     val currentDoc = reader.document
     val listState = rememberLazyListState()
     val thumbCache = remember(reader, pdfRevision) { LruCache<String, Bitmap>(24) }
@@ -103,6 +107,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
 
     InkToolbar(
         tools = tools,
+        updatePreset = presetStore::update,
         palette = palette,
         session = session,
         onHistory = { id, action ->
@@ -138,7 +143,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
     else BoxWithConstraints(Modifier.fillMaxSize()) {
         val panelWidth = if (maxWidth < 600.dp) maxWidth * 0.72f else 300.dp
         Row(Modifier.fillMaxSize()) {
-            CompositionLocalProvider(LocalChapters provides chapters, LocalBlockBrush provides BlockBrush(tools, palette[tools.brush.slot])) {
+            CompositionLocalProvider(LocalChapters provides chapters, LocalBlockBrush provides BlockBrush(tools, activeColor)) {
             Reader(
                 file = file,
                 note = currentDoc,
@@ -152,7 +157,7 @@ internal fun NoteEditor(router: PenRouter, reader: ReaderSession, file: File?,
                 pdfRevision = pdfRevision,
                 onPdfFailure = onPdfFailure,
             ) { page, ordinal, zoom ->
-                InkOverlay(router, page.space, zoom, session.page(page.unitId), tools, palette[tools.brush.slot]) {
+                InkOverlay(router, page.space, zoom, session.page(page.unitId), tools, activeColor) {
                     report("第 ${ordinal} 页 · $it")
                 }
             }

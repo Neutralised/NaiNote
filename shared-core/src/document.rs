@@ -302,7 +302,8 @@ impl NoteDoc {
         if !radius.is_finite() || radius <= 0. {
             return Err(Error::Invalid("eraser radius"));
         }
-        let source = self.writing_page(page, true)?;
+        let mut source = self.writing_page(page, true)?;
+        source.strokes.retain(|s| mode.filter.matches(s));
         self.gesture = Some(Gesture::new(&source, mode, radius));
         Ok(source.strokes)
     }

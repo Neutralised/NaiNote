@@ -195,6 +195,7 @@ impl Points {
 /// Solid, round freehand pen with linear pressure response. Color is ARGB.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pen {
+    pub multiply: bool,
     pub color: u32,
     width: f32,
     thinning: f32,
@@ -204,6 +205,7 @@ impl Default for Pen {
     fn default() -> Self {
         Self {
             color: 0xff3553cd,
+            multiply: false,
             width: 0.0045,
             thinning: 5.0 / 9.0,
         }
@@ -219,11 +221,16 @@ impl Pen {
             color,
             width,
             thinning,
+            multiply: false,
         })
     }
 
     pub fn width(self) -> f32 {
         self.width
+    }
+
+    pub(crate) fn scale_width(&mut self, scale: f64) {
+        self.width = (f64::from(self.width) * scale).clamp(0.00001, 1.) as f32;
     }
 
     pub fn thinning(self) -> f32 {
@@ -264,8 +271,28 @@ impl Page {
     }
 }
 
+/// Coefficients of a similarity transform in page coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Projection {
+    pub cos: f64,
+    pub sin: f64,
+    pub tx: f64,
+    pub ty: f64,
+}
+
+impl Projection {
+    pub fn apply(self, point: InkPoint) -> [f64; 2] {
+        let (x, y) = (f64::from(point.u), f64::from(point.v));
+        [
+            self.cos * x - self.sin * y + self.tx,
+            self.sin * x + self.cos * y + self.ty,
+        ]
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stroke {
+    pub(crate) projection: Option<Projection>,
     pub object_id: Uuid,
     pub points: Points,
     pub pen: Pen,
@@ -329,6 +356,40 @@ impl InkRange {
 }
 
 impl Stroke {
+    pub fn fresh(object_id: Uuid, points: Points, pen: Pen) -> Self {
+        Self {
+            object_id,
+            points,
+            pen,
+            projection: None,
+            creation_undone: false,
+            erased_by: BTreeSet::new(),
+            partial_erases: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn page_point(&self, point: InkPoint) -> [f64; 2] {
+        match self.projection {
+            Some(projection) => projection.apply(point),
+            None => [point.u.into(), point.v.into()],
+        }
+    }
+
+    /// Android consumes packed f32 points. Keep the full precision for core hit tests.
+    pub fn page_points_bin(&self) -> Vec<u8> {
+        let Some(projection) = self.projection else {
+            return self.points.as_bytes().to_vec();
+        };
+        let mut bytes = Vec::with_capacity(self.points.as_bytes().len());
+        for p in self.points.iter() {
+            let [x, y] = projection.apply(p);
+            bytes.extend((x as f32).to_le_bytes());
+            bytes.extend((y as f32).to_le_bytes());
+            bytes.extend(p.pressure.to_le_bytes());
+        }
+        bytes
+    }
+
     pub fn visible_ranges(&self) -> Vec<InkRange> {
         if self.creation_undone || !self.erased_by.is_empty() {
             return Vec::new();

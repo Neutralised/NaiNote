@@ -129,7 +129,7 @@ pub enum Command<'a> {
         to: Point,
         color: u32,
     },
-    BeginInk(u32),
+    BeginInk(u32, bool),
     Move(Point),
     Line(Point),
     Cubic(Point, Point, Point),
@@ -150,7 +150,7 @@ pub fn draw<'a>(page: &'a Page, paper: Option<Paper>, mut emit: impl FnMut(Comma
         }
     }
     for stroke in page.visible_strokes() {
-        emit(BeginInk(stroke.pen.color));
+        emit(BeginInk(stroke.pen.color, stroke.pen.multiply));
         for path in stroke.visible_paths() {
             draw_path(&path, &mut emit);
         }
@@ -167,7 +167,7 @@ pub fn draw_block<'a>(block: &crate::markdown::Block, mut emit: impl FnMut(Comma
     emit(Clip { width: 1., height });
     background(height, Some(paper), &mut emit);
     for trace in &block.ink {
-        emit(BeginInk(trace.color));
+        emit(BeginInk(trace.color, trace.multiply));
         for path in &trace.paths {
             draw_path(path, &mut emit);
         }

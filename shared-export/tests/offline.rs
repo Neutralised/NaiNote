@@ -551,3 +551,48 @@ fn core_table_delimiter_uses_header_even_with_a_literal_pipe() {
     let src = "|`a|b`|c|\n|---|---|\n|1|2|";
     assert_eq!(anchored(src, 1).trim_end(), "|@`a|b`|c|\n|---|---|\n|1|2|");
 }
+
+#[test]
+fn zip_keeps_one_svg_path_per_stroke_and_blends_only_highlights() {
+    use shared_core::{Eraser, InkPoint, Pen, Points};
+
+    let mut note = NoteDoc::new().unwrap();
+    let id = note.add_page(Default::default()).unwrap();
+    let point = |u| InkPoint {
+        u,
+        v: 0.2,
+        pressure: 0.5,
+    };
+    let points = Points::new(&[0.1, 0.8].map(point)).unwrap();
+    let mut pen = Pen::new(0x80ffff00, 0.03, 0.).unwrap();
+    for multiply in [true, true, false] {
+        pen.multiply = multiply;
+        note.add_stroke(id, points.clone(), pen).unwrap();
+    }
+    let only = Eraser {
+        filter: shared_core::EraseFilter::MultiplyOnly,
+        ..Eraser::PARTIAL
+    };
+    let gap = Points::new(&[point(0.2)]).unwrap();
+    note.erase_batch(id, only, 0.02, None, &gap, true).unwrap();
+    let note = NoteDoc::from_snapshot(&note.snapshot().unwrap()).unwrap();
+    let plan = Projection::new(note.replica().export_view().unwrap()).unwrap();
+    let mut zip = archive(&note, plan);
+    let mut svg = String::new();
+    zip.by_name(&format!("assets/pages/{id}.svg"))
+        .unwrap()
+        .read_to_string(&mut svg)
+        .unwrap();
+    let paths: Vec<_> = svg
+        .split("<path ")
+        .skip(1)
+        .map(|s| s.split_once("/>").unwrap().0)
+        .collect();
+    assert_eq!(paths.len(), 3);
+    for (path, multiply) in paths.into_iter().zip([true, true, false]) {
+        assert!(path.contains(r##"fill="#ffff00""##));
+        assert!(path.contains(&format!(r#"opacity="{}""#, 128. / 255.)));
+        assert_eq!(path.matches('M').count(), if multiply { 2 } else { 1 });
+        assert_eq!(path.contains("mix-blend-mode: multiply"), multiply);
+    }
+}

@@ -472,6 +472,7 @@ h3 {
   clip-path: polygon(0 0, 100% 0, 50% 100%);
 }
 .bar {
+  container-type: inline-size;
   display: flex;
   align-items: center;
   overflow: auto;
@@ -484,6 +485,30 @@ h3 {
 .bar > button {
   flex: none;
   margin-right: auto;
+}
+@container (max-width: 1110px) {
+  .bar fieldset {
+    gap: 2px;
+  }
+  .bar button:not(.swatch-btn) {
+    gap: 4px;
+    padding-inline: 6px;
+  }
+  .bar fieldset i {
+    margin-inline: 3px;
+  }
+}
+.tool-short {
+  display: none;
+}
+@container (max-width: 1000px) {
+  .tool-label,
+  .bar > button > span {
+    display: none;
+  }
+  .tool-short {
+    display: inline;
+  }
 }
 fieldset {
   border: 0;
@@ -538,6 +563,58 @@ fieldset i {
     0 5px,
     5px -5px,
     -5px 0;
+}
+.erase-filter-group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  background: #f0f4f3;
+  padding: 2px;
+  border-radius: 8px;
+}
+.erase-filter-group button {
+  padding: 4px 8px;
+  font-size: 12px;
+  border-radius: 6px;
+}
+.brush-popover {
+  width: 272px;
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 13px;
+}
+.brush-popover-head,
+.brush-popover-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.brush-popover-foot {
+  justify-content: flex-end;
+}
+.brush-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.brush-row input[type='range'] {
+  flex: 1;
+  accent-color: var(--green);
+}
+.brush-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.brush-toggle input {
+  accent-color: var(--green);
 }
 .size-chip {
   display: flex;
@@ -938,9 +1015,6 @@ form div {
   .art {
     transform: scale(0.8);
     margin-right: 0;
-  }
-  .bar button span {
-    display: none;
   }
   .choices button {
     padding: 16px 12px;

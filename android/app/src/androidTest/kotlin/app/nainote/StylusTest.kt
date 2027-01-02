@@ -70,6 +70,93 @@ class StylusTest {
         ui.onNodeWithText(text).performScrollTo().performClick()
     }
 
+    @Test fun ballpointSettingsAndResetSurviveActivityRecreation() {
+        val pressure = ui.onNodeWithContentDescription("启用压感")
+        val multiply = ui.onNodeWithContentDescription("正片叠底")
+        fun reopen() {
+            ui.onNodeWithText("完成").performClick()
+            ui.activityRule.scenario.recreate()
+            click("圆珠笔")
+        }
+        click("圆珠笔")
+        click("圆珠笔")
+        pressure.assertIsOff().performClick()
+        multiply.assertIsOff().performClick()
+        ui.onNodeWithContentDescription("笔刷粗细").performSemanticsAction(SemanticsActions.SetProgress) {
+            assertTrue(it(3f))
+        }
+        reopen()
+        pressure.assertIsOn()
+        multiply.assertIsOn()
+        ui.onNodeWithText("%.2f×".format(3f)).assertIsDisplayed()
+        ui.onNodeWithText("恢复默认").performClick()
+        reopen()
+        pressure.assertIsOff()
+        multiply.assertIsOff()
+        ui.onNodeWithText("%.2f×".format(1f)).assertIsDisplayed()
+    }
+
+    @Test fun resetBeforeRecompositionPersistsDefaultWidth() {
+        click("压感笔")
+        val resize = ui.onNodeWithContentDescription("笔刷粗细").fetchSemanticsNode()
+            .config[SemanticsActions.SetProgress].action!!
+        val reset = ui.onNodeWithText("恢复默认").fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+        // Both callbacks must run before Compose can deliver another frame.
+        ui.runOnUiThread {
+            assertTrue(resize(2f))
+            assertTrue(reset())
+        }
+        ui.onNodeWithText("%.2f×".format(1f)).assertIsDisplayed()
+        ui.onNodeWithText("完成").performClick()
+        ui.activityRule.scenario.recreate()
+        click("压感笔")
+        ui.onNodeWithText("%.2f×".format(1f)).assertIsDisplayed()
+    }
+
+    @Test fun highlighterMultipliesPdfAndFilterSurvivesModeSwitch() {
+        val pdf = hasContentDescription("课件第 1 页")
+        ui.waitUntil(10000) { ui.onAllNodes(pdf).fetchSemanticsNodes().isNotEmpty() }
+        // The visible midpoint can differ from the physical page center on short screens.
+        fun pixels() = ui.onNode(pdf).captureToImage().toPixelMap()
+        val before = pixels()
+        val y = before.height / 2
+        val x = (before.width / 5..before.width * 4 / 5).minBy { before[it, y].red }
+        val paper = before[x, y]
+        click("荧光笔")
+        write(MotionEvent.ACTION_UP, wide = true)
+        val marker = firstStroke().pen
+        assertTrue(marker.multiply && marker.color == 0x80FFEB3Bu && marker.width == .025f && marker.thinning == 0f)
+        val ink = pixels()[x, y]
+        assertTrue("Expected colored PDF, found $paper", paper.red < .95f || paper.green < .9f)
+        assertEquals(paper.red, ink.red, .015f)
+        assertEquals(paper.green * .961f, ink.green, .015f)
+        assertEquals(paper.blue * .614f, ink.blue, .015f)
+        click("压感笔")
+        write(MotionEvent.ACTION_UP, wide = true)
+        click("整笔擦除")
+        click("仅正片叠底")
+        click("局部擦除")
+        ui.onNodeWithText("仅正片叠底").assertIsSelected()
+        val note = currentNote()
+        val page = ui.runOnIdle { note.session.page(checkNotNull(note.reader.document).pages.first().unitId) }
+        fun awaitParts(count: Int) {
+            ui.waitUntil(5000) {
+                ui.runOnUiThread {
+                    page.objects.single { it.brush.multiply }.visible.size == count &&
+                        page.objects.single { !it.brush.multiply }.visible.size == 1
+                }
+            }
+        }
+        write(MotionEvent.ACTION_CANCEL, beforeLift = { awaitParts(2) })
+        awaitParts(1)
+        write(MotionEvent.ACTION_UP)
+        NoteSession.fromSnapshot(snapshot()).use { saved ->
+            val strokes = saved.view().pages.first().strokes
+            assertEquals(2, strokes.single { it.pen.multiply }.toStroke().visible.size)
+            assertTrue(strokes.single { !it.pen.multiply }.partialErases.isEmpty())
+        }
+    }
+
     @Test fun writingWithoutThePdfSurvivesRestorationUndoAndReopen() {
         val library = storage.library()
         val source = java.io.File.createTempFile("missing", ".pdf", storage.context.cacheDir)
@@ -483,64 +570,56 @@ class StylusTest {
     }
 
     @Test fun customColorIsSharedAndExistingInkKeepsItsOriginalArgb() {
-        val prefs = storage.context.getSharedPreferences("ink_palette", android.content.Context.MODE_PRIVATE)
-        val previous = prefs.all["Orange"] as? Int
         fun field(index: Int) = ui.onAllNodes(hasSetTextAction())[index]
-        try {
-            prefs.edit().remove("Orange").apply()
-            val slot = ui.onNodeWithContentDescription("橙黄")
-            slot.performScrollTo().performClick().assertIsSelected()
-            ui.onNodeWithText("调色板").assertDoesNotExist()
-            write(MotionEvent.ACTION_UP)
-            val original = firstStroke().pen.color
-            slot.performClick()
-            ui.onNodeWithContentDescription("色相").performTouchInput { click(center) }
-            ui.onNodeWithContentDescription("饱和度与明度").performTouchInput { swipe(center, topRight) }
-            ui.onNodeWithContentDescription("不透明度").performTouchInput { click(center) }
-            field(0).performTextReplacement("FF00")
-            ui.onNodeWithText("确定").assertIsNotEnabled()
-            field(0).performTextReplacement(" #00ffaa ")
-            field(1).performTextReplacement("0")
-            ui.onNodeWithText("确定").assertIsNotEnabled()
-            field(1).performTextReplacement("50")
-            ui.activityRule.scenario.recreate()
-            ui.waitUntil(5000) { ui.onAllNodesWithText("调色板").fetchSemanticsNodes().isNotEmpty() }
-            field(0).assertTextContains("00FFAA")
-            field(1).assertTextContains("50")
-            ui.onNodeWithText("确定").performClick()
-            val custom = ui.onNodeWithContentDescription("色位 5 · #8000FFAA")
-            custom.assertIsSelected()
-            write(MotionEvent.ACTION_UP)
-            NoteSession.fromSnapshot(snapshot()).use { core ->
-                assertEquals(listOf(original, 0x8000ffaau), core.view().pages.first().strokes.map { it.pen.color })
-            }
-            ui.onNodeWithText("PDF 组件").performClick()
-            ui.activityRule.scenario.recreate()
-            custom.performScrollTo().assertIsSelected().performClick()
-            field(0).performTextReplacement("FFFFFF")
-            ui.onNodeWithText("取消").performClick()
-            custom.assertIsSelected()
-            custom.performClick()
-            field(1).performTextReplacement("1")
-            ui.onNodeWithText("确定").performClick()
-            ui.onNodeWithText("定位样本").performClick()
-            ui.activityRule.scenario.recreate()
-            ui.onNodeWithContentDescription("色位 5 · #0300FFAA").performScrollTo().assertIsSelected().performClick()
-            field(1).assertTextContains("1")
-            ui.onNodeWithText("确定").performClick()
-            write(MotionEvent.ACTION_UP)
-            NoteSession.fromSnapshot(snapshot()).use { core ->
-                assertEquals(0x0300ffaau, core.view().pages.first().strokes.last().pen.color)
-            }
-        } finally {
-            if (previous == null) prefs.edit().remove("Orange").apply()
-            else prefs.edit().putInt("Orange", previous).apply()
+        val slot = ui.onNodeWithContentDescription("橙黄")
+        slot.performScrollTo().performClick().assertIsSelected()
+        ui.onNodeWithText("调色板").assertDoesNotExist()
+        write(MotionEvent.ACTION_UP)
+        val original = firstStroke().pen.color
+        slot.performClick()
+        ui.onNodeWithContentDescription("色相").performTouchInput { click(center) }
+        ui.onNodeWithContentDescription("饱和度与明度").performTouchInput { swipe(center, topRight) }
+        ui.onNodeWithContentDescription("不透明度").performTouchInput { click(center) }
+        field(0).performTextReplacement("FF00")
+        ui.onNodeWithText("确定").assertIsNotEnabled()
+        field(0).performTextReplacement(" #00ffaa ")
+        field(1).performTextReplacement("0")
+        ui.onNodeWithText("确定").assertIsNotEnabled()
+        field(1).performTextReplacement("50")
+        ui.activityRule.scenario.recreate()
+        ui.waitUntil(5000) { ui.onAllNodesWithText("调色板").fetchSemanticsNodes().isNotEmpty() }
+        field(0).assertTextContains("00FFAA")
+        field(1).assertTextContains("50")
+        ui.onNodeWithText("确定").performClick()
+        val custom = ui.onNodeWithContentDescription("色位 5 · #8000FFAA")
+        custom.assertIsSelected()
+        write(MotionEvent.ACTION_UP)
+        NoteSession.fromSnapshot(snapshot()).use { core ->
+            assertEquals(listOf(original, 0x8000ffaau), core.view().pages.first().strokes.map { it.pen.color })
+        }
+        ui.onNodeWithText("PDF 组件").performClick()
+        ui.activityRule.scenario.recreate()
+        custom.performScrollTo().assertIsSelected().performClick()
+        field(0).performTextReplacement("FFFFFF")
+        ui.onNodeWithText("取消").performClick()
+        custom.assertIsSelected()
+        custom.performClick()
+        field(1).performTextReplacement("1")
+        ui.onNodeWithText("确定").performClick()
+        ui.onNodeWithText("定位样本").performClick()
+        ui.activityRule.scenario.recreate()
+        ui.onNodeWithContentDescription("色位 5 · #0300FFAA").performScrollTo().assertIsSelected().performClick()
+        field(1).assertTextContains("1")
+        ui.onNodeWithText("确定").performClick()
+        write(MotionEvent.ACTION_UP)
+        NoteSession.fromSnapshot(snapshot()).use { core ->
+            assertEquals(0x0300ffaau, core.view().pages.first().strokes.last().pen.color)
         }
     }
 
     @Test fun toolbarStyleSurvivesZoomAndCancelledErase() {
         ui.onNodeWithContentDescription("朱红").performScrollTo().performClick()
-        ui.onNodeWithText("压感笔").performClick()
+        ui.onNodeWithText("压感笔").performScrollTo().performClick()
         ui.onNodeWithContentDescription("笔刷粗细").performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(1.8f)) }
         ui.onNodeWithText("完成").performClick()
         write(MotionEvent.ACTION_UP)
@@ -638,11 +717,11 @@ class StylusTest {
             slider.performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(value)) }
             ui.onNodeWithText("完成").performClick()
         }
-        ui.onNodeWithText("压感笔").performClick()
+        ui.onNodeWithText("压感笔").performScrollTo().performClick()
         adjust("笔刷粗细", "原比例压感预览", 1.37f)
-        ui.onNodeWithText("整笔擦除").performClick()
+        ui.onNodeWithText("整笔擦除").performScrollTo().performClick()
         ui.onNodeWithContentDescription("橡皮擦直径").assertDoesNotExist()
-        ui.onNodeWithText("整笔擦除").performClick()
+        ui.onNodeWithText("整笔擦除").performScrollTo().performClick()
         adjust("橡皮擦直径", "擦除范围预览", 31.5f)
         ui.onNodeWithContentDescription("朱红").performScrollTo().performClick()
         ui.onNodeWithText("压感笔").performScrollTo().performClick()

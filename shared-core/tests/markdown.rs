@@ -281,6 +281,8 @@ fn embedded_blocks_keep_assets_and_ink_through_history() -> Result<()> {
             samples: vec![[0.2, 0.1, 0.5], [0.5, 0.2, 0.6]],
             color: 0x82335577,
             width: 0.0045,
+            thinning: shared_core::Pen::default().thinning(),
+            multiply: false,
         },
     )?;
     assert!(n.stroke_history(false)?.is_empty());
@@ -392,6 +394,8 @@ fn hidden_ink_merges_and_image_limits_apply_before_mutation() -> Result<()> {
             samples: vec![[0.1, 0.2, 0.5]],
             width: 0.003,
             color: 0xff000000,
+            thinning: shared_core::Pen::default().thinning(),
+            multiply: false,
         },
     )?;
     apply(&mut right, RemoveBlock { id, block: 1 })?;
@@ -685,9 +689,11 @@ fn concurrent_embed_moves_converge_without_copying_ink() -> Result<()> {
         Draw {
             id,
             block: 2,
-            samples: vec![[0.2, 0.2, 0.5]],
+            samples: vec![[0.2, 0.2, 0.1], [0.5, 0.2, 0.9]],
             color: 0xff112233,
             width: 0.01,
+            thinning: 0.0,
+            multiply: true,
         },
     )?;
     let delta = note.updates_since(&base)?;
@@ -698,7 +704,11 @@ fn concurrent_embed_moves_converge_without_copying_ink() -> Result<()> {
     let blocks = &view[0].blocks;
     assert_eq!(blocks.len(), 3);
     assert_eq!(blocks.iter().filter(|b| b.id == block).count(), 1);
-    assert_eq!(blocks.iter().find(|b| b.id == block).unwrap().ink.len(), 1);
+    let ink = &blocks.iter().find(|b| b.id == block).unwrap().ink;
+    assert_eq!(ink.len(), 1);
+    assert!(ink[0].multiply);
+    assert_eq!(ink[0].paths[0].len(), 2);
+    assert_eq!(ink[0].paths[0][0][2], ink[0].paths[0][1][2]);
     assert!(blocks[0].id == block || blocks[2].id == block);
     Ok(())
 }

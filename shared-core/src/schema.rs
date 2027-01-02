@@ -266,9 +266,10 @@ pub fn insert_page(doc: &LoroDoc, kind: PageKind, pos: usize) -> Result<Uuid> {
     Ok(unit_id)
 }
 
-fn brush(thinning: f64) -> LoroValue {
+fn brush(thinning: f64, multiply: bool) -> LoroValue {
+    let blend = if multiply { "multiply" } else { "normal" };
     loro_value!({
-        "tip": "freehand", "blend": "normal", "streamline": 0.0,
+        "tip": "freehand", "blend": blend, "streamline": 0.0,
         "thinning": thinning, "easing": "linear",
         "taperStart": 0.0, "taperEnd": 0.0, "capStart": "round", "capEnd": "round",
         "chiselAngle": 0.0, "chiselAspect": 1.0, "dashPattern": []
@@ -302,7 +303,7 @@ pub fn append_stroke(
         "geometry",
         loro_value!({"kind": "stroke", "pointsBin": LoroValue::Binary(points.0)}),
     )?;
-    stroke.insert("brush", brush(f64::from(pen.thinning())))?;
+    stroke.insert("brush", brush(f64::from(pen.thinning()), pen.multiply))?;
     stroke.insert("width", f64::from(pen.width()))?;
     stroke.insert("color", pen.color)?;
     stroke.insert("fill", 0)?;
@@ -1037,7 +1038,11 @@ impl Reader {
             &["freehand", "uniform", "chisel"],
             "brush tip",
         )?;
-        choice(&style["blend"], &["normal", "multiply"], "brush blend")?;
+        let multiply = match string(&style["blend"])? {
+            "normal" => false,
+            "multiply" => true,
+            _ => return Err(Error::Invalid("brush blend")),
+        };
         choice(
             &style["easing"],
             &["linear", "quadratic", "sine", "cubic"],
@@ -1070,36 +1075,36 @@ impl Reader {
             }
         }
         // Compare in wire precision before narrowing for the rendering API.
-        if style != &brush(thinning) {
+        if style != &brush(thinning, multiply) {
             self.unsupported.get_or_insert("brush parameters");
         }
-        Pen::new(
+        let mut pen = Pen::new(
             unsigned(&fields["color"])?,
             number(&fields["width"])? as f32,
             thinning as f32,
-        )
+        )?;
+        pen.multiply = multiply;
+        Ok(pen)
     }
 
     fn stroke(&mut self, stroke: &LoroMap) -> Result<Option<Stroke>> {
         let fields = stroke.get_value();
         exact_fields(&fields, STROKE_FIELDS, "stroke fields")?;
         let object_id = self.entity_id(string(&fields["objectId"])?)?;
-        let pen = self.pen(&fields)?;
+        let mut pen = self.pen(&fields)?;
         let transform = &fields["transform"];
         exact_fields(
             transform,
             &["scale", "angle", "tx", "ty"],
             "stroke transform",
         )?;
-        if number(&transform["scale"])? <= 0.0 {
+        let scale = number(&transform["scale"])?;
+        if scale <= 0.0 {
             return Err(Error::Invalid("transform scale"));
         }
-        for key in ["angle", "tx", "ty"] {
-            number(&transform[key])?;
-        }
-        if transform != &identity_transform() {
-            self.unsupported.get_or_insert("stroke transform");
-        }
+        let angle = number(&transform["angle"])?;
+        let tx = number(&transform["tx"])?;
+        let ty = number(&transform["ty"])?;
         let fill = unsigned(&fields["fill"])?;
         let erased = child_map(stroke, "erasedSpans")?;
         if matches!(
@@ -1116,10 +1121,33 @@ impl Reader {
             return Err(Error::Invalid("freehand fill"));
         }
         let masks = read_masks(&erased, &points)?;
+        let projection = if (scale, angle, tx, ty) == (1., 0., 0., 0.) {
+            None
+        } else {
+            // Projected f64 coordinates enter the chapter hash on both native and WASM.
+            let (sin, cos) = libm::sincos(angle);
+            let projection = crate::model::Projection {
+                cos: scale * cos,
+                sin: scale * sin,
+                tx,
+                ty,
+            };
+            // A valid replica can exceed the f32 range of the Android display interface.
+            if points
+                .iter()
+                .any(|p| projection.apply(p).iter().any(|&v| !(v as f32).is_finite()))
+            {
+                self.unsupported.get_or_insert("stroke transform range");
+                return Ok(None);
+            }
+            pen.scale_width(scale);
+            Some(projection)
+        };
         if masks.replaced {
             self.unsupported.get_or_insert("geometry correction");
         }
         Ok(Some(Stroke {
+            projection,
             object_id,
             erased_by: masks.whole,
             partial_erases: masks.partial,

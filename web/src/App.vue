@@ -12,6 +12,7 @@ import {
   Undo2,
   Redo2,
   PenLine,
+  Highlighter,
   Eraser,
   MousePointer2,
   ChevronLeft,
@@ -45,8 +46,24 @@ import AssetManager from './AssetManager.vue'
 import type { Chapter, Client, DeletedSheet, Edit, EditResult, Entry, Ink, View } from './types'
 import { useEditor } from './useEditor'
 import { loadPdf, inspect, type Pdf } from './pdf'
-import { argbToCss } from './ink'
-import { argbToHex8, COLOR_SLOTS, loadPalette, savePalette } from './palette'
+import { argbToCss, DEFAULT_THINNING } from './ink'
+import {
+  argbToHex8,
+  BASE_BRUSH_WIDTH,
+  BRUSH_MAX_WIDTH,
+  BRUSH_MIN_WIDTH,
+  BRUSH_PRESETS,
+  COLOR_SLOTS,
+  isBrushTool,
+  loadBrushPresets,
+  loadPalette,
+  HIGHLIGHTER_COLOR,
+  saveBrushPreset,
+  savePalette,
+  type BrushPreset,
+  type BrushPresetId,
+  type EraseFilter,
+} from './palette'
 import { clearThumbCache } from './thumbs'
 import ColorPicker from './ColorPicker.vue'
 import PageThumb from './PageThumb.vue'
@@ -88,7 +105,13 @@ const {
   },
 )
 // Showing or clearing an inline error moves the paper and cancels pointer capture.
-const alertMessage = computed<string>((shown) => (writing.value ? (shown ?? '') : error.value))
+const unsavedPresets = ref(new Set<BrushPresetId>())
+const presetWarning = computed(() =>
+  unsavedPresets.value.size ? '无法保存笔刷设置，本次更改仅在当前窗口生效。' : '',
+)
+const alertMessage = computed<string>((shown) =>
+  writing.value ? (shown ?? '') : error.value || presetWarning.value,
+)
 const sidebar = ref(innerWidth > 850),
   pagePanel = ref(false),
   query = ref(''),
@@ -105,13 +128,45 @@ const { sync, syncDirectory, changed, message: syncMessage, cloud, manageFiles, 
 const page = ref(0),
   zoom = ref(100),
   tool = ref('pen'),
-  width = ref(1),
+  lastBrush = ref<BrushPresetId>('pen'),
+  presets = ref<Record<BrushPresetId, BrushPreset>>(loadBrushPresets()),
   eraserDiameter = ref(20),
+  eraseFilter = ref<EraseFilter>('all'),
   palette = ref<number[]>(loadPalette()),
-  slot = ref(1),
   editingSlot = ref<number | null>(null),
+  editingPreset = ref<BrushPresetId | null>(null),
   pickerPos = ref<{ left: string; top: string }>({ left: '16px', top: '120px' })
-const activeColor = computed(() => palette.value[slot.value])
+const activeBrushId = computed<BrushPresetId>(() =>
+  isBrushTool(tool.value) ? tool.value : lastBrush.value,
+)
+const activeBrush = computed(() => presets.value[activeBrushId.value])
+const brushProps = computed(() => {
+  const b = activeBrush.value
+  return {
+    color: b.slot === null ? HIGHLIGHTER_COLOR : palette.value[b.slot],
+    width: b.width * BASE_BRUSH_WIDTH,
+    thinning: b.pressure ? DEFAULT_THINNING : 0,
+    multiply: b.multiply,
+  }
+})
+const activeWidth = computed({
+  get: () => activeBrush.value.width,
+  set: (v: number) => updatePreset(activeBrushId.value, { width: v }),
+})
+function updatePreset(id: BrushPresetId, patch: Partial<BrushPreset>) {
+  const next = { ...presets.value[id], ...patch }
+  presets.value[id] = next
+  try {
+    saveBrushPreset(id, next)
+    unsavedPresets.value.delete(id)
+  } catch {
+    unsavedPresets.value.add(id)
+  }
+}
+function resetPreset(id: BrushPresetId) {
+  const def = BRUSH_PRESETS.find((p) => p.id === id)!.defaults
+  updatePreset(id, { ...def })
+}
 const dialog = ref<HTMLDialogElement>(),
   file = ref<HTMLInputElement>(),
   title = ref(''),
@@ -243,9 +298,16 @@ const filtered = computed(() => {
 const tools = [
   ['read', '阅读与链接', MousePointer2],
   ['pen', '压感笔', PenLine],
-  ['partial', '局部擦除', Eraser],
-  ['whole', '整笔擦除', Eraser],
+  ['ballpoint', '圆珠笔', Pencil],
+  ['highlighter', '荧光笔', Highlighter],
+  ['partial', '局部擦除', Eraser, '局部'],
+  ['whole', '整笔擦除', Eraser, '整笔'],
 ] as const
+const eraseFilters: readonly [EraseFilter, string][] = [
+  ['all', '全部'],
+  ['normal', '仅普通'],
+  ['multiply', '仅正片叠底'],
+]
 const date = new Intl.DateTimeFormat('zh-CN', {
   month: 'short',
   day: 'numeric',
@@ -409,24 +471,43 @@ async function open(id: string) {
     }
   })
 }
-function selectTool(id: string) {
-  tool.value = id
+function anchorPopover(e: MouseEvent, popW = 280, popH = 260) {
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  const left = Math.max(12, Math.min(window.innerWidth - popW - 12, rect.left - popW / 3))
+  const top = Math.min(window.innerHeight - popH - 12, rect.bottom + 8)
+  pickerPos.value = { left: `${left}px`, top: `${Math.max(64, top)}px` }
+}
+function selectTool(id: string, e?: MouseEvent) {
   editingSlot.value = null
+  if (isBrushTool(id)) {
+    if (tool.value === id) {
+      if (editingPreset.value === id) {
+        editingPreset.value = null
+      } else {
+        if (e) anchorPopover(e, 272, 240)
+        editingPreset.value = id
+      }
+      return
+    }
+    lastBrush.value = id
+  }
+  editingPreset.value = null
+  tool.value = id
 }
 function clickSlot(index: number, e: MouseEvent) {
-  if (tool.value === 'pen' && slot.value === index) {
+  editingPreset.value = null
+  const currentBrush = isBrushTool(tool.value)
+  const targetId = activeBrushId.value
+  if (currentBrush && presets.value[targetId].slot === index) {
     if (editingSlot.value === index) {
       editingSlot.value = null
       return
     }
-    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
-    const left = Math.max(12, Math.min(window.innerWidth - 320, rect.left - 120))
-    const top = Math.min(window.innerHeight - 360, rect.bottom + 8)
-    pickerPos.value = { left: `${left}px`, top: `${Math.max(64, top)}px` }
+    anchorPopover(e, 320, 360)
     editingSlot.value = index
   } else {
-    slot.value = index
-    tool.value = 'pen'
+    updatePreset(targetId, { slot: index })
+    tool.value = targetId
     editingSlot.value = null
   }
 }
@@ -442,7 +523,7 @@ function slotTitle(index: number): string {
   const def = COLOR_SLOTS[index]
   const value = palette.value[index]
   const name = value === def.defaultArgb ? def.label : `色位 ${index + 1} · #${argbToHex8(value)}`
-  return tool.value === 'pen' && slot.value === index ? `${name}（再次点击调色）` : name
+  return isBrushTool(tool.value) && activeBrush.value.slot === index ? `${name}（再次点击调色）` : name
 }
 const creationParent = ref<string | null>(null)
 const destinationLost = computed(() => !!creationParent.value && !folders.value.has(creationParent.value))
@@ -498,6 +579,7 @@ function newNote(asFolder = false) {
   creationParent.value = trash.value ? null : folder.value
   folderName.value = asFolder
   editingSlot.value = null
+  editingPreset.value = null
   renaming.value = ''
   title.value = ''
   markdownNote.value = false
@@ -507,6 +589,7 @@ function newNote(asFolder = false) {
 function rename(note: Entry) {
   folderName.value = note.folder
   editingSlot.value = null
+  editingPreset.value = null
   renaming.value = note.id
   title.value = note.title
   dialog.value?.showModal()
@@ -707,10 +790,15 @@ async function saveChapter(action: Edit) {
   return ok
 }
 const effectiveTool = computed(() => writable.value ? tool.value : 'read')
-watch(writable, (enabled) => { if (!enabled) editingSlot.value = null })
+watch(writable, (enabled) => {
+  if (!enabled) {
+    editingSlot.value = null
+    editingPreset.value = null
+  }
+})
 const paperProps = computed(() => ({
-  color: activeColor.value,
-  width: width.value,
+  ...brushProps.value,
+  eraseFilter: eraseFilter.value,
   eraserDiameter: eraserDiameter.value,
   zoom: zoom.value,
   readerEl: reader.value,
@@ -787,12 +875,11 @@ const chapterProps = computed(() => ({
   frozen: navigationLocked.value,
   pens: pensByPage.value,
   onHandwrite: () => {
-    if (tool.value === 'read') tool.value = 'pen'
+    if (tool.value === 'read') tool.value = lastBrush.value
   },
   client,
-  pen: effectiveTool.value === 'pen',
-  width: width.value * 0.0045,
-  color: activeColor.value,
+  pen: isBrushTool(effectiveTool.value),
+  ...brushProps.value,
   view: current.value!,
   save: saveChapter,
   retry: retry.value ? retryChapter : undefined,
@@ -896,8 +983,9 @@ async function home() {
   sidebar.value = true
 }
 function key(e: KeyboardEvent) {
-  if (e.key === 'Escape' && editingSlot.value !== null) {
+  if (e.key === 'Escape' && (editingSlot.value !== null || editingPreset.value !== null)) {
     editingSlot.value = null
+    editingPreset.value = null
     return
   }
   if (
@@ -1163,7 +1251,8 @@ onUnmounted(() => {
       <div role="alert" v-if="alertMessage">
         {{ alertMessage }}
         <button v-if="retry" :disabled="writing" @click="retryAll">重试保存</button>
-        <button v-else @click="error = ''"><X /></button>
+        <button v-else-if="error" @click="error = ''"><X /></button>
+        <button v-else aria-label="关闭笔刷提示" @click="unsavedPresets.clear()"><X /></button>
       </div>
       <div v-if="!current" class="library">
         <section>
@@ -1252,16 +1341,19 @@ onUnmounted(() => {
             </button>
             <i />
             <button
-              v-for="[id, label, icon] in tools"
+              v-for="[id, label, icon, short] in tools"
               :key="id"
               :class="{ on: effectiveTool === id }"
+              :aria-pressed="effectiveTool === id"
+              :aria-label="label"
               :title="label"
-              @click="selectTool(id)"
+              @click="selectTool(id, $event)"
             >
               <component :is="icon" />
-              <span>{{ label }}</span>
+              <span class="tool-label">{{ label }}</span>
+              <span v-if="short" class="tool-short">{{ short }}</span>
             </button>
-            <template v-if="effectiveTool === 'pen'">
+            <template v-if="isBrushTool(effectiveTool)">
               <i />
               <div class="color-slots" role="radiogroup" aria-label="笔刷色位">
                 <button
@@ -1270,10 +1362,10 @@ onUnmounted(() => {
                   type="button"
                   class="swatch-btn"
                   role="radio"
-                  :aria-checked="effectiveTool === 'pen' && slot === idx"
+                  :aria-checked="activeBrush.slot === idx"
                   :aria-label="slotTitle(idx)"
                   :title="slotTitle(idx)"
-                  :class="{ selected: effectiveTool === 'pen' && slot === idx }"
+                  :class="{ selected: activeBrush.slot === idx }"
                   @click="clickSlot(idx, $event)"
                 >
                   <span class="swatch checker">
@@ -1286,15 +1378,29 @@ onUnmounted(() => {
                 <input
                   type="range"
                   aria-label="笔刷粗细"
-                  min="0.25"
-                  max="4"
+                  :min="BRUSH_MIN_WIDTH"
+                  :max="BRUSH_MAX_WIDTH"
                   step="0.05"
-                  v-model.number="width"
+                  v-model.number="activeWidth"
                 />
-                <span>{{ width.toFixed(2) }}×</span>
+                <span>{{ activeWidth.toFixed(2) }}×</span>
               </label>
             </template>
             <template v-else-if="effectiveTool === 'partial' || effectiveTool === 'whole'">
+              <i />
+              <div class="erase-filter-group" role="radiogroup" aria-label="擦除筛选">
+                <button
+                  v-for="[id, label] in eraseFilters"
+                  :key="id"
+                  type="button"
+                  role="radio"
+                  :aria-checked="eraseFilter === id"
+                  :class="{ on: eraseFilter === id }"
+                  @click="eraseFilter = id"
+                >
+                  {{ label }}
+                </button>
+              </div>
               <i />
               <label class="size-chip" title="橡皮擦直径">
                 <input
@@ -1336,6 +1442,52 @@ onUnmounted(() => {
               @confirm="updateSlotColor"
               @cancel="editingSlot = null"
             />
+          </div>
+        </div>
+        <div
+          v-if="editingPreset !== null"
+          class="picker-backdrop"
+          @pointerdown="editingPreset = null"
+        >
+          <div class="picker-anchor" :style="pickerPos" @pointerdown.stop>
+            <div class="brush-popover" role="dialog" aria-label="笔刷设置">
+              <div class="brush-popover-head">
+                <strong>{{ BRUSH_PRESETS.find((p) => p.id === editingPreset)?.label }}</strong>
+                <button type="button" @click="resetPreset(editingPreset)">恢复默认</button>
+              </div>
+              <label class="brush-row">
+                <span>粗细</span>
+                <input
+                  type="range"
+                  aria-label="预设粗细"
+                  :min="BRUSH_MIN_WIDTH"
+                  :max="BRUSH_MAX_WIDTH"
+                  step="0.05"
+                  :value="presets[editingPreset].width"
+                  @input="updatePreset(editingPreset, { width: ($event.target as HTMLInputElement).valueAsNumber })"
+                />
+                <span>{{ presets[editingPreset].width.toFixed(2) }}×</span>
+              </label>
+              <label class="brush-toggle">
+                <input
+                  type="checkbox"
+                  :checked="presets[editingPreset].pressure"
+                  @change="updatePreset(editingPreset, { pressure: ($event.target as HTMLInputElement).checked })"
+                />
+                <span>启用压感</span>
+              </label>
+              <label class="brush-toggle">
+                <input
+                  type="checkbox"
+                  :checked="presets[editingPreset].multiply"
+                  @change="updatePreset(editingPreset, { multiply: ($event.target as HTMLInputElement).checked })"
+                />
+                <span>正片叠底</span>
+              </label>
+              <div class="brush-popover-foot">
+                <button type="button" class="primary" @click="editingPreset = null">完成</button>
+              </div>
+            </div>
           </div>
         </div>
         <div class="workspace-body">

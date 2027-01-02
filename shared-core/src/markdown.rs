@@ -45,6 +45,7 @@ pub struct Block {
 pub struct Trace {
     pub id: Uuid,
     pub color: u32,
+    pub multiply: bool,
     pub paths: Vec<Vec<[f64; 3]>>,
 }
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -108,6 +109,8 @@ pub enum Edit {
         samples: Vec<[f32; 3]>,
         color: u32,
         width: f32,
+        thinning: f32,
+        multiply: bool,
     },
     Insert {
         after: Option<Uuid>,
@@ -476,6 +479,7 @@ fn project(unit: &LoroMap, include_ink: bool) -> Result<Vec<Projected>> {
                                     .map(|s| Trace {
                                         id: s.object_id,
                                         color: s.pen.color,
+                                        multiply: s.pen.multiply,
                                         paths: s.visible_paths().collect(),
                                     })
                                     .filter(|t| !t.paths.is_empty())
@@ -618,6 +622,12 @@ fn fingerprint(blocks: &[Block]) -> Result<crate::AssetHash> {
             .filter(|s| s.attrs.as_object().is_some_and(|a| !a.is_empty()))
             .map(|s| (s.start, s.end, &s.attrs))
             .collect::<Vec<_>>();
+        for (index, trace) in block.ink.iter().enumerate() {
+            if trace.multiply {
+                hash.update(b"multiply:");
+                hash.update((index as u64).to_le_bytes());
+            }
+        }
         let ink = block
             .ink
             .iter()
@@ -948,6 +958,8 @@ impl NoteDoc {
                             samples,
                             color,
                             width,
+                            thinning,
+                            multiply,
                             ..
                         },
                     ) => {
@@ -957,12 +969,9 @@ impl NoteDoc {
                                 .map(|[u, v, pressure]| crate::InkPoint { u, v, pressure })
                                 .collect::<Vec<_>>(),
                         )?;
-                        schema::append_stroke(
-                            doc,
-                            &schema::ink(&m)?,
-                            points,
-                            crate::Pen::new(color, width, crate::Pen::default().thinning())?,
-                        )?;
+                        let mut pen = crate::Pen::new(color, width, thinning)?;
+                        pen.multiply = multiply;
+                        schema::append_stroke(doc, &schema::ink(&m)?, points, pen)?;
                         Ok(())
                     }
                     ("imageBlock", Caption { text, .. }) => {

@@ -26,6 +26,7 @@ pub struct Sheet {
     height: f32,
     objects: BTreeSet<Ref>,
     alpha: BTreeSet<u8>,
+    uses_multiply: bool,
     patterns: BTreeMap<String, PatternData>,
     pub links: Vec<([f64; 4], Destination)>,
 }
@@ -58,6 +59,7 @@ impl Sheet {
             height: 0.,
             objects: BTreeSet::new(),
             alpha: BTreeSet::new(),
+            uses_multiply: false,
             patterns: BTreeMap::new(),
             links: vec![],
         }
@@ -198,7 +200,14 @@ impl Sheet {
                     .line_to(u as f32, v as f32)
                     .stroke();
             }
-            BeginInk(c) => self.color(c),
+            BeginInk(c, multiply) => {
+                self.content.save_state();
+                self.color(c);
+                if multiply {
+                    self.uses_multiply = true;
+                    self.content.set_parameters(Name(b"Multiply"));
+                }
+            }
             Move([x, y]) => {
                 self.content.move_to(x as f32, y as f32);
             }
@@ -213,7 +222,7 @@ impl Sheet {
                 self.content.close_path();
             }
             Fill => {
-                self.content.fill_nonzero();
+                self.content.fill_nonzero().restore_state();
             }
             Restore => {
                 self.content.restore_state();
@@ -304,6 +313,11 @@ impl Sheet {
                     .dict()
                     .pair(Name(b"ca"), f)
                     .pair(Name(b"CA"), f);
+            }
+            if self.uses_multiply {
+                gs.insert(Name(b"Multiply"))
+                    .dict()
+                    .pair(Name(b"BM"), Name(b"Multiply"));
             }
             drop(gs);
             if !patterns.is_empty() {

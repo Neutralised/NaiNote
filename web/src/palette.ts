@@ -4,6 +4,21 @@ export type ColorSlotDef = {
   defaultArgb: number
 }
 
+export type BrushPresetId = 'pen' | 'ballpoint' | 'highlighter'
+export type EraseFilter = 'all' | 'normal' | 'multiply'
+
+export type BrushPreset = {
+  width: number
+  pressure: boolean
+  multiply: boolean
+  slot: number | null
+}
+
+export const HIGHLIGHTER_COLOR = 0x80ffeb3b
+export const BASE_BRUSH_WIDTH = 0.0045
+export const BRUSH_MIN_WIDTH = 0.25
+export const BRUSH_MAX_WIDTH = 8
+
 // Matches Android Stroke.kt ColorSlot defaults verbatim.
 export const COLOR_SLOTS: readonly ColorSlotDef[] = [
   { key: 'Black', label: '墨黑', defaultArgb: 0xff242b38 },
@@ -14,7 +29,68 @@ export const COLOR_SLOTS: readonly ColorSlotDef[] = [
   { key: 'Purple', label: '紫罗兰', defaultArgb: 0xff8047ca },
 ] as const
 
+export const BRUSH_PRESETS: readonly { id: BrushPresetId; label: string; defaults: BrushPreset }[] = [
+  {
+    id: 'pen',
+    label: '压感笔',
+    defaults: { width: 1, pressure: true, multiply: false, slot: 1 },
+  },
+  {
+    id: 'ballpoint',
+    label: '圆珠笔',
+    defaults: { width: 1, pressure: false, multiply: false, slot: 0 },
+  },
+  {
+    id: 'highlighter',
+    label: '荧光笔',
+    defaults: {
+      width: 0.025 / BASE_BRUSH_WIDTH,
+      pressure: false,
+      multiply: true,
+      slot: null,
+    },
+  },
+] as const
+
+export function isBrushTool(tool: string): tool is BrushPresetId {
+  return tool === 'pen' || tool === 'ballpoint' || tool === 'highlighter'
+}
+
 const STORAGE_KEY = 'nainote:ink_palette'
+const PRESETS_KEY = 'nainote:brush_presets'
+
+export function loadBrushPresets(): Record<BrushPresetId, BrushPreset> {
+  const result = {} as Record<BrushPresetId, BrushPreset>
+  for (const { id, defaults } of BRUSH_PRESETS) {
+    result[id] = { ...defaults }
+    try {
+      const raw = localStorage.getItem(`${PRESETS_KEY}:${id}`)
+      if (!raw) continue
+      const saved = JSON.parse(raw) as Partial<BrushPreset>
+      if (!saved || typeof saved !== 'object') continue
+      const width =
+        typeof saved.width === 'number' &&
+        saved.width >= BRUSH_MIN_WIDTH &&
+        saved.width <= BRUSH_MAX_WIDTH
+          ? saved.width
+          : defaults.width
+      const pressure = typeof saved.pressure === 'boolean' ? saved.pressure : defaults.pressure
+      const multiply = typeof saved.multiply === 'boolean' ? saved.multiply : defaults.multiply
+      const slot =
+        typeof saved.slot === 'number' && Number.isInteger(saved.slot) && saved.slot >= 0 && saved.slot < COLOR_SLOTS.length
+          ? saved.slot
+          : defaults.slot
+      result[id] = { width, pressure, multiply, slot }
+    } catch {
+      // A corrupt preset must not prevent loading the others.
+    }
+  }
+  return result
+}
+
+export function saveBrushPreset(id: BrushPresetId, preset: BrushPreset): void {
+  localStorage.setItem(`${PRESETS_KEY}:${id}`, JSON.stringify(preset))
+}
 
 export function loadPalette(): number[] {
   try {

@@ -1,4 +1,6 @@
 import { createApp, h, nextTick, ref, shallowRef } from 'vue'
+import { DEFAULT_THINNING } from './ink'
+import { BASE_BRUSH_WIDTH } from './palette'
 import Editor from './markdown/Editor.vue'
 import type { Draft } from './markdown/document'
 import type { Paragraph, Intent, ImageSource } from './types'
@@ -16,7 +18,7 @@ const blocks = shallowRef<Paragraph[]>([]),
   busy = ref(false),
   error = ref('')
 const historyState = ref({ undo: false, redo: false })
-const brush = ref({ pen: false, color: 0, width: 0.0045 })
+const brush = ref({ pen: false, color: 0, width: BASE_BRUSH_WIDTH, thinning: DEFAULT_THINNING, multiply: false })
 const editor = ref<InstanceType<typeof Editor>>()
 let pending: { promise: Promise<boolean>; resolve: (saved: boolean) => void } | undefined,
   picked: ((image?: ImageSource) => void) | undefined
@@ -141,8 +143,8 @@ Object.assign(window, {
   noteHistory(undo: boolean, redo: boolean) {
     historyState.value = { undo, redo }
   },
-  brush(pen: boolean, color: number, width: number) {
-    brush.value = { pen, color, width }
+  brush(pen: boolean, color: number, width: number, thinning: number, multiply: boolean) {
+    brush.value = { pen, color, width, thinning, multiply }
   },
   async flush() {
     // Blurring commits an IME composition before we inspect the editor document.

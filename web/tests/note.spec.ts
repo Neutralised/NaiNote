@@ -1053,10 +1053,13 @@ test('display math survives a saved empty pair, typing, Enter and full-row hit t
   await expect(preview.locator('img')).toBeVisible()
   await expect(area).toBeFocused()
   await page.keyboard.press('Enter')
+  await expect(preview).toBeVisible()
+  await page.keyboard.insertText('+2')
+  await page.keyboard.press('Control+Enter')
   const row = area.locator('.display-row')
   await expect(row.locator('img.display')).toBeVisible()
   await page.keyboard.insertText('下方正文')
-  await expect(area).toContainText('$$\n下方正文')
+  await expect(area).toContainText('+2\n$$\n下方正文')
   await saved()
   expect(await area.evaluate(el=>getComputedStyle(el,'::before').content)).toBe('none')
   await page.reload()
@@ -1074,6 +1077,35 @@ test('display math survives a saved empty pair, typing, Enter and full-row hit t
     await expect(row).toBeVisible()
   }
   await expect(area).toContainText('下方正文')
+})
+
+test('display math wraps top-level \\\\ line breaks and keeps Enter inside the block', async ({page}) => {
+  await blank(page)
+  await page.getByText('＋ 篇首批注').click()
+  const area = page.getByLabel('即时编辑正文')
+  await area.focus()
+  await page.keyboard.insertText('$$')
+  await page.keyboard.press('Enter')
+  await page.keyboard.insertText(String.raw`\text{第一行}`)
+  const preview = area.locator('.block-preview img')
+  await expect(preview).toBeVisible()
+  const oneLineHeight = (await preview.boundingBox())!.height
+  // Pressing Enter stays inside the display math block and inserts a newline.
+  await page.keyboard.insertText(String.raw` \\`)
+  await page.keyboard.press('Enter')
+  await page.keyboard.insertText(String.raw`\sum_{i=1}^{n}\varphi(i)`)
+  await expect(area.locator('.block-source')).toHaveCount(1)
+  await expect.poll(async () => (await preview.boundingBox())!.height).toBeGreaterThan(oneLineHeight * 1.8)
+  await expect(area.locator('.math-error')).toHaveCount(0)
+  // Exit via Ctrl+Enter and verify raw source was not mutated with \begin{gathered}.
+  await page.keyboard.press('Control+Enter')
+  const rendered = area.locator('img.display')
+  await expect(rendered).toBeVisible()
+  await expect(area).not.toContainText('gathered', { useInnerText: false })
+  // Matrix inside a top-level \\ break and an explicit align environment both render without errors.
+  await page.keyboard.insertText('$$\n\\begin{pmatrix} a \\\\ b \\end{pmatrix} \\\\\nc = d\n$$\n$$\n\\begin{align} x &= 1 \\\\ y &= 2 \\end{align}\n$$')
+  await expect(area.locator('img.display')).toHaveCount(3)
+  await expect(area.locator('.math-error')).toHaveCount(0)
 })
 
 test('inline formula stays editable across autosave and reopens with the new value', async ({page}) => {

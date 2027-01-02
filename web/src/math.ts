@@ -16,7 +16,44 @@ const math = mathjax.document('', {
   }),
   OutputJax: new SVG({ fontCache: 'none' }),
 })
-export function typeset(tex: string, display: boolean) {
+function shouldWrapLineBreaks(tex: string): boolean {
+  let depth = 0
+  let brace = 0
+  for (let i = 0; i < tex.length; ) {
+    const ch = tex[i]
+    if (ch === '%') {
+      const nl = tex.indexOf('\n', i + 1)
+      i = nl < 0 ? tex.length : nl + 1
+      continue
+    }
+    if (ch === '\\') {
+      const next = tex[i + 1]
+      if (next === undefined) break
+      if (next === '\\') {
+        if (depth === 0 && brace === 0) return true
+        i += 2
+        continue
+      }
+      if (!/[a-zA-Z]/.test(next)) {
+        i += 2
+        continue
+      }
+      let j = i + 1
+      while (j < tex.length && /[a-zA-Z]/.test(tex[j])) j++
+      const cmd = tex.slice(i + 1, j)
+      if (cmd === 'begin') depth++
+      else if (cmd === 'end') depth = Math.max(0, depth - 1)
+      i = j
+      continue
+    }
+    if (ch === '{') brace++
+    else if (ch === '}') brace = Math.max(0, brace - 1)
+    i++
+  }
+  return false
+}
+
+function render(tex: string, display: boolean) {
   const node = adaptor.tags(math.convert(tex, { display }), 'svg')[0]
   const error = adaptor.tags(node, 'g').find((g) => adaptor.getAttribute(g, 'data-mjx-error'))
   if (error) throw Error(String(adaptor.getAttribute(error, 'data-mjx-error')))
@@ -30,4 +67,15 @@ export function typeset(tex: string, display: boolean) {
     throw Error('公式无法排版')
   }
   return { svg, top, w, h }
+}
+
+export function typeset(tex: string, display: boolean) {
+  if (display && shouldWrapLineBreaks(tex)) {
+    try {
+      return render(`\\begin{gathered}\n${tex}\n\\end{gathered}`, true)
+    } catch {
+      // Fall back to the original TeX so malformed/custom structures keep native diagnostics.
+    }
+  }
+  return render(tex, display)
 }

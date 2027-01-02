@@ -16,36 +16,9 @@ const math = mathjax.document('', {
   }),
   OutputJax: new SVG({ fontCache: 'none' }),
 })
-const TOP_LEVEL_DISPLAY_ENVS = new Set([
-  'align',
-  'align*',
-  'gather',
-  'gather*',
-  'equation',
-  'equation*',
-  'multline',
-  'multline*',
-  'eqnarray',
-  'eqnarray*',
-  'flalign',
-  'flalign*',
-  'alignat',
-  'alignat*',
-])
-
-function readEnvName(tex: string, afterCommand: number): { name: string; end: number } | undefined {
-  let i = afterCommand
-  while (i < tex.length && /\s/.test(tex[i])) i++
-  if (tex[i] !== '{') return undefined
-  const close = tex.indexOf('}', i + 1)
-  if (close < 0) return undefined
-  return { name: tex.slice(i + 1, close).trim(), end: close + 1 }
-}
-
 function shouldWrapLineBreaks(tex: string): boolean {
   let depth = 0
   let brace = 0
-  let hasTopLevelBreak = false
   for (let i = 0; i < tex.length; ) {
     const ch = tex[i]
     if (ch === '%') {
@@ -57,7 +30,7 @@ function shouldWrapLineBreaks(tex: string): boolean {
       const next = tex[i + 1]
       if (next === undefined) break
       if (next === '\\') {
-        if (depth === 0 && brace === 0) hasTopLevelBreak = true
+        if (depth === 0 && brace === 0) return true
         i += 2
         continue
       }
@@ -68,22 +41,8 @@ function shouldWrapLineBreaks(tex: string): boolean {
       let j = i + 1
       while (j < tex.length && /[a-zA-Z]/.test(tex[j])) j++
       const cmd = tex.slice(i + 1, j)
-      if (cmd === 'begin') {
-        const env = readEnvName(tex, j)
-        if (env) {
-          if (depth === 0 && TOP_LEVEL_DISPLAY_ENVS.has(env.name)) return false
-          depth++
-          i = env.end
-          continue
-        }
-      } else if (cmd === 'end') {
-        const env = readEnvName(tex, j)
-        if (env) {
-          depth = Math.max(0, depth - 1)
-          i = env.end
-          continue
-        }
-      }
+      if (cmd === 'begin') depth++
+      else if (cmd === 'end') depth = Math.max(0, depth - 1)
       i = j
       continue
     }
@@ -91,7 +50,7 @@ function shouldWrapLineBreaks(tex: string): boolean {
     else if (ch === '}') brace = Math.max(0, brace - 1)
     i++
   }
-  return hasTopLevelBreak
+  return false
 }
 
 function render(tex: string, display: boolean) {

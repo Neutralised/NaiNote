@@ -147,7 +147,7 @@ export function instant(o: Options): Surface {
     view.focus()
   }
   function finishLastLine(v: EditorView, from: number, to: number) {
-    if (!editing?.display) return false
+    if (o.displayMathEnter !== 'exit' || !editing?.display) return false
     if (from === editing.from && to === editing.to) from = to
     if (from !== to) return false
     const text = v.state.doc.textContent
@@ -284,7 +284,7 @@ export function instant(o: Options): Surface {
           done.onmousedown = (e) => e.preventDefault()
           done.onclick = () => finish()
           done.title =
-            (o.displayMathEnter ?? 'newline') === 'exit'
+            o.displayMathEnter === 'exit'
               ? '完成公式编辑 (Ctrl+Enter)，Shift+Enter 在公式内换行'
               : '完成公式编辑 (Ctrl+Enter)，Enter 在公式内换行'
           active.push(
@@ -483,6 +483,7 @@ export function instant(o: Options): Surface {
           e.preventDefault()
           if (e.inputType === 'insertParagraph' && finishLastLine(v, from, to)) return true
           if (
+            !editing?.display &&
             (e.inputType === 'insertParagraph' || e.inputType === 'insertLineBreak') &&
             paragraphKey(v, from, to, false)
           )
@@ -549,11 +550,7 @@ export function instant(o: Options): Surface {
         finish()
         return true
       }
-      if (
-        (o.displayMathEnter ?? 'newline') === 'exit' &&
-        !e.shiftKey &&
-        finishLastLine(v, v.state.selection.from, v.state.selection.to)
-      )
+      if (!e.shiftKey && finishLastLine(v, v.state.selection.from, v.state.selection.to))
         return true
       if (!editing?.display && !e.shiftKey && paragraphKey(v, v.state.selection.from, v.state.selection.to, false))
         return true
